@@ -14,7 +14,10 @@ class TransactionalEmailTemplateResource extends JsonResource
             'key'         => $this->key,
             'name'        => $this->name,
             'description' => $this->description,
-            'enabled'     => $this->enabled,
+            // Password Reset and Sign-in Link Request always send, so they always show as enabled.
+            'enabled'     => \App\Services\TransactionalEmailService::canDisable((string) $this->key) ? $this->enabled : true,
+            // false = the dashboard must not offer the disable toggle.
+            'canDisable'  => \App\Services\TransactionalEmailService::canDisable((string) $this->key),
             // true when real emails use this template; false = the store still
             // has the old demo template and real emails use the built-in design.
             'isLive'      => \App\Services\TransactionalEmailService::isLiveTemplate($this->body_html),

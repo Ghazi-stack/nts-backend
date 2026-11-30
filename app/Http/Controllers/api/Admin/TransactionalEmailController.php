@@ -95,6 +95,11 @@ class TransactionalEmailController extends Controller
                 'locale'      => 'nullable|string|max:12',
             ]);
 
+            // Password Reset and Sign-in Link Request always stay enabled.
+            if (!TransactionalEmailService::canDisable($key)) {
+                $data['enabled'] = true;
+            }
+
             $tpl = TransactionalEmailTemplate::updateOrCreate(
                 ['store_id' => current_store_id(), 'key' => $key],
                 array_merge(
@@ -119,6 +124,16 @@ class TransactionalEmailController extends Controller
     public function toggle(string $key)
     {
         $tpl = TransactionalEmailTemplate::ofStore(current_store_id())->key($key)->firstOrFail();
+
+        // Password Reset and Sign-in Link Request cannot be disabled
+        // (a row disabled earlier can still be switched back on).
+        if (!TransactionalEmailService::canDisable($key) && $tpl->enabled) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'This email cannot be disabled. Customers need it to reset their password or sign in.',
+            ], 422);
+        }
+
         $tpl->update([
             'enabled'    => !$tpl->enabled,
             'updated_by' => auth()->id()
@@ -155,8 +170,14 @@ class TransactionalEmailController extends Controller
 
         $tpl = $this->svc->get($storeId, $key);
 
-        if (!$tpl->enabled) {
-            return response()->json(['error' => 'Template is disabled.'], 400);
+        // Test emails only for enabled templates (Password Reset and
+        // Sign-in Link Request always count as enabled).
+        if (!$tpl->enabled && TransactionalEmailService::canDisable($key)) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Template is disabled. Enable it to send a test email.',
+                'error'   => 'Template is disabled.',
+            ], 400);
         }
 
         $r->validate([

@@ -13,9 +13,20 @@ class TransactionalEmailService
      */
     public const LIVE_MARKER = '{{!-- email-engine:v2 --}}';
 
+    /**
+     * Templates that can never be disabled: without them customers could not
+     * reset their password or sign in with an email link.
+     */
+    public const ALWAYS_ENABLED = ['password_reset', 'sign_in_link_request'];
+
     public static function isLiveTemplate(?string $html): bool
     {
         return $html !== null && str_contains($html, 'email-engine:v2');
+    }
+
+    public static function canDisable(string $key): bool
+    {
+        return !in_array($key, self::ALWAYS_ENABLED, true);
     }
 
     /**
@@ -27,7 +38,7 @@ class TransactionalEmailService
      */
     public function isEnabled($storeId, string $key): bool
     {
-        if (!$storeId) {
+        if (!$storeId || !self::canDisable($key)) {
             return true;
         }
 
