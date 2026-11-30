@@ -196,6 +196,49 @@ class CouponCodeController extends Controller
         }
     }
 
+    /**
+     * The store's shipping methods (all zones) for the coupon
+     * "Limit by shipping" list. `id` is what the coupon saves in
+     * allowedShippingMethodIds and what checkout sends as method_id.
+     */
+    public function shippingMethods(Request $request)
+    {
+        try {
+            $storeId = $this->getStoreId();
+
+            $methods = \App\Models\ShippingMethod::query()
+                ->where('store_id', $storeId)
+                ->when($request->boolean('activeOnly'), fn($q) => $q->where('is_active', true))
+                ->with(['shippingZone:id,name,sort_order'])
+                ->get()
+                ->sortBy([
+                    fn($a, $b) => ($a->shippingZone->sort_order ?? 0) <=> ($b->shippingZone->sort_order ?? 0),
+                    fn($a, $b) => ($a->sort_order ?? 0) <=> ($b->sort_order ?? 0),
+                ])
+                ->values()
+                ->map(fn($method) => [
+                    'id'         => $method->id,
+                    'name'       => $method->display_name ?: ucwords(str_replace('_', ' ', (string) $method->method_type)),
+                    'methodType' => $method->method_type,
+                    'zoneId'     => $method->shipping_zone_id,
+                    'zoneName'   => $method->shippingZone->name ?? null,
+                    'isActive'   => (bool) $method->is_active,
+                ]);
+
+            return response()->json([
+                'status'  => true,
+                'message' => 'Shipping methods fetched successfully',
+                'data'    => $methods,
+            ]);
+        } catch (Exception $e) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Something went wrong',
+                'error'   => $e->getMessage(),
+            ], 500);
+        }
+    }
+
     private function formatCoupon($coupon)
     {
         $coupon->categoryIds = $coupon->categoryIds ? json_decode($coupon->categoryIds, true) : [];

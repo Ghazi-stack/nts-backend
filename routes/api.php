@@ -662,6 +662,8 @@ Route::prefix('dashboard')->middleware([
     Route::prefix('coupons')->middleware(['store.hash', 'tenant.dashboard', 'permission:coupon_codes'])->controller(CouponCodeController::class)->group(function () {
         Route::get('/get-couponcode', 'index');
         Route::get('/get-couponcode/{id}', 'show');
+        // Store's shipping methods for the coupon "Limit by shipping" list
+        Route::get('/shipping-methods', 'shippingMethods');
     });
 
     Route::prefix('coupons')->middleware(['store.hash', 'tenant.dashboard', 'permission:coupon_codes'])->controller(CouponCodeController::class)->group(function () {
