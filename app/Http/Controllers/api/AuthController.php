@@ -5578,9 +5578,7 @@ class AuthController extends Controller
         );
 
         // Keep the email URL token-only.
-        $store = Store::find($storeId);
-
-        $loginUrl = rtrim($store->base_url, '/')
+        $loginUrl = store_frontend_url($storeId)
             . '/?actiontoken=' . urlencode($plainToken);
 
         try {

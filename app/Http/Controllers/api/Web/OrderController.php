@@ -4184,8 +4184,7 @@ class OrderController extends Controller
 
             if ($isGuest && app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'guest_account_created')) {
                 try {
-                    $store = Store::find($storeId);
-                    $frontendUrl = rtrim($store?->base_url ?? '#', '/');
+                    $frontendUrl = store_frontend_url($storeId);
                     $registerLink = $frontendUrl . '/auth/signup';
                     Mail::to($validated['email'])->send(new \App\Mail\GuestAccountMail($customer->first_name, $validated['email'], $registerLink, $storeId));
                 } catch (\Exception $mailEx) {
@@ -9653,8 +9652,7 @@ class OrderController extends Controller
             // Follows the store's "account_created" template toggle.
             if (app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'account_created')) {
                 try {
-                    $store = Store::find($storeId);
-                    $frontendUrl = rtrim($store?->base_url ?? '#', '/');
+                    $frontendUrl = store_frontend_url($storeId);
                     $resetToken = \Illuminate\Support\Facades\Password::broker()->createToken($storeUser);
                     $resetLink = $frontendUrl . '/auth/reset-password?token=' . $resetToken . '&email=' . urlencode($validated['email']);
 

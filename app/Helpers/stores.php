@@ -49,3 +49,29 @@ if (!function_exists('current_store_registry')) {
         return is_object($store) ? $store : null;
     }
 }
+
+if (!function_exists('store_frontend_url')) {
+    /**
+     * Storefront URL (central stores.base_url) for links in customer emails,
+     * e.g. "https://nts.advertsedge.com". $storeId is the legacy/tenant store
+     * ID from current_store_id(), which is NOT central stores.id, so it is
+     * looked up by legacy_store_id instead of Store::find().
+     */
+    function store_frontend_url($storeId = null): string
+    {
+        $store = current_store_registry();
+
+        if ((!$store || empty($store->base_url)) && $storeId) {
+            $store = \App\Models\Store::on('central')->where('legacy_store_id', $storeId)->first()
+                ?? \App\Models\Store::on('central')->whereNull('legacy_store_id')->find($storeId);
+        }
+
+        $url = rtrim(trim((string) ($store->base_url ?? '')), '/');
+
+        if ($url === '') {
+            return '#';
+        }
+
+        return preg_match('#^https?://#i', $url) ? $url : 'https://' . $url;
+    }
+}
