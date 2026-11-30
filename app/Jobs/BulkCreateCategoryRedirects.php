@@ -11,7 +11,6 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use App\Models\Category;
 use App\Models\Redirect;
-use App\Services\UrlFormatService;
 use Illuminate\Support\Str;
 
 class BulkCreateCategoryRedirects implements ShouldQueue
@@ -27,13 +26,10 @@ class BulkCreateCategoryRedirects implements ShouldQueue
     protected $tenantDatabase;
     protected $domain;
     protected $redirectType;
-
-    /** true = also overwrite URLs the merchant customized. */
+    /** true = also update URLs the merchant customized; false = only non-customized URLs. */
     protected $updateAll;
-    /** false = update URLs without creating redirects for the old ones. */
-    protected $createRedirects;
 
-    public function __construct($storeId, $progressKey, $setting, $tenantDatabase = null, $domain = null, $redirectType = 'dynamic', $updateAll = true, $createRedirects = true)
+    public function __construct($storeId, $progressKey, $setting, $tenantDatabase = null, $domain = null, $redirectType = 'dynamic', $updateAll = true)
     {
         $this->storeId = $storeId;
         $this->progressKey = $progressKey;
@@ -42,7 +38,6 @@ class BulkCreateCategoryRedirects implements ShouldQueue
         $this->domain = $domain;
         $this->redirectType = $redirectType;
         $this->updateAll = (bool) $updateAll;
-        $this->createRedirects = (bool) $createRedirects;
     }
 
     public function handle()
@@ -53,103 +48,147 @@ class BulkCreateCategoryRedirects implements ShouldQueue
             DB::reconnect('tenant');
         }
 
-        $created = 0;   // redirects created
-        $updated = 0;   // URLs changed
-        $skipped = 0;   // customized URLs left alone (updateAll = false)
+        $created = 0;
         $processed = 0;
         $progressKey = $this->progressKey;
         $total = Cache::get($progressKey)['total'] ?? 0;
-        $urls = new UrlFormatService();
-        $formatType = $this->setting->format_type;
-        $customFormat = $this->setting->custom_format ?? null;
 
-        $progress = function (string $status) use (&$processed, &$created, &$updated, &$skipped, $total, $progressKey) {
-            Cache::put($progressKey, [
-                'current' => $processed,
-                'total'   => $total,
-                'created' => $created,
-                'updated' => $updated,
-                'skipped' => $skipped,
-                'status'  => $status,
-            ], 7200);
-        };
-
-        $progress('processing');
+        Cache::put($progressKey, [
+            'current' => 0,
+            'total'   => $total,
+            'created' => 0,
+            'status'  => 'processing',
+        ], 7200);
 
         Category::on('tenant')
             ->where('store_id', $this->storeId)
             ->orderBy('id')
-            ->chunkById(100, function ($categories) use (&$created, &$updated, &$skipped, &$processed, $progressKey, $progress, $urls, $formatType, $customFormat) {
+            ->chunkById(100, function ($categories) use (&$created, &$processed, $total, $progressKey) {
                 foreach ($categories as $category) {
                     // Cancel check
                     if (Cache::get($progressKey . '_cancel')) {
-                        $progress('cancelled');
+                        Cache::put($progressKey, [
+                            'current' => $processed,
+                            'total'   => $total,
+                            'created' => $created,
+                            'status'  => 'cancelled',
+                        ], 7200);
                         return false;
                     }
 
-                    $processed++;
-
-                    // Same as before: current URL is "/{slug}/" and the new URL is saved back into `slug`.
                     $oldSlug = $category->slug ?? Str::slug($category->name);
-                    $oldUrl = '/' . trim($oldSlug, '/') . '/';
+                    $oldUrl = '/' . $oldSlug . '/';
 
-                    // "Only URLs I haven't customized": leave URLs that no standard format produces.
-                    if (!$this->updateAll
-                        && !UrlFormatService::inPaths($oldUrl, $urls->standardCategoryUrls($category, $formatType, $customFormat))) {
-                        $skipped++;
+                    // "Update URLs only for categories with URLs that I haven't customized"
+                    if (!$this->updateAll && $this->isCustomized($category, $oldUrl)) {
+                        $processed++;
                         continue;
                     }
 
-                    $newUrl = $urls->categoryUrl($category, $formatType, $customFormat);
+                    $newUrl = $this->generateCategoryUrl($category);
 
-                    if (UrlFormatService::samePath($oldUrl, $newUrl)) {
+                    if (rtrim($oldUrl, '/') === rtrim($newUrl, '/')) {
+                        $processed++;
                         continue;
                     }
 
-                    // 1. Redirect save (only when "Create redirects" is checked)
-                    if ($this->createRedirects) {
-                        $this->saveRedirect($category->id, $oldUrl, $newUrl);
-                        $created++;
-                    }
+                    // 1. Redirect save
+                    Redirect::on('tenant')->updateOrCreate(
+                        ['store_id' => $this->storeId, 'old_url' => $oldUrl],
+                        [
+                            'product_id'    => null,
+                            'entity_id'     => $category->id,
+                            'entity_type'   => 'category',
+                            'redirect_type' => $this->redirectType,
+                            'domain'        => $this->domain,
+                            'new_url'       => $newUrl,
+                            'is_active'     => true,
+                        ]
+                    );
 
                     // 2. Category slug update
+                    $newSlug = trim($newUrl, '/');
                     $category->update([
-                        'slug' => trim($newUrl, '/'),
+                        'slug' => $newSlug,
                     ]);
 
-                    $updated++;
+                    $created++;
+                    $processed++;
                 }
 
-                $progress('processing');
+                Cache::put($progressKey, [
+                    'current' => $processed,
+                    'total'   => $total,
+                    'created' => $created,
+                    'status'  => 'processing',
+                ], 7200);
 
                 return true;
             });
 
         // Final status
         if (!Cache::get($progressKey . '_cancel')) {
-            $progress('completed');
+            Cache::put($progressKey, [
+                'current' => $processed,
+                'total'   => $total,
+                'created' => $created,
+                'status'  => 'completed',
+            ], 7200);
         }
     }
 
-    private function saveRedirect($categoryId, string $oldUrl, string $newUrl): void
+    /**
+     * A URL is "customized" when none of the store's URL formats would generate it
+     * (Short, Long, or the currently saved format).
+     */
+    private function isCustomized($category, string $url): bool
     {
-        Redirect::on('tenant')->updateOrCreate(
-            ['store_id' => $this->storeId, 'old_url' => $oldUrl],
-            [
-                'product_id'    => null,
-                'entity_id'     => $categoryId,
-                'entity_type'   => 'category',
-                'redirect_type' => $this->redirectType,
-                'domain'        => $this->domain,
-                'new_url'       => $newUrl,
-                'is_active'     => true,
-            ]
-        );
+        $generated = [
+            $this->generateCategoryUrl($category, 'seo_optimized_short'),
+            $this->generateCategoryUrl($category, 'seo_optimized_long'),
+            $this->generateCategoryUrl($category),
+        ];
 
-        // Older redirects that pointed at the old URL now point straight at the new one (no chains).
-        Redirect::on('tenant')
-            ->where('store_id', $this->storeId)
-            ->where('new_url', $oldUrl)
-            ->update(['new_url' => $newUrl]);
+        foreach ($generated as $candidate) {
+            if (rtrim($url, '/') === rtrim($candidate, '/')) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function generateCategoryUrl($category, ?string $format = null): string
+    {
+        $format = $format ?? $this->setting->format_type;
+        $custom = $this->setting->custom_format;
+        $categorySlug = $category->slug ?? Str::slug($category->name ?? '');
+
+        $parentSlug = '';
+        if ($category->parent_id) {
+            $parent = Category::on('tenant')->find($category->parent_id);
+            if ($parent) {
+                $parentSlug = $parent->slug ?? Str::slug($parent->name ?? '');
+            }
+        }
+
+        switch ($format) {
+            case 'seo_optimized_short':
+                return '/' . $categorySlug . '/';
+            case 'seo_optimized_long':
+                return '/categories/' . $categorySlug . '.html';
+            case 'custom':
+                if (empty($custom)) return '/' . $categorySlug . '/';
+                $url = str_replace(
+                    ['%categoryname%', '%parent%', '%id%'],
+                    [$categorySlug, $parentSlug, $category->id],
+                    $custom
+                );
+                if (!str_starts_with($url, '/')) $url = '/' . $url;
+                if (!str_ends_with($url, '/') && !str_contains($url, '.')) $url .= '/';
+                return $url;
+            default:
+                return '/' . $categorySlug . '/';
+        }
     }
 }

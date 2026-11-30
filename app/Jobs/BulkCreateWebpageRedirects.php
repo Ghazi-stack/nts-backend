@@ -11,7 +11,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use App\Models\WebPage;
 use App\Models\Redirect;
-use App\Services\UrlFormatService;
+use Illuminate\Support\Str;
 
 class BulkCreateWebpageRedirects implements ShouldQueue
 {
@@ -26,13 +26,10 @@ class BulkCreateWebpageRedirects implements ShouldQueue
     protected $tenantDatabase;
     protected $domain;
     protected $redirectType;
-
-    /** true = also overwrite URLs the merchant customized. */
+    /** true = also update URLs the merchant customized; false = only non-customized URLs. */
     protected $updateAll;
-    /** false = update URLs without creating redirects for the old ones. */
-    protected $createRedirects;
 
-    public function __construct($storeId, $progressKey, $setting, $tenantDatabase = null, $domain = null, $redirectType = 'dynamic', $updateAll = true, $createRedirects = true)
+    public function __construct($storeId, $progressKey, $setting, $tenantDatabase = null, $domain = null, $redirectType = 'dynamic', $updateAll = true)
     {
         $this->storeId = $storeId;
         $this->progressKey = $progressKey;
@@ -41,7 +38,6 @@ class BulkCreateWebpageRedirects implements ShouldQueue
         $this->domain = $domain;
         $this->redirectType = $redirectType;
         $this->updateAll = (bool) $updateAll;
-        $this->createRedirects = (bool) $createRedirects;
     }
 
     public function handle()
@@ -52,118 +48,140 @@ class BulkCreateWebpageRedirects implements ShouldQueue
             DB::reconnect('tenant');
         }
 
-        $created = 0;   // redirects created
-        $updated = 0;   // URLs changed
-        $skipped = 0;   // customized URLs left alone (updateAll = false)
+        $created = 0;
         $processed = 0;
         $progressKey = $this->progressKey;
         $total = Cache::get($progressKey)['total'] ?? 0;
-        $urls = new UrlFormatService();
-        $formatType = $this->setting->format_type;
-        $customFormat = $this->setting->custom_format ?? null;
 
-        $progress = function (string $status) use (&$processed, &$created, &$updated, &$skipped, $total, $progressKey) {
-            Cache::put($progressKey, [
-                'current' => $processed,
-                'total'   => $total,
-                'created' => $created,
-                'updated' => $updated,
-                'skipped' => $skipped,
-                'status'  => $status,
-            ], 7200);
-        };
-
-        $progress('processing');
+        Cache::put($progressKey, [
+            'current' => 0,
+            'total'   => $total,
+            'created' => 0,
+            'status'  => 'processing',
+        ], 7200);
 
         WebPage::on('tenant')
             ->where('store_id', $this->storeId)
             ->orderBy('id')
-            ->chunkById(100, function ($pages) use (&$created, &$updated, &$skipped, &$processed, $progressKey, $progress, $urls, $formatType, $customFormat) {
+            ->chunkById(100, function ($pages) use (&$created, &$processed, $total, $progressKey) {
                 foreach ($pages as $page) {
                     // Cancel check
                     if (Cache::get($progressKey . '_cancel')) {
-                        $progress('cancelled');
+                        Cache::put($progressKey, [
+                            'current' => $processed,
+                            'total'   => $total,
+                            'created' => $created,
+                            'status'  => 'cancelled',
+                        ], 7200);
                         return false;
                     }
 
+                    $oldUrl = $page->slugWithUrl ?? ('/' . Str::slug($page->page_name ?? '') . '/');
+                    if (!str_starts_with($oldUrl, '/')) {
+                        $oldUrl = '/' . $oldUrl;
+                    }
+
+                    // "Update URLs only for pages with URLs that I haven't customized"
+                    if (!$this->updateAll && $this->isCustomized($page, $oldUrl)) {
+                        $processed++;
+                        continue;
+                    }
+
+                    $newUrl = $this->generateWebpageUrl($page);
+
+                    if (rtrim($oldUrl, '/') === rtrim($newUrl, '/')) {
+                        $processed++;
+                        continue;
+                    }
+
+                    // 1. Redirect save
+                    Redirect::on('tenant')->updateOrCreate(
+                        ['store_id' => $this->storeId, 'old_url' => $oldUrl],
+                        [
+                            'product_id'    => null,
+                            'entity_id'     => $page->id,
+                            'entity_type'   => 'webpage',
+                            'redirect_type' => $this->redirectType,
+                            'domain'        => $this->domain,
+                            'new_url'       => $newUrl,
+                            'is_active'     => true,
+                        ]
+                    );
+
+                    // 2. WebPage slugWithUrl update
+                    $page->update([
+                        'slugWithUrl' => $newUrl,
+                    ]);
+
+                    $created++;
                     $processed++;
-
-                    $oldUrl = !empty($page->slugWithUrl)
-                        ? '/' . ltrim($page->slugWithUrl, '/')
-                        : null;
-
-                    // "Only URLs I haven't customized": leave URLs that no standard format produces.
-                    if ($oldUrl && !$this->updateAll
-                        && !UrlFormatService::inPaths($oldUrl, $urls->standardWebpageUrls($page, $formatType, $customFormat))) {
-                        $skipped++;
-                        continue;
-                    }
-
-                    $newUrl = $urls->webpageUrl($page, $formatType, $customFormat);
-
-                    if ($oldUrl && UrlFormatService::samePath($oldUrl, $newUrl)) {
-                        continue;
-                    }
-
-                    // Two pages must not share a URL.
-                    $newUrl = UrlFormatService::makeUnique($newUrl, function ($candidate) use ($page) {
-                        return WebPage::on('tenant')
-                            ->where('store_id', $this->storeId)
-                            ->where('id', '!=', $page->id)
-                            ->whereIn('slugWithUrl', [$candidate, rtrim($candidate, '/'), ltrim($candidate, '/')])
-                            ->exists();
-                    });
-
-                    if ($oldUrl && UrlFormatService::samePath($oldUrl, $newUrl)) {
-                        continue;
-                    }
-
-                    if ($oldUrl && $this->createRedirects) {
-                        $this->saveRedirect($page->id, $oldUrl, $newUrl);
-                        $created++;
-                    }
-
-                    // The new URL is live again, so a redirect away from it would loop.
-                    Redirect::on('tenant')
-                        ->where('store_id', $this->storeId)
-                        ->where('old_url', $newUrl)
-                        ->delete();
-
-                    $page->update(['slugWithUrl' => $newUrl]);
-
-                    $updated++;
                 }
 
-                $progress('processing');
+                Cache::put($progressKey, [
+                    'current' => $processed,
+                    'total'   => $total,
+                    'created' => $created,
+                    'status'  => 'processing',
+                ], 7200);
 
                 return true;
             });
 
         // Final status
         if (!Cache::get($progressKey . '_cancel')) {
-            $progress('completed');
+            Cache::put($progressKey, [
+                'current' => $processed,
+                'total'   => $total,
+                'created' => $created,
+                'status'  => 'completed',
+            ], 7200);
         }
     }
 
-    private function saveRedirect($pageId, string $oldUrl, string $newUrl): void
+    /**
+     * A URL is "customized" when none of the store's URL formats would generate it
+     * (Short, Long, or the currently saved format).
+     */
+    private function isCustomized($page, string $url): bool
     {
-        Redirect::on('tenant')->updateOrCreate(
-            ['store_id' => $this->storeId, 'old_url' => $oldUrl],
-            [
-                'product_id'    => null,
-                'entity_id'     => $pageId,
-                'entity_type'   => 'webpage',
-                'redirect_type' => $this->redirectType,
-                'domain'        => $this->domain,
-                'new_url'       => $newUrl,
-                'is_active'     => true,
-            ]
-        );
+        $generated = [
+            $this->generateWebpageUrl($page, 'seo_optimized_short'),
+            $this->generateWebpageUrl($page, 'seo_optimized_long'),
+            $this->generateWebpageUrl($page),
+        ];
 
-        // Older redirects that pointed at the old URL now point straight at the new one (no chains).
-        Redirect::on('tenant')
-            ->where('store_id', $this->storeId)
-            ->where('new_url', $oldUrl)
-            ->update(['new_url' => $newUrl]);
+        foreach ($generated as $candidate) {
+            if (rtrim($url, '/') === rtrim($candidate, '/')) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function generateWebpageUrl($page, ?string $format = null): string
+    {
+        $format = $format ?? $this->setting->format_type;
+        $custom = $this->setting->custom_format;
+        $pageSlug = Str::slug($page->page_name ?? '');
+
+        switch ($format) {
+            case 'seo_optimized_short':
+                return '/' . $pageSlug . '/';
+            case 'seo_optimized_long':
+                return '/pages/' . $pageSlug . '.html';
+            case 'custom':
+                if (empty($custom)) return '/' . $pageSlug . '/';
+                $url = str_replace(
+                    ['%title%', '%id%'],
+                    [$pageSlug, $page->id],
+                    $custom
+                );
+                if (!str_starts_with($url, '/')) $url = '/' . $url;
+                if (!str_ends_with($url, '/') && !str_contains($url, '.')) $url .= '/';
+                return $url;
+            default:
+                return '/' . $pageSlug . '/';
+        }
     }
 }

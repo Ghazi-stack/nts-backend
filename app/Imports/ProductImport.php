@@ -298,11 +298,7 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
                 ->where('entity_type', 'product')
                 ->first();
 
-            if ($urlSetting && $urlSetting->custom_format && !str_contains($urlSetting->custom_format, '%')) {
-                // Formats saved from URL Settings have no "%" (e.g. "/productname/sku/").
-                $productUrl = (new \App\Services\UrlFormatService())
-                    ->productUrl($product, 'custom', $urlSetting->custom_format);
-            } elseif ($urlSetting && $urlSetting->custom_format) {
+            if ($urlSetting && $urlSetting->custom_format) {
                 $categoryName = '';
                 if ($categoryId) {
                     $category = \App\Models\Category::find($categoryId);
