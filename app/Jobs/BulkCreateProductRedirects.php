@@ -12,8 +12,7 @@ use Illuminate\Support\Facades\DB;
 use App\Models\Product;
 use App\Models\ProductSeo;
 use App\Models\Redirect;
-use App\Models\Category;
-use Illuminate\Support\Str;
+use App\Services\UrlFormatService;
 
 class BulkCreateProductRedirects implements ShouldQueue
 {
@@ -29,7 +28,12 @@ class BulkCreateProductRedirects implements ShouldQueue
     protected $domain;
     protected $redirectType;
 
-    public function __construct($storeId, $progressKey, $setting, $tenantDatabase = null, $domain = null, $redirectType = 'dynamic')
+    /** true = also overwrite URLs the merchant customized. */
+    protected $updateAll;
+    /** false = update URLs without creating redirects for the old ones. */
+    protected $createRedirects;
+
+    public function __construct($storeId, $progressKey, $setting, $tenantDatabase = null, $domain = null, $redirectType = 'dynamic', $updateAll = true, $createRedirects = true)
     {
         $this->storeId = $storeId;
         $this->progressKey = $progressKey;
@@ -37,6 +41,8 @@ class BulkCreateProductRedirects implements ShouldQueue
         $this->tenantDatabase = $tenantDatabase;
         $this->domain = $domain;
         $this->redirectType = $redirectType;
+        $this->updateAll = (bool) $updateAll;
+        $this->createRedirects = (bool) $createRedirects;
     }
 
     public function handle()
@@ -47,130 +53,129 @@ class BulkCreateProductRedirects implements ShouldQueue
             DB::reconnect('tenant');
         }
 
-        $created = 0;
+        $created = 0;   // redirects created
+        $updated = 0;   // URLs changed
+        $skipped = 0;   // customized URLs left alone (updateAll = false)
         $processed = 0;
         $progressKey = $this->progressKey;
         $total = Cache::get($progressKey)['total'] ?? 0;
+        $urls = new UrlFormatService();
+        $formatType = $this->setting->format_type;
+        $customFormat = $this->setting->custom_format ?? null;
 
-        Cache::put($progressKey, [
-            'current' => 0,
-            'total'   => $total,
-            'created' => 0,
-            'status'  => 'processing',
-        ], 7200);
+        $progress = function (string $status) use (&$processed, &$created, &$updated, &$skipped, $total, $progressKey) {
+            Cache::put($progressKey, [
+                'current' => $processed,
+                'total'   => $total,
+                'created' => $created,
+                'updated' => $updated,
+                'skipped' => $skipped,
+                'status'  => $status,
+            ], 7200);
+        };
+
+        $progress('processing');
 
         Product::on('tenant')
             ->where('store_id', $this->storeId)
             ->orderBy('id')
-            ->chunkById(100, function ($products) use (&$created, &$processed, $total, $progressKey) {
+            ->chunkById(100, function ($products) use (&$created, &$updated, &$skipped, &$processed, $progressKey, $progress, $urls, $formatType, $customFormat) {
                 foreach ($products as $product) {
                     // Cancel check
                     if (Cache::get($progressKey . '_cancel')) {
-                        Cache::put($progressKey, [
-                            'current' => $processed,
-                            'total'   => $total,
-                            'created' => $created,
-                            'status'  => 'cancelled',
-                        ], 7200);
+                        $progress('cancelled');
                         return false; // Stop chunking
                     }
+
+                    $processed++;
 
                     $seo = ProductSeo::on('tenant')
                         ->where('product_id', $product->id)
                         ->where('store_id', $this->storeId)
                         ->first();
 
-                    if (!$seo || empty($seo->product_url)) {
-                        $processed++;
+                    $oldUrl = $seo && !empty($seo->product_url) ? $seo->product_url : null;
+
+                    // "Only URLs I haven't customized": leave URLs that no standard format produces.
+                    if ($oldUrl && !$this->updateAll
+                        && !UrlFormatService::inPaths($oldUrl, $urls->standardProductUrls($product, $formatType, $customFormat))) {
+                        $skipped++;
                         continue;
                     }
 
-                    $oldUrl = $seo->product_url;
-                    $newUrl = $this->generateProductUrl($product);
+                    $newUrl = $urls->productUrl($product, $formatType, $customFormat);
 
-                    if (rtrim($oldUrl, '/') === rtrim($newUrl, '/')) {
-                        $processed++;
+                    if ($oldUrl && UrlFormatService::samePath($oldUrl, $newUrl)) {
                         continue;
                     }
 
-                    // 1. Redirect save
-                    Redirect::on('tenant')->updateOrCreate(
-                        ['store_id' => $this->storeId, 'old_url' => $oldUrl],
-                        [
-                            'product_id'    => $product->id,
-                            'entity_id'     => $product->id,
-                            'entity_type'   => 'product',
-                            'redirect_type' => $this->redirectType,
-                            'domain'        => $this->domain,
-                            'new_url'       => $newUrl,
-                            'is_active'     => true,
-                        ]
-                    );
+                    // Two products must not share a URL.
+                    $newUrl = UrlFormatService::makeUnique($newUrl, function ($candidate) use ($product) {
+                        return ProductSeo::on('tenant')
+                            ->where('store_id', $this->storeId)
+                            ->where('product_id', '!=', $product->id)
+                            ->whereIn('product_url', [$candidate, rtrim($candidate, '/'), ltrim($candidate, '/')])
+                            ->exists();
+                    });
 
-                    // 2. ProductSeo update
-                    $seo->update([
-                        'product_url' => $newUrl,
-                    ]);
+                    if ($oldUrl && UrlFormatService::samePath($oldUrl, $newUrl)) {
+                        continue;
+                    }
 
-                    $created++;
-                    $processed++;
+                    if ($oldUrl && $this->createRedirects) {
+                        $this->saveRedirect($product->id, $oldUrl, $newUrl);
+                        $created++;
+                    }
+
+                    // The new URL is live again, so a redirect away from it would loop.
+                    Redirect::on('tenant')
+                        ->where('store_id', $this->storeId)
+                        ->where('old_url', $newUrl)
+                        ->delete();
+
+                    if ($seo) {
+                        $seo->update(['product_url' => $newUrl]);
+                    } else {
+                        ProductSeo::on('tenant')->create([
+                            'store_id'    => $this->storeId,
+                            'product_id'  => $product->id,
+                            'product_url' => $newUrl,
+                        ]);
+                    }
+
+                    $updated++;
                 }
 
-                Cache::put($progressKey, [
-                    'current' => $processed,
-                    'total'   => $total,
-                    'created' => $created,
-                    'status'  => 'processing',
-                ], 7200);
+                $progress('processing');
 
                 return true;
             });
 
         // Final status (agar cancel nahi hua)
         if (!Cache::get($progressKey . '_cancel')) {
-            Cache::put($progressKey, [
-                'current' => $processed,
-                'total'   => $total,
-                'created' => $created,
-                'status'  => 'completed',
-            ], 7200);
+            $progress('completed');
         }
     }
 
-    private function generateProductUrl($product): string
+    private function saveRedirect($productId, string $oldUrl, string $newUrl): void
     {
-        $format = $this->setting->format_type;
-        $custom = $this->setting->custom_format;
-        $titleSlug = Str::slug($product->name ?? '');
-        $sku = $product->sku ?? '';
+        Redirect::on('tenant')->updateOrCreate(
+            ['store_id' => $this->storeId, 'old_url' => $oldUrl],
+            [
+                'product_id'    => $productId,
+                'entity_id'     => $productId,
+                'entity_type'   => 'product',
+                'redirect_type' => $this->redirectType,
+                'domain'        => $this->domain,
+                'new_url'       => $newUrl,
+                'is_active'     => true,
+            ]
+        );
 
-        $categorySlug = 'uncategorized';
-        if ($product->category_id) {
-            $category = Category::on('tenant')->find($product->category_id);
-            if ($category) {
-                $categorySlug = $category->slug ?? Str::slug($category->name);
-            }
-        }
-
-        switch ($format) {
-            case 'seo_optimized_short':
-                return '/' . $titleSlug . '/';
-            case 'seo_optimized_long':
-                return '/products/' . $titleSlug . '.html';
-            case 'seo_optimized_category':
-                return '/' . $categorySlug . '/' . $titleSlug . '/';
-            case 'custom':
-                if (empty($custom)) return '/' . $titleSlug . '/';
-                $url = str_replace(
-                    ['%title%', '%sku%', '%id%', '%categoryname%', '%parent%'],
-                    [$titleSlug, $sku, $product->id, $categorySlug, $categorySlug],
-                    $custom
-                );
-                if (!str_starts_with($url, '/')) $url = '/' . $url;
-                if (!str_ends_with($url, '/') && !str_contains($url, '.')) $url .= '/';
-                return $url;
-            default:
-                return '/' . $titleSlug . '/';
-        }
+        // Older redirects that pointed at the old URL now point straight at the new one (no chains).
+        Redirect::on('tenant')
+            ->where('store_id', $this->storeId)
+            ->where('new_url', $oldUrl)
+            ->update(['new_url' => $newUrl]);
     }
 }

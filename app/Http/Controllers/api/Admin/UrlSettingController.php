@@ -22,6 +22,7 @@ use Illuminate\Support\Str;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
+use App\Services\UrlFormatService;
 
 
 class UrlSettingController extends Controller
@@ -89,8 +90,9 @@ class UrlSettingController extends Controller
             ['store_id' => $storeId, 'entity_type' => 'product'],
             [
                 'format_type'   => $validated['format_type'],
+                // "/%parent%/%categoryname%/" is saved as "/parent/categoryname/"
                 'custom_format' => $validated['format_type'] === 'custom'
-                    ? $validated['custom_format']
+                    ? UrlFormatService::normalizeCustomFormat($validated['custom_format'])
                     : null,
             ]
         );
@@ -122,8 +124,9 @@ class UrlSettingController extends Controller
             ['store_id' => $storeId, 'entity_type' => 'category'],
             [
                 'format_type'   => $validated['format_type'],
+                // "/%parent%/%categoryname%/" is saved as "/parent/categoryname/"
                 'custom_format' => $validated['format_type'] === 'custom'
-                    ? $validated['custom_format']
+                    ? UrlFormatService::normalizeCustomFormat($validated['custom_format'])
                     : null,
             ]
         );
@@ -155,8 +158,9 @@ class UrlSettingController extends Controller
             ['store_id' => $storeId, 'entity_type' => 'webpage'],
             [
                 'format_type'   => $validated['format_type'],
+                // "/%parent%/%categoryname%/" is saved as "/parent/categoryname/"
                 'custom_format' => $validated['format_type'] === 'custom'
-                    ? $validated['custom_format']
+                    ? UrlFormatService::normalizeCustomFormat($validated['custom_format'])
                     : null,
             ]
         );
@@ -204,9 +208,7 @@ class UrlSettingController extends Controller
             'createRedirects' => 'required|boolean',
         ]);
 
-        if (!$validated['createRedirects']) {
-            return response()->json(['status' => true, 'message' => 'Redirects creation skipped.']);
-        }
+        // URLs are always updated; createRedirects only decides whether old URLs get redirects.
 
         $setting = UrlSetting::where('store_id', $storeId)->where('entity_type', 'product')->first();
         if (!$setting) {
@@ -233,7 +235,9 @@ class UrlSettingController extends Controller
             $setting->toArray(),
             config('database.connections.tenant.database'),
             $this->getDomain(),
-            'dynamic'
+            'dynamic',
+            (bool) $validated['updateAll'],
+            (bool) $validated['createRedirects']
         ))->onQueue('imports');
 
         return response()->json([
@@ -253,9 +257,7 @@ class UrlSettingController extends Controller
             'createRedirects' => 'required|boolean',
         ]);
 
-        if (!$validated['createRedirects']) {
-            return response()->json(['status' => true, 'message' => 'Redirects creation skipped.']);
-        }
+        // URLs are always updated; createRedirects only decides whether old URLs get redirects.
 
         $setting = UrlSetting::where('store_id', $storeId)->where('entity_type', 'category')->first();
         if (!$setting) {
@@ -282,7 +284,9 @@ class UrlSettingController extends Controller
             $setting->toArray(),
             config('database.connections.tenant.database'),
             $this->getDomain(),
-            'dynamic'
+            'dynamic',
+            (bool) $validated['updateAll'],
+            (bool) $validated['createRedirects']
         ))->onQueue('imports');
 
         return response()->json([
@@ -302,9 +306,7 @@ class UrlSettingController extends Controller
             'createRedirects' => 'required|boolean',
         ]);
 
-        if (!$validated['createRedirects']) {
-            return response()->json(['status' => true, 'message' => 'Redirects creation skipped.']);
-        }
+        // URLs are always updated; createRedirects only decides whether old URLs get redirects.
 
         $setting = UrlSetting::where('store_id', $storeId)->where('entity_type', 'webpage')->first();
         if (!$setting) {
@@ -331,7 +333,9 @@ class UrlSettingController extends Controller
             $setting->toArray(),
             config('database.connections.tenant.database'),
             $this->getDomain(),
-            'dynamic'
+            'dynamic',
+            (bool) $validated['updateAll'],
+            (bool) $validated['createRedirects']
         ))->onQueue('imports');
 
         return response()->json([
@@ -361,9 +365,14 @@ class UrlSettingController extends Controller
                 $message = "Processing {$progress['current']} of {$progress['total']}...";
                 break;
             case 'completed':
-                $message = $progress['created'] === 0
+                $updated = $progress['updated'] ?? $progress['created'];
+                $skipped = $progress['skipped'] ?? 0;
+                $message = $updated === 0
                     ? 'No updates needed. All URLs are already up to date.'
-                    : "Completed. {$progress['created']} redirect(s) created.";
+                    : "Completed. {$updated} URL(s) updated, {$progress['created']} redirect(s) created.";
+                if ($skipped > 0) {
+                    $message .= " {$skipped} customized URL(s) left unchanged.";
+                }
                 break;
             case 'cancelled':
                 $message = 'Process was cancelled.';
@@ -797,99 +806,17 @@ class UrlSettingController extends Controller
 
     private function generateProductUrlFromSetting($product, $setting): string
     {
-        $format = $setting->format_type;
-        $custom = $setting->custom_format;
-        $titleSlug = Str::slug($product->name ?? '');
-        $sku = $product->sku ?? '';
-
-        $categorySlug = 'uncategorized';
-        if ($product->category_id) {
-            $category = Category::find($product->category_id);
-            if ($category) {
-                $categorySlug = $category->slug ?? Str::slug($category->name);
-            }
-        }
-
-        switch ($format) {
-            case 'seo_optimized_short':
-                return '/' . $titleSlug . '/';
-            case 'seo_optimized_long':
-                return '/products/' . $titleSlug . '.html';
-            case 'seo_optimized_category':
-                return '/' . $categorySlug . '/' . $titleSlug . '/';
-            case 'custom':
-                if (empty($custom)) return '/' . $titleSlug . '/';
-                $url = str_replace(
-                    ['%title%', '%sku%', '%id%', '%categoryname%', '%parent%'],
-                    [$titleSlug, $sku, $product->id, $categorySlug, $categorySlug],
-                    $custom
-                );
-                if (!str_starts_with($url, '/')) $url = '/' . $url;
-                if (!str_ends_with($url, '/') && !str_contains($url, '.')) $url .= '/';
-                return $url;
-            default:
-                return '/' . $titleSlug . '/';
-        }
+        return (new UrlFormatService())->productUrl($product, $setting->format_type, $setting->custom_format);
     }
 
     private function generateCategoryUrlFromSetting($category, $setting): string
     {
-        $format = $setting->format_type;
-        $custom = $setting->custom_format;
-        $categorySlug = $category->slug ?? Str::slug($category->name ?? '');
-
-        $parentSlug = '';
-        if ($category->parent_id) {
-            $parent = Category::find($category->parent_id);
-            if ($parent) {
-                $parentSlug = $parent->slug ?? Str::slug($parent->name ?? '');
-            }
-        }
-
-        switch ($format) {
-            case 'seo_optimized_short':
-                return '/' . $categorySlug . '/';
-            case 'seo_optimized_long':
-                return '/categories/' . $categorySlug . '.html';
-            case 'custom':
-                if (empty($custom)) return '/' . $categorySlug . '/';
-                $url = str_replace(
-                    ['%categoryname%', '%parent%', '%id%'],
-                    [$categorySlug, $parentSlug, $category->id],
-                    $custom
-                );
-                if (!str_starts_with($url, '/')) $url = '/' . $url;
-                if (!str_ends_with($url, '/') && !str_contains($url, '.')) $url .= '/';
-                return $url;
-            default:
-                return '/' . $categorySlug . '/';
-        }
+        return (new UrlFormatService())->categoryUrl($category, $setting->format_type, $setting->custom_format);
     }
 
     private function generateWebpageUrlFromSetting($page, $setting): string
     {
-        $format = $setting->format_type;
-        $custom = $setting->custom_format;
-        $pageSlug = Str::slug($page->page_name ?? '');
-
-        switch ($format) {
-            case 'seo_optimized_short':
-                return '/' . $pageSlug . '/';
-            case 'seo_optimized_long':
-                return '/pages/' . $pageSlug . '.html';
-            case 'custom':
-                if (empty($custom)) return '/' . $pageSlug . '/';
-                $url = str_replace(
-                    ['%title%', '%id%'],
-                    [$pageSlug, $page->id],
-                    $custom
-                );
-                if (!str_starts_with($url, '/')) $url = '/' . $url;
-                if (!str_ends_with($url, '/') && !str_contains($url, '.')) $url .= '/';
-                return $url;
-            default:
-                return '/' . $pageSlug . '/';
-        }
+        return (new UrlFormatService())->webpageUrl($page, $setting->format_type, $setting->custom_format);
     }
 
     public function importRedirects(Request $request)
