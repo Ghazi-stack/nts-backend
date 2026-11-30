@@ -9,6 +9,9 @@ use App\Services\StripePaymentSettingsResolver;
 use App\Services\TenantCredentialResolver;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Mockery;
 use Tests\TestCase;
@@ -46,6 +49,8 @@ class StorefrontPaymentMethodsTest extends TestCase
             $table->string('provisioning_status')->default('active');
             $table->string('stripe_account_id')->nullable();
             $table->boolean('stripe_livemode')->nullable();
+            $table->timestamp('stripe_connected_at')->nullable();
+            $table->timestamp('updated_at')->nullable();
         });
         DB::connection('central')->table('stores')->insert([
             'store_hash' => self::STORE_HASH,
@@ -389,6 +394,116 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->assertDontSee('EUR STORE')
             ->assertDontSee('currencySettings')
             ->assertDontSee('SHARED-STRIPE-TOKEN');
+    }
+
+    public function test_stripe_configuration_fields_persist_and_resolve_per_currency(): void
+    {
+        $this->method('stripe', true, true, [], [
+            'stripe_user_id' => 'acct_shared',
+            'access_token' => 'SHARED-STRIPE-TOKEN',
+            'livemode' => false,
+        ]);
+        $headers = ['storeId' => (string) self::STORE_ID];
+
+        $this->withoutMiddleware()
+            ->putJson('/api/dashboard/payment-settings/stripe/configuration', [
+                'currency' => 'GBP',
+                'displayName' => 'Credit and debit card',
+                'configuration' => [
+                    'transactionType' => 'authorize_capture',
+                    'testMode' => true,
+                    'statementDescriptor' => 'GBP STORE',
+                    'createCustomerOnPaymentAttempt' => true,
+                    'sendReceiptEmail' => true,
+                    'sortPaymentMethodsFirst' => true,
+                    'stripeLinkEnabled' => true,
+                    'adaptivePricingEnabled' => true,
+                    'savedCardsEnabled' => true,
+                    'paymentMethods' => [
+                        'card' => true,
+                        'applePay' => false,
+                        'googlePay' => false,
+                        'link' => true,
+                    ],
+                ],
+            ], $headers)->assertOk()
+            ->assertJsonPath('data.displayName', 'Credit and debit card')
+            ->assertJsonPath('data.configuration.transactionType', 'authorize_capture')
+            ->assertJsonPath('data.configuration.testMode', true)
+            ->assertJsonPath('data.configuration.statementDescriptor', 'GBP STORE')
+            ->assertJsonPath('data.configuration.createCustomerOnPaymentAttempt', true)
+            ->assertJsonPath('data.configuration.sendReceiptEmail', true)
+            ->assertJsonPath('data.configuration.sortPaymentMethodsFirst', true)
+            ->assertJsonPath('data.configuration.stripeLinkEnabled', true)
+            ->assertJsonPath('data.configuration.adaptivePricingEnabled', true)
+            ->assertJsonPath('data.configuration.savedCardsEnabled', true)
+            ->assertJsonPath('data.configuration.paymentMethods.link', true)
+            ->assertDontSee('currencySettings')
+            ->assertDontSee('SHARED-STRIPE-TOKEN');
+
+        $this->withoutMiddleware()
+            ->putJson('/api/dashboard/payment-settings/stripe/configuration', [
+                'currency' => 'USD',
+                'configuration' => [
+                    'transactionType' => 'authorize_only',
+                    'paymentMethods' => ['card' => true],
+                ],
+            ], $headers)->assertOk()
+            ->assertJsonPath('data.configuration.transactionType', 'authorize_only');
+
+        $this->withoutMiddleware()
+            ->getJson('/api/dashboard/payment-settings/stripe/configuration?currency=GBP', $headers)
+            ->assertOk()
+            ->assertJsonPath('data.configuration.transactionType', 'authorize_capture')
+            ->assertJsonPath('data.configuration.statementDescriptor', 'GBP STORE')
+            ->assertJsonPath('data.configuration.paymentMethods.link', true)
+            ->assertDontSee('currencySettings')
+            ->assertDontSee('SHARED-STRIPE-TOKEN');
+
+        $this->withoutMiddleware()
+            ->getJson('/api/dashboard/payment-settings/stripe/configuration?currency=USD', $headers)
+            ->assertOk()
+            ->assertJsonPath('data.configuration.transactionType', 'authorize_only')
+            ->assertJsonPath('data.configuration.statementDescriptor', null)
+            ->assertDontSee('GBP STORE')
+            ->assertDontSee('currencySettings');
+    }
+
+    public function test_stripe_settings_reject_unsupported_methods_and_incompatible_capture_mode(): void
+    {
+        $this->method('stripe', true, true, [], [
+            'stripe_user_id' => 'acct_shared',
+            'access_token' => 'SHARED-STRIPE-TOKEN',
+            'livemode' => false,
+        ]);
+
+        $this->withoutMiddleware()
+            ->putJson('/api/dashboard/payment-settings/stripe/configuration', [
+                'currency' => 'GBP',
+                'configuration' => [
+                    'paymentMethods' => ['card' => true, 'ideal' => true],
+                ],
+            ], ['storeId' => (string) self::STORE_ID])->assertStatus(422);
+
+        $this->withoutMiddleware()
+            ->putJson('/api/dashboard/payment-settings/stripe/configuration', [
+                'currency' => 'GBP',
+                'configuration' => [
+                    'transactionType' => 'authorize_only',
+                    'paymentMethods' => [
+                        'card' => false,
+                        'applePay' => false,
+                        'googlePay' => false,
+                        'link' => true,
+                    ],
+                ],
+            ], ['storeId' => (string) self::STORE_ID])->assertStatus(422);
+
+        $this->withoutMiddleware()
+            ->putJson('/api/dashboard/payment-settings/stripe/configuration', [
+                'currency' => 'GBP',
+                'configuration' => ['testMode' => false],
+            ], ['storeId' => (string) self::STORE_ID])->assertStatus(422);
     }
 
     public function test_stripe_resolver_uses_currency_specific_settings_with_shared_credentials(): void
@@ -842,6 +957,180 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertFalse($stored->is_configured);
         $this->assertNull($stored->configuration);
         $this->assertNull($stored->credentials);
+    }
+
+    public function test_stripe_oauth_callback_persists_account_and_rejects_duplicate_code_exchange(): void
+    {
+        $method = $this->method('stripe', false, false);
+        config([
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform_secret',
+            'services.stripe.connect.sandbox.client_id' => 'ca_test_platform',
+            'app.dashboard_url' => '',
+        ]);
+        $state = 'new-callback-state-value';
+        $this->cacheStripeState($state, self::STORE_HASH, 'sandbox');
+        Http::fake([
+            'https://connect.stripe.com/oauth/token' => Http::response([
+                'stripe_user_id' => 'acct_fresh_test',
+                'access_token' => 'tok_fresh_oauth_secret',
+                'refresh_token' => 'rt_fresh_oauth_secret',
+                'livemode' => false,
+                'stripe_publishable_key' => 'pk_test_public',
+                'scope' => 'read_write',
+                'token_type' => 'bearer',
+            ], 200),
+        ]);
+        Log::spy();
+
+        $this->getJson('/api/web/stripe/connect/callback?code=fresh_mock_authorization_code&state=' . $state)
+            ->assertOk()
+            ->assertJsonPath('status', true);
+
+        $this->assertSame(
+            'acct_fresh_test',
+            DB::connection('central')->table('stores')
+                ->where('store_hash', self::STORE_HASH)
+                ->value('stripe_account_id')
+        );
+        $this->assertFalse((bool) DB::connection('central')->table('stores')
+            ->where('store_hash', self::STORE_HASH)
+            ->value('stripe_livemode'));
+        $credentials = $method->fresh()->credentials;
+        $this->assertSame('acct_fresh_test', $credentials['stripe_user_id']);
+        $this->assertSame('tok_fresh_oauth_secret', $credentials['access_token']);
+        $this->assertSame('rt_fresh_oauth_secret', $credentials['refresh_token']);
+
+        $this->getJson('/api/web/stripe/connect/callback?code=fresh_mock_authorization_code&state=' . $state)
+            ->assertStatus(400)
+            ->assertJsonPath('message', 'Invalid or expired Stripe connection state.');
+        Http::assertSentCount(1);
+
+        Log::shouldHaveReceived('info')->with(
+            'Stripe Connect callback stage',
+            Mockery::on(function (array $context): bool {
+                $encoded = json_encode($context);
+
+                return ($context['stage'] ?? null) === 'connection_persisted'
+                    && !str_contains($encoded, 'fresh_mock_authorization_code')
+                    && !str_contains($encoded, 'tok_fresh_oauth_secret')
+                    && !str_contains($encoded, 'rt_fresh_oauth_secret')
+                    && !str_contains($encoded, 'sk_test_platform_secret');
+            })
+        );
+    }
+
+    public function test_stripe_oauth_callback_validates_state_and_handles_provider_errors_safely(): void
+    {
+        config([
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform_secret',
+            'services.stripe.connect.sandbox.client_id' => 'ca_test_platform',
+        ]);
+
+        $this->getJson('/api/web/stripe/connect/callback?code=fresh_mock_code')
+            ->assertStatus(400)
+            ->assertJsonPath('message', 'Stripe authorization state is missing or invalid.');
+
+        $this->cacheStripeState('error-flow-state', self::STORE_HASH, 'sandbox');
+        $this->getJson('/api/web/stripe/connect/callback?error=access_denied&state=error-flow-state')
+            ->assertStatus(400)
+            ->assertJsonPath('message', 'Stripe authorization was canceled or denied.');
+
+        $this->cacheStripeState('missing-code-state', self::STORE_HASH, 'sandbox');
+        $this->getJson('/api/web/stripe/connect/callback?state=missing-code-state')
+            ->assertStatus(422)
+            ->assertJsonPath('message', 'Stripe authorization code is missing or invalid.');
+
+        $this->getJson('/api/web/stripe/connect/callback?code=fresh_mock_code&state=expired-or-mismatched-state')
+            ->assertStatus(400)
+            ->assertJsonPath('message', 'Invalid or expired Stripe connection state.');
+        Http::assertNothingSent();
+    }
+
+    public function test_stripe_oauth_token_failure_logs_safe_diagnostics_only(): void
+    {
+        config([
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform_secret',
+            'services.stripe.connect.sandbox.client_id' => 'ca_test_platform',
+        ]);
+        $state = 'token-failure-state';
+        $authCode = 'fresh_mock_failure_code';
+        $this->cacheStripeState($state, self::STORE_HASH, 'sandbox');
+        Http::fake([
+            'https://connect.stripe.com/oauth/token' => Http::response([
+                'error' => [
+                    'type' => 'invalid_request_error',
+                    'code' => 'invalid_grant',
+                    'error_description' => 'Sensitive provider detail must not be logged.',
+                ],
+            ], 400),
+        ]);
+        Log::spy();
+
+        $this->getJson('/api/web/stripe/connect/callback?code=' . $authCode . '&state=' . $state)
+            ->assertStatus(422)
+            ->assertJsonPath('message', 'Stripe could not complete this authorization. Start a fresh connection attempt.')
+            ->assertDontSee($authCode)
+            ->assertDontSee('sk_test_platform_secret')
+            ->assertDontSee('Sensitive provider detail');
+
+        Log::shouldHaveReceived('error')->once()->with(
+            'Stripe Connect callback stage failed',
+            Mockery::on(function (array $context) use ($authCode): bool {
+                $encoded = json_encode($context);
+
+                return ($context['stage'] ?? null) === 'token_exchange_failed'
+                    && ($context['stripe_error_code'] ?? null) === 'invalid_grant'
+                    && !str_contains($encoded, $authCode)
+                    && !str_contains($encoded, 'sk_test_platform_secret')
+                    && !str_contains($encoded, 'Sensitive provider detail');
+            })
+        );
+    }
+
+    public function test_stripe_oauth_uses_the_environment_saved_in_state_and_rejects_mode_mismatch(): void
+    {
+        $this->method('stripe', false, false);
+        config([
+            'services.stripe.connect.live.secret' => 'sk_live_platform_secret',
+            'services.stripe.connect.live.client_id' => 'ca_live_platform',
+            'app.dashboard_url' => '',
+        ]);
+        $state = 'fresh-live-mode-state';
+        $this->cacheStripeState($state, self::STORE_HASH, 'live');
+        Http::fake([
+            'https://connect.stripe.com/oauth/token' => Http::response([
+                'stripe_user_id' => 'acct_mode_mismatch',
+                'access_token' => 'tok_mode_mismatch',
+                'livemode' => false,
+            ], 200),
+        ]);
+
+        $this->getJson('/api/web/stripe/connect/callback?code=fresh_live_mock_code&state=' . $state)
+            ->assertStatus(422)
+            ->assertJsonPath('message', 'The connected Stripe account environment does not match the selected environment.')
+            ->assertDontSee('tok_mode_mismatch')
+            ->assertDontSee('sk_live_platform_secret');
+
+        Http::assertSent(function ($request): bool {
+            return $request->url() === 'https://connect.stripe.com/oauth/token'
+                && $request['client_secret'] === 'sk_live_platform_secret';
+        });
+        $this->assertNull(DB::connection('central')->table('stores')
+            ->where('store_hash', self::STORE_HASH)
+            ->value('stripe_account_id'));
+    }
+
+    private function cacheStripeState(string $state, string $storeHash, string $environment): void
+    {
+        Cache::put(
+            'stripe_connect_state:' . hash('sha256', $state),
+            [
+                'store_hash' => $storeHash,
+                'environment' => $environment,
+                'created_at' => now()->timestamp,
+            ],
+            now()->addMinutes(10)
+        );
     }
 
     private function method(

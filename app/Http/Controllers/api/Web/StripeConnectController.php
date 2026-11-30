@@ -352,18 +352,31 @@ class StripeConnectController extends Controller
      */
     public function callback(Request $request)
     {
-        if ($request->filled('error')) {
-            return response()->json([
-                'status' => false,
-                'message' => $request->input('error_description')
-                    ?: 'Stripe connection was cancelled.',
-            ], 400);
+        $correlationId = $request->header('X-Request-ID');
+        if (!is_string($correlationId)
+            || !preg_match('/^[A-Za-z0-9._-]{1,80}$/', $correlationId)) {
+            $correlationId = (string) Str::uuid();
         }
 
-        $request->validate([
-            'code' => 'required|string',
-            'state' => 'required|string',
+        $stage = 'callback_received';
+        $environment = null;
+        Log::info('Stripe Connect callback stage', [
+            'correlation_id' => $correlationId,
+            'stage' => $stage,
         ]);
+
+        if (!$request->filled('state') || !is_string($request->input('state'))) {
+            Log::warning('Stripe Connect callback stage failed', [
+                'correlation_id' => $correlationId,
+                'stage' => 'required_parameters_invalid',
+                'missing' => ['state'],
+            ]);
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Stripe authorization state is missing or invalid.',
+            ], 400);
+        }
 
         $stateKey = 'stripe_connect_state:'
             . hash('sha256', $request->input('state'));
@@ -376,6 +389,11 @@ class StripeConnectController extends Controller
             empty($stateData['environment']) ||
             !in_array($stateData['environment'], ['sandbox', 'live'], true)
         ) {
+            Log::warning('Stripe Connect callback stage failed', [
+                'correlation_id' => $correlationId,
+                'stage' => 'state_validation_failed',
+            ]);
+
             return response()->json([
                 'status' => false,
                 'message' => 'Invalid or expired Stripe connection state.',
@@ -383,6 +401,51 @@ class StripeConnectController extends Controller
         }
 
         $environment = $stateData['environment'];
+        Log::info('Stripe Connect callback stage', [
+            'correlation_id' => $correlationId,
+            'stage' => 'state_validated',
+            'store_hash' => $stateData['store_hash'],
+            'environment' => $environment,
+        ]);
+
+        if ($request->filled('error')) {
+            Log::warning('Stripe Connect callback stage failed', [
+                'correlation_id' => $correlationId,
+                'stage' => 'authorization_denied',
+                'store_hash' => $stateData['store_hash'],
+                'environment' => $environment,
+                'stripe_error_code' => $this->safeStripeErrorValue(
+                    $request->input('error')
+                ),
+            ]);
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Stripe authorization was canceled or denied.',
+            ], 400);
+        }
+
+        if (!$request->filled('code') || !is_string($request->input('code'))) {
+            Log::warning('Stripe Connect callback stage failed', [
+                'correlation_id' => $correlationId,
+                'stage' => 'required_parameters_invalid',
+                'store_hash' => $stateData['store_hash'],
+                'environment' => $environment,
+                'missing' => ['code'],
+            ]);
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Stripe authorization code is missing or invalid.',
+            ], 422);
+        }
+
+        Log::info('Stripe Connect callback stage', [
+            'correlation_id' => $correlationId,
+            'stage' => 'callback_parameters_validated',
+            'store_hash' => $stateData['store_hash'],
+            'environment' => $environment,
+        ]);
 
         $stripeConfig = config("services.stripe.connect.{$environment}");
 
@@ -390,6 +453,13 @@ class StripeConnectController extends Controller
         $clientId = $stripeConfig['client_id'] ?? null;
 
         if (!$secret || !$clientId) {
+            Log::error('Stripe Connect callback stage failed', [
+                'correlation_id' => $correlationId,
+                'stage' => 'platform_configuration_missing',
+                'store_hash' => $stateData['store_hash'],
+                'environment' => $environment,
+            ]);
+
             return response()->json([
                 'status' => false,
                 'message' => 'Stripe Connect configuration is incomplete.',
@@ -397,6 +467,14 @@ class StripeConnectController extends Controller
         }
 
         try {
+            $stage = 'token_exchange_attempted';
+            Log::info('Stripe Connect callback stage', [
+                'correlation_id' => $correlationId,
+                'stage' => $stage,
+                'store_hash' => $stateData['store_hash'],
+                'environment' => $environment,
+            ]);
+
             // Exchange authorization code using the selected environment.
             $response = Http::asForm()
                 ->timeout(30)
@@ -407,56 +485,118 @@ class StripeConnectController extends Controller
                 ]);
 
             if (!$response->successful()) {
-                Log::error('Stripe OAuth token exchange failed', [
+                $stripeError = $response->json('error');
+                Log::error('Stripe Connect callback stage failed', [
+                    'correlation_id' => $correlationId,
+                    'stage' => 'token_exchange_failed',
+                    'store_hash' => $stateData['store_hash'],
                     'environment' => $environment,
                     'status' => $response->status(),
-                    'response' => $response->json(),
+                    'stripe_error_type' => is_array($stripeError)
+                        ? $this->safeStripeErrorValue($stripeError['type'] ?? null)
+                        : null,
+                    'stripe_error_code' => is_array($stripeError)
+                        ? $this->safeStripeErrorValue($stripeError['code'] ?? null)
+                        : $this->safeStripeErrorValue($stripeError),
                 ]);
 
                 return response()->json([
                     'status' => false,
-                    'message' => 'Unable to complete Stripe authorization.',
+                    'message' => 'Stripe could not complete this authorization. Start a fresh connection attempt.',
                 ], 422);
             }
 
             $oauthData = $response->json();
 
             if (
-                empty($oauthData['stripe_user_id']) ||
-                empty($oauthData['access_token'])
+                !is_array($oauthData) ||
+                !is_string($oauthData['stripe_user_id'] ?? null) ||
+                !str_starts_with($oauthData['stripe_user_id'], 'acct_') ||
+                !is_string($oauthData['access_token'] ?? null) ||
+                $oauthData['access_token'] === '' ||
+                !is_bool($oauthData['livemode'] ?? null)
             ) {
-                throw new \RuntimeException(
-                    'Stripe did not return the required account credentials.'
-                );
+                Log::error('Stripe Connect callback stage failed', [
+                    'correlation_id' => $correlationId,
+                    'stage' => 'account_details_invalid',
+                    'store_hash' => $stateData['store_hash'],
+                    'environment' => $environment,
+                ]);
+
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Stripe returned incomplete account details.',
+                ], 422);
             }
+
+            Log::info('Stripe Connect callback stage', [
+                'correlation_id' => $correlationId,
+                'stage' => 'token_exchange_succeeded',
+                'store_hash' => $stateData['store_hash'],
+                'environment' => $environment,
+            ]);
 
             // Ensure Stripe returned an account for the selected environment.
             $expectedLivemode = $environment === 'live';
             $actualLivemode = (bool) ($oauthData['livemode'] ?? false);
 
             if ($actualLivemode !== $expectedLivemode) {
-                throw new \RuntimeException(
-                    'The connected Stripe account environment does not match the selected environment.'
-                );
+                Log::error('Stripe Connect callback stage failed', [
+                    'correlation_id' => $correlationId,
+                    'stage' => 'account_environment_mismatch',
+                    'store_hash' => $stateData['store_hash'],
+                    'environment' => $environment,
+                    'livemode' => $actualLivemode,
+                ]);
+
+                return response()->json([
+                    'status' => false,
+                    'message' => 'The connected Stripe account environment does not match the selected environment.',
+                ], 422);
             }
 
+            $stage = 'account_details_validated';
+            Log::info('Stripe Connect callback stage', [
+                'correlation_id' => $correlationId,
+                'stage' => $stage,
+                'store_hash' => $stateData['store_hash'],
+                'environment' => $environment,
+                'livemode' => $actualLivemode,
+            ]);
+
+            $stage = 'store_resolution_attempted';
             $store = $this->tenantResolver->connectByStoreHash(
                 $stateData['store_hash']
             );
+
+            if (!$store || ($store->store_hash ?? null) !== $stateData['store_hash']) {
+                throw new RuntimeException('Resolved Stripe store context did not match the OAuth state.');
+            }
+
+            Log::info('Stripe Connect callback stage', [
+                'correlation_id' => $correlationId,
+                'stage' => 'store_resolved',
+                'store_hash' => $stateData['store_hash'],
+                'environment' => $environment,
+                'tenant_store_id' => (int) ($store->legacy_store_id ?? $store->id),
+            ]);
 
             $tenantStoreId = (int) (
                 $store->legacy_store_id ?? $store->id
             );
 
+            $stage = 'tenant_connection_persistence_attempted';
             $this->paymentSettings->connectStripeAccount(
                 $tenantStoreId,
                 $oauthData
             );
+            $stage = 'tenant_connection_persisted';
 
             // Save account reference in the central store registry.
             DB::connection('central')
                 ->table('stores')
                 ->where('store_hash', $stateData['store_hash'])
+                ->where('provisioning_status', 'active')
                 ->update([
                     'stripe_account_id' => $oauthData['stripe_user_id'],
                     'stripe_livemode' => $actualLivemode,
@@ -464,11 +604,21 @@ class StripeConnectController extends Controller
                     'updated_at' => now(),
                 ]);
 
+            if (!DB::connection('central')->table('stores')
+                ->where('store_hash', $stateData['store_hash'])
+                ->where('stripe_account_id', $oauthData['stripe_user_id'])
+                ->where('stripe_livemode', $actualLivemode)
+                ->exists()) {
+                throw new RuntimeException('Stripe account reference was not persisted to the central store registry.');
+            }
+            $stage = 'central_registry_persisted';
+
             $this->tenantResolver->disconnect();
 
-            Log::info('Stripe account connected successfully', [
+            Log::info('Stripe Connect callback stage', [
+                'correlation_id' => $correlationId,
+                'stage' => 'connection_persisted',
                 'store_hash' => $stateData['store_hash'],
-                'stripe_account_id' => $oauthData['stripe_user_id'],
                 'environment' => $environment,
                 'livemode' => $actualLivemode,
             ]);
@@ -490,17 +640,28 @@ class StripeConnectController extends Controller
         } catch (\Throwable $e) {
             $this->tenantResolver->disconnect();
 
-            Log::error('Stripe Connect callback failed', [
+            Log::error('Stripe Connect callback stage failed', [
+                'correlation_id' => $correlationId,
+                'stage' => $stage,
                 'store_hash' => $stateData['store_hash'] ?? null,
                 'environment' => $environment,
-                'error' => $e->getMessage(),
+                'exception_type' => get_class($e),
             ]);
 
             return response()->json([
                 'status' => false,
-                'message' => 'Stripe connection could not be completed.',
+                'message' => 'Stripe connection could not be completed. Start a fresh connection attempt.',
             ], 500);
         }
+    }
+
+    private function safeStripeErrorValue(mixed $value): ?string
+    {
+        if (!is_string($value) || !preg_match('/^[A-Za-z0-9_.-]{1,80}$/', $value)) {
+            return null;
+        }
+
+        return $value;
     }
 
 

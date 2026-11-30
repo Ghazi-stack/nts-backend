@@ -110,10 +110,13 @@ class StripePaymentController extends Controller
      * Existing stores without a saved transaction setting
      * retain the previous manual-capture behavior.
      */
-    private function stripeCaptureMethodForStore(int $storeId): string
+    private function stripeCaptureMethodForStore(
+        int $storeId,
+        ?string $currency = null
+    ): string
     {
         $resolved = app(StripePaymentSettingsResolver::class)
-            ->resolve($storeId);
+            ->resolve($storeId, $currency);
 
         if (!$resolved['active']) {
             return 'manual';
@@ -1580,16 +1583,23 @@ class StripePaymentController extends Controller
             |
             */
 
-            $intent = PaymentIntent::create([
+            $paymentCurrency = strtoupper($validated['currency'] ?? 'USD');
+            $stripeSettings = app(StripePaymentSettingsResolver::class)
+                ->resolve($storeId, $paymentCurrency);
+
+            if (($stripeSettings['reason'] ?? null) === 'stripe_not_enabled_or_configured') {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Stripe is not enabled for this currency.',
+                ], 422);
+            }
+
+            $paymentIntentParameters = [
                 'amount' => $stripeAmount,
 
                 'currency' => strtolower(
                     $validated['currency'] ?? 'usd'
                 ),
-
-                'automatic_payment_methods' => [
-                    'enabled' => true,
-                ],
 
                 /*
                 * Capture behavior comes from this store's Stripe settings.
@@ -1597,13 +1607,47 @@ class StripePaymentController extends Controller
                 * authorize_capture = automatic
                 * authorize_only    = manual
                 */
-                'capture_method' => $this->stripeCaptureMethodForStore($storeId),
+                'capture_method' => $this->stripeCaptureMethodForStore(
+                    $storeId,
+                    $paymentCurrency
+                ),
 
                 'metadata' => [
                     'store_id' => (string) $storeId,
                     'checkout_type' => 'express_checkout',
                 ],
-            ], array_merge($stripeOptions, [
+            ];
+
+            if ($stripeSettings['active']) {
+                $configuredOptions = $stripeSettings['settings']['paymentMethods'] ?? [];
+                $paymentMethodTypes = [];
+                if (($configuredOptions['card'] ?? false)
+                    || ($configuredOptions['applePay'] ?? false)
+                    || ($configuredOptions['googlePay'] ?? false)) {
+                    $paymentMethodTypes[] = 'card';
+                }
+                if (($stripeSettings['settings']['stripeLinkEnabled'] ?? false)
+                    && ($configuredOptions['link'] ?? false)) {
+                    $paymentMethodTypes[] = 'link';
+                }
+
+                if ($paymentMethodTypes === []) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'No Stripe payment methods are enabled for this currency.',
+                    ], 422);
+                }
+
+                $paymentIntentParameters['payment_method_types'] = $paymentMethodTypes;
+                $paymentIntentParameters['statement_descriptor_suffix'] =
+                    $stripeSettings['settings']['statementDescriptor'] ?? null;
+            } else {
+                $paymentIntentParameters['automatic_payment_methods'] = [
+                    'enabled' => true,
+                ];
+            }
+
+            $intent = PaymentIntent::create($paymentIntentParameters, array_merge($stripeOptions, [
                 /*
                  * Prevent accidental duplicate PaymentIntents.
                  *

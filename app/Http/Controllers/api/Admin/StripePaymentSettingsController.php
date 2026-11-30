@@ -77,6 +77,11 @@ class StripePaymentSettingsController extends Controller
             $this->defaultConfiguration(),
             $effective['configuration']
         );
+        $credentials = $method->credentials ?? [];
+        if (array_key_exists('livemode', $credentials)) {
+            // Stripe's shared OAuth connection is authoritative for mode.
+            $configuration['test_mode'] = !(bool) $credentials['livemode'];
+        }
 
         return response()->json([
             'status' => true,
@@ -86,8 +91,8 @@ class StripePaymentSettingsController extends Controller
                 'isEnabled' => $effective['isEnabled'],
                 'isConfigured' => $effective['isConfigured'],
                 'dynamicSettingsActive' => (bool) config(
-                    'services.stripe.dynamic_settings_enabled',
-                    false
+                    'services.stripe.connect.dynamic_settings_enabled',
+                    config('services.stripe.dynamic_settings_enabled', false)
                 ),
                 'configuration' => $this->toCamelCase($configuration),
                 'resolvedSettings' => app(
@@ -113,6 +118,7 @@ class StripePaymentSettingsController extends Controller
 
         $validator = Validator::make($request->all(), [
             'currency' => ['sometimes', 'nullable', 'string', 'size:3', 'alpha'],
+            'displayName' => ['sometimes', 'string', 'max:150'],
             'configuration' => [
                 'required',
                 'array:transactionType,testMode,statementDescriptor,createCustomerOnPaymentAttempt,sendReceiptEmail,sortPaymentMethodsFirst,stripeLinkEnabled,adaptivePricingEnabled,savedCardsEnabled,paymentMethods',
@@ -145,7 +151,8 @@ class StripePaymentSettingsController extends Controller
 
             'configuration.savedCardsEnabled' => 'sometimes|boolean',
 
-            'configuration.paymentMethods' => 'sometimes|array',
+            'configuration.paymentMethods' =>
+                'sometimes|array:card,applePay,googlePay,link',
 
             'configuration.paymentMethods.card' => 'sometimes|boolean',
             'configuration.paymentMethods.applePay' => 'sometimes|boolean',
@@ -161,6 +168,7 @@ class StripePaymentSettingsController extends Controller
         $currency = $validated['currency'] ?? null;
         $currency = $currency !== null ? strtoupper(trim($currency)) : null;
         $input = $validated['configuration'];
+        $method = $this->stripeMethod($storeId);
 
         $keyMap = [
             'transactionType' => 'transaction_type',
@@ -179,6 +187,42 @@ class StripePaymentSettingsController extends Controller
 
         $normalized = $this->normalizeKeys($input, $keyMap);
 
+        $credentials = $method->credentials ?? [];
+        if (array_key_exists('testMode', $input)
+            && array_key_exists('livemode', $credentials)
+            && (bool) $input['testMode'] === (bool) $credentials['livemode']) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Stripe test mode must match the connected account environment.',
+                'errors' => [
+                    'configuration.testMode' => ['Choose the environment used by the connected Stripe account.'],
+                ],
+            ], 422);
+        }
+
+        $currentConfiguration = array_replace_recursive(
+            $this->defaultConfiguration(),
+            app(\App\Services\PaymentSettingsService::class)
+                ->getEffectiveSettings($method, $currency)['configuration']
+        );
+        $resultingConfiguration = array_replace_recursive(
+            $currentConfiguration,
+            $normalized
+        );
+        $resultingMethods = $resultingConfiguration['payment_methods'] ?? [];
+        if (($resultingConfiguration['transaction_type'] ?? null) === 'authorize_only'
+            && !($resultingMethods['card'] ?? false)
+            && !($resultingMethods['apple_pay'] ?? false)
+            && !($resultingMethods['google_pay'] ?? false)) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Authorize only is supported only when a card payment method is enabled.',
+                'errors' => [
+                    'configuration.transactionType' => ['Enable card, Apple Pay, or Google Pay before selecting authorize only.'],
+                ],
+            ], 422);
+        }
+
         if ($currency !== null) {
             app(\App\Services\PaymentSettingsService::class)
                 ->saveCurrencyConfiguration(
@@ -188,14 +232,22 @@ class StripePaymentSettingsController extends Controller
                     $normalized
                 );
         } else {
-            $method = $this->stripeMethod($storeId);
-
             $method->configuration = array_replace_recursive(
                 $method->configuration ?? [],
                 $normalized
             );
+        }
 
+        if (array_key_exists('displayName', $validated)) {
+            $method->display_name = $validated['displayName'];
+        }
+
+        if ($currency === null || array_key_exists('displayName', $validated)) {
             $method->save();
+        }
+
+        if ($currency !== null) {
+            $request->query->set('currency', $currency);
         }
 
         return $this->showConfiguration($request);

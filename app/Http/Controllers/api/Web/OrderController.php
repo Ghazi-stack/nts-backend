@@ -3887,8 +3887,31 @@ class OrderController extends Controller
                 return response()->json(['status' => false, 'message' => 'Store not selected'], 400);
             }
 
+            // ===== CURRENCY FETCH =====
+            $currencyId = $request->input('selectedCurrency.id');
+            $currency = \App\Models\Currency::where('store_id', $storeId)
+                ->where('id', $currencyId)
+                ->where('enabled', true)
+                ->first();
+
+            if (!$currency) {
+                return response()->json(['status' => false, 'message' => 'Currency not found'], 404);
+            }
+
+            $exchangeRate = (float) $currency->exchange_rate;
+            $currencyCode = $currency->code;
+            $currencySymbol = $currency->symbol;
+            $decimalPlaces = (int) ($currency->decimal_places ?? 2);
+
             $stripeSettings = app(\App\Services\StripePaymentSettingsResolver::class)
-                ->resolve((int) $storeId);
+                ->resolve((int) $storeId, $currencyCode);
+
+            if (($stripeSettings['reason'] ?? null) === 'stripe_not_enabled_or_configured') {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Stripe is not enabled for this currency.',
+                ], 422);
+            }
 
             $captureMethod = $stripeSettings['active']
                 && $stripeSettings['settings']['transactionType'] === 'authorize_capture'
@@ -3907,21 +3930,27 @@ class OrderController extends Controller
                 ? 'Awaiting Fulfillment'
                 : 'Awaiting Payment';
 
-            // ===== CURRENCY FETCH =====
-            $currencyId = $request->input('selectedCurrency.id');
-            $currency = \App\Models\Currency::where('store_id', $storeId)
-                ->where('id', $currencyId)
-                ->where('enabled', true)
-                ->first();
+            $stripeMethodTypes = ['card'];
+            if ($stripeSettings['active']) {
+                $options = $stripeSettings['settings']['paymentMethods'] ?? [];
+                $stripeMethodTypes = [];
+                if (($options['card'] ?? false)
+                    || ($options['applePay'] ?? false)
+                    || ($options['googlePay'] ?? false)) {
+                    $stripeMethodTypes[] = 'card';
+                }
+                if (($stripeSettings['settings']['stripeLinkEnabled'] ?? false)
+                    && ($options['link'] ?? false)) {
+                    $stripeMethodTypes[] = 'link';
+                }
 
-            if (!$currency) {
-                return response()->json(['status' => false, 'message' => 'Currency not found'], 404);
+                if ($stripeMethodTypes === []) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'No Stripe payment methods are enabled for this currency.',
+                    ], 422);
+                }
             }
-
-            $exchangeRate = (float) $currency->exchange_rate;
-            $currencyCode = $currency->code;
-            $currencySymbol = $currency->symbol;
-            $decimalPlaces = (int) ($currency->decimal_places ?? 2);
 
             // ===== COUPON FETCH =====
             $discount = 0;
@@ -4442,9 +4471,16 @@ class OrderController extends Controller
                 'currency' => strtolower($currencyCode),
                 'payment_method' => $validated['paymentMethodId'],
                 'confirmation_method' => 'manual',
-                'payment_method_types' => ['card'],
+                'payment_method_types' => $stripeMethodTypes,
                 'confirm' => true,
                 'capture_method' => $captureMethod,
+                'receipt_email' => $stripeSettings['active']
+                    && ($stripeSettings['settings']['sendReceiptEmail'] ?? false)
+                        ? $validated['email']
+                        : null,
+                'statement_descriptor_suffix' => $stripeSettings['active']
+                    ? ($stripeSettings['settings']['statementDescriptor'] ?? null)
+                    : null,
                 'metadata' => [
                     'user_id'      => $user?->id,
                     'order_number' => $generatedOrderNumber,
