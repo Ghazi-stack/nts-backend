@@ -108,6 +108,8 @@ class CouponCodeController extends Controller
             ] + $this->advancedSettingsRules($storeId), [
                 'couponCode.unique' => 'This coupon code already exists.',
                 'couponName.unique' => 'This coupon name already exists.',
+                'allowedLocations.*.states.*.regex'   => 'Use state codes such as CA or ON, not full state names.',
+                'allowedLocations.*.zipCodes.*.regex' => 'ZIP/postal codes may only contain letters, numbers, spaces, -, * and ?.',
             ]);
 
             $appliesToCategories = $request->boolean('appliesToCategories');
@@ -263,7 +265,10 @@ class CouponCodeController extends Controller
             'allowedLocations'           => [...$sometimes, 'nullable', 'array'],
             'allowedLocations.*.countryCode' => ['required', 'string', 'size:2'],
             'allowedLocations.*.states'  => ['nullable', 'array'],
-            'allowedLocations.*.states.*' => ['string', 'max:100'],
+            // State/province codes as the checkout sends them ("CA", "ON", "ENG"), or "US-CA".
+            'allowedLocations.*.states.*' => ['string', 'regex:/^([A-Za-z]{2}-)?[A-Za-z0-9]{1,3}$/'],
+            'allowedLocations.*.zipCodes' => ['nullable', 'array'],
+            'allowedLocations.*.zipCodes.*' => ['string', 'max:20', 'regex:/^[A-Za-z0-9 \-\*\?]+$/'],
             'allowedShippingMethodIds'   => [...$sometimes, 'nullable', 'array'],
             'allowedShippingMethodIds.*' => [
                 'integer',
@@ -275,7 +280,8 @@ class CouponCodeController extends Controller
     /**
      * Advanced Settings values to save. A value is kept only while its switch
      * is on; with the switch off it is cleared. Locations are stored as
-     * [{"countryCode":"US","states":["CA"]}].
+     * [{"countryCode":"US","states":["CA"],"zipCodes":["902*"]}] (states and
+     * zipCodes optional).
      *
      * @param array $flags final switch values: limitTotalUses, limitUsesPerCustomer, limitByLocation, limitByShipping
      */
@@ -310,10 +316,15 @@ class CouponCodeController extends Controller
                 $value = collect((array) $value)
                     ->map(fn($l) => [
                         'countryCode' => strtoupper(trim((string) ($l['countryCode'] ?? ''))),
-                        'states'      => array_values(array_filter(array_map(
-                            fn($s) => trim((string) $s),
+                        'states'      => array_values(array_unique(array_filter(array_map(
+                            fn($s) => \App\Services\CouponDiscountCalculator::normalizeState($s),
                             (array) ($l['states'] ?? [])
-                        ))),
+                        )))),
+                        // One postal/ZIP code per item; * and ? wildcards.
+                        'zipCodes'    => array_values(array_unique(array_filter(array_map(
+                            fn($z) => strtoupper(trim((string) $z)),
+                            (array) ($l['zipCodes'] ?? [])
+                        )))),
                     ])
                     ->filter(fn($l) => $l['countryCode'] !== '')
                     ->values()
@@ -343,6 +354,38 @@ class CouponCodeController extends Controller
 
         if ($flags['limitByShipping'] && empty($values['allowedShippingMethodIds'])) {
             return 'Please select at least one shipping method.';
+        }
+
+        return $this->locationsError($values['allowedLocations'] ?? null);
+    }
+
+    /**
+     * The three "Limit by location" options (BigCommerce-style) must not be
+     * mixed: countries only, countries with states, or countries with ZIP
+     * codes. In the states / ZIP options every country needs at least one
+     * state / ZIP code; otherwise that whole country would be allowed.
+     */
+    private function locationsError($locations): ?string
+    {
+        if (empty($locations) || !is_array($locations)) {
+            return null;
+        }
+
+        $withStates = array_filter($locations, fn($l) => !empty($l['states']));
+        $withZips   = array_filter($locations, fn($l) => !empty($l['zipCodes']));
+
+        if ($withStates && $withZips) {
+            return 'Limit by location: use either states or ZIP codes, not both.';
+        }
+
+        foreach ($locations as $location) {
+            if ($withStates && empty($location['states'])) {
+                return "Please select at least one state for {$location['countryCode']}.";
+            }
+
+            if ($withZips && empty($location['zipCodes'])) {
+                return "Please enter at least one ZIP/postal code for {$location['countryCode']}.";
+            }
         }
 
         return null;
@@ -378,6 +421,7 @@ class CouponCodeController extends Controller
             'checkMinimum'     => !empty($quantities),
             'countryCode'      => $request->input('countryCode'),
             'state'            => $request->input('state'),
+            'postalCode'       => $request->input('postalCode'),
             'shippingMethodId' => $request->input('shippingMethodId'),
         ]);
     }
@@ -2645,6 +2689,8 @@ class CouponCodeController extends Controller
             ] + $this->advancedSettingsRules($storeId, true), [
                 'couponCode.unique' => 'This coupon code already exists.',
                 'couponName.unique' => 'This coupon name already exists.',
+                'allowedLocations.*.states.*.regex'   => 'Use state codes such as CA or ON, not full state names.',
+                'allowedLocations.*.zipCodes.*.regex' => 'ZIP/postal codes may only contain letters, numbers, spaces, -, * and ?.',
             ]);
 
             $data = [];

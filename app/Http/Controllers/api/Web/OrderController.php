@@ -4076,6 +4076,7 @@ class OrderController extends Controller
                         'shippingCost'     => (float) $shippingCost,
                         'countryCode'      => $validated['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($validated['country'] ?? null),
                         'state'            => $validated['destination']['state'] ?? ($validated['state'] ?? null),
+                        'postalCode'       => $validated['destination']['postal_code'] ?? ($validated['zip'] ?? null),
                         'shippingMethodId' => $validated['method_id'] ?? null,
                     ]);
                     if (!$couponResult['valid']) {
@@ -4108,6 +4109,7 @@ class OrderController extends Controller
                             'shippingCost' => $multiShipping,
                             'countryCode'  => \App\Services\CouponDiscountCalculator::countryCode($dest['country'] ?? null),
                             'state'        => $dest['state'] ?? null,
+                            'postalCode'   => $dest['zip'] ?? null,
                         ]);
                         if (!$couponResult['valid']) {
                             return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
@@ -5141,6 +5143,7 @@ class OrderController extends Controller
                         'email'            => $couponUser?->email,
                         'countryCode'      => $validated['destination']['country_code'] ?? null,
                         'state'            => $validated['destination']['state'] ?? null,
+                        'postalCode'       => $validated['destination']['postal_code'] ?? null,
                         'shippingMethodId' => $validated['method_id'] ?? null,
                     ]);
                     if (!$couponResult['valid']) {
@@ -7181,6 +7184,7 @@ class OrderController extends Controller
                     'email'            => $billingInfo['email'] ?? $customer->email,
                     'countryCode'      => $validated['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($shippingInfo['country'] ?? null),
                     'state'            => $validated['destination']['state'] ?? ($shippingInfo['state'] ?? null),
+                    'postalCode'       => $validated['destination']['postal_code'] ?? ($shippingInfo['zip'] ?? null),
                     'shippingMethodId' => $validated['method_id'] ?? null,
                 ]);
                 if (!$couponResult['valid']) {
@@ -10104,6 +10108,7 @@ class OrderController extends Controller
                 'email'            => $validated['email'],
                 'countryCode'      => $validated['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($address['country'] ?? null),
                 'state'            => $validated['destination']['state'] ?? ($address['state'] ?? null),
+                'postalCode'       => $validated['destination']['postal_code'] ?? ($address['zip'] ?? null),
                 'shippingMethodId' => $validated['method_id'] ?? $shippingMethodId,
             ];
 

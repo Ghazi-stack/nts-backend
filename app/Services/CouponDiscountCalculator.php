@@ -47,7 +47,7 @@ class CouponDiscountCalculator
      * @param array{
      *   shippingCost?: float, exchangeRate?: float, decimals?: int, manualDiscount?: float,
      *   userId?: int|null, email?: string|null,
-     *   countryCode?: string|null, state?: string|null, shippingMethodId?: int|null,
+     *   countryCode?: string|null, state?: string|null, postalCode?: string|null, shippingMethodId?: int|null,
      *   requireDestination?: bool, checkMinimum?: bool
      * } $context requireDestination: fail a location limit when the country
      *   is unknown (used when placing the order). checkMinimum: false when
@@ -206,7 +206,9 @@ class CouponDiscountCalculator
             return !empty($context['requireDestination']) ? self::MSG_LOCATION : null;
         }
 
-        $state = strtoupper(trim((string) ($context['state'] ?? '')));
+        $required = !empty($context['requireDestination']);
+        $state    = self::normalizeState($context['state'] ?? null);
+        $postal   = self::normalizePostalCode($context['postalCode'] ?? null);
 
         foreach ($locations as $location) {
             $allowedCountry = strtoupper(trim((string) (data_get($location, 'countryCode') ?? data_get($location, 'country') ?? '')));
@@ -214,19 +216,65 @@ class CouponDiscountCalculator
                 continue;
             }
 
-            $states = array_map(fn($s) => strtoupper(trim((string) $s)), (array) (data_get($location, 'states') ?? []));
-            $states = array_filter($states);
+            $states = array_filter(array_map(fn($s) => self::normalizeState($s), (array) (data_get($location, 'states') ?? [])));
+            $zips   = array_filter(array_map(fn($z) => self::normalizePostalCode($z), (array) (data_get($location, 'zipCodes') ?? [])));
 
-            if (empty($states) || ($state !== '' && in_array($state, $states, true))) {
+            // A value not known yet (before the address is entered) only
+            // fails when placing the order.
+            $stateOk = empty($states) || ($state !== '' ? in_array($state, $states, true) : !$required);
+            $zipOk   = empty($zips) || ($postal !== '' ? self::postalCodeMatches($postal, $zips) : !$required);
+
+            if ($stateOk && $zipOk) {
                 return null;
-            }
-
-            if ($state === '' && empty($context['requireDestination'])) {
-                return null; // state not known yet
             }
         }
 
         return self::MSG_LOCATION;
+    }
+
+    /**
+     * State/province code as compared: uppercase, without an ISO country
+     * prefix ("us-ca" → "CA"). The checkout sends codes (shipping zones and
+     * FedEx use codes), and coupons store codes.
+     */
+    public static function normalizeState($value): string
+    {
+        $value = strtoupper(trim((string) $value));
+
+        return preg_match('/^[A-Z]{2}-([A-Z0-9]{1,3})$/', $value, $m) ? $m[1] : $value;
+    }
+
+    /** Uppercase, without spaces: "sw1a 1aa" → "SW1A1AA". */
+    public static function normalizePostalCode($value): string
+    {
+        return strtoupper(preg_replace('/\s+/', '', trim((string) $value)));
+    }
+
+    /**
+     * Whether a postal code matches one of the patterns. `*` = any characters,
+     * `?` = one character; without wildcards the code must match exactly.
+     * A US ZIP+4 ("90001-1234") also matches on its first part ("90001").
+     *
+     * @param string[] $patterns normalized patterns
+     */
+    public static function postalCodeMatches(string $postal, array $patterns): bool
+    {
+        $candidates = [$postal];
+        if (str_contains($postal, '-')) {
+            $candidates[] = strstr($postal, '-', true);
+        }
+
+        foreach ($patterns as $pattern) {
+            $regex = '/^' . str_replace(['\*', '\?'], ['.*', '.'], preg_quote($pattern, '/')) . '$/';
+
+            foreach ($candidates as $candidate) {
+                if (preg_match($regex, $candidate)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private function shippingMethodError(CouponCode $coupon, array $context): ?string
