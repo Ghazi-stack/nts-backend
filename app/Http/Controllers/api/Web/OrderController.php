@@ -827,16 +827,24 @@ class OrderController extends Controller
             $orders = Order::where('user_id', $user->id)
                 ->where('store_id', $storeId)
                 ->where('is_draft', 0)
-                ->select('id', 'order_number', 'created_at', 'total_amount')
+                ->select('id', 'store_id', 'order_number', 'created_at', 'total_amount', 'currency_code', 'currency_symbol')
                 ->latest()
-                ->get()
-                ->map(function ($order) {
+                ->get();
+
+            // Amounts are stored in the order's own currency; format them with
+            // that currency (one settings lookup per currency code).
+            $formats = [];
+
+            $orders = $orders->map(function ($order) use (&$formats) {
+                    $fmtKey = $order->currency_code . '|' . $order->currency_symbol;
+                    $formats[$fmtKey] ??= \App\Services\TransactionalEmailContext::currencyFormat($order);
+
                     return [
                         'id'           => $order->id,
                         'orderNumber'  => $order->order_number,
                         'createdAt'    => $order->created_at?->format('M d, Y'),
                         'totalAmount'  => $order->total_amount,
-                        'label'        => 'Order #' . $order->order_number . ' - Placed on ' . $order->created_at?->format('M d, Y') . ' for $' . number_format($order->total_amount, 2),
+                        'label'        => 'Order #' . $order->order_number . ' - Placed on ' . $order->created_at?->format('M d, Y') . ' for ' . \App\Services\TransactionalEmailContext::money($order->total_amount, $formats[$fmtKey]),
                     ];
                 });
 
