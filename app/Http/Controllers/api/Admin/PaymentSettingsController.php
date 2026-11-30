@@ -55,6 +55,18 @@ class PaymentSettingsController extends Controller
         return $result;
     }
 
+    private function formatAvailableCountries(?array $availability): ?array
+    {
+        if ($availability === null) {
+            return null;
+        }
+
+        return [
+            'allCountries' => (bool) ($availability['all_countries'] ?? false),
+            'countries' => array_values($availability['countries'] ?? []),
+        ];
+    }
+
     private function getStoreId(): int
     {
         $storeId = current_store_id();
@@ -202,7 +214,9 @@ class PaymentSettingsController extends Controller
             'displayName' => $method->display_name,
             'isEnabled' => $effective['isEnabled'],
             'isConfigured' => $effective['isConfigured'],
-            'availableCountries' => $method->available_countries,
+            'availableCountries' => $this->formatAvailableCountries(
+                $effective['availableCountries']
+            ),
             'availableCurrencies' => $method->available_currencies,
             'configuration' => $this->keysToCamelCase($configuration),
             'hasCredentials' => !empty($method->credentials),
@@ -554,15 +568,22 @@ class PaymentSettingsController extends Controller
         }
 
         $normalizedData = $this->keysToSnakeCase($request->all());
+        $currencySpecific = !empty($normalizedData['currency']);
 
         $validator = Validator::make($normalizedData, [
             'currency' => 'sometimes|nullable|string|size:3|alpha',
             'display_name' => 'sometimes|required|string|max:150',
 
             // Existing country settings
-            'available_countries' => 'sometimes|nullable|array',
-            'available_countries.all_countries' => 'sometimes|boolean',
-            'available_countries.countries' => 'sometimes|array',
+            'available_countries' => $currencySpecific
+                ? 'sometimes|array'
+                : 'sometimes|nullable|array',
+            'available_countries.all_countries' => $currencySpecific
+                ? 'required_with:available_countries|boolean'
+                : 'sometimes|boolean',
+            'available_countries.countries' => $currencySpecific
+                ? 'required_if:available_countries.all_countries,false|array'
+                : 'sometimes|array',
             'available_countries.countries.*' => [
                 'string',
                 'size:2',
@@ -615,11 +636,24 @@ class PaymentSettingsController extends Controller
                 }
 
                 $currency = strtoupper(trim($currency));
+                $availableCountries = $validated['available_countries'] ?? null;
+
+                if ($availableCountries !== null) {
+                    $allCountries = (bool) $availableCountries['all_countries'];
+                    $availableCountries = [
+                        'all_countries' => $allCountries,
+                        'countries' => $allCountries
+                            ? []
+                            : array_values($availableCountries['countries']),
+                    ];
+                }
+
                 $saved = $this->paymentSettings->saveCurrencyConfiguration(
                     $storeId,
                     $methodCode,
                     $currency,
-                    $validated['configuration']
+                    $validated['configuration'],
+                    $availableCountries
                 );
             } else {
                 $saved = $this->paymentSettings->saveConfiguration(

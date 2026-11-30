@@ -644,6 +644,100 @@ class StorefrontPaymentMethodsTest extends TestCase
         ])->assertOk()->assertJsonCount(0, 'data.paymentMethods');
     }
 
+    public function test_country_restrictions_persist_and_apply_per_currency(): void
+    {
+        $method = $this->method(
+            'cash_on_delivery',
+            true,
+            true,
+            ['delivery_information' => 'Legacy instructions'],
+            [],
+            ['US'],
+            ['*']
+        );
+        $headers = ['storeId' => (string) self::STORE_ID];
+
+        $this->withoutMiddleware()
+            ->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
+                'currency' => 'GBP',
+                'availableCountries' => ['allCountries' => false],
+                'configuration' => ['deliveryInformation' => 'GBP COD instructions'],
+            ], $headers)->assertStatus(422);
+
+        $this->withoutMiddleware()
+            ->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
+                'currency' => 'GBP',
+                'availableCountries' => [
+                    'allCountries' => false,
+                    'countries' => ['AS', 'AD', 'AO'],
+                ],
+                'configuration' => ['deliveryInformation' => 'GBP COD instructions'],
+            ], $headers)->assertOk()
+            ->assertJsonPath('data.availableCountries.allCountries', false)
+            ->assertJsonPath('data.availableCountries.countries', ['AS', 'AD', 'AO']);
+
+        $gbpSettings = $method->fresh()->configuration['currencySettings']['GBP'];
+        $this->assertFalse($gbpSettings['available_countries']['all_countries']);
+        $this->assertSame(['AS', 'AD', 'AO'], $gbpSettings['available_countries']['countries']);
+        $this->assertSame(['US'], $method->fresh()->available_countries['countries']);
+
+        $this->withoutMiddleware()
+            ->getJson('/api/dashboard/payment-settings/cash_on_delivery?currency=GBP', $headers)
+            ->assertOk()
+            ->assertJsonPath('data.availableCountries.allCountries', false)
+            ->assertJsonPath('data.availableCountries.countries', ['AS', 'AD', 'AO'])
+            ->assertDontSee('currencySettings');
+
+        $this->withoutMiddleware()
+            ->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
+                'currency' => 'USD',
+                'availableCountries' => [
+                    'allCountries' => false,
+                    'countries' => ['US', 'CA'],
+                ],
+                'configuration' => ['deliveryInformation' => 'USD COD instructions'],
+            ], $headers)->assertOk()
+            ->assertJsonPath('data.availableCountries.countries', ['US', 'CA']);
+
+        $currencySettings = $method->fresh()->configuration['currencySettings'];
+        $this->assertSame(['AS', 'AD', 'AO'], $currencySettings['GBP']['available_countries']['countries']);
+        $this->assertSame(['US', 'CA'], $currencySettings['USD']['available_countries']['countries']);
+
+        $this->withMiddleware()->getJson('/api/web/payment-methods?currency=GBP&country=AD', [
+            'X-Store-Hash' => self::STORE_HASH,
+        ])->assertOk()->assertJsonCount(1, 'data.paymentMethods')
+            ->assertJsonPath('data.paymentMethods.0.availableCountries.countries', ['AS', 'AD', 'AO']);
+
+        $this->withMiddleware()->getJson('/api/web/payment-methods?currency=GBP&country=US', [
+            'X-Store-Hash' => self::STORE_HASH,
+        ])->assertOk()->assertJsonCount(0, 'data.paymentMethods');
+
+        $this->withMiddleware()->getJson('/api/web/payment-methods?currency=USD&country=US', [
+            'X-Store-Hash' => self::STORE_HASH,
+        ])->assertOk()->assertJsonCount(1, 'data.paymentMethods')
+            ->assertJsonPath('data.paymentMethods.0.availableCountries.countries', ['US', 'CA']);
+
+        $this->withMiddleware()->getJson('/api/web/payment-methods?currency=USD&country=AD', [
+            'X-Store-Hash' => self::STORE_HASH,
+        ])->assertOk()->assertJsonCount(0, 'data.paymentMethods');
+
+        $this->withoutMiddleware()
+            ->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
+                'currency' => 'EUR',
+                'availableCountries' => [
+                    'allCountries' => true,
+                    'countries' => ['AS'],
+                ],
+                'configuration' => ['deliveryInformation' => 'EUR COD instructions'],
+            ], $headers)->assertOk()
+            ->assertJsonPath('data.availableCountries.allCountries', true)
+            ->assertJsonPath('data.availableCountries.countries', []);
+
+        $eurCountries = $method->fresh()->configuration['currencySettings']['EUR']['available_countries'];
+        $this->assertTrue($eurCountries['all_countries']);
+        $this->assertSame([], $eurCountries['countries']);
+    }
+
     public function test_currency_specific_stripe_disable_does_not_disconnect_oauth(): void
     {
         $credentials = [
@@ -714,13 +808,17 @@ class StorefrontPaymentMethodsTest extends TestCase
     {
         $this->method('cash_on_delivery', true, true, [
             'delivery_information' => 'Legacy COD instructions',
-        ], [], null, ['*']);
+        ], [], ['US'], ['*']);
 
         $this->getJson('/api/web/payment-methods?currency=GBP', [
             'X-Store-Hash' => self::STORE_HASH,
         ])->assertOk()
             ->assertJsonCount(1, 'data.paymentMethods')
             ->assertJsonPath('data.paymentMethods.0.paymentInstructions', 'Legacy COD instructions');
+
+        $this->getJson('/api/web/payment-methods?currency=GBP&country=CA', [
+            'X-Store-Hash' => self::STORE_HASH,
+        ])->assertOk()->assertJsonCount(0, 'data.paymentMethods');
     }
 
     public function test_global_disable_still_clears_legacy_and_currency_configuration(): void

@@ -62,6 +62,7 @@ class PaymentSettingsService
                     : [];
                 $configuration = $entry;
                 unset($configuration['isEnabled'], $configuration['isConfigured']);
+                unset($configuration['available_countries']);
                 if ($method->method_code === 'stripe') {
                     unset(
                         $configuration['connection_type'],
@@ -80,6 +81,8 @@ class PaymentSettingsService
                             $method->credentials ?? []
                         ),
                     'configuration' => $configuration,
+                    'availableCountries' => $entry['available_countries']
+                        ?? $method->available_countries,
                     'isCurrencySpecific' => true,
                 ];
             }
@@ -91,6 +94,7 @@ class PaymentSettingsService
             'isEnabled' => (bool) $method->is_enabled,
             'isConfigured' => (bool) $method->is_configured,
             'configuration' => $storedConfiguration,
+            'availableCountries' => $method->available_countries,
             'isCurrencySpecific' => false,
         ];
     }
@@ -139,7 +143,7 @@ class PaymentSettingsService
                 }
 
                 if ($country !== null) {
-                    $availability = $method->available_countries;
+                    $availability = $effective['availableCountries'];
 
                     if (is_array($availability)
                         && !($availability['all_countries'] ?? false)) {
@@ -465,7 +469,8 @@ class PaymentSettingsService
         int $storeId,
         string $methodCode,
         string $currency,
-        array $configuration
+        array $configuration,
+        ?array $availableCountries = null
     ): StorePaymentMethod {
         $currency = strtoupper(trim($currency));
 
@@ -473,7 +478,8 @@ class PaymentSettingsService
             $storeId,
             $methodCode,
             $currency,
-            $configuration
+            $configuration,
+            $availableCountries
         ) {
             $method = StorePaymentMethod::forStore($storeId)
                 ->where('method_code', $methodCode)
@@ -514,6 +520,17 @@ class PaymentSettingsService
             ]);
 
             $entry = array_replace_recursive($entry, $configuration);
+
+            if ($availableCountries !== null) {
+                $allCountries = (bool) ($availableCountries['all_countries'] ?? false);
+                $entry['available_countries'] = [
+                    'all_countries' => $allCountries,
+                    'countries' => $allCountries
+                        ? []
+                        : array_values($availableCountries['countries'] ?? []),
+                ];
+            }
+
             $isConfigured = $this->isConfigurationComplete(
                 $methodCode,
                 $entry,

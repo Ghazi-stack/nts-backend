@@ -185,7 +185,7 @@ class StorefrontPaymentMethodController extends Controller
             'isConfigured' => true,
             'isAvailable' => true,
             'availableCountries' => $this->formatCountries(
-                $method->available_countries
+                $effective['availableCountries']
             ),
             'supportedCurrencies' => array_values(
                 $method->available_currencies ?? []
