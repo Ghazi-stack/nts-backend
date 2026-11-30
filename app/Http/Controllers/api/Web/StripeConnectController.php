@@ -381,6 +381,24 @@ class StripeConnectController extends Controller
         $stateKey = 'stripe_connect_state:'
             . hash('sha256', $request->input('state'));
 
+        // Claim the one-time callback before consuming state or contacting
+        // Stripe. This prevents concurrent callback deliveries from both
+        // exchanging the same authorization code.
+        $callbackClaimKey = 'stripe_connect_callback_claim:'
+            . hash('sha256', $request->input('state'));
+
+        if (!Cache::add($callbackClaimKey, true, now()->addMinutes(10))) {
+            Log::warning('Stripe Connect callback stage failed', [
+                'correlation_id' => $correlationId,
+                'stage' => 'state_validation_failed',
+            ]);
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Invalid or expired Stripe connection state.',
+            ], 400);
+        }
+
         $stateData = Cache::pull($stateKey);
 
         if (
@@ -451,6 +469,13 @@ class StripeConnectController extends Controller
 
         $secret = $stripeConfig['secret'] ?? null;
         $clientId = $stripeConfig['client_id'] ?? null;
+
+        Log::info('Stripe Connect runtime configuration diagnostic', [
+            'correlation_id' => $correlationId,
+            'selected_environment' => $environment,
+            'configuration_cached' => app()->configurationIsCached(),
+            'environments' => $this->stripeCredentialDiagnostics(),
+        ]);
 
         if (!$secret || !$clientId) {
             Log::error('Stripe Connect callback stage failed', [
@@ -662,6 +687,47 @@ class StripeConnectController extends Controller
         }
 
         return $value;
+    }
+
+    /**
+     * Describe the effective Stripe Connect configuration without logging
+     * credential values. Short hashes let operators compare deployments.
+     */
+    private function stripeCredentialDiagnostics(): array
+    {
+        $diagnostics = [];
+
+        foreach (['sandbox', 'live'] as $environment) {
+            $configuration = config("services.stripe.connect.{$environment}", []);
+            $clientId = $configuration['client_id'] ?? null;
+            $secret = $configuration['secret'] ?? null;
+            $redirectUri = $configuration['redirect_uri'] ?? null;
+
+            $secretMode = match (true) {
+                is_string($secret) && preg_match('/^(sk|rk)_test_/', $secret) === 1 => 'test',
+                is_string($secret) && preg_match('/^(sk|rk)_live_/', $secret) === 1 => 'live',
+                is_string($secret) && $secret !== '' => 'unknown',
+                default => 'missing',
+            };
+
+            $diagnostics[$environment] = [
+                'client_id_present' => is_string($clientId) && $clientId !== '',
+                'client_id_fingerprint' => is_string($clientId) && $clientId !== ''
+                    ? substr(hash('sha256', $clientId), 0, 10)
+                    : null,
+                'platform_secret_present' => is_string($secret) && $secret !== '',
+                'platform_secret_mode' => $secretMode,
+                'platform_secret_fingerprint' => is_string($secret) && $secret !== ''
+                    ? substr(hash('sha256', $secret), 0, 10)
+                    : null,
+                'redirect_uri_present' => is_string($redirectUri) && $redirectUri !== '',
+                'redirect_uri_fingerprint' => is_string($redirectUri) && $redirectUri !== ''
+                    ? substr(hash('sha256', $redirectUri), 0, 10)
+                    : null,
+            ];
+        }
+
+        return $diagnostics;
     }
 
 

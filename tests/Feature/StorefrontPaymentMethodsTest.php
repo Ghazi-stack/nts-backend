@@ -986,6 +986,13 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->assertOk()
             ->assertJsonPath('status', true);
 
+        Http::assertSent(function ($request): bool {
+            return $request->url() === 'https://connect.stripe.com/oauth/token'
+                && $request['client_secret'] === 'sk_test_platform_secret'
+                && $request['grant_type'] === 'authorization_code'
+                && $request['code'] === 'fresh_mock_authorization_code';
+        });
+
         $this->assertSame(
             'acct_fresh_test',
             DB::connection('central')->table('stores')
@@ -1019,11 +1026,51 @@ class StorefrontPaymentMethodsTest extends TestCase
         );
     }
 
+    public function test_concurrent_stripe_oauth_callback_delivery_claims_state_before_exchange(): void
+    {
+        $this->method('stripe', false, false);
+        config([
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform_secret',
+            'services.stripe.connect.sandbox.client_id' => 'ca_test_platform',
+            'app.dashboard_url' => '',
+        ]);
+        $state = 'concurrent-callback-state';
+        $authorizationCode = 'concurrent_mock_authorization_code';
+        $this->cacheStripeState($state, self::STORE_HASH, 'sandbox');
+
+        $duplicateResponse = null;
+        Http::fake(function ($request) use ($state, $authorizationCode, &$duplicateResponse) {
+            $duplicateResponse = $this->getJson(
+                '/api/web/stripe/connect/callback?code=' . $authorizationCode . '&state=' . $state
+            );
+
+            return Http::response([
+                'stripe_user_id' => 'acct_concurrent_test',
+                'access_token' => 'tok_concurrent_secret',
+                'refresh_token' => 'rt_concurrent_secret',
+                'livemode' => false,
+            ], 200);
+        });
+
+        $this->getJson(
+            '/api/web/stripe/connect/callback?code=' . $authorizationCode . '&state=' . $state
+        )->assertOk()->assertJsonPath('status', true);
+
+        $this->assertNotNull($duplicateResponse);
+        $this->assertSame(400, $duplicateResponse->status());
+        $duplicateResponse->assertJsonPath('message', 'Invalid or expired Stripe connection state.');
+        Http::assertSentCount(1);
+    }
+
     public function test_stripe_oauth_callback_validates_state_and_handles_provider_errors_safely(): void
     {
         config([
             'services.stripe.connect.sandbox.secret' => 'sk_test_platform_secret',
             'services.stripe.connect.sandbox.client_id' => 'ca_test_platform',
+            'services.stripe.connect.sandbox.redirect_uri' => 'https://sandbox.example.test/api/web/stripe/connect/callback',
+            'services.stripe.connect.live.secret' => 'sk_live_platform_secret',
+            'services.stripe.connect.live.client_id' => 'ca_live_platform',
+            'services.stripe.connect.live.redirect_uri' => 'https://live.example.test/api/web/stripe/connect/callback',
         ]);
 
         $this->getJson('/api/web/stripe/connect/callback?code=fresh_mock_code')
@@ -1051,6 +1098,10 @@ class StorefrontPaymentMethodsTest extends TestCase
         config([
             'services.stripe.connect.sandbox.secret' => 'sk_test_platform_secret',
             'services.stripe.connect.sandbox.client_id' => 'ca_test_platform',
+            'services.stripe.connect.sandbox.redirect_uri' => 'https://sandbox.example.test/api/web/stripe/connect/callback',
+            'services.stripe.connect.live.secret' => 'sk_live_platform_secret',
+            'services.stripe.connect.live.client_id' => 'ca_live_platform',
+            'services.stripe.connect.live.redirect_uri' => 'https://live.example.test/api/web/stripe/connect/callback',
         ]);
         $state = 'token-failure-state';
         $authCode = 'fresh_mock_failure_code';
@@ -1072,6 +1123,42 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->assertDontSee($authCode)
             ->assertDontSee('sk_test_platform_secret')
             ->assertDontSee('Sensitive provider detail');
+
+        Log::shouldHaveReceived('info')->with(
+            'Stripe Connect runtime configuration diagnostic',
+            Mockery::on(function (array $context): bool {
+                $sandbox = $context['environments']['sandbox'] ?? [];
+                $live = $context['environments']['live'] ?? [];
+                $encoded = json_encode($context);
+
+                return ($context['selected_environment'] ?? null) === 'sandbox'
+                    && is_bool($context['configuration_cached'] ?? null)
+                    && ($sandbox['client_id_present'] ?? false) === true
+                    && ($sandbox['client_id_fingerprint'] ?? null)
+                        === substr(hash('sha256', 'ca_test_platform'), 0, 10)
+                    && ($sandbox['platform_secret_present'] ?? false) === true
+                    && ($sandbox['platform_secret_mode'] ?? null) === 'test'
+                    && ($sandbox['platform_secret_fingerprint'] ?? null)
+                        === substr(hash('sha256', 'sk_test_platform_secret'), 0, 10)
+                    && ($sandbox['redirect_uri_present'] ?? false) === true
+                    && ($sandbox['redirect_uri_fingerprint'] ?? null)
+                        === substr(hash('sha256', 'https://sandbox.example.test/api/web/stripe/connect/callback'), 0, 10)
+                    && ($live['client_id_present'] ?? false) === true
+                    && ($live['client_id_fingerprint'] ?? null)
+                        === substr(hash('sha256', 'ca_live_platform'), 0, 10)
+                    && ($live['platform_secret_present'] ?? false) === true
+                    && ($live['platform_secret_mode'] ?? null) === 'live'
+                    && ($live['platform_secret_fingerprint'] ?? null)
+                        === substr(hash('sha256', 'sk_live_platform_secret'), 0, 10)
+                    && ($live['redirect_uri_present'] ?? false) === true
+                    && ($live['redirect_uri_fingerprint'] ?? null)
+                        === substr(hash('sha256', 'https://live.example.test/api/web/stripe/connect/callback'), 0, 10)
+                    && !str_contains($encoded, 'ca_test_platform')
+                    && !str_contains($encoded, 'sk_test_platform_secret')
+                    && !str_contains($encoded, 'ca_live_platform')
+                    && !str_contains($encoded, 'sk_live_platform_secret');
+            })
+        );
 
         Log::shouldHaveReceived('error')->once()->with(
             'Stripe Connect callback stage failed',
@@ -1113,11 +1200,54 @@ class StorefrontPaymentMethodsTest extends TestCase
 
         Http::assertSent(function ($request): bool {
             return $request->url() === 'https://connect.stripe.com/oauth/token'
-                && $request['client_secret'] === 'sk_live_platform_secret';
+                && $request['client_secret'] === 'sk_live_platform_secret'
+                && $request['grant_type'] === 'authorization_code'
+                && $request['code'] === 'fresh_live_mock_code';
         });
+        Http::assertSentCount(1);
         $this->assertNull(DB::connection('central')->table('stores')
             ->where('store_hash', self::STORE_HASH)
             ->value('stripe_account_id'));
+    }
+
+    public function test_stripe_authorization_urls_use_matching_environment_client_and_redirect_uri(): void
+    {
+        config([
+            'services.stripe.connect.sandbox.client_id' => 'ca_sandbox_client',
+            'services.stripe.connect.sandbox.redirect_uri' => 'https://sandbox.example.test/api/web/stripe/connect/callback',
+            'services.stripe.connect.live.client_id' => 'ca_live_client',
+            'services.stripe.connect.live.redirect_uri' => 'https://live.example.test/api/web/stripe/connect/callback',
+        ]);
+
+        $controller = app(\App\Http\Controllers\api\Admin\PaymentSettingsController::class);
+        $method = new \ReflectionMethod($controller, 'generateStripeAuthorizationUrls');
+        $method->setAccessible(true);
+        $urls = $method->invoke($controller, self::STORE_ID);
+
+        foreach ([
+            'sandbox' => [
+                'client_id' => 'ca_sandbox_client',
+                'redirect_uri' => 'https://sandbox.example.test/api/web/stripe/connect/callback',
+                'state_environment' => 'sandbox',
+            ],
+            'live' => [
+                'client_id' => 'ca_live_client',
+                'redirect_uri' => 'https://live.example.test/api/web/stripe/connect/callback',
+                'state_environment' => 'live',
+            ],
+        ] as $environment => $expected) {
+            parse_str((string) parse_url($urls[$environment], PHP_URL_QUERY), $query);
+
+            $this->assertSame($expected['client_id'], $query['client_id']);
+            $this->assertSame($expected['redirect_uri'], $query['redirect_uri']);
+            $this->assertSame('code', $query['response_type']);
+            $this->assertSame('read_write', $query['scope']);
+            $this->assertNotEmpty($query['state']);
+            $this->assertSame(
+                $expected['state_environment'],
+                Cache::get('stripe_connect_state:' . hash('sha256', $query['state']))['environment']
+            );
+        }
     }
 
     private function cacheStripeState(string $state, string $storeHash, string $environment): void
