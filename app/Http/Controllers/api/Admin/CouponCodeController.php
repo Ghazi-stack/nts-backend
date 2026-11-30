@@ -105,7 +105,7 @@ class CouponCodeController extends Controller
 
                 'categoryIds'           => 'nullable',
                 'productIds'            => 'nullable',
-            ], [
+            ] + $this->advancedSettingsRules($storeId), [
                 'couponCode.unique' => 'This coupon code already exists.',
                 'couponName.unique' => 'This coupon name already exists.',
             ]);
@@ -137,7 +137,22 @@ class CouponCodeController extends Controller
                 ], 422);
             }
 
-            $coupon = CouponCode::create([
+            $advancedFlags = [
+                'limitTotalUses'       => $request->boolean('limitTotalUses'),
+                'limitUsesPerCustomer' => $request->boolean('limitUsesPerCustomer'),
+                'limitByLocation'      => $request->boolean('limitByLocation'),
+                'limitByShipping'      => $request->boolean('limitByShipping'),
+            ];
+            $advanced = $this->advancedSettingsData($request, $advancedFlags);
+
+            if ($error = $this->advancedSettingsError($advancedFlags, $advanced)) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => $error,
+                ], 422);
+            }
+
+            $coupon = CouponCode::create($advanced + [
                 'store_id'             => $storeId,
                 'couponCode'           => $validated['couponCode'],
                 'couponName'           => $validated['couponName'],
@@ -190,6 +205,138 @@ class CouponCodeController extends Controller
         $coupon->minimumPurchase = $coupon->minimumPurchase !== null ? (float) $coupon->minimumPurchase : 0;
 
         return $coupon;
+    }
+
+    /**
+     * Validation rules for the Advanced Settings values (add and update).
+     */
+    private function advancedSettingsRules($storeId, bool $partial = false): array
+    {
+        $sometimes = $partial ? ['sometimes'] : [];
+
+        return [
+            'maxTotalUses'               => [...$sometimes, 'nullable', 'integer', 'min:1'],
+            'maxUsesPerCustomer'         => [...$sometimes, 'nullable', 'integer', 'min:1'],
+            'allowedLocations'           => [...$sometimes, 'nullable', 'array'],
+            'allowedLocations.*.countryCode' => ['required', 'string', 'size:2'],
+            'allowedLocations.*.states'  => ['nullable', 'array'],
+            'allowedLocations.*.states.*' => ['string', 'max:100'],
+            'allowedShippingMethodIds'   => [...$sometimes, 'nullable', 'array'],
+            'allowedShippingMethodIds.*' => [
+                'integer',
+                Rule::exists('shipping_methods', 'id')->where(fn($q) => $q->where('store_id', $storeId)),
+            ],
+        ];
+    }
+
+    /**
+     * Advanced Settings values to save. A value is kept only while its switch
+     * is on; with the switch off it is cleared. Locations are stored as
+     * [{"countryCode":"US","states":["CA"]}].
+     *
+     * @param array $flags final switch values: limitTotalUses, limitUsesPerCustomer, limitByLocation, limitByShipping
+     */
+    private function advancedSettingsData(Request $request, array $flags, bool $partial = false): array
+    {
+        $data = [];
+
+        $fields = [
+            'maxTotalUses'             => 'limitTotalUses',
+            'maxUsesPerCustomer'       => 'limitUsesPerCustomer',
+            'allowedLocations'         => 'limitByLocation',
+            'allowedShippingMethodIds' => 'limitByShipping',
+        ];
+
+        foreach ($fields as $field => $flag) {
+            $flagSent = $request->exists($flag);
+
+            if (!$flags[$flag]) {
+                if (!$partial || $flagSent || $request->exists($field)) {
+                    $data[$field] = null;
+                }
+                continue;
+            }
+
+            if ($partial && !$request->exists($field)) {
+                continue;
+            }
+
+            $value = $request->input($field);
+
+            if ($field === 'allowedLocations') {
+                $value = collect((array) $value)
+                    ->map(fn($l) => [
+                        'countryCode' => strtoupper(trim((string) ($l['countryCode'] ?? ''))),
+                        'states'      => array_values(array_filter(array_map(
+                            fn($s) => trim((string) $s),
+                            (array) ($l['states'] ?? [])
+                        ))),
+                    ])
+                    ->filter(fn($l) => $l['countryCode'] !== '')
+                    ->values()
+                    ->all();
+                $value = $value ?: null;
+            } elseif ($field === 'allowedShippingMethodIds') {
+                $value = $this->normalizeIds($value) ?: null;
+            } else {
+                $value = $value === null || $value === '' ? null : (int) $value;
+            }
+
+            $data[$field] = $value;
+        }
+
+        return $data;
+    }
+
+    /**
+     * A switched-on location or shipping limit needs at least one value
+     * (same rule as "Applies to" categories/products).
+     */
+    private function advancedSettingsError(array $flags, array $values): ?string
+    {
+        if ($flags['limitByLocation'] && empty($values['allowedLocations'])) {
+            return 'Please select at least one location.';
+        }
+
+        if ($flags['limitByShipping'] && empty($values['allowedShippingMethodIds'])) {
+            return 'Please select at least one shipping method.';
+        }
+
+        return null;
+    }
+
+    /**
+     * Coupon rules for the coupon lookup endpoints (CouponDiscountCalculator):
+     * minimum purchase (only when the request sends cart quantities), usage
+     * limits, location and shipping method (when the request sends them).
+     * The discount itself is calculated at checkout (orders/order-calculate).
+     */
+    private function checkCouponRules(CouponCode $coupon, $storeId, array $productIds, Request $request, array $context): array
+    {
+        $quantities = [];
+        foreach ((array) $request->input('cart', []) as $line) {
+            $productId = (int) ($line['productId'] ?? $line['product_id'] ?? 0);
+            if ($productId > 0) {
+                $quantities[$productId] = ($quantities[$productId] ?? 0) + max(1, (int) ($line['quantity'] ?? 1));
+            }
+        }
+
+        $prices = empty($productIds)
+            ? []
+            : \App\Models\Product::where('store_id', $storeId)->whereIn('id', $productIds)->pluck('price', 'id')->all();
+
+        $items = array_map(fn($productId) => [
+            'product_id' => $productId,
+            'quantity'   => $quantities[$productId] ?? 1,
+            'price'      => (float) ($prices[$productId] ?? 0),
+        ], $productIds);
+
+        return app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $items, $context + [
+            'checkMinimum'     => !empty($quantities),
+            'countryCode'      => $request->input('countryCode'),
+            'state'            => $request->input('state'),
+            'shippingMethodId' => $request->input('shippingMethodId'),
+        ]);
     }
 
     private function normalizeIds($ids): array
@@ -846,6 +993,23 @@ class CouponCodeController extends Controller
 
             /*
             |--------------------------------------------------------------------------
+            | ADVANCED RULES (minimum purchase, usage limits, location, shipping)
+            |--------------------------------------------------------------------------
+            */
+            $rules = $this->checkCouponRules($coupon, $storeId, $productIds, $request, [
+                'userId' => $userId,
+                'email'  => $user->email ?? null,
+            ]);
+
+            if (!$rules['valid']) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => $rules['message'],
+                ], 400);
+            }
+
+            /*
+            |--------------------------------------------------------------------------
             | CHECK EXISTING COUPON USAGE
             |--------------------------------------------------------------------------
             |
@@ -918,15 +1082,16 @@ class CouponCodeController extends Controller
             |--------------------------------------------------------------------------
             | ALREADY USED
             |--------------------------------------------------------------------------
+            |
+            | Reuse is decided by the coupon's "Limit uses per customer"
+            | setting (checked above). A usage row from an earlier order is
+            | not reused: a new one is created for this cart.
             */
             if (
                 $existingUsage &&
                 (int) $existingUsage->user_used === 1
             ) {
-                return response()->json([
-                    'status'  => false,
-                    'message' => 'You have already used this coupon.',
-                ], 400);
+                $existingUsage = null;
             }
 
             /*
@@ -1075,17 +1240,8 @@ class CouponCodeController extends Controller
                 ], 400);
             }
 
-            $alreadyUsed = CouponUsage::where('store_id', $storeId)
-                ->where('coupon_id', $coupon->id)
-                ->whereRaw('LOWER(email) = ?', [$email])
-                ->exists();
-
-            if ($alreadyUsed) {
-                return response()->json([
-                    'status'  => false,
-                    'message' => 'You have already used this coupon.',
-                ], 400);
-            }
+            // Reuse is decided by the coupon's "Limit uses per customer"
+            // setting (checkCouponRules below), not by any earlier usage row.
 
             $coupon = $this->formatCoupon($coupon);
 
@@ -1161,17 +1317,37 @@ class CouponCodeController extends Controller
                 $coupon->applicableProductIds = $matchedProductIds;
             }
 
-            $usage = CouponUsage::create([
-                'store_id'        => $storeId,
-                'user_id'         => null,
-                'session_id'      => null,
-                'coupon_id'       => $coupon->id,
-                'coupon_code'     => $coupon->couponCode,
-                'discount_amount' => $coupon->discountAmount,
-                'user_used'       => 0,
-                'email'           => $email,
-                'is_draft'        => 1,
+            $rules = $this->checkCouponRules($coupon, $storeId, $productIds, $request, [
+                'email' => $email,
             ]);
+
+            if (!$rules['valid']) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => $rules['message'],
+                ], 400);
+            }
+
+            // An unused usage row for this customer is reused (applying the
+            // coupon again does not create duplicates).
+            $usage = CouponUsage::where('store_id', $storeId)
+                ->where('coupon_id', $coupon->id)
+                ->whereRaw('LOWER(email) = ?', [$email])
+                ->where('user_used', 0)
+                ->where('is_delete', 0)
+                ->orderBy('id', 'desc')
+                ->first()
+                ?? CouponUsage::create([
+                    'store_id'        => $storeId,
+                    'user_id'         => null,
+                    'session_id'      => null,
+                    'coupon_id'       => $coupon->id,
+                    'coupon_code'     => $coupon->couponCode,
+                    'discount_amount' => $coupon->discountAmount,
+                    'user_used'       => 0,
+                    'email'           => $email,
+                    'is_draft'        => 1,
+                ]);
 
             $coupon->couponUsageId    = $usage->id;
             $coupon->couponUsageEmail = $usage->email;
@@ -2423,7 +2599,7 @@ class CouponCodeController extends Controller
                 'limitByShipping'       => 'sometimes|boolean',
                 'categoryIds'           => 'sometimes|nullable',
                 'productIds'            => 'sometimes|nullable',
-            ], [
+            ] + $this->advancedSettingsRules($storeId, true), [
                 'couponCode.unique' => 'This coupon code already exists.',
                 'couponName.unique' => 'This coupon name already exists.',
             ]);
@@ -2516,6 +2692,33 @@ class CouponCodeController extends Controller
                         'message' => 'Please select at least one product.',
                     ], 422);
                 }
+            }
+
+            // Advanced Settings values. A switch turned on in this request needs
+            // its value (location / shipping); untouched switches are left as is.
+            $advancedFlags = [];
+            foreach (['limitTotalUses', 'limitUsesPerCustomer', 'limitByLocation', 'limitByShipping'] as $flag) {
+                $advancedFlags[$flag] = $data[$flag] ?? (bool) $coupon->{$flag};
+            }
+            $advanced = $this->advancedSettingsData($request, $advancedFlags, true);
+            $data = $advanced + $data;
+
+            $finalAdvanced = [
+                'allowedLocations'         => array_key_exists('allowedLocations', $advanced) ? $advanced['allowedLocations'] : $coupon->allowedLocations,
+                'allowedShippingMethodIds' => array_key_exists('allowedShippingMethodIds', $advanced) ? $advanced['allowedShippingMethodIds'] : $coupon->allowedShippingMethodIds,
+            ];
+            $changedFlags = array_filter([
+                'limitTotalUses'       => false,
+                'limitUsesPerCustomer' => false,
+                'limitByLocation'      => $advancedFlags['limitByLocation'] && ($request->exists('limitByLocation') || $request->exists('allowedLocations')),
+                'limitByShipping'      => $advancedFlags['limitByShipping'] && ($request->exists('limitByShipping') || $request->exists('allowedShippingMethodIds')),
+            ]) + array_fill_keys(['limitTotalUses', 'limitUsesPerCustomer', 'limitByLocation', 'limitByShipping'], false);
+
+            if ($error = $this->advancedSettingsError($changedFlags, $finalAdvanced)) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => $error,
+                ], 422);
             }
 
             unset($data['store_id']);

@@ -27,9 +27,17 @@ class CouponCode extends Model
         'limitTotalUses',
         'limitUsesPerCustomer',
         'minimumPurchase',
+        'maxTotalUses',
+        'maxUsesPerCustomer',
+        'allowedLocations',
+        'allowedShippingMethodIds',
     ];
 
     protected $casts = [
+        'maxTotalUses'             => 'integer',
+        'maxUsesPerCustomer'       => 'integer',
+        'allowedLocations'         => 'array',
+        'allowedShippingMethodIds' => 'array',
         'appliesToCategories'  => 'boolean',
         'appliesToProducts'    => 'boolean',
         'enabled'              => 'boolean',

@@ -1,0 +1,398 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\CouponCode;
+use App\Models\Order;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * Coupon rules and discount (BigCommerce-style).
+ *
+ * Applies to: when a coupon is limited to products or categories, only
+ * those cart items are eligible (categories: only the selected ones, not
+ * their sub-categories). The cart must contain at least one eligible item.
+ *
+ * Discount types (coupon amounts are in the store's base currency and are
+ * converted with the order's exchange rate; percentages are not):
+ *  - per_item_discount   amount off each eligible item (x quantity), never more than the item price
+ *  - percentage_discount percent off the eligible items' subtotal
+ *  - per_total_discount  amount off the order subtotal (all items), never more than the subtotal
+ *  - shipping_discount   amount off shipping, never more than the shipping cost
+ *  - free_shipping       the whole shipping cost
+ *
+ * The returned `discount` is the amount to subtract from the order total,
+ * in the order currency (shipping discounts included), so callers keep
+ * their existing "total - discount" formula.
+ *
+ * Advanced settings (each only when its switch is on and a value is set):
+ * minimum purchase (cart subtotal), exclude cart-level discounts (no manual
+ * discount), total uses, uses per customer, location, shipping method.
+ */
+class CouponDiscountCalculator
+{
+    public const MSG_NOT_ENABLED       = 'This coupon is not enabled.';
+    public const MSG_EXPIRED           = 'This coupon has expired.';
+    public const MSG_PRODUCTS_REQUIRED = 'Product IDs are required to apply this coupon.';
+    public const MSG_NOT_APPLICABLE    = 'This coupon is not applicable to the products in your cart.';
+    public const MSG_NOT_COMBINABLE    = 'This coupon cannot be combined with other discounts.';
+    public const MSG_TOTAL_LIMIT       = 'This coupon has reached its usage limit.';
+    public const MSG_CUSTOMER_LIMIT    = 'You have already used this coupon.';
+    public const MSG_LOCATION          = 'This coupon is not available for your shipping address.';
+    public const MSG_SHIPPING          = 'This coupon is not available for the selected shipping method.';
+
+    /**
+     * @param array<int, array{product_id: int, quantity: int, price?: float, category_ids?: int[]}> $items
+     *        price = unit price in the order currency
+     * @param array{
+     *   shippingCost?: float, exchangeRate?: float, decimals?: int, manualDiscount?: float,
+     *   userId?: int|null, email?: string|null,
+     *   countryCode?: string|null, state?: string|null, shippingMethodId?: int|null,
+     *   requireDestination?: bool, checkMinimum?: bool
+     * } $context requireDestination: fail a location limit when the country
+     *   is unknown (used when placing the order). checkMinimum: false when
+     *   the cart quantities/prices are not known (coupon lookup only).
+     *
+     * @return array{valid: bool, message: ?string, discount: float, itemDiscount: float,
+     *   shippingDiscount: float, eligibleProductIds: int[], freeShipping: bool}
+     */
+    public function calculate(CouponCode $coupon, array $items, array $context = []): array
+    {
+        $rate      = (float) ($context['exchangeRate'] ?? 1) ?: 1.0;
+        $decimals  = (int) ($context['decimals'] ?? 2);
+        $shipping  = max(0.0, (float) ($context['shippingCost'] ?? 0));
+        $items     = $this->normalizeItems($items);
+
+        if (!$this->bool($coupon->enabled)) {
+            return $this->fail(self::MSG_NOT_ENABLED);
+        }
+
+        if (!empty($coupon->expiration) && strtotime((string) $coupon->expiration) < strtotime(date('Y-m-d'))) {
+            return $this->fail(self::MSG_EXPIRED);
+        }
+
+        // ---- Applies to (products / categories) ----
+        $restricted = $this->bool($coupon->appliesToProducts) || $this->bool($coupon->appliesToCategories);
+
+        if ($restricted && empty($items)) {
+            return $this->fail(self::MSG_PRODUCTS_REQUIRED);
+        }
+
+        $eligible = $this->eligibleItems($coupon, $items);
+
+        if ($restricted && empty($eligible)) {
+            return $this->fail(self::MSG_NOT_APPLICABLE);
+        }
+
+        $subtotal = $this->subtotal($items);
+
+        // ---- Minimum purchase (whole cart subtotal) ----
+        $minimum = round((float) ($coupon->minimumPurchase ?? 0) * $rate, $decimals);
+        $checkMinimum = ($context['checkMinimum'] ?? true) !== false;
+        if ($checkMinimum && $minimum > 0 && !empty($items) && round($subtotal, $decimals) < $minimum) {
+            return $this->fail('A minimum purchase of ' . number_format($minimum, $decimals) . ' is required to use this coupon.');
+        }
+
+        // ---- Exclude cart-level discounts ----
+        if ($this->bool($coupon->excludeCartDiscounts) && (float) ($context['manualDiscount'] ?? 0) > 0) {
+            return $this->fail(self::MSG_NOT_COMBINABLE);
+        }
+
+        // ---- Usage limits ----
+        if ($message = $this->usageLimitError($coupon, $context)) {
+            return $this->fail($message);
+        }
+
+        // ---- Location ----
+        if ($message = $this->locationError($coupon, $context)) {
+            return $this->fail($message);
+        }
+
+        // ---- Shipping method ----
+        if ($message = $this->shippingMethodError($coupon, $context)) {
+            return $this->fail($message);
+        }
+
+        // ---- Discount ----
+        $type   = (string) $coupon->discountType;
+        $amount = (float) ($coupon->discountAmount ?? 0);
+        $itemDiscount = 0.0;
+        $shippingDiscount = 0.0;
+
+        switch ($type) {
+            case 'per_item_discount':
+                $off = $amount * $rate;
+                foreach ($eligible as $item) {
+                    $itemDiscount += min($off, $item['price']) * $item['quantity'];
+                }
+                break;
+
+            case 'percentage_discount':
+                $percent = min(100.0, max(0.0, $amount));
+                $itemDiscount = $this->subtotal($eligible) * $percent / 100;
+                break;
+
+            case 'per_total_discount':
+                $itemDiscount = min($amount * $rate, $subtotal);
+                break;
+
+            case 'shipping_discount':
+                $shippingDiscount = min($amount * $rate, $shipping);
+                break;
+
+            case 'free_shipping':
+                $shippingDiscount = $shipping;
+                break;
+        }
+
+        $itemDiscount     = round(max(0.0, $itemDiscount), $decimals);
+        $shippingDiscount = round(max(0.0, $shippingDiscount), $decimals);
+
+        return [
+            'valid'              => true,
+            'message'            => null,
+            'discount'           => round($itemDiscount + $shippingDiscount, $decimals),
+            'itemDiscount'       => $itemDiscount,
+            'shippingDiscount'   => $shippingDiscount,
+            'eligibleProductIds' => array_values(array_unique(array_map(fn($i) => $i['product_id'], $eligible))),
+            'freeShipping'       => $type === 'free_shipping',
+        ];
+    }
+
+    /**
+     * Two-letter country code from a checkout value ("US", "us"); null for
+     * anything else (e.g. a full country name), so callers can pass any field.
+     */
+    public static function countryCode($value): ?string
+    {
+        $value = strtoupper(trim((string) $value));
+
+        return preg_match('/^[A-Z]{2}$/', $value) ? $value : null;
+    }
+
+    // ------------------------------------------------------------ rules
+
+    private function usageLimitError(CouponCode $coupon, array $context): ?string
+    {
+        $maxTotal = (int) ($coupon->maxTotalUses ?? 0);
+        if ($this->bool($coupon->limitTotalUses) && $maxTotal > 0
+            && $this->countTotalUses($coupon) >= $maxTotal) {
+            return self::MSG_TOTAL_LIMIT;
+        }
+
+        if ($this->bool($coupon->limitUsesPerCustomer)) {
+            $maxPerCustomer = (int) ($coupon->maxUsesPerCustomer ?? 0) ?: 1;
+            $userId = $context['userId'] ?? null;
+            $email  = strtolower(trim((string) ($context['email'] ?? '')));
+
+            if (($userId || $email !== '')
+                && $this->countCustomerUses($coupon, $userId ? (int) $userId : null, $email ?: null) >= $maxPerCustomer) {
+                return self::MSG_CUSTOMER_LIMIT;
+            }
+        }
+
+        return null;
+    }
+
+    private function locationError(CouponCode $coupon, array $context): ?string
+    {
+        $locations = $this->jsonList($coupon->allowedLocations);
+        if (!$this->bool($coupon->limitByLocation) || empty($locations)) {
+            return null;
+        }
+
+        $country = self::countryCode($context['countryCode'] ?? null);
+        if ($country === null) {
+            return !empty($context['requireDestination']) ? self::MSG_LOCATION : null;
+        }
+
+        $state = strtoupper(trim((string) ($context['state'] ?? '')));
+
+        foreach ($locations as $location) {
+            $allowedCountry = strtoupper(trim((string) (data_get($location, 'countryCode') ?? data_get($location, 'country') ?? '')));
+            if ($allowedCountry !== $country) {
+                continue;
+            }
+
+            $states = array_map(fn($s) => strtoupper(trim((string) $s)), (array) (data_get($location, 'states') ?? []));
+            $states = array_filter($states);
+
+            if (empty($states) || ($state !== '' && in_array($state, $states, true))) {
+                return null;
+            }
+
+            if ($state === '' && empty($context['requireDestination'])) {
+                return null; // state not known yet
+            }
+        }
+
+        return self::MSG_LOCATION;
+    }
+
+    private function shippingMethodError(CouponCode $coupon, array $context): ?string
+    {
+        $methodIds = array_map('intval', $this->jsonList($coupon->allowedShippingMethodIds));
+        if (!$this->bool($coupon->limitByShipping) || empty($methodIds)) {
+            return null;
+        }
+
+        // Checked only when the checkout sends a shipping method id: methods
+        // chosen without an id cannot be matched, so they are not blocked.
+        $methodId = $context['shippingMethodId'] ?? null;
+        if (!$methodId) {
+            return null;
+        }
+
+        return in_array((int) $methodId, $methodIds, true) ? null : self::MSG_SHIPPING;
+    }
+
+    // ------------------------------------------------------------ items
+
+    private function eligibleItems(CouponCode $coupon, array $items): array
+    {
+        if ($this->bool($coupon->appliesToProducts)) {
+            $allowed = array_map('intval', $this->jsonList($coupon->productIds));
+
+            return array_values(array_filter($items, fn($i) => in_array($i['product_id'], $allowed, true)));
+        }
+
+        if ($this->bool($coupon->appliesToCategories)) {
+            $allowed = array_map('intval', $this->jsonList($coupon->categoryIds));
+
+            $missing = array_values(array_unique(array_map(
+                fn($i) => $i['product_id'],
+                array_filter($items, fn($i) => $i['category_ids'] === null)
+            )));
+            $loaded = $missing ? $this->productCategoryIds($missing) : [];
+
+            return array_values(array_filter($items, function ($i) use ($allowed, $loaded) {
+                $categories = $i['category_ids'] ?? ($loaded[$i['product_id']] ?? []);
+
+                return !empty(array_intersect($categories, $allowed));
+            }));
+        }
+
+        return $items;
+    }
+
+    private function normalizeItems(array $items): array
+    {
+        $out = [];
+
+        foreach ($items as $item) {
+            $productId = (int) (data_get($item, 'product_id') ?? data_get($item, 'productId') ?? 0);
+            $quantity  = (int) (data_get($item, 'quantity') ?? 0);
+
+            if ($productId <= 0 || $quantity <= 0) {
+                continue;
+            }
+
+            $categories = data_get($item, 'category_ids');
+
+            $out[] = [
+                'product_id'   => $productId,
+                'quantity'     => $quantity,
+                'price'        => max(0.0, (float) (data_get($item, 'price') ?? 0)),
+                'category_ids' => is_array($categories) ? array_map('intval', $categories) : null,
+            ];
+        }
+
+        return $out;
+    }
+
+    private function subtotal(array $items): float
+    {
+        return array_reduce($items, fn($sum, $i) => $sum + $i['price'] * $i['quantity'], 0.0);
+    }
+
+    // ------------------------------------------------------------ data (overridable in tests)
+
+    /**
+     * Category ids per product: the category_product pivot plus the
+     * product's own category_id (same sources the coupon check used before).
+     *
+     * @param int[] $productIds
+     * @return array<int, int[]>
+     */
+    protected function productCategoryIds(array $productIds): array
+    {
+        $map = [];
+
+        $pivot = DB::connection('tenant')->table('category_product')
+            ->whereIn('product_id', $productIds)
+            ->get(['product_id', 'category_id']);
+
+        foreach ($pivot as $row) {
+            $map[(int) $row->product_id][] = (int) $row->category_id;
+        }
+
+        $own = DB::connection('tenant')->table('products')
+            ->whereIn('id', $productIds)
+            ->whereNotNull('category_id')
+            ->get(['id', 'category_id']);
+
+        foreach ($own as $row) {
+            $map[(int) $row->id][] = (int) $row->category_id;
+        }
+
+        return array_map(fn($ids) => array_values(array_unique($ids)), $map);
+    }
+
+    /** Placed (non-draft) orders that used this coupon. */
+    protected function countTotalUses(CouponCode $coupon): int
+    {
+        return Order::query()
+            ->where('store_id', $coupon->store_id)
+            ->where('coupon_code', $coupon->couponCode)
+            ->where('is_draft', 0)
+            ->count();
+    }
+
+    /** Placed (non-draft) orders by this customer (account or email) that used this coupon. */
+    protected function countCustomerUses(CouponCode $coupon, ?int $userId, ?string $email): int
+    {
+        return Order::query()
+            ->where('store_id', $coupon->store_id)
+            ->where('coupon_code', $coupon->couponCode)
+            ->where('is_draft', 0)
+            ->where(function ($q) use ($userId, $email) {
+                if ($userId) {
+                    $q->orWhere('user_id', $userId);
+                }
+                if ($email) {
+                    $q->orWhereRaw('LOWER(email) = ?', [$email]);
+                }
+            })
+            ->count();
+    }
+
+    // ------------------------------------------------------------ helpers
+
+    private function jsonList($value): array
+    {
+        if (is_string($value)) {
+            $decoded = json_decode($value, true);
+            $value = json_last_error() === JSON_ERROR_NONE ? $decoded : explode(',', $value);
+        }
+
+        return is_array($value) ? array_values(array_filter($value, fn($v) => $v !== null && $v !== '')) : [];
+    }
+
+    private function bool($value): bool
+    {
+        return filter_var($value, FILTER_VALIDATE_BOOLEAN);
+    }
+
+    private function fail(string $message): array
+    {
+        return [
+            'valid'              => false,
+            'message'            => $message,
+            'discount'           => 0.0,
+            'itemDiscount'       => 0.0,
+            'shippingDiscount'   => 0.0,
+            'eligibleProductIds' => [],
+            'freeShipping'       => false,
+        ];
+    }
+}

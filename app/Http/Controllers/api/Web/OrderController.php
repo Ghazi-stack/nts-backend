@@ -3954,7 +3954,19 @@ class OrderController extends Controller
             $ratesResponse = null;
             $packageInfo = null;
 
-            $convertedDiscount = round($discount * $exchangeRate, $decimalPlaces);
+            // Coupon discount: calculated below by CouponDiscountCalculator
+            // once items and shipping are known.
+            $convertedDiscount = 0;
+            $couponLines = [];
+            $couponUser = auth('sanctum')->user();
+            $couponContext = [
+                'exchangeRate'       => $exchangeRate,
+                'decimals'           => $decimalPlaces,
+                'manualDiscount'     => (float) $manualDiscount,
+                'userId'             => $couponUser?->id,
+                'email'              => $validated['email'],
+                'requireDestination' => true,
+            ];
 
             // ===== AMOUNT VERIFICATION =====
             if (!$isMulti) {
@@ -3967,6 +3979,7 @@ class OrderController extends Controller
                     if ($product) {
                         $convertedPrice = round($product->price * $exchangeRate, $decimalPlaces);
                         $calculatedTotal += $convertedPrice * $item['quantity'];
+                        $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $convertedPrice];
 
                         $salePrice = $product->getAttribute('sale_price');
                         $normalPrice = $product->getAttribute('price');
@@ -4028,19 +4041,52 @@ class OrderController extends Controller
                 }
 
                 $calculatedTotal += $shippingCost;
+
+                if (!empty($coupon)) {
+                    $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $couponLines, $couponContext + [
+                        'shippingCost'     => (float) $shippingCost,
+                        'countryCode'      => $validated['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($validated['country'] ?? null),
+                        'state'            => $validated['destination']['state'] ?? ($validated['state'] ?? null),
+                        'shippingMethodId' => $validated['method_id'] ?? null,
+                    ]);
+                    if (!$couponResult['valid']) {
+                        return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
+                    }
+                    $convertedDiscount = $couponResult['discount'];
+                }
+
                 $calculatedTotal -= $convertedDiscount;
                 $calculatedTotal -= round($manualDiscount * $exchangeRate, $decimalPlaces);
             } else {
+                $multiShipping = 0;
                 foreach ($validated['destinations'] as $dest) {
                     foreach ($dest['products'] as $item) {
                         $product = Product::where('store_id', $storeId)->find($item['product_id']);
                         if ($product) {
                             $convertedPrice = round($product->price * $exchangeRate, $decimalPlaces);
                             $calculatedTotal += $convertedPrice * $item['quantity'];
+                            $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $convertedPrice];
                         }
                     }
                     $calculatedTotal += ($dest['shippingCost'] ?? 0);
+                    $multiShipping += (float) ($dest['shippingCost'] ?? 0);
                 }
+
+                if (!empty($coupon)) {
+                    // Location limit: every destination must be allowed.
+                    foreach ($validated['destinations'] as $dest) {
+                        $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $couponLines, $couponContext + [
+                            'shippingCost' => $multiShipping,
+                            'countryCode'  => \App\Services\CouponDiscountCalculator::countryCode($dest['country'] ?? null),
+                            'state'        => $dest['state'] ?? null,
+                        ]);
+                        if (!$couponResult['valid']) {
+                            return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
+                        }
+                    }
+                    $convertedDiscount = $couponResult['discount'];
+                }
+
                 $calculatedTotal -= $convertedDiscount;
                 $calculatedTotal -= round($manualDiscount * $exchangeRate, $decimalPlaces);
             }
@@ -4836,6 +4882,20 @@ class OrderController extends Controller
     }
 
 
+    /**
+     * Cart lines for CouponDiscountCalculator: product id, quantity and unit
+     * price in the order currency. Accepts the shapes used in this controller
+     * (productId/convertedPrice, product_id/price).
+     */
+    private function couponItems(array $lines): array
+    {
+        return array_map(fn($line) => [
+            'product_id' => (int) ($line['product_id'] ?? $line['productId'] ?? 0),
+            'quantity'   => (int) ($line['quantity'] ?? 0),
+            'price'      => (float) ($line['convertedPrice'] ?? $line['price'] ?? 0),
+        ], $lines);
+    }
+
    public function calculate(Request $request)
     {
         try {
@@ -4922,8 +4982,14 @@ class OrderController extends Controller
                     'id'             => $coupon->id,
                     'couponCode'     => $coupon->couponCode,
                     'discountAmount' => $discount,
+                    'discountType'   => $coupon->discountType,
                 ];
             }
+
+            // Coupon discount is calculated by CouponDiscountCalculator once the
+            // items and shipping are known (see $couponResult below).
+            $coupon = $coupon ?? null;
+            $couponUser = auth('sanctum')->user();
 
             $manualDiscount = $validated['manualDiscount'] ?? 0;
             $isMulti        = $validated['isMultiAddress'];
@@ -5028,7 +5094,24 @@ class OrderController extends Controller
                 $calculatedTotal += $shippingCost;
 
                 // Only coupon is converted. manualDiscount is NOT converted
-               $convertedCouponDiscount = round($discount * $exchangeRate, $decimalPlaces);
+                $convertedCouponDiscount = 0;
+                if ($coupon) {
+                    $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($items), [
+                        'shippingCost'     => $shippingCost,
+                        'exchangeRate'     => $exchangeRate,
+                        'decimals'         => $decimalPlaces,
+                        'manualDiscount'   => $manualDiscount,
+                        'userId'           => $couponUser?->id,
+                        'email'            => $couponUser?->email,
+                        'countryCode'      => $validated['destination']['country_code'] ?? null,
+                        'state'            => $validated['destination']['state'] ?? null,
+                        'shippingMethodId' => $validated['method_id'] ?? null,
+                    ]);
+                    if (!$couponResult['valid']) {
+                        return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
+                    }
+                    $convertedCouponDiscount = $couponResult['discount'];
+                }
                 $calculatedTotal -= $convertedCouponDiscount;
                 $calculatedTotal -= $manualDiscount;   // raw value, no conversion
 
@@ -5056,7 +5139,23 @@ class OrderController extends Controller
                     $calculatedTotal += ($dest['shippingCost'] ?? 0);
                 }
 
-                $convertedCouponDiscount = round($discount * $exchangeRate, $decimalPlaces);
+                $convertedCouponDiscount = 0;
+                if ($coupon) {
+                    $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($items), [
+                        'shippingCost'   => array_sum(array_map(fn($d) => (float) ($d['shippingCost'] ?? 0), $validated['destinations'])),
+                        'exchangeRate'   => $exchangeRate,
+                        'decimals'       => $decimalPlaces,
+                        'manualDiscount' => $manualDiscount,
+                        'userId'         => $couponUser?->id,
+                        'email'          => $couponUser?->email,
+                        'countryCode'    => \App\Services\CouponDiscountCalculator::countryCode($validated['destinations'][0]['country'] ?? null),
+                        'state'          => $validated['destinations'][0]['state'] ?? null,
+                    ]);
+                    if (!$couponResult['valid']) {
+                        return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
+                    }
+                    $convertedCouponDiscount = $couponResult['discount'];
+                }
                 $calculatedTotal -= $convertedCouponDiscount;
                 $calculatedTotal -= $manualDiscount;   // raw value, no conversion
             }
@@ -7034,6 +7133,25 @@ class OrderController extends Controller
                 $shippingCost = (float) ($shippingMethod['cost'] ?? $shippingMethod['total_charge'] ?? 0);
                 $shippingProvider = $shippingMethod['provider'] ?? $shippingMethod['method'] ?? $shippingMethod['display_name'] ?? null;
                 $shippingData = $shippingMethod['data'] ?? $shippingMethod['display_name'] ?? $shippingMethod['method'] ?? $shippingProvider;
+            }
+
+            // Coupon: discount only on the coupon's products/categories, by its type.
+            if (!empty($validated['coupon']) && !empty($coupon)) {
+                $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($products), [
+                    'shippingCost'     => (float) $shippingCost,
+                    'exchangeRate'     => $exchangeRate,
+                    'manualDiscount'   => $manualDiscount,
+                    'userId'           => $customerUser->id,
+                    'email'            => $billingInfo['email'] ?? $customer->email,
+                    'countryCode'      => $validated['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($shippingInfo['country'] ?? null),
+                    'state'            => $validated['destination']['state'] ?? ($shippingInfo['state'] ?? null),
+                    'shippingMethodId' => $validated['method_id'] ?? null,
+                ]);
+                if (!$couponResult['valid']) {
+                    DB::rollBack();
+                    return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
+                }
+                $convertedDiscount = $couponResult['discount'];
             }
 
             $totalAmount = $cartTotal + $shippingCost - $convertedDiscount - $manualDiscount;
@@ -9940,6 +10058,33 @@ class OrderController extends Controller
             $orders = [];
             $requiresAction = null;
 
+            // Coupon rules checked once for the whole order (all destinations)
+            // before any order or payment is created.
+            $couponContext = fn($address) => [
+                'shippingCost'     => (float) $shippingCost,
+                'exchangeRate'     => $exchangeRate,
+                'manualDiscount'   => $manualDiscount,
+                'userId'           => $storeUser->id ?? null,
+                'email'            => $validated['email'],
+                'countryCode'      => $validated['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($address['country'] ?? null),
+                'state'            => $validated['destination']['state'] ?? ($address['state'] ?? null),
+                'shippingMethodId' => $validated['method_id'] ?? $shippingMethodId,
+            ];
+
+            if (!empty($validated['coupon']) && !empty($coupon)) {
+                $allCouponItems = [];
+                foreach ($shippingDestinations as $destination) {
+                    $allCouponItems = array_merge($allCouponItems, $this->couponItems($mapProducts($destination['products'] ?? $validated['products'])));
+                }
+                foreach ($shippingDestinations as $destination) {
+                    $couponCheck = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $allCouponItems, $couponContext($destination['address'] ?? $billingInput));
+                    if (!$couponCheck['valid']) {
+                        DB::rollBack();
+                        return response()->json(['status' => false, 'message' => $couponCheck['message']], 422);
+                    }
+                }
+            }
+
             foreach ($shippingDestinations as $destination) {
                 $shippingAddress = $destination['address'] ?? $billingInput;
                 $products = $mapProducts($destination['products'] ?? $validated['products']);
@@ -9948,6 +10093,13 @@ class OrderController extends Controller
                 foreach ($products as $item) {
                     Product::where('store_id', $storeId)->findOrFail($item['product_id']);
                     $cartTotal += $item['price'] * $item['quantity'];
+                }
+
+                // Coupon: discount only on the coupon's products/categories in this
+                // destination (validated for the whole order before this loop).
+                if (!empty($validated['coupon']) && !empty($coupon)) {
+                    $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($products), $couponContext($shippingAddress));
+                    $convertedDiscount = $couponResult['valid'] ? $couponResult['discount'] : 0;
                 }
 
                 $totalAmount = $cartTotal + $shippingCost - $convertedDiscount - $manualDiscount;
