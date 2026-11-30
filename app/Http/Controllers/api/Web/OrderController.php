@@ -6119,8 +6119,9 @@ class OrderController extends Controller
             'is_submit'    => $request->isSubmit ?? false,
         ]);
 
-        // "Return Requested" confirmation to the customer (only when the store's
-        // template is enabled and live; never blocks the request).
+        // "Return Requested" confirmation to the customer when the store's
+        // template is enabled. Uses the store's template when it is live,
+        // otherwise the built-in default. Never blocks the request.
         $emailService = app(\App\Services\TransactionalEmailService::class);
         $order->loadMissing('items.product.images', 'items.product.brand', 'billingInformation');
         $emailService->sendTemplateOnly(
@@ -6142,7 +6143,8 @@ class OrderController extends Controller
                     'status'   => ['name' => (string) $returnRequest->status, 'message' => '', 'color' => '#777'],
                     'links'    => ['return_status' => $base['store']['url'], 'account' => $base['store']['url']],
                 ];
-            }
+            },
+            useDefaultWhenNotLive: true
         );
 
         return response()->json([

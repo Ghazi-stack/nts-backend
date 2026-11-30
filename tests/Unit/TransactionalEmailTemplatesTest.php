@@ -322,4 +322,63 @@ class TransactionalEmailTemplatesTest extends TestCase
 
         $this->assertStringContainsString('Hey Ali! Order 5001 is Completed.', $out['html']);
     }
+    private function returnRequestData(): array
+    {
+        $order = $this->orderModelLike();
+
+        return TransactionalEmailContext::withLegacyAliases(TransactionalEmailContext::base($this->store()) + [
+            'customer' => TransactionalEmailContext::customer('Ali', 'ali@example.com'),
+            'order'    => TransactionalEmailContext::order($order),
+            'return'   => TransactionalEmailContext::returnRequest([
+                'reason'       => 'Wrong <part>',
+                'returnAction' => 'Refund',
+                'comments'     => 'Does not fit',
+                'status'       => 'Pending',
+            ], $order),
+            'status'   => ['name' => 'Pending', 'message' => '', 'color' => '#777'],
+            'links'    => ['return_status' => 'https://nts.example.com/', 'account' => 'https://nts.example.com/'],
+        ]);
+    }
+
+    public function test_return_requested_falls_back_to_built_in_default_without_store_template(): void
+    {
+        $out = app(TransactionalEmailService::class)->renderDefault('return_requested', $this->returnRequestData());
+
+        $this->assertNotNull($out);
+        $this->assertClean($out);
+        $this->assertNotSame('', $out['subject']);
+        $this->assertStringContainsString('Wrong &lt;part&gt;', $out['html']);
+        $this->assertStringContainsString('Refund', $out['html']);
+        $this->assertStringContainsString('Brake Pad', $out['html']);
+        $this->assertSame([], $out['headers']);
+    }
+
+    public function test_return_requested_default_keeps_store_phrase_edits_and_headers(): void
+    {
+        // Store still has the old (not live) demo template, with an edited title and reply-to.
+        $legacy = collect((new TransactionalEmailTemplateSeeder())->legacyTemplates())->firstWhere('key', 'return_requested');
+        $row = new TransactionalEmailTemplate([
+            'key'       => 'return_requested',
+            'subject'   => $legacy['subject'] ?? '',
+            'body_html' => $legacy['body_html'],
+            'reply_to'  => 'returns@nts.example.com',
+        ]);
+        $row->setRelation('phrases', collect([
+            new TransactionalEmailPhrase(['phrase_name' => 'title', 'phrase_value' => 'We got your return, {{customer.first_name}}']),
+            new TransactionalEmailPhrase(['phrase_name' => 'not_a_default_phrase', 'phrase_value' => 'ignored']),
+        ]));
+
+        $this->assertFalse(TransactionalEmailService::isLiveTemplate($row->body_html));
+
+        $out = app(TransactionalEmailService::class)->renderDefault('return_requested', $this->returnRequestData(), $row);
+
+        $this->assertClean($out);
+        $this->assertStringContainsString('We got your return, Ali', $out['html']);
+        $this->assertSame('returns@nts.example.com', $out['headers']['reply_to']);
+    }
+
+    public function test_render_default_returns_null_for_unknown_key(): void
+    {
+        $this->assertNull(app(TransactionalEmailService::class)->renderDefault('no_such_key', []));
+    }
 }

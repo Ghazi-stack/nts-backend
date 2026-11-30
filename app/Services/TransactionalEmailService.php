@@ -154,9 +154,13 @@ class TransactionalEmailService
      * version): sent when the template is enabled AND live (v2+ marker).
      * Never throws: failures are logged so the caller's flow continues.
      *
+     * With $useDefaultWhenNotLive, a store whose template is missing or not
+     * live (old demo template) gets the built-in default template instead of
+     * no email, the same way Blade-backed emails fall back to their view.
+     *
      * @param callable(): array $context
      */
-    public function sendTemplateOnly($storeId, string $key, ?string $to, callable $context): bool
+    public function sendTemplateOnly($storeId, string $key, ?string $to, callable $context, bool $useDefaultWhenNotLive = false): bool
     {
         if (!$storeId || !$to || !filter_var($to, FILTER_VALIDATE_EMAIL)) {
             return false;
@@ -168,6 +172,10 @@ class TransactionalEmailService
             }
 
             $rendered = $this->renderForMail($storeId, $key, $context);
+
+            if ($rendered === null && $useDefaultWhenNotLive) {
+                $rendered = $this->renderDefaultForMail($storeId, $key, $context);
+            }
 
             if ($rendered === null) {
                 return false;
@@ -191,6 +199,90 @@ class TransactionalEmailService
 
             return false;
         }
+    }
+
+    /**
+     * Renders the built-in default (TransactionalEmailLiveTemplates) for a
+     * store whose own template is missing or not live. Phrases the store
+     * edited are kept, and from name / reply-to / cc / bcc come from the
+     * store's row when it has one. Returns null when there is no default.
+     *
+     * @param callable(): array $context
+     */
+    public function renderDefaultForMail($storeId, string $key, callable $context): ?array
+    {
+        try {
+            $row = TransactionalEmailTemplate::ofStore((int) $storeId)
+                ->key($key)
+                ->with('phrases')
+                ->first();
+        } catch (\Throwable $e) {
+            $row = null;
+        }
+
+        try {
+            $rendered = $this->renderDefault($key, TransactionalEmailContext::withLegacyAliases($context()), $row);
+        } catch (\Throwable $e) {
+            Log::warning('Transactional email default render failed', [
+                'store_id' => $storeId,
+                'key'      => $key,
+                'error'    => $e->getMessage(),
+            ]);
+
+            return null;
+        }
+
+        if ($rendered !== null) {
+            Log::info('Transactional email sent with built-in default template', [
+                'store_id' => $storeId,
+                'key'      => $key,
+                'reason'   => $row ? 'template not live' : 'no template row',
+            ]);
+        }
+
+        return $rendered;
+    }
+
+    /**
+     * Renders the built-in default template for $key with $data (no database).
+     * Non-empty phrase values from $row override the default phrases of the
+     * same name; headers come from $row.
+     *
+     * @return array{subject: string, html: string, text: string, headers: array}|null
+     */
+    public function renderDefault(string $key, array $data, ?TransactionalEmailTemplate $row = null): ?array
+    {
+        $default = \Database\Seeders\TransactionalEmailLiveTemplates::all()[$key] ?? null;
+
+        if (!$default) {
+            return null;
+        }
+
+        $phrases = collect($default['phrases'])->pluck('phrase_value', 'phrase_name');
+
+        foreach ($row?->phrases ?? [] as $phrase) {
+            if ($phrases->has($phrase->phrase_name) && trim((string) $phrase->phrase_value) !== '') {
+                $phrases[$phrase->phrase_name] = $phrase->phrase_value;
+            }
+        }
+
+        $tpl = new TransactionalEmailTemplate([
+            'key'       => $key,
+            'subject'   => $default['subject'],
+            'body_html' => $default['body_html'],
+        ]);
+
+        $tpl->setRelation('phrases', $phrases->map(
+            fn($value, $name) => new \App\Models\TransactionalEmailPhrase(['phrase_name' => $name, 'phrase_value' => $value])
+        )->values());
+
+        $rendered = $this->render($tpl, $data);
+
+        if (trim(strip_tags($rendered['html'])) === '') {
+            return null;
+        }
+
+        return $rendered + ['headers' => $row ? $this->headers($row) : []];
     }
 
     /**
