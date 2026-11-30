@@ -93,5 +93,6 @@ class Kernel extends HttpKernel
         'store.hash' => \App\Http\Middleware\ResolveStoreByHash::class,
         'tenant.database' => \App\Http\Middleware\ConnectTenantDatabase::class,
         'tenant.dashboard' => \App\Http\Middleware\ResolveDashboardTenant::class,
+        'staff.settings.log' => \App\Http\Middleware\LogStaffSettingsChange::class,
     ];
 }

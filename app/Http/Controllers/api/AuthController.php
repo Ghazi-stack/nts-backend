@@ -2680,6 +2680,9 @@ class AuthController extends Controller
                 'ip'      => $request->ip(),
             ]);
 
+            // Staff Action Log: "(Successfully logged in)" in every store this user can access.
+            \App\Services\StoreLogService::staffLogin((int) $admin->id, $admin->email, $request->ip());
+
             /*
             |--------------------------------------------------------------------------
             | RESPONSE

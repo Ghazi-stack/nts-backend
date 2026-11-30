@@ -88,6 +88,88 @@ class StaffLogController extends Controller
         ]);
     }
 
+    /**
+     * GET /dashboard/staff-logs/{id}
+     * Detail of one staff action log entry, including what changed (old → new).
+     * New API: response keys are camelCase. Same owner-only rule as the list.
+     */
+    public function show($id)
+    {
+        $store   = current_store_registry();
+        $storeId = $store->id ?? current_store_id();
+
+        if (!$storeId) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Store not selected or token invalid.',
+            ], 400);
+        }
+
+        $currentUser  = auth('sanctum')->user();
+        $storeOwnerId = \DB::connection('central')
+            ->table('stores')
+            ->where('id', $storeId)
+            ->value('user_id');
+
+        if (!$currentUser || $storeOwnerId != $currentUser->id) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Only store owner can view staff logs.',
+            ], 403);
+        }
+
+        // Tenant staff logs keep the legacy store ID (same as the list).
+        $log = StaffLog::where('store_id', current_store_id())->find($id);
+
+        if (!$log) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Log not found',
+            ], 404);
+        }
+
+        $old = is_array($log->old_values) ? $log->old_values : [];
+        $new = is_array($log->new_values) ? $log->new_values : [];
+
+        // When both sides exist (edits), list only fields whose value really changed;
+        // e.g. product updates store the full product before and after.
+        $same = function ($a, $b) {
+            $norm = fn ($v) => is_array($v) || is_object($v) ? json_encode($v) : (is_bool($v) ? ($v ? '1' : '0') : ($v === null ? null : (string) $v));
+            return $norm($a) === $norm($b);
+        };
+        $bothSides = !empty($old) && !empty($new);
+
+        $changes = collect(array_unique(array_merge(array_keys($old), array_keys($new))))
+            ->reject(fn ($field) => in_array($field, ['updated_at', 'created_at'], true)
+                || ($bothSides && $same($old[$field] ?? null, $new[$field] ?? null)))
+            ->map(fn ($field) => [
+                'field'    => (string) $field,
+                'oldValue' => $old[$field] ?? null,
+                'newValue' => $new[$field] ?? null,
+            ])
+            ->values()
+            ->all();
+
+        return response()->json([
+            'status'  => true,
+            'message' => 'Staff log fetched successfully.',
+            'data'    => [
+                'id'         => $log->id,
+                'username'   => $log->username,
+                'action'     => $log->action,
+                'actionType' => $log->action_type,
+                'date'       => $log->created_at?->format('jS M Y @ g:i A'),
+                'createdAt'  => $log->created_at?->toIso8601String(),
+                'ipAddress'  => $log->ip_address,
+                'modelType'  => $log->model_type,
+                'modelId'    => $log->model_id,
+                'changes'    => $changes,
+                'oldValues'  => $log->old_values,
+                'newValues'  => $log->new_values,
+            ],
+        ]);
+    }
+
     public function systemLogs(Request $request)
     {
         $storeId = current_store_id();

@@ -4545,6 +4545,8 @@ class OrderController extends Controller
                 $customerType = $isGuest ? 'guest' : 'registered';
                 $email = $validated['email'] ?? null;
                 $orderIdForLog = $orders[0]->id ?? null;
+                // Summary must show the customer-facing order number (dynamic sequence), not the internal row ID.
+                $orderNumberForLog = \App\Services\StoreLogService::orderNumber($orders[0] ?? null);
 
                 if (!$isMulti && !empty($ratesResponse['rates'] ?? [])) {
                     $destination = [
@@ -4637,8 +4639,9 @@ class OrderController extends Controller
                     'summary'  => ($captureMethod === 'automatic'
                         ? 'Payment with Credit Card (via Stripe) has been captured successfully for Order ID: '
                         : 'Payment with Credit Card (via Stripe) has been authorized successfully for Order ID: ')
-                        . $orderIdForLog,
+                        . $orderNumberForLog,
                     'log_data' => [
+                        'order_number'   => $orderNumberForLog,
                         'transaction_id' => $paymentIntentId,
                         'status'         => $localPaymentStatus,
                         'amount'         => $totalOrderAmount,
@@ -4653,8 +4656,9 @@ class OrderController extends Controller
                 if ($captureMethod === 'manual') {
                     \App\Models\SystemLog::create(array_merge($commonPayment, [
                         'severity' => 'notice',
-                        'summary'  => 'Payment with Credit Card (via Stripe) is awaiting capture for Order ID: ' . $orderIdForLog,
+                        'summary'  => 'Payment with Credit Card (via Stripe) is awaiting capture for Order ID: ' . $orderNumberForLog,
                         'log_data' => [
+                            'order_number'   => $orderNumberForLog,
                             'transaction_id' => $paymentIntentId,
                             'status'         => 'requires_capture',
                             'amount'         => $totalOrderAmount,
@@ -4677,16 +4681,32 @@ class OrderController extends Controller
                 // Customer copy follows the store's "order_email" template toggle; admin copy always sent.
                 $sendCustomerOrderEmail = app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'order_email');
 
+                $customerEmailSentOrderIds = [];
                 foreach ($orders as $ord) {
                     $ord->load('items.product.images', 'items.product.brand', 'billingInformation', 'customer');
                     if ($sendCustomerOrderEmail) {
                         Mail::to($validated['email'])->send(new \App\Mail\OrderPlacedMail($ord, $customer, $storeId));
+                        $customerEmailSentOrderIds[] = $ord->id;
+                        \App\Services\StoreLogService::orderEmailSent($ord, $validated['email'], [
+                            'user_id'       => $user?->id,
+                            'customer_type' => $isGuest ? 'guest' : 'registered',
+                        ]);
                     }
                     $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
                     Mail::to($adminEmail)->send(new \App\Mail\OrderPlacedMail($ord, $customer, $storeId));
                 }
             } catch (\Exception $mailError) {
                 Log::error('ORDER EMAIL FAILED', ['error' => $mailError->getMessage()]);
+                // Log the failure only against the first order whose customer email was not sent.
+                if (!empty($sendCustomerOrderEmail)) {
+                    $failedOrder = collect($orders)->first(fn ($o) => !in_array($o->id, $customerEmailSentOrderIds ?? [], true));
+                    if ($failedOrder) {
+                        \App\Services\StoreLogService::orderEmailFailed($failedOrder, $validated['email'] ?? null, $mailError->getMessage(), [
+                            'user_id'       => $user?->id,
+                            'customer_type' => $isGuest ? 'guest' : 'registered',
+                        ]);
+                    }
+                }
             }
 
             // Cart clear
@@ -5575,6 +5595,17 @@ class OrderController extends Controller
                 'new_status'      => $newStatus,
             ], 'dot');
 
+            // ===================== STAFF LOG: STATUS CHANGED =====================
+            if ($previousStatus !== $newStatus) {
+                \App\Services\StoreLogService::staffOrderAction(
+                    $order,
+                    'Order #' . \App\Services\StoreLogService::orderNumber($order) . ' status changed from "' . $previousStatus . '" to "' . $newStatus . '"',
+                    'order_status_change',
+                    ['status' => $previousStatus],
+                    ['status' => $newStatus]
+                );
+            }
+
             // // ===================== STRIPE CAPTURE =====================
             // if ($newStatus === 'Awaiting Fulfillment') {
             //     $payment = Payment::where('order_id', $order->id)->first();
@@ -5674,8 +5705,13 @@ class OrderController extends Controller
                         $sendCustomerStatusEmail = app(\App\Services\TransactionalEmailService::class)
                             ->isEnabled($storeId, OrderStatusUpdatedMail::templateKeyFor((string) $newStatus));
 
+                        $customerStatusEmailSent = false;
                         if ($sendCustomerStatusEmail) {
                             Mail::to($customerEmail)->send(new OrderStatusUpdatedMail($order, $newStatus, $storeId, $shipment));
+                            $customerStatusEmailSent = true;
+                            \App\Services\StoreLogService::orderEmail($order, 'Order status update email (' . $newStatus . ')', $customerEmail, null, [
+                                'user_id' => auth('sanctum')->id(),
+                            ]);
                         }
 
                         $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
@@ -5694,6 +5730,11 @@ class OrderController extends Controller
                             'status'  => $newStatus,
                             'email'   => $customerEmail,
                         ]);
+                        if (!empty($sendCustomerStatusEmail) && empty($customerStatusEmailSent)) {
+                            \App\Services\StoreLogService::orderEmail($order, 'Order status update email (' . $newStatus . ')', $customerEmail, $mailError->getMessage(), [
+                                'user_id' => auth('sanctum')->id(),
+                            ]);
+                        }
                     }
                 }
             }
@@ -7335,19 +7376,68 @@ class OrderController extends Controller
                 ], 'payment');
             }
 
+            // ===================== STORE LOGS (manual order from dashboard) =====================
+            $logEmail   = $billingAddressJson['email'] ?? $customer->email;
+            $logContext = ['user_id' => $user?->id, 'customer_type' => 'registered', 'email' => $logEmail];
+            if ($intent) {
+                \App\Services\StoreLogService::payment(
+                    $order,
+                    'success',
+                    'Payment with Credit Card (via Stripe) has been authorized successfully for Order ID: ' . \App\Services\StoreLogService::orderNumber($order),
+                    [
+                        'transaction_id' => $intent->id,
+                        'status'         => 'authorized',
+                        'amount'         => $totalAmount,
+                        'currency'       => $currencyCode,
+                        'payment_method' => 'card',
+                        'channel'        => 'admin-panel',
+                        'message'        => 'Payment authorized successfully; capture pending',
+                    ],
+                    $logContext
+                );
+                \App\Services\StoreLogService::payment(
+                    $order,
+                    'notice',
+                    'Payment with Credit Card (via Stripe) is awaiting capture for Order ID: ' . \App\Services\StoreLogService::orderNumber($order),
+                    [
+                        'transaction_id' => $intent->id,
+                        'status'         => 'requires_capture',
+                        'amount'         => $totalAmount,
+                        'currency'       => $currencyCode,
+                        'payment_method' => 'card',
+                        'channel'        => 'admin-panel',
+                        'message'        => 'Additional payment step required',
+                    ],
+                    $logContext
+                );
+            }
+            \App\Services\StoreLogService::staffOrderCreated(
+                $order,
+                trim(($customer->first_name ?? '') . ' ' . ($customer->last_name ?? '')) ?: $customer->email,
+                $displayPaymentMethod
+            );
+            // ===================== STORE LOGS END =====================
+
             $order->load('items.product.images', 'items.product.brand', 'billingInformation', 'customer');
             $emailInvoice = (bool) ($validated['emailInvoice'] ?? true);
             if ($emailInvoice) {
+                $customerEmailState = null; // null = not attempted, 'attempt' = sending, 'sent' = delivered to mailer
                 try {
                     $email = $billingAddressJson['email'] ?? $customer->email;
                     // Customer copy follows the store's "order_email" template toggle; admin copy always sent.
                     if ($email && app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'order_email')) {
+                        $customerEmailState = 'attempt';
                         Mail::to($email)->send(new OrderPlacedMail($order, $customer, $storeId));
+                        $customerEmailState = 'sent';
+                        \App\Services\StoreLogService::orderEmailSent($order, $email, $logContext);
                     }
                     $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
                     Mail::to($adminEmail)->send(new OrderPlacedMail($order, $customer, $storeId));
                 } catch (\Exception $mailError) {
                     \Log::error('DASHBOARD ORDER EMAIL FAILED', ['error' => $mailError->getMessage()]);
+                    if ($customerEmailState === 'attempt') {
+                        \App\Services\StoreLogService::orderEmailFailed($order, $email ?? null, $mailError->getMessage(), $logContext);
+                    }
                 }
             }
 
@@ -8343,6 +8433,12 @@ class OrderController extends Controller
             $user  = auth('sanctum')->user();
             $order = Order::where('store_id', $storeId)->findOrFail($orderId);
 
+            // Snapshot for the staff action log (order edit).
+            $logOrderBefore = $order->getAttributes();
+            $logItemsBefore = $order->items()->get(['product_id', 'quantity', 'price'])
+                ->map(fn ($i) => $i->product_id . 'x' . $i->quantity . '@' . (float) $i->price)
+                ->sort()->values()->implode(',');
+
             $wasDraft = (bool) $order->is_draft;
             $isDraft  = $request->exists('isDraft') ? (bool) $validated['isDraft'] : $wasDraft;
 
@@ -8566,6 +8662,41 @@ class OrderController extends Controller
             DB::commit();
 
             $order->refresh()->load(['items.product.images', 'items.product.brand', 'billingInformation', 'customer']);
+
+            // ===================== STAFF LOG: ORDER EDITED =====================
+            try {
+                $logFields = [
+                    'customer_id', 'comments', 'staff_notes', 'billing_same', 'newsletter', 'device_type',
+                    'user_type', 'coupon_code', 'discountAmount', 'shipping_cost', 'shipping_provider',
+                    'shipping_method', 'total_amount', 'is_draft', 'billing_address',
+                ];
+                $logChanges = \App\Services\StoreLogService::diff(
+                    array_intersect_key($logOrderBefore, array_flip($logFields)),
+                    array_intersect_key($order->getAttributes(), array_flip($logFields))
+                );
+                $logItemsAfter = $order->items
+                    ->map(fn ($i) => $i->product_id . 'x' . $i->quantity . '@' . (float) $i->price)
+                    ->sort()->values()->implode(',');
+                if ($logItemsAfter !== $logItemsBefore) {
+                    $logChanges['items'] = ['old' => $logItemsBefore, 'new' => $logItemsAfter];
+                }
+                if ($request->exists('billingInformation')) {
+                    $logChanges['shipping_address'] = ['old' => null, 'new' => 'updated'];
+                }
+
+                if (!empty($logChanges)) {
+                    \App\Services\StoreLogService::staffOrderAction(
+                        $order,
+                        ((bool) $order->is_draft ? 'Draft order #' : 'Order #') . \App\Services\StoreLogService::orderNumber($order)
+                            . ' edited | Changes: ' . implode(', ', array_keys($logChanges)),
+                        'order_update',
+                        array_map(fn ($c) => $c['old'], $logChanges),
+                        array_map(fn ($c) => $c['new'], $logChanges)
+                    );
+                }
+            } catch (\Throwable $logEx) {
+                Log::warning('Order edit staff log failed', ['error' => $logEx->getMessage()]);
+            }
 
             return response()->json([
                 'status'  => true,
@@ -10321,17 +10452,63 @@ class OrderController extends Controller
                     ], 'payment');
                 }
 
+                // ===== STORE LOGS (manual order from dashboard) =====
+                $logEmail   = $billingAddressJson['email'] ?? $customer->email;
+                $logContext = ['user_id' => $user?->id, 'customer_type' => 'registered', 'email' => $logEmail];
+                if ($intent && ($intent->status ?? null) === 'requires_capture') {
+                    \App\Services\StoreLogService::payment(
+                        $order,
+                        'success',
+                        'Payment with Credit Card (via Stripe) has been authorized successfully for Order ID: ' . \App\Services\StoreLogService::orderNumber($order),
+                        [
+                            'transaction_id' => $intent->id,
+                            'status'         => 'authorized',
+                            'amount'         => $totalAmount,
+                            'currency'       => $currencyCode,
+                            'payment_method' => 'card',
+                            'channel'        => 'admin-panel',
+                            'message'        => 'Payment authorized successfully; capture pending',
+                        ],
+                        $logContext
+                    );
+                    \App\Services\StoreLogService::payment(
+                        $order,
+                        'notice',
+                        'Payment with Credit Card (via Stripe) is awaiting capture for Order ID: ' . \App\Services\StoreLogService::orderNumber($order),
+                        [
+                            'transaction_id' => $intent->id,
+                            'status'         => 'requires_capture',
+                            'amount'         => $totalAmount,
+                            'currency'       => $currencyCode,
+                            'payment_method' => 'card',
+                            'channel'        => 'admin-panel',
+                            'message'        => 'Additional payment step required',
+                        ],
+                        $logContext
+                    );
+                }
+                \App\Services\StoreLogService::staffOrderCreated(
+                    $order,
+                    trim(($customer->first_name ?? '') . ' ' . ($customer->last_name ?? '')) ?: $customer->email,
+                    $displayPaymentMethod ?? null
+                );
+                // ===== STORE LOGS END =====
+
                 $order->load('items.product.images', 'items.product.brand', 'billingInformation', 'customer');
 
                 // ===== EMAIL =====
                 $emailInvoice = (bool) ($validated['emailInvoice'] ?? true);
 
                 if ($emailInvoice) {
+                    $customerEmailState = null; // null = not attempted, 'attempt' = sending, 'sent' = delivered to mailer
                     try {
                         $email = $billingAddressJson['email'] ?? $customer->email;
                         // Customer copy follows the store's "order_email" template toggle; admin copy always sent.
                         if ($email && app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'order_email')) {
+                            $customerEmailState = 'attempt';
                             Mail::to($email)->send(new OrderPlacedMail($order, $customer, $storeId));
+                            $customerEmailState = 'sent';
+                            \App\Services\StoreLogService::orderEmailSent($order, $email, $logContext);
                         }
                         $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
                         Mail::to($adminEmail)->send(new OrderPlacedMail($order, $customer, $storeId));
@@ -10339,6 +10516,9 @@ class OrderController extends Controller
                         \Log::error('NEW CUSTOMER ORDER EMAIL FAILED', [
                             'error' => $mailError->getMessage(),
                         ]);
+                        if ($customerEmailState === 'attempt') {
+                            \App\Services\StoreLogService::orderEmailFailed($order, $email ?? null, $mailError->getMessage(), $logContext);
+                        }
                     }
                 }
 
@@ -11106,7 +11286,14 @@ class OrderController extends Controller
         // Use billing email
         $email = optional($order->billingInformation)->email;
         if ($email) {
-            Mail::to($email)->send(new PaymentInvoiceMail($order, $pdf, $logoBase64, $storeId));
+            try {
+                Mail::to($email)->send(new PaymentInvoiceMail($order, $pdf, $logoBase64, $storeId));
+            } catch (\Throwable $mailError) {
+                \App\Services\StoreLogService::orderEmail($order, 'Payment invoice email', $email, $mailError->getMessage(), ['user_id' => auth('sanctum')->id()]);
+                throw $mailError; // preserve existing behaviour (request still fails as before)
+            }
+            \App\Services\StoreLogService::orderEmail($order, 'Payment invoice email', $email, null, ['user_id' => auth('sanctum')->id()]);
+            \App\Services\StoreLogService::staffOrderAction($order, 'Payment invoice for order #' . \App\Services\StoreLogService::orderNumber($order) . ' emailed to ' . $email, 'order_invoice_email');
         }
 
         return response()->json(['message' => 'Invoice email sent successfully']);
@@ -11151,7 +11338,14 @@ class OrderController extends Controller
 
             $email = optional($order->billingInformation)->email;
             if ($email) {
-                Mail::to($email)->send(new PaymentInvoiceMail($order, $pdf, $logoBase64, $storeId));
+                try {
+                    Mail::to($email)->send(new PaymentInvoiceMail($order, $pdf, $logoBase64, $storeId));
+                } catch (\Throwable $mailError) {
+                    \App\Services\StoreLogService::orderEmail($order, 'Invoice email', $email, $mailError->getMessage(), ['user_id' => auth('sanctum')->id()]);
+                    throw $mailError; // handled by the existing catch below
+                }
+                \App\Services\StoreLogService::orderEmail($order, 'Invoice email', $email, null, ['user_id' => auth('sanctum')->id()]);
+                \App\Services\StoreLogService::staffOrderAction($order, 'Invoice for order #' . \App\Services\StoreLogService::orderNumber($order) . ' resent to ' . $email, 'order_invoice_email');
             }
 
             return response()->json([
@@ -11237,8 +11431,20 @@ class OrderController extends Controller
                 ], 400);
             }
 
+            $previousStatus = $order->status;
             $order->status = 'Refunded';
             $order->save();
+
+            // ===================== STAFF LOG: REFUND =====================
+            \App\Services\StoreLogService::staffOrderAction(
+                $order,
+                'Order #' . \App\Services\StoreLogService::orderNumber($order) . ' refunded | Amount: '
+                    . ($order->currency_symbol ?: '$') . number_format((float) $order->total_amount, 2)
+                    . ' | Status changed from "' . $previousStatus . '" to "Refunded"',
+                'order_refund',
+                ['status' => $previousStatus],
+                ['status' => 'Refunded', 'total_amount' => $order->total_amount]
+            );
 
             return response()->json([
                 'status'  => true,

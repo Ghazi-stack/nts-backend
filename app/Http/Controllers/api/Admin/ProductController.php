@@ -1030,6 +1030,22 @@ class ProductController extends Controller
                 'meta_description' => $validated['metaDescription'] ?? null,
             ]);
 
+            // ===================== STAFF LOG: PRODUCT CREATED =====================
+            \App\Services\StoreLogService::staffAction(
+                "Product {$product->sku} | {$product->name} created ({$product->id}, {$product->sku} | {$product->name})",
+                'product_create',
+                'Product',
+                $product->id,
+                null,
+                [
+                    'name'          => $product->name,
+                    'sku'           => $product->sku,
+                    'price'         => $product->price,
+                    'current_stock' => $product->current_stock,
+                ],
+                (int) $storeId
+            );
+
             return response()->json([
                 'status' => true,
                 'message' => 'Product created successfully',
@@ -2784,6 +2800,22 @@ class ProductController extends Controller
     }
 
 
+    /**
+     * Staff action log entry for a deleted product.
+     */
+    private function logProductDeleted(Product $product, int $storeId): void
+    {
+        \App\Services\StoreLogService::staffAction(
+            "Product {$product->sku} | {$product->name} deleted ({$product->id}, {$product->sku} | {$product->name})",
+            'product_delete',
+            'Product',
+            $product->id,
+            ['name' => $product->name, 'sku' => $product->sku, 'price' => $product->price],
+            null,
+            $storeId
+        );
+    }
+
     public function destroyProduct(Request $request, $id = null)
     {
         try {
@@ -2812,6 +2844,8 @@ class ProductController extends Controller
                     ->delete();
 
                 $product->delete();
+
+                $this->logProductDeleted($product, (int) $storeId);
 
                 return response()->json([
                     'status' => true,
@@ -2847,6 +2881,8 @@ class ProductController extends Controller
 
                     $product->delete();
                     $deleted[] = $prodId;
+
+                    $this->logProductDeleted($product, (int) $storeId);
                 } catch (Exception $e) {
                     $failed[] = [
                         'id' => $prodId,

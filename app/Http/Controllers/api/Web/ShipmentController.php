@@ -316,6 +316,22 @@ class ShipmentController extends Controller
             'date_shipped'    => $shipment->date_shipped,
         ], 'shipping');
 
+        // ===================== STAFF LOG: SHIPMENT CREATED =====================
+        \App\Services\StoreLogService::staffOrderAction(
+            $order,
+            'Shipment created for order #' . \App\Services\StoreLogService::orderNumber($order)
+                . ($shipment->tracking_number ? ' | Tracking: ' . $shipment->tracking_number : '')
+                . ($shipment->shipping_method ? ' | Method: ' . $shipment->shipping_method : ''),
+            'shipment_create',
+            null,
+            [
+                'shipment_id'     => $shipment->id,
+                'tracking_number' => $shipment->tracking_number,
+                'shipping_method' => $shipment->shipping_method,
+                'shipped_to'      => $shipment->shipped_to,
+                'date_shipped'    => $shipment->date_shipped,
+            ]
+        );
 
         event(new ShipmentCreated($shipment));
         sleep(1);
@@ -338,6 +354,7 @@ class ShipmentController extends Controller
         $storeId = current_store_id();
 
         $shipment = Shipment::where('store_id', $storeId)->findOrFail($id);
+        $logShipmentBefore = $shipment->getAttributes();
 
         $validated = $request->validate([
             'shippedTo'         => 'nullable|string|max:255',
@@ -375,9 +392,24 @@ class ShipmentController extends Controller
                 ->where('store_id', $storeId)
                 ->find($shipment->order_id);
 
+            // ===================== STAFF LOG: SHIPMENT UPDATED =====================
+            if ($order) {
+                $logChanges = \App\Services\StoreLogService::diff($logShipmentBefore, $shipment->getAttributes());
+                \App\Services\StoreLogService::staffOrderAction(
+                    $order,
+                    'Shipment updated for order #' . \App\Services\StoreLogService::orderNumber($order)
+                        . ' | Tracking: ' . $shipment->tracking_number
+                        . (!empty($logChanges) ? ' | Changes: ' . implode(', ', array_keys($logChanges)) : ''),
+                    'shipment_update',
+                    array_map(fn ($c) => $c['old'], $logChanges) ?: null,
+                    array_map(fn ($c) => $c['new'], $logChanges) ?: null
+                );
+            }
+
             if ($order && $order->customer && !empty($order->customer->email)) {
                 Mail::to($order->customer->email)
                     ->send(new ShipmentTrackingMail($order, $shipment));
+                \App\Services\StoreLogService::orderEmail($order, 'Shipment tracking email', $order->customer->email, null, ['user_id' => auth('sanctum')->id()]);
             }
         } catch (\Exception $e) {
             \Log::error('Shipment Tracking Email Failed', [
@@ -385,6 +417,9 @@ class ShipmentController extends Controller
                 'order_id'    => $shipment->order_id,
                 'error'       => $e->getMessage(),
             ]);
+            if (!empty($order) && $order->customer && !empty($order->customer->email)) {
+                \App\Services\StoreLogService::orderEmail($order, 'Shipment tracking email', $order->customer->email, $e->getMessage(), ['user_id' => auth('sanctum')->id()]);
+            }
         }
 
         return response()->json([
@@ -406,9 +441,29 @@ class ShipmentController extends Controller
             'ids.*' => 'integer|exists:shipments,id'
         ]);
 
+        // Captured before delete, for the staff action log.
+        $logShipments = Shipment::with('order')
+            ->where('store_id', $storeId)
+            ->whereIn('id', $validated['ids'])
+            ->get();
+
         $deleted = Shipment::where('store_id', $storeId)
             ->whereIn('id', $validated['ids'])
             ->delete();
+
+        // ===================== STAFF LOG: SHIPMENT DELETED =====================
+        foreach ($logShipments as $logShipment) {
+            if ($logShipment->order) {
+                \App\Services\StoreLogService::staffOrderAction(
+                    $logShipment->order,
+                    'Shipment deleted for order #' . \App\Services\StoreLogService::orderNumber($logShipment->order)
+                        . ($logShipment->tracking_number ? ' | Tracking: ' . $logShipment->tracking_number : ''),
+                    'shipment_delete',
+                    ['shipment_id' => $logShipment->id, 'tracking_number' => $logShipment->tracking_number],
+                    null
+                );
+            }
+        }
 
         return response()->json([
             'status' => true,

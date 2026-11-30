@@ -202,6 +202,9 @@ class TwoFactorController extends Controller
 
         // Admin response
         if ($user->userRole === 1) {
+            // Staff Action Log: "(Successfully logged in)" in every store this user can access.
+            \App\Services\StoreLogService::staffLogin((int) $user->id, $user->email, $request->ip());
+
             $stores = Store::where('user_id', $user->id)->get();
 
             return response()->json([

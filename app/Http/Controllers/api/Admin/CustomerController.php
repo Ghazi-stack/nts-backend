@@ -572,6 +572,22 @@ class CustomerController extends Controller
 
             $customer = Customer::with('addresses')->find($customer->id);
 
+            // ===================== STAFF LOG: CUSTOMER CREATED =====================
+            \App\Services\StoreLogService::staffAction(
+                'Customer ' . $this->customerLogLabel($customer) . ' created',
+                'customer_create',
+                'Customer',
+                $customer->id,
+                null,
+                [
+                    'first_name'     => $customer->first_name,
+                    'last_name'      => $customer->last_name,
+                    'email'          => $customer->email,
+                    'customer_group' => $customer->customer_group,
+                ],
+                (int) $storeId
+            );
+
             return response()->json([
                 'status'  => true,
                 'message' => 'Customer created successfully',
@@ -704,6 +720,8 @@ class CustomerController extends Controller
             $flatAddress = $validated['address'] ?? null;
             unset($validated['address']);
 
+            $logCustomerBefore = $customer->getAttributes();
+
             $customer->update($validated);
 
             // Flat address handle karo
@@ -769,6 +787,27 @@ class CustomerController extends Controller
             }
 
             $customer = Customer::with('addresses')->find($customer->id);
+
+            // ===================== STAFF LOG: CUSTOMER UPDATED =====================
+            // Skipped automatically when the storefront customer edits their own profile (userRole 2).
+            $logChanges = \App\Services\StoreLogService::diff($logCustomerBefore, $customer->getAttributes(), ['updated_at', 'created_at', 'password', 'remember_token']);
+            if (!empty($addresses)) {
+                $logChanges['addresses'] = ['old' => null, 'new' => 'updated'];
+            }
+            if ($rawPassword) {
+                $logChanges['password'] = ['old' => null, 'new' => 'changed']; // never log the value
+            }
+            if (!empty($logChanges)) {
+                \App\Services\StoreLogService::staffAction(
+                    'Customer ' . $this->customerLogLabel($customer) . ' updated | Changes: ' . implode(', ', array_keys($logChanges)),
+                    'customer_update',
+                    'Customer',
+                    $customer->id,
+                    array_map(fn ($c) => $c['old'], $logChanges),
+                    array_map(fn ($c) => $c['new'], $logChanges),
+                    (int) $storeId
+                );
+            }
 
             return response()->json([
                 'status' => true,
@@ -1069,6 +1108,29 @@ class CustomerController extends Controller
         }
     }
 
+    /**
+     * "Ali Khan (ali@example.com) (ID: 12)" — label used in staff action log entries.
+     */
+    private function customerLogLabel(Customer $customer): string
+    {
+        $name = trim(($customer->first_name ?? '') . ' ' . ($customer->last_name ?? ''));
+
+        return trim($name . ($customer->email ? ' (' . $customer->email . ')' : '')) . ' (ID: ' . $customer->id . ')';
+    }
+
+    private function logCustomerDeleted(Customer $customer, int $storeId): void
+    {
+        \App\Services\StoreLogService::staffAction(
+            'Customer ' . $this->customerLogLabel($customer) . ' deleted',
+            'customer_delete',
+            'Customer',
+            $customer->id,
+            ['first_name' => $customer->first_name, 'last_name' => $customer->last_name, 'email' => $customer->email],
+            null,
+            $storeId
+        );
+    }
+
     public function destroy(Request $request, $id = null)
     {
         try {
@@ -1090,6 +1152,8 @@ class CustomerController extends Controller
                 }
 
                 $customer->delete();
+
+                $this->logCustomerDeleted($customer, (int) $storeId);
 
                 return response()->json([
                     'status' => true,
@@ -1118,6 +1182,8 @@ class CustomerController extends Controller
 
                     $customer->delete();
                     $deleted[] = $cid;
+
+                    $this->logCustomerDeleted($customer, (int) $storeId);
                 } catch (Exception $e) {
                     $failed[] = ['id' => $cid, 'error' => $e->getMessage()];
                 }

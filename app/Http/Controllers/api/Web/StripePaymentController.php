@@ -706,6 +706,33 @@ class StripePaymentController extends Controller
                             'dot'
                         );
                     }
+
+                    // ===================== STORE LOGS (payment captured from dashboard) =====================
+                    try {
+                        $capturedAmount = ($captured->amount_received ?? 0) / 100;
+                        \App\Services\StoreLogService::payment(
+                            $order,
+                            'success',
+                            'Payment with Credit Card (via Stripe) has been captured successfully for Order ID: '
+                                . \App\Services\StoreLogService::orderNumber($order),
+                            [
+                                'transaction_id' => $intentId,
+                                'status'         => 'completed',
+                                'amount'         => $capturedAmount,
+                                'currency'       => strtoupper((string) ($captured->currency ?? $order->currency_code ?? '')),
+                                'payment_method' => 'card',
+                                'message'        => 'Payment captured successfully',
+                            ],
+                            [
+                                'user_id' => auth('sanctum')->id(),
+                                'email'   => $order->billing_address['email'] ?? null,
+                            ]
+                        );
+                        \App\Services\StoreLogService::staffPaymentCaptured($order, (float) $capturedAmount, $previousStatus);
+                    } catch (\Throwable $logEx) {
+                        \Illuminate\Support\Facades\Log::warning('Capture store log failed', ['error' => $logEx->getMessage()]);
+                    }
+                    // ===================== STORE LOGS END =====================
                 }
 
                 $successCount++;

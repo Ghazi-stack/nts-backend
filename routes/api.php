@@ -189,7 +189,7 @@ Route::prefix('dashboard')->middleware([
 ])->group(function () {
 
 
-    Route::middleware(['auth:sanctum'])->prefix('payment-settings')->group(function () {
+    Route::middleware(['auth:sanctum', 'staff.settings.log:Payments'])->prefix('payment-settings')->group(function () {
 
         Route::get('/catalog', [PaymentSettingsController::class, 'catalog']);
         // Retrieve all payment methods.
@@ -247,7 +247,7 @@ Route::prefix('dashboard')->middleware([
     });
 
     // Settings -> Localization
-    Route::prefix('settings/localization')->group(function () {
+    Route::prefix('settings/localization')->middleware('staff.settings.log:Localization')->group(function () {
 
         Route::get('/', [LocalizationController::class, 'index']);
 
@@ -286,12 +286,15 @@ Route::prefix('dashboard')->middleware([
         ->middleware(['store.hash', 'tenant.dashboard']);
 
     Route::put('/settings/store-profile', [StoreProfileController::class, 'update'])
-        ->middleware(['store.hash', 'tenant.dashboard']);
+        ->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Store profile']);
 
 
     // Route::get('/staff-logs', [StaffLogController::class, 'index']);
 
     Route::get('/staff-logs', [StaffLogController::class, 'index'])
+        ->middleware(['store.hash', 'tenant.dashboard']);
+    Route::get('/staff-logs/{id}', [StaffLogController::class, 'show'])
+        ->whereNumber('id')
         ->middleware(['store.hash', 'tenant.dashboard']);
     Route::get('/system-logs', [StaffLogController::class, 'systemLogs'])
         ->middleware(['store.hash', 'tenant.dashboard']);
@@ -676,7 +679,7 @@ Route::prefix('dashboard')->middleware([
     // Route::get('/url-settings/{entity}', [UrlSettingController::class, 'show']);
 
     Route::prefix('url-settings')
-        ->middleware(['store.hash', 'tenant.dashboard', 'permission:settings'])
+        ->middleware(['store.hash', 'tenant.dashboard', 'permission:settings', 'staff.settings.log:URL structure'])
         ->controller(UrlSettingController::class)
         ->group(function () {
             Route::post('/product', 'updateProduct');
@@ -701,6 +704,7 @@ Route::prefix('dashboard')->middleware([
         'store.hash',
         'tenant.dashboard',
         'permission:settings',
+        'staff.settings.log:Currency',
     ])->group(function () {
 
         // Specific routes PEHLE (wildcard se pehle)
@@ -728,6 +732,7 @@ Route::prefix('dashboard')->middleware([
         'store.hash',
         'tenant.dashboard',
         'permission:settings',
+        'staff.settings.log:Email marketing',
     ])->controller(EmailMarketingController::class)->group(function () {
         Route::get('/get-email-marketing', 'show');
         Route::put('/email-marketing', 'update');
@@ -745,45 +750,45 @@ Route::prefix('dashboard')->middleware([
     });
 
     // Order Notification Routes
-    Route::prefix('order-notifications')->middleware(['store.hash', 'tenant.dashboard'])->controller(OrderNotificationController::class)->group(function () {
+    Route::prefix('order-notifications')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Order notifications'])->controller(OrderNotificationController::class)->group(function () {
         Route::get('/settings', 'getSettings');
         Route::post('/settings', 'saveSettings');
         Route::post('/test-notification', 'testNotification');
     });
 
     // Returns Settings Routes (naya)
-    Route::prefix('order-returns')->middleware(['store.hash', 'tenant.dashboard'])->controller(ReturnSettingController::class)->group(function () {
+    Route::prefix('order-returns')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Returns'])->controller(ReturnSettingController::class)->group(function () {
         Route::get('/settings', 'getSettings');
         Route::post('/settings', 'saveSettings');
     });
 
     // order statuses Settings Routes (naya)
-    Route::prefix('order-statuses')->middleware(['store.hash', 'tenant.dashboard'])->controller(OrderStatusController::class)->group(function () {
+    Route::prefix('order-statuses')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Order statuses'])->controller(OrderStatusController::class)->group(function () {
         Route::get('/', 'index');
         Route::post('/', 'save');
         Route::post('/restore/{key}', 'restore');
     });
 
     // inventory Settings Routes (naya)
-    Route::prefix('inventory')->middleware(['store.hash', 'tenant.dashboard'])->controller(InventorySettingController::class)->group(function () {
+    Route::prefix('inventory')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Inventory'])->controller(InventorySettingController::class)->group(function () {
         Route::get('/settings', 'getSettings');
         Route::post('/settings', 'saveSettings');
     });
 
     // comments Settings Routes (naya)
-    Route::prefix('comments')->middleware(['store.hash', 'tenant.dashboard'])->controller(CommentSettingController::class)->group(function () {
+    Route::prefix('comments')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Comments'])->controller(CommentSettingController::class)->group(function () {
         Route::get('/settings', 'getSettings');
         Route::post('/settings', 'saveSettings');
     });
 
     // promotions Settings Routes (naya)
-    Route::prefix('promotions')->middleware(['store.hash', 'tenant.dashboard'])->controller(PromotionSettingController::class)->group(function () {
+    Route::prefix('promotions')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Promotions'])->controller(PromotionSettingController::class)->group(function () {
         Route::get('/settings', 'getSettings');
         Route::post('/settings', 'saveSettings');
     });
 
     // redirects Settings Routes (naya)
-    Route::prefix('redirects')->middleware(['store.hash', 'tenant.dashboard'])->controller(UrlSettingController::class)->group(function () {
+    Route::prefix('redirects')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:301 redirects'])->controller(UrlSettingController::class)->group(function () {
         Route::get('/setting-redirect', 'redirectsSettingGetData');          // List
         Route::post('/setting-redirect-add', 'storeRedirect');                   // Create
         Route::get('/setting-redirect-show/{id}', 'showRedirect');                // Show by ID (Edit/Copy)
@@ -803,7 +808,7 @@ Route::prefix('dashboard')->middleware([
         'permission:settings',
     ])->group(function () {
         // Store Setting
-        Route::prefix('store-setting')->controller(StoreSettingController::class)->group(function () {
+        Route::prefix('store-setting')->middleware('staff.settings.log:Store')->controller(StoreSettingController::class)->group(function () {
             Route::get('/get-store-setting', 'index');
             Route::post('/add-store-setting', 'store');
         });
@@ -811,13 +816,13 @@ Route::prefix('dashboard')->middleware([
 
 
         // Store Shipping Address
-        Route::prefix('store-shipping-address')->controller(StoreShippingAddressController::class)->group(function () {
+        Route::prefix('store-shipping-address')->middleware('staff.settings.log:Shipping origin address')->controller(StoreShippingAddressController::class)->group(function () {
             Route::get('/get-address', 'index');
             Route::post('/save-address', 'store');
         });
 
         // Shipping Zones
-        Route::prefix('shipping-zones')->controller(ShippingZoneController::class)->group(function () {
+        Route::prefix('shipping-zones')->middleware('staff.settings.log:Shipping zones')->controller(ShippingZoneController::class)->group(function () {
             Route::get('/get-zones', 'index');
             Route::post('/add-zone', 'store');
             Route::get('/get-zone/{id}', 'show');
@@ -826,7 +831,7 @@ Route::prefix('dashboard')->middleware([
         });
 
         // Shipping Methods
-        Route::prefix('shipping-methods')->controller(ShippingMethodController::class)->group(function () {
+        Route::prefix('shipping-methods')->middleware('staff.settings.log:Shipping methods')->controller(ShippingMethodController::class)->group(function () {
             Route::get('/get-methods/{zoneId}', 'index');
             Route::get('/get-method/{id}', 'show');
             Route::post('/add-method/{zoneId}', 'store');
@@ -836,7 +841,7 @@ Route::prefix('dashboard')->middleware([
         });
 
         // FedEx Configuration
-        Route::prefix('fedex-config')->controller(FedexConfigurationController::class)->group(function () {
+        Route::prefix('fedex-config')->middleware('staff.settings.log:FedEx shipping')->controller(FedexConfigurationController::class)->group(function () {
             Route::get('/get-config/{methodId}', 'show');
             Route::post('/save-config/{methodId}', 'storeOrUpdate');
             Route::post('/test-connection/{methodId}', 'testConnection');
@@ -850,7 +855,7 @@ Route::prefix('dashboard')->middleware([
 
 
         // Transactional Emails
-        Route::prefix('transactional-emails')->middleware(['store.hash', 'tenant.dashboard'])->controller(TransactionalEmailController::class)->group(function () {
+        Route::prefix('transactional-emails')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Transactional emails'])->controller(TransactionalEmailController::class)->group(function () {
             Route::get('/get', 'index');
             Route::get('/get-single/{key}', 'show');
             Route::get('/variables/{key}', 'variables');
@@ -904,7 +909,7 @@ Route::prefix('dashboard')->middleware([
     // Authenticated store administration endpoints.
     // Stripe Connect — authenticated store administration
     Route::prefix('stripe/connect')
-        ->middleware(['tenant.dashboard'])
+        ->middleware(['tenant.dashboard', 'staff.settings.log:Stripe Connect'])
         ->controller(StripeConnectController::class)
         ->group(function () {
 
