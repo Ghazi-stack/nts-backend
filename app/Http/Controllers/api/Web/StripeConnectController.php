@@ -381,6 +381,24 @@ class StripeConnectController extends Controller
         $stateKey = 'stripe_connect_state:'
             . hash('sha256', $request->input('state'));
 
+        // Claim the one-time callback before consuming state or contacting
+        // Stripe. This prevents concurrent callback deliveries from both
+        // exchanging the same authorization code.
+        $callbackClaimKey = 'stripe_connect_callback_claim:'
+            . hash('sha256', $request->input('state'));
+
+        if (!Cache::add($callbackClaimKey, true, now()->addMinutes(10))) {
+            Log::warning('Stripe Connect callback stage failed', [
+                'correlation_id' => $correlationId,
+                'stage' => 'state_validation_failed',
+            ]);
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Invalid or expired Stripe connection state.',
+            ], 400);
+        }
+
         $stateData = Cache::pull($stateKey);
 
         if (
