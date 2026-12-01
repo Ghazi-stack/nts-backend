@@ -4798,7 +4798,9 @@ class AuthController extends Controller
                 'created_at' => Carbon::now(),
             ]);
 
-            $resetLink = "https://dashboard.advertsedge.com/forgot-password?token={$plainToken}&email={$user->email}";
+            $resetLink = rtrim(config('app.dashboard_url'), '/') .
+            '/forgot-password?token=' . urlencode($plainToken) .
+            '&email=' . urlencode($user->email);
 
             Mail::to($user->email)->send(
                 new AdminForgotPasswordMail(
