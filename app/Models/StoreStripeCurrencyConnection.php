@@ -22,6 +22,7 @@ class StoreStripeCurrencyConnection extends Model
         'is_configured',
         'configuration',
         'available_countries',
+        'account_status',
         'credentials',
         'connected_at',
     ];
@@ -35,6 +36,7 @@ class StoreStripeCurrencyConnection extends Model
         'is_configured' => 'boolean',
         'configuration' => 'array',
         'available_countries' => 'array',
+        'account_status' => 'array',
         'credentials' => 'encrypted:array',
         'connected_at' => 'datetime',
     ];

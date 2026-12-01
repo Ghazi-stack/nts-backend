@@ -921,6 +921,10 @@ Route::prefix('dashboard')->middleware([
 
             Route::get('/status', 'status');
 
+            // Per-currency Stripe account overview and capability refresh.
+            Route::get('/currencies', 'currencies');
+            Route::post('/refresh-status', 'refreshStatus');
+
             Route::post('/disconnect', 'disconnect');
         });
 

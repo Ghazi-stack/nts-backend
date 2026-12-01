@@ -261,6 +261,7 @@ class StripeCurrencyConnectionResolver
             'credentials' => $credentials,
             'configuration' => $tenantConnection->configuration ?? [],
             'availableCountries' => $tenantConnection->available_countries,
+            'accountStatus' => $tenantConnection->account_status,
             'isConnected' => true,
             'isEnabled' => (bool) $tenantConnection->is_enabled,
             'isConfigured' => (bool) $tenantConnection->is_configured,

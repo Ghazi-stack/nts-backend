@@ -63,7 +63,18 @@ class StripeConnectAccountResolver
         $connection = app(StripeCurrencyConnectionResolver::class)
             ->resolveForRequest($request, $currency);
         if (!$connection || empty($connection['isConnected']) || empty($connection['isConfigured']) || ($requireEnabled && empty($connection['isEnabled']))) {
-            throw new RuntimeException('Stripe is not connected and enabled for this currency.');
+            throw new \App\Exceptions\StripeAccountUnavailableException(
+                'Stripe is not connected and enabled for this currency.',
+                'not_connected'
+            );
+        }
+        $evaluation = app(StripeAccountStatusService::class)
+            ->evaluate($connection['accountStatus'] ?? null, strtoupper($currency));
+        if (!$evaluation['available']) {
+            throw new \App\Exceptions\StripeAccountUnavailableException(
+                StripeAccountStatusService::reasonMessage($evaluation['reason'], strtoupper($currency)),
+                $evaluation['reason']
+            );
         }
         $environment = $connection['environment'];
         $platformSecret = config("services.stripe.connect.{$environment}.secret");

@@ -1,0 +1,1010 @@
+# Stripe (legacy and dynamic per-currency) — frontend integration guide
+
+Audience: developers of the **dashboard** and **storefront** frontends. Everything here describes behaviour implemented in this backend repository (`nts-backend`) as of 2026-12-01. Where something is *not* implemented, it says so.
+
+Conventions used below:
+
+- `{API}` = the backend base URL, e.g. `https://api.example.com`. All paths start with `/api`.
+- `{STORE_HASH}` = the store's hash, format `store-` + 12 lowercase letters/digits.
+- JSON keys are shown exactly as the backend returns them. Some older endpoints use `snake_case`; newer ones use `camelCase`. Do not rename them on the client side without checking this guide.
+- "Connect mode" = dynamic mode (`STRIPE_CONNECT_ENABLED=true`). "Platform mode" = legacy mode (`STRIPE_CONNECT_ENABLED=false`).
+
+---
+
+## A. Architecture overview
+
+### A.1 Two modes
+
+| | Platform (legacy) mode | Connect (dynamic) mode |
+|---|---|---|
+| Flags | `STRIPE_CONNECT_ENABLED=false`, `STRIPE_DYNAMIC_SETTINGS_ENABLED=false` | both `true` |
+| Which Stripe account is charged | The single platform account (`STRIPE_SECRET`) for every store and currency | The account the store connected **for the order's currency** |
+| Stripe.js | `loadStripe(platformPublishableKey)` — **no** `stripeAccount` | `loadStripe(publishableKey, { stripeAccount: stripeAccountId })` for the selected currency |
+| Settings (capture mode, enabled methods) | Not dynamic: card only, **authorize only** (manual capture) | Per store + currency, set in the dashboard |
+| `Stripe-Account` header on backend calls | Never sent | Always the currency's connected account |
+
+Mixed flag combinations (one `true`, one `false`) are **not supported**. Turn both on or both off.
+
+Connection management (connecting/disconnecting accounts in the dashboard) works in both modes, so merchants can connect accounts **before** dynamic mode is switched on. Payments only use those accounts once Connect mode is on.
+
+### A.2 Currency-specific accounts
+
+- Each store can connect a separate Stripe account per **transactional** currency, e.g. USD → `acct_A`, GBP → `acct_B`, EUR → `acct_C`.
+- A Stripe account can currently be connected for **one currency only** (the central registry enforces a unique account ID). Using one account for several currencies is not supported in this phase.
+- Display-only currencies (`is_transactional = false`) cannot have a Stripe connection and cannot be charged in Connect mode.
+- Being connected is not enough. A currency's account is **available** only when the backend has a verified capability record showing:
+  - `charges_enabled = true`,
+  - the `card_payments` capability is `active`,
+  - the account's country supports charging in that currency (from Stripe's country specs).
+- If any of these is false or unknown, Stripe is hidden on the storefront for that currency and payments are refused.
+
+### A.3 Test and live
+
+- Each connection is made in an environment: `sandbox` (Stripe test mode) or `live`. The environment chosen at OAuth time must match the account's `livemode`, otherwise the connection is rejected.
+- Sandbox connections use the sandbox platform credentials (`STRIPE_SANDBOX_*`, falling back to `STRIPE_*`). Live connections use `STRIPE_LIVE_*`.
+- The publishable key returned to the frontend always matches the connection's environment.
+
+### A.4 Where data lives
+
+| Data | Database |
+|---|---|
+| Store registry, `stripe_currency_accounts` (account ⇄ store/currency, current and historical) | Central (`platform_central`) |
+| `store_stripe_currency_connections` (per-currency connection, encrypted OAuth tokens, settings, `account_status` capabilities) | Tenant |
+| `payments` with the account snapshot (`stripe_account_id`, `stripe_livemode`, `stripe_currency`) | Tenant |
+| `stripe_webhook_events` (processed-event ledger) | Tenant |
+
+Secrets (secret keys, OAuth access tokens, webhook secrets) never leave the backend. The frontend only ever receives publishable keys and connected account IDs.
+
+### A.5 Payment account context and history
+
+- Every new Stripe payment saves the account it was made on:
+  - Connect mode: `stripe_account_id = acct_…`.
+  - Platform mode: `stripe_account_id = null`, meaning the platform account.
+- Capture, refund and webhook handling always use that saved account, **not** the store's current settings. Reconnecting GBP to a new account does not move old GBP payments.
+- Historical payments made before account snapshots existed have no saved account:
+  - In platform mode they are captured and refunded on the platform account.
+  - In Connect mode, the backend can only associate them with the store's legacy default-currency account if one is recorded, and only when that record is consistent. Otherwise it fails rather than guessing:
+    - refund: `422 "Original Stripe account could not be resolved."`;
+    - capture: `"Payment capture failed. Please check the payment status before retrying."`.
+
+    Such payments must be handled in the Stripe dashboard. Running `stripe:backfill-currency-connections` before enabling Connect mode snapshots eligible old payments.
+
+### A.6 Sequence diagrams
+
+**Dashboard connects a Stripe account for a currency**
+
+```mermaid
+sequenceDiagram
+    participant D as Dashboard
+    participant B as Backend
+    participant S as Stripe
+    D->>B: GET /api/dashboard/stripe/connect/currencies
+    B-->>D: currencies[] with stripe status per currency
+    D->>B: POST /api/dashboard/stripe/connect {environment, currency}
+    B-->>D: authorization_url (single-use state, 10 min)
+    D->>S: browser redirect to authorization_url
+    S->>B: GET /api/web/stripe/connect/callback?code&state
+    B->>S: exchange code for account (oauth/token)
+    B->>S: read account + country spec (capabilities)
+    alt account cannot charge in currency
+        B-->>D: 422 JSON in the browser tab (grant released)
+    else ok
+        B->>B: save connection + account_status
+        B-->>D: 302 to {DASHBOARD_URL}/manage/settings/payment/stripeocs?currency=GBP
+        D->>B: GET /api/dashboard/stripe/connect/currencies (refresh)
+    end
+```
+
+**Storefront loads payment methods**
+
+```mermaid
+sequenceDiagram
+    participant F as Storefront
+    participant B as Backend
+    F->>B: GET /api/web/payment-methods?currency=GBP&country=GB (X-Store-Hash)
+    B->>B: filter enabled methods by currency, country,<br/>connection, capabilities
+    B-->>F: paymentMethods[] (Stripe entry has publishableKey,<br/>stripeAccountId, stripeAccountMode, stripeEnvironment, stripeCurrency)
+    F->>F: loadStripe(publishableKey, stripeAccountId ? {stripeAccount} : undefined)
+```
+
+**Storefront payment with 3D Secure**
+
+```mermaid
+sequenceDiagram
+    participant F as Storefront
+    participant B as Backend
+    participant S as Stripe
+    F->>S: stripe.createPaymentMethod (same Stripe.js context)
+    F->>B: POST /api/web/orders/place-order {paymentMethodId,...} + Idempotency-Key
+    B->>S: verify PaymentMethod, create + confirm PaymentIntent (same account)
+    alt requires_action
+        B-->>F: {status:"requires_action", payment_intent_client_secret, payment_intent_id}
+        Note over B: nothing saved (no order, stock, coupon use)
+        F->>S: stripe.handleCardAction(client_secret)
+        F->>B: POST place-order again, same body + paymentIntentId, same Idempotency-Key
+        B->>S: retrieve intent (same account), check amount/currency/PM/store, confirm
+    end
+    B->>B: save orders, payment, numbers (one transaction)
+    B-->>F: {status:true, order_number, data:[orders]}
+```
+
+**Dashboard manual order with 3D Secure**
+
+```mermaid
+sequenceDiagram
+    participant D as Dashboard
+    participant B as Backend
+    participant S as Stripe
+    D->>B: GET /api/dashboard/stripe/connect/currencies (publishable key/account for currency)
+    D->>S: stripe.createPaymentMethod (same context)
+    D->>B: POST /api/dashboard/orders/existing-customer {paymentMethod.paymentMethodId,...}
+    B->>S: verify PM, create + confirm PaymentIntent (manual capture)
+    alt requires_action
+        B-->>D: {status:"requires_action", payment_intent_client_secret, payment_intent_id, payment_method_id}
+        D->>S: stripe.handleCardAction(client_secret)
+        D->>B: same request + paymentIntentId
+        B->>S: retrieve + confirm on same account
+    end
+    B-->>D: {status:true, message:"Order placed successfully.", data:{order}}
+    Note over D,B: Later: POST /api/dashboard/stripe/capture to capture funds
+```
+
+---
+
+## B. Environment configuration (backend `.env`)
+
+Never put real values in frontend code or in this document. Variable names only:
+
+| Variable | Used for |
+|---|---|
+| `STRIPE_CONNECT_ENABLED` | `true` = Connect mode (per-currency accounts). Default `false`. |
+| `STRIPE_DYNAMIC_SETTINGS_ENABLED` | `true` = per-store/currency Stripe settings (capture mode, enabled methods). Default `false`. Turn on together with Connect. |
+| `STRIPE_SECRET`, `STRIPE_KEY` | Platform account secret/publishable key used in **platform mode**. Also the sandbox Connect fallback. |
+| `STRIPE_WEBHOOK_SECRET` | Fallback signing secret for per-store platform webhooks (sandbox). |
+| `STRIPE_SANDBOX_SECRET`, `STRIPE_SANDBOX_KEY` | Optional. Test-mode platform keys for **sandbox Connect connections**. Set these when `STRIPE_SECRET`/`STRIPE_KEY` hold live keys for platform mode. |
+| `STRIPE_CONNECT_CLIENT_ID`, `STRIPE_CONNECT_REDIRECT_URI` (or `STRIPE_SANDBOX_CONNECT_CLIENT_ID`, `STRIPE_SANDBOX_CONNECT_REDIRECT_URI`) | Sandbox OAuth client ID and redirect URI. |
+| `STRIPE_LIVE_SECRET`, `STRIPE_LIVE_KEY` | Live platform keys for **live Connect connections**. |
+| `STRIPE_LIVE_CONNECT_CLIENT_ID`, `STRIPE_LIVE_CONNECT_REDIRECT_URI` | Live OAuth client ID and redirect URI. |
+| `STRIPE_LIVE_WEBHOOK_SECRET`, `STRIPE_SANDBOX_WEBHOOK_SECRET` | Per-store platform webhook signing secret fallbacks per environment. |
+| `STRIPE_CONNECT_WEBHOOK_SECRET`, `STRIPE_LIVE_CONNECT_WEBHOOK_SECRET` | Signing secrets of the platform's **Connect** webhook endpoint (test and live endpoints have different secrets; both are accepted). |
+| `DASHBOARD_URL` | Where the OAuth callback redirects after a successful connection. |
+| `MAIL_FROM_SB_ADMIN` | Staff copy of order notification emails. If unset, no staff copy is sent. |
+| `APP_DEBUG` | Must be `false` in production. When `true`, order-creation errors include exception message, file and line. |
+
+Redirect URI to register in the Stripe Connect settings (both environments): `{API}/api/web/stripe/connect/callback`.
+
+After changing any of these on a server: `php artisan config:clear && php artisan config:cache`.
+
+### Supported combinations
+
+| `STRIPE_CONNECT_ENABLED` | `STRIPE_DYNAMIC_SETTINGS_ENABLED` | Status |
+|---|---|---|
+| false | false | **Supported** — legacy platform mode (current production). |
+| true | true | **Supported** — dynamic mode. |
+| true | false | Not supported (connected accounts but no per-currency settings: card only, manual capture). |
+| false | true | Not supported (storefront hides Stripe unless a connection exists). |
+
+### Activating dynamic mode (backend team)
+
+1. Deploy, run central then tenant migrations (`app:migrate-central`, `app:migrate-all-tenants`).
+2. `php artisan stripe:backfill-currency-connections --dry-run`, review, then run without `--dry-run`. This moves legacy single-account connections into per-currency connections.
+3. `php artisan stripe:refresh-account-status` (dry run), review, then `php artisan stripe:refresh-account-status --apply`. Until this has run, connections report `account_unverified` and are **not** used for payments.
+4. Configure webhooks (section G).
+5. Set both flags to `true`, then `config:cache`.
+
+---
+
+## C. Dashboard API reference
+
+All dashboard endpoints require:
+
+```
+Authorization: Bearer {sanctum token of a staff user}
+X-Store-Hash: {STORE_HASH}
+Accept: application/json
+Content-Type: application/json
+```
+
+Customer accounts (`userRole` 2) get `403 {"success":false,"message":"Unauthorized dashboard access."}`. Missing token: `401`. Missing/invalid store hash: `400 {"success":false,"message":"A valid X-Store-Hash header is required."}`.
+
+### C.1 Currency overview — `GET /api/dashboard/stripe/connect/currencies`
+
+Lists every **enabled** store currency and the Stripe account (if any) for it. Makes no Stripe API calls.
+
+Response `200`:
+
+```json
+{
+  "status": true,
+  "data": {
+    "paymentAccountMode": "connect",
+    "platformPublishableKey": null,
+    "connectEnabled": true,
+    "dynamicSettingsEnabled": true,
+    "currencies": [
+      {
+        "currency": "USD",
+        "name": "US Dollar",
+        "isDefault": true,
+        "isTransactional": true,
+        "stripe": {
+          "connected": false,
+          "accountId": null,
+          "environment": null,
+          "livemode": null,
+          "connectionType": null,
+          "publishableKey": null,
+          "isEnabled": false,
+          "isConfigured": false,
+          "isLegacyConnection": false,
+          "canConnect": true,
+          "available": false,
+          "unavailableReason": "not_connected",
+          "accountStatus": {
+            "verified": false, "chargesEnabled": null, "cardPayments": null,
+            "country": null, "defaultCurrency": null, "currencySupported": null, "verifiedAt": null
+          }
+        }
+      },
+      {
+        "currency": "GBP",
+        "name": "British Pound",
+        "isDefault": false,
+        "isTransactional": true,
+        "stripe": {
+          "connected": true,
+          "accountId": "acct_1Example",
+          "environment": "sandbox",
+          "livemode": false,
+          "connectionType": "standard",
+          "publishableKey": "pk_test_…",
+          "isEnabled": true,
+          "isConfigured": true,
+          "isLegacyConnection": false,
+          "canConnect": true,
+          "available": true,
+          "unavailableReason": null,
+          "accountStatus": {
+            "verified": true, "chargesEnabled": true, "cardPayments": "active",
+            "country": "GB", "defaultCurrency": "GBP", "currencySupported": true,
+            "verifiedAt": "2026-12-01T10:00:00+00:00"
+          }
+        }
+      }
+    ]
+  }
+}
+```
+
+- In platform mode `paymentAccountMode` is `"platform"` and `platformPublishableKey` is the platform publishable key. Use that key, with no account, for every currency.
+- `unavailableReason` values:
+  - `not_connected`
+  - `disabled`: connected, but Stripe is switched off for that currency in settings
+  - `account_unverified`: no capability record yet; call refresh-status
+  - `charges_disabled`: Stripe onboarding is incomplete
+  - `card_payments_inactive`
+  - `currency_not_supported`
+  - `connection_inconsistent`: central and tenant records disagree; needs support
+- `canConnect` is `false` for display-only currencies.
+
+Errors: `400 Store not selected.`, `404 Store not found.`, `500 Unable to retrieve Stripe currency connections.`
+
+Frontend: render one row per currency showing environment, account ID, availability and reason. Offer **Connect** when `canConnect && !connected`, **Reconnect / Disconnect** when connected, and **Refresh status** when `unavailableReason` is `account_unverified` or `charges_disabled`.
+
+### C.2 Start OAuth — `POST /api/dashboard/stripe/connect`
+
+Request:
+
+```json
+{ "environment": "sandbox", "currency": "GBP" }
+```
+
+`environment`: `sandbox` or `live` (required). `currency`: 3 letters. Optional; it defaults to the store's default currency.
+
+Response `200`:
+
+```json
+{
+  "status": true,
+  "environment": "sandbox",
+  "currency": "GBP",
+  "authorization_url": "https://connect.stripe.com/oauth/authorize?client_id=…&response_type=code&scope=read_write&redirect_uri=…&state=…"
+}
+```
+
+Errors:
+- `422 {"status":false,"message":"Invalid Stripe environment.","errors":{…}}`
+- `422 A valid store currency is required.`
+- `422 The selected currency is not enabled for transactions in this store.`
+- `404 Active store not found.`
+- `500 Stripe {environment} Connect is not configured.`
+
+Frontend: redirect the browser (same tab) to `authorization_url`. The state is single-use and expires after 10 minutes.
+
+Reconnect = call this again for the same currency. The new account replaces the current one for **new** payments; existing payments keep their account.
+
+### C.3 OAuth callback — `GET /api/web/stripe/connect/callback`
+
+Called by Stripe in the merchant's browser, not by your code.
+
+- **Success:** `302` redirect to `{DASHBOARD_URL}/manage/settings/payment/stripeocs?currency=GBP`. The dashboard must have this route, read `currency` from the query string, and refresh the overview (C.1).
+- **Failure:** returns JSON **in the browser tab**. It does not redirect back to the dashboard (current backend limitation):
+
+| Status | `message` | Meaning |
+|---|---|---|
+| 400 | `Stripe authorization state is missing or invalid.` / `Invalid or expired Stripe connection state.` | Reused, expired (>10 min) or forged state |
+| 400 | `Stripe authorization was canceled or denied.` | Merchant clicked cancel in Stripe |
+| 422 | `Stripe authorization code is missing or invalid.` | |
+| 422 | `Stripe could not complete this authorization. Start a fresh connection attempt.` | Code exchange failed |
+| 422 | `The connected Stripe account environment does not match the selected environment.` | Chose `live` but used a test account, or vice versa |
+| 422 | `This Stripe account cannot accept payments in GBP. Connect an account that supports GBP.` | Account's country cannot charge in that currency; authorization was released |
+| 500 | `Stripe connection could not be completed. Start a fresh connection attempt.` | e.g. account already linked to another store or currency |
+
+Frontend recommendation: open the authorization URL in the same tab and tell the merchant they will be returned to Payments settings. If they come back without the `currency` query (failure), they use the browser back button and retry.
+
+### C.4 Connection status (single currency) — `GET /api/dashboard/stripe/connect/status?currency=GBP`
+
+Existing endpoint (snake_case keys):
+
+```json
+{ "status": true, "data": { "connected": true, "account_id": "acct_…", "livemode": false,
+  "is_enabled": true, "is_configured": true, "currency": "GBP", "connection_type": "standard" } }
+```
+
+Without `currency`, it returns the legacy default-currency connection plus `environment`. Prefer C.1 for new UI.
+
+### C.5 Disconnect — `POST /api/dashboard/stripe/connect/disconnect`
+
+Request: `{ "currency": "GBP" }` revokes only that currency's account at Stripe and closes its connection.
+
+- Response `200 {"status":true,"message":"Stripe disconnected for this currency."}`.
+- Without `currency` it performs the **legacy** store-wide disconnect of the default-currency account (`"Stripe disconnected successfully."`).
+- Errors: `422 A valid currency is required.`, `422 {message}` when Stripe refuses the revocation or the connection cannot be resolved, `500 Unable to disconnect Stripe.`
+
+Existing payments keep their saved account, so they can still be refunded on that account as long as it exists in Stripe.
+
+### C.6 Refresh account capabilities — `POST /api/dashboard/stripe/connect/refresh-status`
+
+Request: `{ "currency": "GBP" }`. Reads the account and its country spec from Stripe and saves them.
+
+Response `200`:
+
+```json
+{ "status": true, "data": { "currency": "GBP", "available": true, "unavailableReason": null,
+  "chargesEnabled": true, "cardPayments": "active", "country": "GB", "currencySupported": true,
+  "verifiedAt": "2026-12-01T10:00:00+00:00" } }
+```
+
+Errors:
+- `422 A valid currency is required.`
+- `422 No currency-specific Stripe connection exists for this currency.`
+- `422 This currency still uses the legacy store-wide Stripe connection. Run stripe:backfill-currency-connections first.`
+- `502 Unable to refresh the Stripe account status.` when Stripe cannot be reached
+
+### C.7 Existing payment settings APIs (unchanged)
+
+All under `/api/dashboard/payment-settings`. Pass `?currency=XXX` (GET) or `"currency"` (body) to work on one currency:
+
+| Method & path | Purpose |
+|---|---|
+| `GET /payment-settings?currency=GBP` | All methods grouped by category for that currency |
+| `GET /payment-settings/catalog` | Static method catalog |
+| `GET /payment-settings/{methodCode}?currency=GBP` | One method |
+| `POST /payment-settings/{methodCode}` | Save method configuration |
+| `PATCH /payment-settings/{methodCode}/enable` / `/disable` (body `{"currency":"GBP"}`) | Enable/disable for a currency |
+| `GET /payment-settings/stripe/configuration?currency=GBP` | Stripe settings for that currency (camelCase) |
+| `PUT /payment-settings/stripe/configuration` | Update Stripe settings for that currency |
+| `GET /payment-settings/stripe/webhook`, `PUT /payment-settings/stripe/webhook/{test\|live}` | Per-store webhook endpoint secret |
+| `GET /payment-settings/{methodCode}/providers`, `PATCH …/providers/{providerCode}/enable\|disable` | Wallet providers (Apple Pay / Google Pay via Stripe) |
+
+`PUT /payment-settings/stripe/configuration` body:
+
+```json
+{
+  "currency": "GBP",
+  "configuration": {
+    "transactionType": "authorize_capture",
+    "testMode": true,
+    "statementDescriptor": "MYSTORE",
+    "sendReceiptEmail": false,
+    "stripeLinkEnabled": false,
+    "paymentMethods": { "card": true, "applePay": false, "googlePay": false, "link": false }
+  }
+}
+```
+
+- `transactionType`: `authorize_capture` (charge immediately) or `authorize_only` (capture later).
+- `testMode` must match the connection's environment. Otherwise you get `422 "Stripe test mode must match the connected account environment."`
+- `authorize_only` requires card, Apple Pay or Google Pay to be enabled.
+
+### C.8 Capture — `POST /api/dashboard/stripe/capture`
+
+For payments in `authorized` status (all dashboard manual orders, and storefront orders when the currency uses `authorize_only`).
+
+Request: `{ "payment_intent_id": "pi_…" }` or `{ "payment_intent_ids": ["pi_…","pi_…"] }`, optional `"amount_to_capture"` (integer, minor units).
+
+Single-intent response:
+
+```json
+{ "status": true, "message": "Payment captured successfully.", "amount_captured": 2500, "payment_status": "completed", "order_id": 12 }
+```
+
+Returns `400` with `status:false` on failure. The `message` is either Stripe's card error or `"Payment capture failed. Please check the payment status before retrying."`. Bulk requests return `{status, message:"N captured, M failed.", success_count, failed_count, data:[…]}`. Capture always uses the payment's saved account; the order moves to `Awaiting Fulfillment`.
+
+### C.9 Refund — `POST /api/dashboard/orders/refund/{orderId}`
+
+Full refund on the payment's saved account. `200 {"status":true,"message":"Order refunded successfully.","data":{order}}`; the order becomes `Refunded` and the payment `refunded`. Errors: `400 Order already refunded or cancelled.`, `422 Original Stripe account could not be resolved.` Partial refunds are not available from this endpoint; refunds made in the Stripe dashboard are picked up by webhooks (section G).
+
+---
+
+## D. Storefront API reference
+
+All storefront calls send `X-Store-Hash: {STORE_HASH}`. A logged-in shopper also sends `Authorization: Bearer {token}`; guests send `X-Session-ID` when the cart uses it.
+
+### D.1 Payment methods — `GET /api/web/payment-methods?currency=GBP&country=GB`
+
+- `currency`: the shopper's selected currency (3 letters).
+- `country`: 2-letter ISO code. Both are optional, but send them; the list changes with both.
+
+Response `200`:
+
+```json
+{
+  "status": true,
+  "message": "Storefront payment methods retrieved successfully.",
+  "data": {
+    "storeId": 4,
+    "currency": "GBP",
+    "country": "GB",
+    "paymentMethods": [
+      {
+        "methodCode": "stripe",
+        "category": "online",
+        "displayName": "Credit card",
+        "description": "…",
+        "icon": "…",
+        "isEnabled": true,
+        "isConfigured": true,
+        "isAvailable": true,
+        "availableCountries": { "allCountries": true, "countries": [] },
+        "supportedCurrencies": ["*"],
+        "paymentOptions": { "card": true, "applePay": false, "googlePay": false, "link": false },
+        "stripeAccountId": "acct_1Example",
+        "publishableKey": "pk_test_…",
+        "stripeAccountMode": "connect",
+        "stripeEnvironment": "sandbox",
+        "stripeCurrency": "GBP"
+      },
+      { "methodCode": "bank_deposit", "category": "offline", "displayName": "Bank deposit", "paymentInstructions": "…" }
+    ]
+  }
+}
+```
+
+Rules:
+- **Stripe is omitted** when the currency has no usable account: not connected, disabled, unverified, charges disabled, or the currency is unsupported. Do not show a card form in that case.
+- In Connect mode, `stripeAccountMode: "connect"` and `stripeAccountId` is set: initialise Stripe.js with `{ stripeAccount }`.
+- In platform mode, `stripeAccountMode: "platform"` and `stripeAccountId: null`: initialise without `stripeAccount`. In full legacy mode (both flags off) this endpoint does **not** list Stripe at all (unchanged legacy behaviour); the legacy storefront uses its own configured platform publishable key.
+- Call this again **every time** the currency or country changes, and compare `publishableKey` + `stripeAccountId` with the current Stripe.js instance (see F.2).
+
+### D.2 Transactional vs display-only currencies
+
+- Only currencies marked transactional can be charged in Connect mode. A display-only currency gets `422 "This currency is display-only. Select a transactional currency to check out."` from place-order.
+- BigCommerce documents the equivalent behaviour: a display-only currency is shown to shoppers but the order is transacted in the store's default currency.
+- This backend **does not convert** at checkout. The storefront must switch the checkout to a transactional currency (or block checkout) itself.
+
+### D.3 Place order — `POST /api/web/orders/place-order`
+
+Headers: `X-Store-Hash`, `Idempotency-Key: {one stable value per checkout attempt}` (strongly recommended), and `Authorization` for logged-in shoppers.
+
+Request (single address):
+
+```json
+{
+  "paymentMethodId": "pm_…",
+  "paymentMethod": "card",
+  "firstName": "Ada", "lastName": "Lovelace", "email": "ada@example.com",
+  "phone": "…", "companyName": null,
+  "addressLine1": "1 Test Street", "addressLine2": null,
+  "city": "London", "state": "LDN", "zip": "N1", "country": "GB",
+  "isMultiAddress": false,
+  "amount": 2500,
+  "shippingCost": 0,
+  "selectedCurrency": { "id": 7, "exchangeRate": 1 },
+  "products": [ { "product_id": 101, "quantity": 1 } ],
+  "coupon": null,
+  "paymentIntentId": null
+}
+```
+
+- `amount` is the order total in **minor units** of the selected currency. It must match the backend calculation within 1, otherwise `422 Amount mismatch` is returned.
+- `paymentIntentId` is set **only** when resubmitting after 3D Secure (D.5).
+- Multi-address orders use `isMultiAddress: true` and `destinations[]` (unchanged).
+
+Success `200`:
+
+```json
+{
+  "status": true,
+  "message": "Order placed successfully.",
+  "payment_intent_id": "pi_…",
+  "payment_status": "requires_capture",
+  "capture_method": "manual",
+  "risk_score": 12,
+  "risk_level": "normal",
+  "order_number": "1001",
+  "data": [ { "…order resource…" } ]
+}
+```
+
+`payment_status` is `succeeded` when the currency uses `authorize_capture` (order status `Awaiting Fulfillment`). It is `requires_capture` for authorize-only (order status `Awaiting Payment`; staff capture later).
+
+### D.4 Idempotency-Key
+
+- Send the same `Idempotency-Key` header for retries of **the same checkout attempt** (network timeout, double click, 3D Secure resubmission).
+- Generate a **new** key when the cart, amount, currency or card changes. Stripe rejects a reused key with different parameters, and the backend returns a 500.
+- If the earlier request already created the order, the retry returns `200 {"status":true,"message":"Order already placed successfully.", "order_number":…, "data":[…]}` without creating a second order or charge.
+- Without the header, the backend uses `checkout_id` from the body if present, otherwise a random key. In that case retries **can** create a second charge.
+
+### D.5 3D Secure (`requires_action`)
+
+First response:
+
+```json
+{
+  "status": "requires_action",
+  "payment_intent_client_secret": "pi_…_secret_…",
+  "payment_intent_id": "pi_…",
+  "order_number": null
+}
+```
+
+Note that `status` is the **string** `"requires_action"`, not a boolean.
+
+- **Nothing is saved:** no order, customer, stock change or coupon usage. The order number is assigned on the final submission.
+- **Frontend steps:**
+  1. Call `stripe.handleCardAction(payment_intent_client_secret)` with the **same Stripe.js instance** (same key and account).
+  2. If it succeeds, resubmit the **same** request body plus `"paymentIntentId": payment_intent_id`, with the same `paymentMethodId` and the same `Idempotency-Key`.
+  3. If it returns an error (authentication failed or was cancelled), show the error, discard the PaymentMethod, collect a card again and start a **new** attempt with a new `Idempotency-Key`.
+- **Backend check on resubmission:** the intent must exist on the same Stripe account and match this checkout's amount, currency, PaymentMethod and store. Otherwise you get `422 "This payment does not match the current checkout. Start the payment again."`
+- **If the shopper never resubmits:** no order exists. The authorization (if any) expires at Stripe after about 7 days. Always resubmit right after `handleCardAction` succeeds.
+
+### D.6 Failure responses
+
+| Status | Body | When |
+|---|---|---|
+| 422 | `{"status":false,"message":"Validation …"}` (Laravel validation format) | Missing/invalid fields |
+| 404 | `Currency not found` | `selectedCurrency.id` not enabled for the store |
+| 422 | `Stripe is not enabled for this currency.` | Dynamic settings disabled Stripe for the currency |
+| 422 | `This currency is display-only. Select a transactional currency to check out.` | Connect mode |
+| 422 | `Stripe is not connected and enabled for this currency.` | No connection |
+| 422 | `The Stripe account connected for GBP has not been verified yet. Refresh its status in payment settings.` | `account_unverified` |
+| 422 | `The Stripe account connected for GBP cannot accept charges yet. Complete the account setup in Stripe.` | `charges_disabled` |
+| 422 | `Card payments are not active on the Stripe account connected for GBP.` | |
+| 422 | `The Stripe account connected for GBP does not support charging in GBP.` | |
+| 422 | `The selected payment method is not available on this currency’s connected Stripe account. Recreate it using Stripe.js initialized with this store’s connected account for the selected currency.` | Connect mode: PaymentMethod was created with another key or account |
+| 422 | `The selected payment method is not available on the platform Stripe account. Recreate it using Stripe.js initialized with the platform publishable key without a connected account.` | Platform mode, same cause |
+| 422 | `No Stripe payment methods are enabled for this currency.` | |
+| 422 | `Amount mismatch. Order cannot be placed.` + `calculated`, `received` | Totals differ |
+| 422 | `This payment does not match the current checkout. Start the payment again.` | Bad `paymentIntentId` |
+| 422 | `Payment verification failed.` + `payment_status`, `expected_status` | Stripe returned an unexpected status; any hold is released |
+| 500 | `{"status":false,"message":"Order creation failed","error":"Your card was declined.","code":"card_declined","decline_code":"insufficient_funds"}` | **Card declined**: show `error` |
+| 500 | `{"status":false,"message":"Order creation failed","error":"An unexpected error occurred. Please try again or contact support."}` | Any other failure; nothing saved; any authorization is cancelled automatically |
+
+After **any** failure, nothing is saved. The shopper can correct the problem and try again with a **new** `Idempotency-Key` and, for card problems, a new PaymentMethod.
+
+---
+
+## E. Dashboard manual-order payments
+
+Both endpoints require dashboard headers (section C) plus the `add_order` permission. Both always **authorize only**: the order is created with status `Awaiting Payment` and payment status `authorized`. Funds are taken later with capture (C.8).
+
+### E.1 Endpoints
+
+- `POST /api/dashboard/orders/existing-customer`: order for an existing customer, which must be linked to a tenant user account.
+- `POST /api/dashboard/orders/new-customer`: creates the customer + user and the order(s).
+
+Send `Idempotency-Key: {stable per submission attempt}` on both.
+
+### E.2 Card collection (required for live)
+
+Create the PaymentMethod in the browser with Stripe.js, using the context of the order's currency:
+
+- **Connect mode:** `currencies[i].stripe.publishableKey` + `currencies[i].stripe.accountId` from `GET /api/dashboard/stripe/connect/currencies` for the selected currency. If `stripe.available` is `false`, the currency cannot be charged; show `unavailableReason`.
+- **Platform mode:** `data.platformPublishableKey`, no account.
+
+Then send `paymentMethod.paymentMethodId`.
+
+The older raw-card fields (`creditCardNo`, `ccv2Value`, …) are only accepted for **Stripe test card numbers** (for example `4242424242424242`): the backend maps them to Stripe test tokens. Real card numbers are refused with `"Raw card numbers cannot be sent to Stripe from the server. Use test card 4242424242424242 or send paymentMethodId from Stripe.js."`. Do not send real card data to the backend.
+
+### E.3 Existing customer — request
+
+```json
+{
+  "customerId": 15,
+  "amount": 2500,
+  "selectedCurrency": { "id": 7 },
+  "paymentMethod": { "method": "credit_card", "paymentMethodId": "pm_…" },
+  "products": [ { "product_id": 101, "quantity": 1 } ],
+  "billingInformation": { "firstName": "Grace", "lastName": "Hopper", "email": "grace@example.com",
+    "addressLine1": "2 Test Road", "city": "London", "state": "LDN", "zip": "N2", "country": "GB" },
+  "shippingMethod": { "method": "flat_rate", "cost": 0 },
+  "isDraft": false,
+  "paymentIntentId": null
+}
+```
+
+Success `200`: `{"status":true,"message":"Order placed successfully.","data":{…order resource…}}`.
+
+### E.4 New customer — request
+
+As E.3 minus `customerId`, plus:
+
+```json
+{
+  "email": "new@example.com", "password": "…", "password_confirmation": "…",
+  "firstName": "Alan", "lastName": "Turing",
+  "billingInformation": { "firstName": "Alan", "lastName": "Turing", "addressLine1": "…", "city": "…", "state": "…", "zip": "…", "country": "GB" }
+}
+```
+
+Multiple destinations (`shippingDestinations[]`) create one order and **one PaymentIntent per destination** with the same card.
+
+Success `200`: `{"status":true,"message":"New customer created and orders placed successfully.","data":[…orders…]}`.
+
+The welcome/login email to the new customer is sent only after the order is saved.
+
+### E.5 3D Secure on manual orders
+
+First response:
+
+```json
+{
+  "status": "requires_action",
+  "payment_intent_client_secret": "pi_…_secret_…",
+  "payment_intent_id": "pi_…",
+  "payment_method_id": "pm_…"
+}
+```
+
+The new-customer endpoint also returns `"data": []`. Nothing is saved: no order, no new customer, no email.
+
+Frontend steps:
+1. Show the card holder the authentication with `stripe.handleCardAction(payment_intent_client_secret)`, using the same Stripe.js context that created the card. For phone orders where the card holder is not present, 3D Secure cannot be completed: cancel and use another payment method.
+2. On success, resubmit the **same** request with:
+   - `"paymentIntentId": payment_intent_id`
+   - `"paymentMethod": { "method": "credit_card", "paymentMethodId": payment_method_id }`
+
+   Use `payment_method_id` from the response even if you originally sent test-card fields, and keep the same `Idempotency-Key`.
+3. The backend reads the intent on the same account, checks amount, currency, PaymentMethod and store, confirms it, and creates the order (`status: true`).
+
+Limitations:
+- **New-customer orders with several destinations do not support 3D Secure.** The response is `422 "This card requires authentication (3D Secure), which is not supported for multi-destination orders. Create one order per destination or use another card."` Any authorizations made for other destinations in that request are cancelled.
+- A `paymentIntentId` on a multi-destination new-customer request gets `422 "Resuming a 3D Secure payment is only supported for single-destination orders."`
+
+### E.6 Duplicate submissions
+
+If the intent already belongs to a saved order (authorized or completed), the response is `200` with the existing order:
+- existing-customer: `"message":"Order already placed successfully."`
+- new-customer: `"message":"Payment already processed."`
+
+No second order is created. Other already-recorded states return `409`.
+
+### E.7 Failures
+
+| Status | `message` | Action |
+|---|---|---|
+| 422 | account messages as in D.6 (unverified, charges disabled, …) | Fix the currency's Stripe connection |
+| 422 | `The card was not created for the Stripe account of this currency. Re-enter the card for the selected currency.` (Connect) / `…for the platform Stripe account…` (platform) | Recreate the card with the right Stripe.js context |
+| 422 | `This payment does not match the current checkout. Start the payment again.` | Bad resubmission |
+| 400 | `Payment authorization failed. Status: {status}` | Unexpected status; nothing saved |
+| 402 | Stripe's decline message, e.g. `Your card was declined.` | Show it, collect another card |
+| 404 | `Currency not found` | |
+| 422 | `Selected customer is not associated with a user account.` | existing-customer only |
+| 500 | `Order creation failed.` (+ `error` generic in production) | Nothing saved; any authorization is cancelled automatically |
+
+---
+
+## F. Stripe.js integration
+
+Package: `@stripe/stripe-js`. The examples use the Card Element with `createPaymentMethod`, which matches the backend's manual-confirmation flow.
+
+### F.1 Types for the backend context
+
+```ts
+import { loadStripe, Stripe, StripeElements, StripeCardElement } from '@stripe/stripe-js';
+
+/** From /api/web/payment-methods (storefront) or /api/dashboard/stripe/connect/currencies (dashboard). */
+export interface StripeContext {
+  publishableKey: string;
+  stripeAccountId: string | null; // null in platform mode
+  environment: 'sandbox' | 'live';
+  currency: string;
+}
+
+export function contextFromStorefrontMethod(m: any): StripeContext | null {
+  if (m?.methodCode !== 'stripe' || !m.publishableKey) return null;
+  return {
+    publishableKey: m.publishableKey,
+    stripeAccountId: m.stripeAccountMode === 'connect' ? m.stripeAccountId : null,
+    environment: m.stripeEnvironment,
+    currency: m.stripeCurrency,
+  };
+}
+
+export function contextFromDashboardOverview(data: any, currency: string): StripeContext | null {
+  if (data.paymentAccountMode === 'platform') {
+    return data.platformPublishableKey
+      ? { publishableKey: data.platformPublishableKey, stripeAccountId: null,
+          environment: data.platformPublishableKey.startsWith('pk_live_') ? 'live' : 'sandbox', currency }
+      : null;
+  }
+  const row = data.currencies.find((c: any) => c.currency === currency);
+  if (!row?.stripe?.available || !row.stripe.publishableKey) return null;
+  return { publishableKey: row.stripe.publishableKey, stripeAccountId: row.stripe.accountId,
+           environment: row.stripe.environment, currency };
+}
+```
+
+### F.2 Initialising and re-initialising
+
+A PaymentMethod belongs to the account whose key and `stripeAccount` created it. When the currency changes to one with a different account, key or environment, you must create a **new** Stripe instance and new Elements, and throw away any PaymentMethod already created.
+
+```ts
+let current: { key: string; stripe: Promise<Stripe | null> } | null = null;
+
+function contextKey(c: StripeContext) {
+  return `${c.publishableKey}|${c.stripeAccountId ?? 'platform'}`;
+}
+
+export function getStripe(ctx: StripeContext): Promise<Stripe | null> {
+  const key = contextKey(ctx);
+  if (current?.key !== key) {
+    current = {
+      key,
+      stripe: ctx.stripeAccountId
+        ? loadStripe(ctx.publishableKey, { stripeAccount: ctx.stripeAccountId }) // Connect mode
+        : loadStripe(ctx.publishableKey),                                         // platform mode
+    };
+  }
+  return current.stripe;
+}
+
+/** Call whenever the selected currency (or country) changes. */
+export async function onCurrencyChanged(newCtx: StripeContext | null, state: CheckoutState) {
+  const changed = !newCtx || !state.ctx || contextKey(newCtx) !== contextKey(state.ctx);
+  if (changed) {
+    state.card?.unmount();              // discard stale Elements
+    state.card = null;
+    state.paymentMethodId = null;       // a PaymentMethod from the old account is unusable
+    state.idempotencyKey = crypto.randomUUID();
+  }
+  state.ctx = newCtx;                   // null => hide card payment
+  if (newCtx && changed) await mountCard(state);
+}
+```
+
+### F.3 Creating a PaymentMethod
+
+```ts
+interface CheckoutState {
+  ctx: StripeContext | null;
+  elements?: StripeElements;
+  card: StripeCardElement | null;
+  paymentMethodId: string | null;
+  idempotencyKey: string;
+}
+
+async function mountCard(state: CheckoutState) {
+  const stripe = await getStripe(state.ctx!);
+  state.elements = stripe!.elements();
+  state.card = state.elements.create('card');
+  state.card.mount('#card-element');
+}
+
+async function createPaymentMethod(state: CheckoutState, billing: { name: string; email: string }) {
+  const stripe = await getStripe(state.ctx!);
+  const { paymentMethod, error } = await stripe!.createPaymentMethod({
+    type: 'card',
+    card: state.card!,
+    billing_details: billing,
+  });
+  if (error) throw new Error(error.message);
+  state.paymentMethodId = paymentMethod.id;
+  return paymentMethod.id;
+}
+```
+
+### F.4 Placing the order, with 3D Secure
+
+```ts
+async function placeOrder(state: CheckoutState, body: Record<string, unknown>) {
+  const post = (extra: Record<string, unknown> = {}) =>
+    fetch(`${API}/api/web/orders/place-order`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Store-Hash': STORE_HASH,
+        'Idempotency-Key': state.idempotencyKey,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ ...body, paymentMethodId: state.paymentMethodId, ...extra }),
+    }).then(async r => ({ http: r.status, json: await r.json() }));
+
+  let res = await post();
+
+  if (res.json.status === 'requires_action') {
+    const stripe = await getStripe(state.ctx!);                 // same instance/context
+    const { error } = await stripe!.handleCardAction(res.json.payment_intent_client_secret);
+    if (error) {
+      state.paymentMethodId = null;                             // collect the card again
+      state.idempotencyKey = crypto.randomUUID();               // new attempt
+      throw new Error(error.message ?? 'Authentication failed.');
+    }
+    res = await post({ paymentIntentId: res.json.payment_intent_id });
+  }
+
+  if (res.json.status === true) return res.json;                // order placed (or already placed)
+
+  state.idempotencyKey = crypto.randomUUID();                   // next attempt is a new one
+  throw new Error(res.json.error ?? res.json.message ?? 'Payment failed.');
+}
+```
+
+The dashboard flow is the same, with these differences:
+- the request goes to `/api/dashboard/orders/existing-customer` or `/new-customer` with dashboard headers;
+- the card ID is sent as `paymentMethod.paymentMethodId`;
+- on resubmission, send `paymentIntentId` and set `paymentMethod.paymentMethodId` to the returned `payment_method_id`.
+
+### F.5 Do not
+
+- Do not call `stripe.confirmCardPayment` / `confirmPayment` on these intents. The backend uses **manual confirmation** and confirms on the server after `handleCardAction`.
+- Do not reuse a PaymentMethod across currencies or accounts.
+- Do not cache the publishable key or account ID across stores, currencies or environments.
+
+---
+
+## G. Webhooks and payment lifecycle
+
+### G.1 What the backend handles automatically
+
+Two endpoints:
+
+1. **Per-store platform webhook**: `POST {API}/api/stripe/webhook/{STORE_HASH}/{test|live}`. Signed with the store's saved secret (dashboard webhook settings) or the environment fallback. Used for platform-mode payments.
+2. **Connect webhook** (one for the platform, "Events on Connected accounts"): `POST {API}/api/stripe/connect/webhook`. Signed with `STRIPE_CONNECT_WEBHOOK_SECRET` or `STRIPE_LIVE_CONNECT_WEBHOOK_SECRET`. Events are routed to the store by `event.account`.
+
+Subscribe to:
+- `payment_intent.succeeded`, `payment_intent.amount_capturable_updated`, `payment_intent.payment_failed`, `payment_intent.canceled`
+- `charge.refunded`
+- Connect only: `account.updated` and `account.application.deauthorized`
+
+| Event | Effect |
+|---|---|
+| `payment_intent.amount_capturable_updated` | payment → `authorized` (unless already completed) |
+| `payment_intent.succeeded` | payment → `completed`, order → `Awaiting Fulfillment` (once) |
+| `payment_intent.payment_failed` | payment → `failed`, order → `Payment Failed` (if not completed) |
+| `payment_intent.canceled` | pending/authorized payment → `expired`, order → `Payment Expired` |
+| `charge.refunded` (full) | payment → `refunded`, order → `Refunded` |
+| `charge.refunded` (partial) | timeline entry only; payment status unchanged |
+| `account.updated` | Refreshes the account's capability record (can make a currency available/unavailable) |
+| `account.application.deauthorized` | Merchant revoked access in Stripe: that account's connections are closed. Old payments keep their account ID. |
+
+Safety rules applied:
+- Signatures are always verified.
+- Each event is applied **at most once** per store (event ledger). Redeliveries are acknowledged.
+- A Connect event must come from the account saved on the payment; events from another account are ignored.
+- Success events for an intent whose order is not yet saved get `500`, so Stripe retries. Failure and cancellation events for intents with no order (rolled-back checkouts) are acknowledged.
+
+### G.2 What the frontend must do
+
+- Nothing for webhooks. Show order and payment status from the order APIs; they are updated by the backend.
+- After `handleCardAction`, **always resubmit**. Webhooks do not create orders.
+- **Express checkout (wallet buttons via `/api/web/stripe/express-checkout/*`) does not create orders yet.** A successful express payment currently has no order-creation step. Do not enable express checkout in production until that workflow exists.
+
+### G.3 Status reference
+
+| Payment status | Order status | How it happens |
+|---|---|---|
+| `authorized` | `Awaiting Payment` | Authorize-only checkout, or dashboard manual order |
+| `completed` | `Awaiting Fulfillment` | Automatic capture, staff capture, or `payment_intent.succeeded` |
+| `failed` | `Payment Failed` | Webhook |
+| `expired` | `Payment Expired` | Authorization cancelled or expired |
+| `refunded` | `Refunded` | Dashboard refund or full refund in Stripe |
+
+---
+
+## H. Error reference (what to show and do)
+
+| Situation | Backend signal | Frontend behaviour |
+|---|---|---|
+| Unsupported currency (account cannot charge it) | Stripe missing from `/payment-methods`; place-order `422 …does not support charging in…`; dashboard `unavailableReason: currency_not_supported` | Hide card payment for that currency; suggest another currency |
+| Display-only currency | place-order `422 This currency is display-only…` | Switch checkout to a transactional currency |
+| Account disconnected | Stripe missing; `422 Stripe is not connected and enabled for this currency.`; dashboard `not_connected` | Storefront: hide card; dashboard: offer Connect |
+| Account restricted / onboarding incomplete | `charges_disabled` or `card_payments_inactive` | Dashboard: link merchant to Stripe, then Refresh status |
+| Account not verified yet | `account_unverified` | Dashboard: Refresh status (C.6) |
+| PaymentMethod from a different account | `422 The selected payment method is not available on …` (storefront) / `422 The card was not created for …` (dashboard) | Re-initialise Stripe.js for the current context (F.2), recreate the card |
+| Invalid PaymentIntent on resubmission | `422 This payment does not match the current checkout. Start the payment again.` | New PaymentMethod + new Idempotency-Key, start over |
+| Additional authentication required | `status: "requires_action"` | `handleCardAction`, then resubmit with `paymentIntentId` |
+| Duplicate / idempotent request | `200 Order already placed successfully.` (or `Payment already processed.`) | Treat as success; do not resubmit |
+| Authentication failed or expired | `handleCardAction` returns `error` | Show the error; new card; new Idempotency-Key |
+| Card declined | storefront `500` with `error` = Stripe message, `code`, `decline_code`; dashboard `402` with `message` | Show the message; ask for another card |
+| OAuth cancelled by merchant | Browser shows `400 Stripe authorization was canceled or denied.` | Ask the merchant to return to Payments and try again |
+| OAuth state expired/reused | Browser shows `400 Invalid or expired Stripe connection state.` | Start the connection again |
+| Wrong environment at OAuth | Browser shows `422 …environment does not match…` | Connect with the matching test/live account |
+| Unexpected server error | `500` with generic `error` | Show a generic error; nothing was saved; retry with a new Idempotency-Key |
+
+---
+
+## I. Implementation checklists
+
+### I.1 Dashboard frontend
+
+- [ ] Payments settings page calls `GET /api/dashboard/stripe/connect/currencies` and shows one row per currency: `currency`, `isDefault`, `isTransactional`, `stripe.connected`, `stripe.environment`, `stripe.accountId`, `stripe.available`, `stripe.unavailableReason`, `stripe.accountStatus.*`.
+- [ ] Banner from `paymentAccountMode`: "Payments currently use the platform account" in platform mode.
+- [ ] **Connect** button (only if `canConnect`): environment picker (`sandbox`/`live`) → `POST /api/dashboard/stripe/connect {environment, currency}` → `window.location.href = authorization_url`.
+- [ ] Route `/manage/settings/payment/stripeocs?currency=XXX`: on load, refresh the overview and highlight `currency`.
+- [ ] **Disconnect**: confirmation dialog → `POST /api/dashboard/stripe/connect/disconnect {currency}`.
+- [ ] **Reconnect**: same as Connect for the same currency (explain that new payments will use the new account).
+- [ ] **Refresh status**: `POST /api/dashboard/stripe/connect/refresh-status {currency}`; show `unavailableReason`.
+- [ ] Per-currency Stripe settings: `GET/PUT /api/dashboard/payment-settings/stripe/configuration?currency=XXX`; keep `testMode` equal to the connection environment.
+- [ ] Manual orders: card collection with Stripe.js using `contextFromDashboardOverview(data, currency)`; re-initialise when the order currency changes (F.2); send `paymentMethod.paymentMethodId`; generate an `Idempotency-Key` per submission.
+- [ ] Manual orders: handle `status: "requires_action"` → `handleCardAction` → resubmit with `paymentIntentId` and the returned `payment_method_id`; handle the multi-destination 3D Secure `422`.
+- [ ] Manual orders: treat `Order already placed successfully.` / `Payment already processed.` as success.
+- [ ] Capture button for `authorized` payments → `POST /api/dashboard/stripe/capture`.
+- [ ] Refund button → `POST /api/dashboard/orders/refund/{orderId}`.
+- [ ] Never send real card numbers to the backend.
+
+### I.2 Storefront frontend
+
+- [ ] On currency or country change: `GET /api/web/payment-methods?currency=XXX&country=YY` with `X-Store-Hash`.
+- [ ] If no `methodCode: "stripe"` entry: hide the card form and wallets for that currency.
+- [ ] Build `StripeContext` from the Stripe entry (`publishableKey`, `stripeAccountId`, `stripeAccountMode`, `stripeEnvironment`, `stripeCurrency`); `loadStripe(publishableKey, stripeAccountId ? { stripeAccount: stripeAccountId } : undefined)`.
+- [ ] When the context changes: unmount Elements, discard the PaymentMethod, new Idempotency-Key (F.2).
+- [ ] Only allow checkout in transactional currencies (block or switch display-only currencies).
+- [ ] `createPaymentMethod` with the current instance → `POST /api/web/orders/place-order` with `paymentMethodId`, `amount` in minor units, `selectedCurrency.id`, and the `Idempotency-Key` header.
+- [ ] `status: "requires_action"` → `handleCardAction(payment_intent_client_secret)` → resubmit the same body + `paymentIntentId`, same Idempotency-Key.
+- [ ] `status: true` → confirmation page with `order_number`.
+- [ ] Failure → show `error` (declines) or `message`; new Idempotency-Key for the next attempt.
+- [ ] Do not use `confirmCardPayment`. Do not enable express checkout in production (no order creation yet).
+
+---
+
+## J. Staging test plan
+
+Use Stripe **test mode** and test cards only:
+- `4242 4242 4242 4242`: success
+- `4000 0000 0000 0002`: declined
+- `4000 0000 0000 9995`: insufficient funds
+- `4000 0025 0000 3155`: requires 3D Secure
+
+1. **Legacy mode** (both flags `false`):
+   - Storefront success: order saved, payment `authorized`, `stripe_account_id` empty.
+   - Declined card: no order, stock unchanged, coupon not used.
+   - 3D Secure: complete it, then resubmit; exactly one order.
+   - Retry with the same Idempotency-Key: same order.
+   - Dashboard existing and new customer orders, then capture and refund.
+2. **Backfill and verify**: `stripe:backfill-currency-connections --dry-run`, then the real run; `stripe:refresh-account-status`, then with `--apply`; check `/currencies`.
+3. **Dynamic mode** (both flags `true`, `config:cache`):
+   - Connect USD and GBP to two different test accounts.
+   - Check `/payment-methods?currency=USD|GBP` returns different `stripeAccountId`s.
+   - Run checkout in each currency.
+   - In the Stripe dashboard, each payment must appear on the right account.
+4. **Unsupported / unverified**: connect an account whose country does not support a currency (expect callback `422`). Make an account restricted and check that Stripe disappears from the storefront after `account.updated` or refresh-status.
+5. **Display-only currency**: place-order returns `422`.
+6. **Dashboard manual orders (dynamic)**:
+   - Card via Stripe.js with the currency context.
+   - 3D Secure round trip.
+   - Duplicate submission returns the existing order.
+   - Declined card returns `402` with nothing saved.
+   - Capture, then refund: both appear on the connected account.
+7. **Webhooks**:
+   - From the Stripe dashboard, refund (full and partial) and cancel an authorization; check payment and order statuses.
+   - Resend an event from the Stripe dashboard: it must not change anything twice.
+   - Send an event with a wrong signature: `400`.
+8. **Disconnect / reconnect**:
+   - Disconnect GBP: Stripe hidden for GBP. Refund an old GBP payment; it still uses the old account.
+   - Reconnect GBP to another account: new payments use it, old ones keep theirs.
+   - Revoke access from inside Stripe (Connected apps): the GBP connection closes automatically.
+9. **Historical payments**: capture and refund a payment created before this release in legacy mode (platform), then again after dynamic mode is enabled. It must either succeed on the right account or fail with "Original Stripe account could not be resolved." (never silently use a different account).
+10. **Test/live separation**: a live connection uses `pk_live_…`; a sandbox one `pk_test_…`; the environment picker must match the account's mode.

@@ -113,6 +113,12 @@ return [
     ],
 
     /*
+    | Recipient of staff copies of order notifications (OrderController).
+    | No default: when unset, the admin copy is not sent.
+    */
+    'admin_notification_address' => env('MAIL_FROM_SB_ADMIN'),
+
+    /*
     |--------------------------------------------------------------------------
     | Markdown Mail Settings
     |--------------------------------------------------------------------------

@@ -608,9 +608,10 @@ class StripePaymentController extends Controller
                     continue;
                 }
 
+                // retrieve($id, $opts): the account context must be the
+                // second argument or the read goes to the platform account.
                 $intent = PaymentIntent::retrieve(
                     $intentId,
-                    [],
                     $stripeOptions
                 );
 
@@ -1225,7 +1226,12 @@ class StripePaymentController extends Controller
 
             $intent = $event->data->object ?? null;
 
-            if (!isset($intent->id)) {
+            // Charge events (e.g. charge.refunded) reference their intent.
+            $paymentIntentId = ($intent->object ?? null) === 'charge'
+                ? ($intent->payment_intent ?? null)
+                : ($intent->id ?? null);
+
+            if (!is_string($paymentIntentId) || !str_starts_with($paymentIntentId, 'pi_')) {
                 return response()->json([
                     'status' => 'success',
                     'message' => 'Event does not contain a PaymentIntent.',
@@ -1234,21 +1240,31 @@ class StripePaymentController extends Controller
 
             $payment = Payment::where(
                 'stripe_session_id',
-                $intent->id
+                $paymentIntentId
             )->first();
 
-            // Return 500 so Stripe retries if the local payment record
-            // has not been created yet.
             if (!$payment) {
                 Log::warning('Stripe webhook payment record not found.', [
                     'store_id' => $storeId,
-                    'payment_intent_id' => $intent->id,
+                    'payment_intent_id' => $paymentIntentId,
                     'event_type' => $event->type,
                 ]);
 
+                // Success events can arrive before checkout commits its
+                // payment row, so ask Stripe to retry those. Failure or
+                // cancellation of an intent whose checkout was rolled back
+                // (declines, abandoned 3D Secure, released holds) has no
+                // payment row by design and is acknowledged.
+                if (in_array($event->type, ['payment_intent.succeeded', 'payment_intent.amount_capturable_updated'], true)) {
+                    return response()->json([
+                        'error' => 'Payment record not found yet.',
+                    ], 500);
+                }
+
                 return response()->json([
-                    'error' => 'Payment record not found yet.',
-                ], 500);
+                    'status' => 'success',
+                    'message' => 'No matching payment for this event.',
+                ]);
             }
 
             $eventAccount = $event->account ?? null;
@@ -1273,7 +1289,24 @@ class StripePaymentController extends Controller
             $order = $payment->order;
             $orderStoreId = (int) ($order?->store_id ?? $storeId);
 
+            // Apply each Stripe event at most once (Stripe redelivers).
+            $ledger = app(\App\Services\StripeWebhookEventLedger::class);
+            $claim = $ledger->claim($storeId, $event, 'platform');
+            if ($claim === \App\Services\StripeWebhookEventLedger::DUPLICATE) {
+                return response()->json(['status' => 'success', 'message' => 'Event already processed.']);
+            }
+            if ($claim === \App\Services\StripeWebhookEventLedger::IN_PROGRESS) {
+                return response()->json(['error' => 'Event is being processed.'], 409);
+            }
+            $claimedEventId = (string) $event->id;
+
             switch ($event->type) {
+                case 'charge.refunded':
+                    app(\App\Services\StripeRefundWebhookRecorder::class)
+                        ->record($payment, $intent, $orderStoreId);
+
+                    break;
+
                 case 'payment_intent.amount_capturable_updated':
 
                     if ($payment->payment_status !== 'completed') {
@@ -1411,6 +1444,9 @@ class StripePaymentController extends Controller
                     break;
             }
 
+            $ledger->markProcessed($storeId, $claimedEventId);
+            $claimedEventId = null;
+
             // Record the latest successfully processed event.
             if ($endpoint) {
                 $endpoint->update([
@@ -1431,6 +1467,14 @@ class StripePaymentController extends Controller
                 'event_type' => $event->type ?? null,
                 'error' => $e->getMessage(),
             ]);
+
+            // Let Stripe redeliver an event whose processing failed.
+            if (!empty($claimedEventId) && isset($storeId)) {
+                try {
+                    app(\App\Services\StripeWebhookEventLedger::class)->release($storeId, $claimedEventId);
+                } catch (\Throwable) {
+                }
+            }
 
             if ($endpoint) {
                 try {
@@ -1690,14 +1734,19 @@ class StripePaymentController extends Controller
                  *
                  * Ideally replace this with a stable cart/session key.
                  */
+                // Scoped to the shopper's own request key. A key built only
+                // from the cart contents made two shoppers with identical
+                // carts receive the same PaymentIntent and client_secret.
                 'idempotency_key' =>
                 'express_checkout_' .
                     $storeId . '_' .
                     sha1(json_encode([
+                        'client_key' => (string) ($request->header('Idempotency-Key') ?: Str::uuid()),
                         'products' => $validated['products'],
                         'shipping' => $shippingCost,
                         'discount' => $discountAmount,
                         'manual_discount' => $manualDiscount,
+                        'currency' => $paymentCurrency ?? null,
                     ])),
             ]));
 
@@ -1804,9 +1853,9 @@ class StripePaymentController extends Controller
             |--------------------------------------------------------------------------
             */
 
+            // retrieve($id, $opts): account context is the second argument.
             $intent = PaymentIntent::retrieve(
                 $validated['payment_intent_id'],
-                [],
                 $stripeOptions
             );
 

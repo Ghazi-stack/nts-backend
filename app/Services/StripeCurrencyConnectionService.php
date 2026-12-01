@@ -15,8 +15,12 @@ class StripeCurrencyConnectionService
         private StripeCurrencyConnectionResolver $resolver
     ) {}
 
-    public function connect(int $storeId, string $currency, array $oauthData): StoreStripeCurrencyConnection
-    {
+    public function connect(
+        int $storeId,
+        string $currency,
+        array $oauthData,
+        ?array $accountStatus = null
+    ): StoreStripeCurrencyConnection {
         $currency = strtoupper(trim($currency));
         $accountId = $oauthData['stripe_user_id'] ?? null;
         $livemode = $oauthData['livemode'] ?? null;
@@ -60,7 +64,8 @@ class StripeCurrencyConnectionService
             $currency,
             $oauthData,
             $livemode,
-            $method
+            $method,
+            $accountStatus
         ) {
             $connection = StoreStripeCurrencyConnection::forStore($storeId)
                 ->forCurrency($currency)
@@ -93,6 +98,7 @@ class StripeCurrencyConnectionService
                 'available_countries' => $connection->available_countries
                     ?? ($legacyEntry['available_countries'] ?? null)
                     ?? $method?->available_countries,
+                'account_status' => $accountStatus,
                 'credentials' => [
                     'connection_type' => $oauthData['connection_type'] ?? 'standard',
                     'stripe_user_id' => $oauthData['stripe_user_id'],
@@ -273,6 +279,85 @@ class StripeCurrencyConnectionService
                     'updated_at' => now(),
                 ]);
         }
+    }
+
+    /**
+     * Store a refreshed capability snapshot on every tenant currency
+     * connection currently using this account (account.updated webhook).
+     */
+    public function recordAccountStatus(int $storeId, string $accountId, array $status): int
+    {
+        $updated = 0;
+        StoreStripeCurrencyConnection::forStore($storeId)
+            ->where('stripe_account_id', $accountId)
+            ->where('is_connected', true)
+            ->get()
+            ->each(function (StoreStripeCurrencyConnection $connection) use ($status, &$updated) {
+                $previous = $connection->account_status ?? [];
+                // CountrySpec currencies are only re-read on reconnect; keep
+                // them while the account's country is unchanged.
+                if (($status['supportedCurrencies'] ?? null) === null
+                    && ($previous['country'] ?? null) === ($status['country'] ?? null)) {
+                    $status['supportedCurrencies'] = $previous['supportedCurrencies'] ?? null;
+                }
+                $connection->account_status = $status;
+                $connection->save();
+                $updated++;
+            });
+
+        return $updated;
+    }
+
+    /**
+     * The merchant revoked the platform's access in Stripe
+     * (account.application.deauthorized). Access is already gone, so the
+     * local connection is closed without calling Stripe. Historical payment
+     * snapshots are not touched.
+     */
+    public function markRevoked(int $storeId, string $accountId): int
+    {
+        $connections = StoreStripeCurrencyConnection::forStore($storeId)
+            ->where('stripe_account_id', $accountId)
+            ->get();
+
+        DB::connection('tenant')->transaction(function () use ($connections) {
+            foreach ($connections as $connection) {
+                $connection->credentials = null;
+                $connection->stripe_account_id = null;
+                $connection->is_connected = false;
+                $connection->is_enabled = false;
+                $connection->is_configured = false;
+                $connection->account_status = null;
+                $connection->save();
+            }
+        });
+
+        // Pre-registry stores kept the account on the stripe payment method.
+        $method = StorePaymentMethod::forStore($storeId)->where('method_code', 'stripe')->first();
+        if ($method && hash_equals((string) (($method->credentials ?? [])['stripe_user_id'] ?? ''), $accountId)) {
+            app(PaymentSettingsService::class)->disconnectStripeAccount($storeId);
+        }
+
+        $centralStore = $this->resolver->centralStoreForTenantId($storeId);
+        if ($centralStore) {
+            DB::connection('central')->table('stripe_currency_accounts')
+                ->where('store_id', $centralStore->id)
+                ->where('stripe_account_id', $accountId)
+                ->update(['is_active' => false, 'updated_at' => now()]);
+
+            if (hash_equals((string) ($centralStore->stripe_account_id ?? ''), $accountId)) {
+                DB::connection('central')->table('stores')
+                    ->where('id', $centralStore->id)
+                    ->update([
+                        'stripe_account_id' => null,
+                        'stripe_livemode' => null,
+                        'stripe_connected_at' => null,
+                        'updated_at' => now(),
+                    ]);
+            }
+        }
+
+        return $connections->count();
     }
 
     private function legacyEntry(?StorePaymentMethod $method, string $currency, int $storeId): array

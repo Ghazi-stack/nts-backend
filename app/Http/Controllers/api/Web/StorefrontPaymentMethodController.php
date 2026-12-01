@@ -131,10 +131,15 @@ class StorefrontPaymentMethodController extends Controller
                     $stripePublicContext = [
                         'stripeAccountId' => null,
                         'publishableKey' => $publishableKey,
+                        'stripeAccountMode' => 'platform',
+                        'stripeEnvironment' => str_starts_with($publishableKey, 'pk_live_') ? 'live' : 'sandbox',
+                        'stripeCurrency' => $stripeCurrency,
                     ];
                 } else {
                     // Match the account and environment against the central store
-                    // registry, as the existing Stripe payment flow does.
+                    // registry, as the existing Stripe payment flow does. This
+                    // also hides Stripe when the connected account cannot
+                    // charge in this currency.
                     $this->stripeConnect->optionsForRequest($request, true, $stripeCurrency);
                     $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)
                         ->resolveForRequest($request, $stripeCurrency);
@@ -148,6 +153,9 @@ class StorefrontPaymentMethodController extends Controller
                     $stripePublicContext = [
                         'stripeAccountId' => $connection['stripeAccountId'],
                         'publishableKey' => $publishableKey,
+                        'stripeAccountMode' => 'connect',
+                        'stripeEnvironment' => $connection['environment'],
+                        'stripeCurrency' => $stripeCurrency,
                     ];
                 }
             } catch (Throwable) {

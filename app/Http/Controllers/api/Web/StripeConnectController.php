@@ -607,6 +607,40 @@ class StripeConnectController extends Controller
                 'livemode' => $actualLivemode,
             ]);
 
+            // Being connected is not enough: confirm the account can charge
+            // in this currency before saving it. A transient Stripe read
+            // failure leaves the status unverified rather than blocking.
+            $stage = 'account_capabilities_attempted';
+            $statusService = app(\App\Services\StripeAccountStatusService::class);
+            $accountStatus = null;
+            try {
+                $accountStatus = $statusService->fetch($oauthData['stripe_user_id'], $environment);
+            } catch (\Throwable $statusException) {
+                Log::warning('Stripe Connect callback stage failed', [
+                    'correlation_id' => $correlationId,
+                    'stage' => 'account_capabilities_unavailable',
+                    'store_hash' => $stateData['store_hash'],
+                    'environment' => $environment,
+                    'exception_type' => get_class($statusException),
+                ]);
+            }
+            if ($accountStatus
+                && $statusService->evaluate($accountStatus, $currency)['reason'] === 'currency_not_supported') {
+                Log::warning('Stripe Connect callback stage failed', [
+                    'correlation_id' => $correlationId,
+                    'stage' => 'account_currency_not_supported',
+                    'store_hash' => $stateData['store_hash'],
+                    'environment' => $environment,
+                    'currency' => $currency,
+                ]);
+                $this->deauthorizeQuietly($oauthData['stripe_user_id'], $environment);
+
+                return response()->json([
+                    'status' => false,
+                    'message' => "This Stripe account cannot accept payments in {$currency}. Connect an account that supports {$currency}.",
+                ], 422);
+            }
+
             $stage = 'store_resolution_attempted';
             $store = $this->tenantResolver->connectByStoreHash(
                 $stateData['store_hash']
@@ -632,7 +666,8 @@ class StripeConnectController extends Controller
             app(\App\Services\StripeCurrencyConnectionService::class)->connect(
                 $tenantStoreId,
                 $currency,
-                $oauthData
+                $oauthData,
+                $accountStatus
             );
             $stage = 'tenant_connection_persisted';
 
@@ -675,6 +710,226 @@ class StripeConnectController extends Controller
                 'status' => false,
                 'message' => 'Stripe connection could not be completed. Start a fresh connection attempt.',
             ], 500);
+        }
+    }
+
+    /**
+     * GET /stripe/connect/currencies
+     *
+     * One view of every enabled store currency and the Stripe account (if
+     * any) that will take payments in it. Credentials are never included.
+     */
+    public function currencies(Request $request)
+    {
+        $storeId = current_store_id();
+        if (!$storeId) {
+            return response()->json(['status' => false, 'message' => 'Store not selected.'], 400);
+        }
+
+        $store = DB::connection('central')
+            ->table('stores')
+            ->where('legacy_store_id', $storeId)
+            ->where('provisioning_status', 'active')
+            ->first();
+        if (!$store) {
+            return response()->json(['status' => false, 'message' => 'Store not found.'], 404);
+        }
+
+        try {
+            $this->tenantResolver->connectByStoreHash($store->store_hash);
+            $tenantStoreId = (int) ($store->legacy_store_id ?? $store->id);
+            $resolver = app(\App\Services\StripeCurrencyConnectionResolver::class);
+            $statusService = app(\App\Services\StripeAccountStatusService::class);
+
+            $currencies = Currency::where('store_id', $tenantStoreId)
+                ->where('enabled', true)
+                ->orderByDesc('is_default')
+                ->orderBy('code')
+                ->get()
+                ->map(function (Currency $currency) use ($tenantStoreId, $resolver, $statusService) {
+                    $code = strtoupper((string) $currency->code);
+                    $connection = null;
+                    $connectionError = null;
+                    try {
+                        $connection = $resolver->resolve($tenantStoreId, $code);
+                    } catch (RuntimeException $e) {
+                        $connectionError = 'connection_inconsistent';
+                    }
+
+                    $status = $connection['accountStatus'] ?? null;
+                    $evaluation = $connection
+                        ? $statusService->evaluate($status, $code)
+                        : ['available' => false, 'reason' => $connectionError ?? 'not_connected', 'verified' => false];
+                    $connected = (bool) ($connection['isConnected'] ?? false);
+
+                    return [
+                        'currency' => $code,
+                        'name' => $currency->name,
+                        'isDefault' => (bool) $currency->is_default,
+                        'isTransactional' => (bool) $currency->is_transactional,
+                        'stripe' => [
+                            'connected' => $connected,
+                            'accountId' => $connection['stripeAccountId'] ?? null,
+                            'environment' => $connection['environment'] ?? null,
+                            'livemode' => $connection['livemode'] ?? null,
+                            'connectionType' => $connection['connectionType'] ?? null,
+                            // Stripe.js context for creating cards on this
+                            // currency's account (e.g. dashboard manual orders).
+                            'publishableKey' => $connected
+                                ? (config("services.stripe.connect.{$connection['environment']}.key") ?: null)
+                                : null,
+                            'isEnabled' => (bool) ($connection['isEnabled'] ?? false),
+                            'isConfigured' => (bool) ($connection['isConfigured'] ?? false),
+                            'isLegacyConnection' => (bool) ($connection['legacy'] ?? false),
+                            'canConnect' => (bool) $currency->is_transactional,
+                            'available' => $connected
+                                && !empty($connection['isEnabled'])
+                                && $evaluation['available'],
+                            'unavailableReason' => $connected && empty($connection['isEnabled'])
+                                ? 'disabled'
+                                : $evaluation['reason'],
+                            'accountStatus' => [
+                                'verified' => $evaluation['verified'],
+                                'chargesEnabled' => $status['chargesEnabled'] ?? null,
+                                'cardPayments' => $status['cardPayments'] ?? null,
+                                'country' => $status['country'] ?? null,
+                                'defaultCurrency' => $status['defaultCurrency'] ?? null,
+                                'currencySupported' => isset($status['supportedCurrencies']) && is_array($status['supportedCurrencies'])
+                                    ? in_array($code, $status['supportedCurrencies'], true)
+                                    : null,
+                                'verifiedAt' => $status['verifiedAt'] ?? null,
+                            ],
+                        ],
+                    ];
+                })
+                ->values()
+                ->all();
+
+            $connectEnabled = \App\Services\StripeConnectAccountResolver::connectEnabled();
+
+            return response()->json([
+                'status' => true,
+                'data' => [
+                    // Which account new payments use right now. In platform
+                    // mode connections can be prepared but are not charged.
+                    'paymentAccountMode' => $connectEnabled ? 'connect' : 'platform',
+                    // Platform mode: every currency is charged on this key's
+                    // account, with no connected-account context.
+                    'platformPublishableKey' => $connectEnabled ? null : (config('services.stripe.key') ?: null),
+                    'connectEnabled' => $connectEnabled,
+                    'dynamicSettingsEnabled' => filter_var(
+                        config('services.stripe.connect.dynamic_settings_enabled', false),
+                        FILTER_VALIDATE_BOOLEAN
+                    ),
+                    'currencies' => $currencies,
+                ],
+            ]);
+        } catch (\Throwable $e) {
+            Log::error('Stripe currency connection overview failed', [
+                'store_hash' => $store->store_hash,
+                'exception_type' => get_class($e),
+            ]);
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Unable to retrieve Stripe currency connections.',
+            ], 500);
+        } finally {
+            $this->tenantResolver->disconnect();
+        }
+    }
+
+    /**
+     * POST /stripe/connect/refresh-status { currency }
+     *
+     * Re-read the connected account's capabilities from Stripe, e.g. for
+     * connections made before capability tracking or after onboarding.
+     */
+    public function refreshStatus(Request $request)
+    {
+        $validator = \Illuminate\Support\Facades\Validator::make($request->all(), [
+            'currency' => ['required', 'string', 'size:3', 'alpha'],
+        ]);
+        if ($validator->fails()) {
+            return response()->json(['status' => false, 'message' => 'A valid currency is required.', 'errors' => $validator->errors()], 422);
+        }
+
+        $storeId = current_store_id();
+        if (!$storeId) {
+            return response()->json(['status' => false, 'message' => 'Store not selected.'], 400);
+        }
+        $currency = strtoupper($request->input('currency'));
+
+        try {
+            $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve((int) $storeId, $currency);
+            if (!$connection || empty($connection['isConnected']) || !empty($connection['legacy'])) {
+                return response()->json([
+                    'status' => false,
+                    'message' => !empty($connection['legacy'])
+                        ? 'This currency still uses the legacy store-wide Stripe connection. Run stripe:backfill-currency-connections first.'
+                        : 'No currency-specific Stripe connection exists for this currency.',
+                ], 422);
+            }
+
+            $status = app(\App\Services\StripeAccountStatusService::class)
+                ->fetch($connection['stripeAccountId'], $connection['environment']);
+            \App\Models\StoreStripeCurrencyConnection::forStore((int) $storeId)
+                ->forCurrency($currency)
+                ->where('stripe_account_id', $connection['stripeAccountId'])
+                ->first()
+                ?->update(['account_status' => $status]);
+
+            $evaluation = app(\App\Services\StripeAccountStatusService::class)->evaluate($status, $currency);
+
+            return response()->json([
+                'status' => true,
+                'data' => [
+                    'currency' => $currency,
+                    'available' => $evaluation['available'],
+                    'unavailableReason' => $evaluation['reason'],
+                    'chargesEnabled' => $status['chargesEnabled'],
+                    'cardPayments' => $status['cardPayments'],
+                    'country' => $status['country'],
+                    'currencySupported' => is_array($status['supportedCurrencies'])
+                        ? in_array($currency, $status['supportedCurrencies'], true)
+                        : null,
+                    'verifiedAt' => $status['verifiedAt'],
+                ],
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+        } catch (\Throwable $e) {
+            Log::error('Stripe account status refresh failed', [
+                'store_id' => $storeId,
+                'currency' => $currency,
+                'exception_type' => get_class($e),
+            ]);
+
+            return response()->json(['status' => false, 'message' => 'Unable to refresh the Stripe account status.'], 502);
+        }
+    }
+
+    /**
+     * Release an OAuth grant we decided not to keep. Best effort: the
+     * account is never persisted either way.
+     */
+    private function deauthorizeQuietly(string $accountId, string $environment): void
+    {
+        $stripeConfig = config("services.stripe.connect.{$environment}", []);
+        if (empty($stripeConfig['secret']) || empty($stripeConfig['client_id'])) {
+            return;
+        }
+
+        try {
+            Http::withBasicAuth($stripeConfig['secret'], '')
+                ->asForm()
+                ->timeout(30)
+                ->post('https://connect.stripe.com/oauth/deauthorize', [
+                    'client_id' => $stripeConfig['client_id'],
+                    'stripe_user_id' => $accountId,
+                ]);
+        } catch (\Throwable) {
+            // The grant is unused; Stripe shows it until the merchant removes it.
         }
     }
 

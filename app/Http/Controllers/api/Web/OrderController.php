@@ -3817,6 +3817,9 @@ class OrderController extends Controller
         try {
             $validated = $request->validate([
                 'paymentMethodId' => 'required|string',
+                // Set when resubmitting after Stripe.js completed 3D Secure
+                // (requires_action) for an intent created by this endpoint.
+                'paymentIntentId' => 'nullable|string|starts_with:pi_|max:255',
                 'userType'          => 'nullable|string|max:100',
                 'deviceType'        => 'nullable|string|max:1000',
                 'firstName'         => 'required_if:isMultiAddress,false|string|max:255',
@@ -3920,8 +3923,25 @@ class OrderController extends Controller
             // When Stripe Connect is disabled this returns platform options
             // (no Stripe-Account header) and no currency connection is used.
             $stripeConnectEnabled = \App\Services\StripeConnectAccountResolver::connectEnabled();
-            $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
-                ->optionsForRequest($request, true, $currencyCode);
+
+            // Currency-specific accounts only exist for transactional
+            // currencies; a display-only currency cannot be charged.
+            if ($stripeConnectEnabled && !$currency->is_transactional) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'This currency is display-only. Select a transactional currency to check out.',
+                ], 422);
+            }
+
+            try {
+                $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
+                    ->optionsForRequest($request, true, $currencyCode);
+            } catch (\App\Exceptions\StripeAccountUnavailableException $unavailable) {
+                return response()->json([
+                    'status' => false,
+                    'message' => $unavailable->getMessage(),
+                ], 422);
+            }
             $stripeCurrencyConnection = $stripeConnectEnabled
                 ? app(\App\Services\StripeCurrencyConnectionResolver::class)
                     ->resolveForRequest($request, $currencyCode)
@@ -4235,6 +4255,14 @@ class OrderController extends Controller
                 return (float) $fallbackPrice;
             };
 
+            // Every write from here until the payment is verified is atomic:
+            // a declined card, 3D Secure step or any error rolls back the
+            // customer, coupon usage, orders, items, stock and payment rows.
+            // The finally block below rolls back if this is still open.
+            DB::connection('tenant')->beginTransaction();
+            $checkoutTransactionOpen = true;
+            $sendGuestAccountEmail = false;
+
             $user = auth('sanctum')->user();
             $customer = null;
             $isGuest = false;
@@ -4291,15 +4319,9 @@ class OrderController extends Controller
                     ->update(['user_used' => 1]);
             }
 
-            if ($isGuest && app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'guest_account_created')) {
-                try {
-                    $frontendUrl = store_frontend_url($storeId);
-                    $registerLink = $frontendUrl . '/auth/signup';
-                    Mail::to($validated['email'])->send(new \App\Mail\GuestAccountMail($customer->first_name, $validated['email'], $registerLink, $storeId));
-                } catch (\Exception $mailEx) {
-                    Log::error('GUEST ACCOUNT EMAIL FAILED', ['error' => $mailEx->getMessage(), 'email' => $validated['email']]);
-                }
-            }
+            // Sent only after the payment is verified and committed.
+            $sendGuestAccountEmail = $isGuest
+                && app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'guest_account_created');
 
             if (!$user && !$isGuest) {
                 $user = User::where('email', $validated['email'])->first();
@@ -4379,9 +4401,9 @@ class OrderController extends Controller
                     ));
                 }
 
-                app(\App\Services\OrderNumberGenerator::class)
-                    ->assign($order, (int) $storeId);
-
+                // The order number is assigned after the payment is verified
+                // (below), so the store-wide numbering lock is not held while
+                // Stripe is called.
                 $order->refresh();
 
                 foreach ($validated['products'] as $item) {
@@ -4459,9 +4481,7 @@ class OrderController extends Controller
                         ));
                     }
 
-                    app(\App\Services\OrderNumberGenerator::class)
-                        ->assign($order, (int) $storeId);
-
+                    // Numbered after the payment is verified (see below).
                     $order->refresh();
 
                     foreach ($dest['products'] as $item) {
@@ -4487,6 +4507,23 @@ class OrderController extends Controller
             $generatedOrderNumber = $orders[0]->order_number ?? null;
 
             // ===== CREATE PAYMENT INTENT (after order, with order_number) =====
+            if (!empty($validated['paymentIntentId'])) {
+                // Resubmission after 3D Secure: continue the same intent on
+                // the same account instead of creating a second charge.
+                try {
+                    $intent = $connectedStripe->resumePaymentIntent($validated['paymentIntentId'], [
+                        'amount' => $frontendAmount,
+                        'currency' => $currencyCode,
+                        'paymentMethodId' => $validated['paymentMethodId'],
+                        'storeId' => $storeId,
+                    ], $stripeOptions);
+                } catch (\App\Exceptions\StripePaymentIntentMismatchException $mismatch) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => $mismatch->getMessage(),
+                    ], 422);
+                }
+            } else {
             $intent = $connectedStripe->createPaymentIntent([
                 'amount' => $frontendAmount,
                 'currency' => strtolower($currencyCode),
@@ -4509,23 +4546,57 @@ class OrderController extends Controller
                     'products'     => json_encode($validated['products'] ?? []),
                     'currency_id'  => $currency->id,
                     'coupon_id'    => $validated['coupon']['id'] ?? null,
+                    // Binds the intent to this store for 3DS resubmission.
+                    'store_id'     => $storeId,
                 ],
             ], array_merge($stripeOptions, [
                 'idempotency_key' => 'payment_' . (string) ($request->header('Idempotency-Key') ?: ($request->input('checkout_id') ?: Str::uuid()))
             ]));
+            }
+
+            // A retried request (same Idempotency-Key) or a resubmitted intent
+            // that already produced an order must not create a second one.
+            $alreadyRecorded = Payment::where('stripe_session_id', $intent->id)->first();
+            if ($alreadyRecorded) {
+                DB::connection('tenant')->rollBack();
+                $checkoutTransactionOpen = false;
+                $recordedOrders = Order::with('items.product.images', 'billingInformation', 'customer')
+                    ->where('id', $alreadyRecorded->order_id)
+                    ->get();
+
+                return response()->json([
+                    'status'            => true,
+                    'message'           => 'Order already placed successfully.',
+                    'payment_intent_id' => $intent->id,
+                    'payment_status'    => $intent->status,
+                    'capture_method'    => $captureMethod,
+                    'order_number'      => $recordedOrders->first()?->order_number,
+                    'data'              => \App\Http\Resources\OrderResource::collection($recordedOrders),
+                ]);
+            }
 
             if (in_array($intent->status, ['requires_action', 'requires_source_action'])) {
+                // Nothing is kept until the payment succeeds. After Stripe.js
+                // handles the action, resubmit with paymentIntentId; the
+                // order number is assigned on that final submission.
                 return response()->json([
                     'status' => 'requires_action',
                     'payment_intent_client_secret' => $intent->client_secret,
                     'payment_intent_id' => $intent->id,
-                    'order_number' => $generatedOrderNumber,
+                    'order_number' => null,
                 ]);
             }
 
             if ($intent->status !== $expectedStripeStatus) {
+                // Roll back first so the failure log is kept; the orders it
+                // would have referenced no longer exist.
+                DB::connection('tenant')->rollBack();
+                $checkoutTransactionOpen = false;
+                // e.g. authorized while automatic capture was expected: do not
+                // leave money held for an order that was not saved.
+                $connectedStripe->releaseUnrecordedIntent($intent, $stripeOptions, 'unexpected_payment_status');
                 \App\Services\StoreLogService::paymentFailed(
-                    $orders[0] ?? null,
+                    null,
                     $storeId,
                     'Payment verification failed. Stripe status: ' . $intent->status,
                     [
@@ -4551,11 +4622,23 @@ class OrderController extends Controller
 
             $paymentIntentId = $intent->id;
 
+            // Payment verified: number the orders now. The numbering lock is
+            // taken here and held only until the commit below, not during the
+            // Stripe call. Numbers are still unique (row lock + unique index)
+            // and are rolled back with the orders if anything later fails.
+            foreach ($orders as $ord) {
+                app(\App\Services\OrderNumberGenerator::class)->assign($ord, (int) $storeId);
+                $ord->refresh();
+            }
+            $generatedOrderNumber = $orders[0]->order_number ?? null;
+
             // Risk data
             $riskScore = null;
             $riskLevel = null;
             $charge = $intent->latest_charge
-                ? \Stripe\Charge::retrieve($intent->latest_charge, [], $stripeOptions)
+                // retrieve($id, $opts): the account context must be the
+                // second argument or the read goes to the platform account.
+                ? \Stripe\Charge::retrieve($intent->latest_charge, $stripeOptions)
                 : null;
             if ($charge && $charge->outcome) {
                 $riskScore = $charge->outcome->risk_score ?? null;
@@ -4669,6 +4752,33 @@ class OrderController extends Controller
                     'amount'         => $currencySymbol . number_format($ord->total_amount, 2),
                     'payment_intent' => $paymentIntentId,
                 ], 'payment');
+            }
+
+            // Payment verified and recorded: keep the orders.
+            DB::connection('tenant')->commit();
+            $checkoutTransactionOpen = false;
+
+            // The intent was created before the number existed; record it on
+            // the intent for reconciliation in Stripe. Best effort.
+            try {
+                \Stripe\PaymentIntent::update($paymentIntentId, [
+                    'metadata' => ['order_number' => (string) $generatedOrderNumber],
+                ], $stripeOptions);
+            } catch (\Throwable $metadataException) {
+                Log::warning('Could not add the order number to the Stripe PaymentIntent.', [
+                    'payment_intent_id' => $paymentIntentId,
+                    'exception_type' => get_class($metadataException),
+                ]);
+            }
+
+            if ($sendGuestAccountEmail) {
+                try {
+                    $frontendUrl = store_frontend_url($storeId);
+                    $registerLink = $frontendUrl . '/auth/signup';
+                    Mail::to($validated['email'])->send(new \App\Mail\GuestAccountMail($customer->first_name, $validated['email'], $registerLink, $storeId));
+                } catch (\Exception $mailEx) {
+                    Log::error('GUEST ACCOUNT EMAIL FAILED', ['error' => $mailEx->getMessage(), 'email' => $validated['email']]);
+                }
             }
 
             // ===================== SYSTEM LOGS START =====================
@@ -4823,8 +4933,11 @@ class OrderController extends Controller
                             'customer_type' => $isGuest ? 'guest' : 'registered',
                         ]);
                     }
-                    $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
-                    Mail::to($adminEmail)->send(new \App\Mail\OrderPlacedMail($ord, $customer, $storeId));
+                    // Admin copy goes to the configured address (MAIL_FROM_SB_ADMIN); skipped when unset.
+                    $adminEmail = config('mail.admin_notification_address');
+                    if ($adminEmail) {
+                        Mail::to($adminEmail)->send(new \App\Mail\OrderPlacedMail($ord, $customer, $storeId));
+                    }
                 }
             } catch (\Exception $mailError) {
                 Log::error('ORDER EMAIL FAILED', ['error' => $mailError->getMessage()]);
@@ -4948,10 +5061,26 @@ class OrderController extends Controller
                 'data'              => \App\Http\Resources\OrderResource::collection($orders),
             ]);
         } catch (\Exception $e) {
+            // Undo uncommitted checkout writes before logging, so the log
+            // survives and never points at rolled-back orders.
+            $ordersRolledBack = false;
+            if (!empty($checkoutTransactionOpen)) {
+                DB::connection('tenant')->rollBack();
+                $checkoutTransactionOpen = false;
+                $ordersRolledBack = true;
+            }
+
+            // Stripe may have authorized or charged before the failure; the
+            // orders no longer exist, so release that money.
+            if ($ordersRolledBack && isset($intent) && $intent instanceof \Stripe\PaymentIntent && isset($stripeOptions)) {
+                app(\App\Services\StripeConnectedPaymentService::class)
+                    ->releaseUnrecordedIntent($intent, $stripeOptions, 'checkout_failed');
+            }
+
             // Declined / failed card payment -> System log error (response unchanged).
             if ($e instanceof \Stripe\Exception\CardException) {
                 \App\Services\StoreLogService::paymentFailed(
-                    $orders[0] ?? null,
+                    $ordersRolledBack ? null : ($orders[0] ?? null),
                     $storeId ?? null,
                     $e->getError()->message ?? $e->getMessage(),
                     array_merge(\App\Services\StoreLogService::stripeErrorData($e), [
@@ -4967,13 +5096,26 @@ class OrderController extends Controller
                 );
             }
 
-            return response()->json([
+            // Card errors carry Stripe's shopper-facing decline text, which is
+            // safe to show; anything else is reported and kept generic.
+            $details = $e instanceof \Stripe\Exception\CardException
+                ? array_filter([
+                    'error'        => $e->getError()->message ?? 'Your card was declined.',
+                    'code'         => $e->getError()->code ?? null,
+                    'decline_code' => $e->getError()->decline_code ?? null,
+                ], fn ($value) => $value !== null)
+                : $this->orderFailureDetails($e);
+
+            return response()->json(array_merge([
                 'status'  => false,
                 'message' => 'Order creation failed',
-                'error'   => $e->getMessage(),
-                'line'    => $e->getLine(),
-                'file'    => $e->getFile(),
-            ], 500);
+            ], $details), 500);
+        } finally {
+            // Any exit before the payment was verified (early return,
+            // requires_action, Error) discards the uncommitted checkout.
+            if (!empty($checkoutTransactionOpen)) {
+                DB::connection('tenant')->rollBack();
+            }
         }
     }
 
@@ -5918,8 +6060,11 @@ class OrderController extends Controller
                             ]);
                         }
 
-                        $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
-                        Mail::to($adminEmail)->send(new OrderStatusUpdatedMail($order, $newStatus, $storeId, $shipment));
+                        // Admin copy goes to the configured address (MAIL_FROM_SB_ADMIN); skipped when unset.
+                        $adminEmail = config('mail.admin_notification_address');
+                        if ($adminEmail) {
+                            Mail::to($adminEmail)->send(new OrderStatusUpdatedMail($order, $newStatus, $storeId, $shipment));
+                        }
 
                         if ($sendCustomerStatusEmail) {
                             OrderTimeline::addEvent($order->id, $storeId, 'email_sent', 'Status update email sent', [
@@ -6922,6 +7067,8 @@ class OrderController extends Controller
         try {
             $validated = $request->validate([
                 'customerId'   => 'required|exists:customers,id',
+                // Resubmission after 3D Secure for a requires_action response.
+                'paymentIntentId' => 'nullable|string|starts_with:pi_|max:255',
                 'isDraft'      => 'nullable|boolean',
                 'deviceType'   => 'nullable|string|max:1000',
                 'comments'     => 'nullable|string|max:1000',
@@ -7022,6 +7169,9 @@ class OrderController extends Controller
             ], true);
 
             $paymentMethodId = $validated['paymentMethod']['paymentMethodId'] ?? null;
+            // Connect mode: the card must be created on the currency's account,
+            // which is only known once the currency is resolved below.
+            $createServerPaymentMethod = false;
 
             if (!$isDraft && $isCard && empty($paymentMethodId)) {
                 $cardErrors = $this->validateStripeCard($validated['paymentMethod']);
@@ -7033,6 +7183,10 @@ class OrderController extends Controller
                     ], 422);
                 }
 
+                $createServerPaymentMethod = \App\Services\StripeConnectAccountResolver::connectEnabled();
+            }
+
+            if (!$isDraft && $isCard && empty($paymentMethodId) && !$createServerPaymentMethod) {
                 $stripeResult = $this->createStripePaymentMethod($validated['paymentMethod']);
                 if (!$stripeResult['ok']) {
                     return response()->json([
@@ -7275,34 +7429,72 @@ class OrderController extends Controller
             $intent = null;
             $riskData = ['risk_score' => null, 'risk_level' => null];
 
-            if (!$isDraft && $paymentMethodId) {
-                $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
-                    ->optionsForRequest($request, true, $currencyCode);
+            if (!$isDraft && ($paymentMethodId || $createServerPaymentMethod)) {
+                try {
+                    $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
+                        ->optionsForRequest($request, true, $currencyCode);
+                } catch (\App\Exceptions\StripeAccountUnavailableException $unavailable) {
+                    DB::rollBack();
+                    return response()->json(['status' => false, 'message' => $unavailable->getMessage()], 422);
+                }
                 $stripeCurrencyConnection = \App\Services\StripeConnectAccountResolver::connectEnabled()
                     ? app(\App\Services\StripeCurrencyConnectionResolver::class)
                         ->resolveForRequest($request, $currencyCode)
                     : null;
-                $intent = \Stripe\PaymentIntent::create([
-                    'amount'               => (int) round($totalAmount * 100),
-                    'currency'             => strtolower($currencyCode),
-                    'payment_method'       => $paymentMethodId,
-                    'confirmation_method'  => 'manual',
-                    'payment_method_types' => ['card'],
-                    'confirm'              => true,
-                    'capture_method'       => 'manual',
-                    'metadata'             => [
-                        'user_id'  => $user?->id,
-                        'channel'  => 'admin-panel',
-                        'store_id' => $storeId,
-                        'products' => json_encode($products),
-                    ],
-                ], array_merge($stripeOptions, [
-                    'idempotency_key' => 'dashboard_payment_' . (string) ($request->header('Idempotency-Key') ?: ($request->input('checkout_id') ?: \Illuminate\Support\Str::uuid())),
-                ]));
+
+                if ($createServerPaymentMethod) {
+                    $stripeResult = $this->createStripePaymentMethod($validated['paymentMethod'], $stripeOptions);
+                    if (!$stripeResult['ok']) {
+                        DB::rollBack();
+                        return response()->json([
+                            'status'  => false,
+                            'message' => $stripeResult['message'],
+                            'errors'  => $stripeResult['errors'] ?? null,
+                        ], 422);
+                    }
+                    $paymentMethodId = $stripeResult['payment_method_id'];
+                }
+
+                try {
+                    $intent = $this->createOrResumeDashboardIntent($request, [
+                        'amount'               => (int) round($totalAmount * 100),
+                        'currency'             => strtolower($currencyCode),
+                        'payment_method'       => $paymentMethodId,
+                        'confirmation_method'  => 'manual',
+                        'payment_method_types' => ['card'],
+                        'confirm'              => true,
+                        'capture_method'       => 'manual',
+                        'metadata'             => [
+                            'user_id'  => $user?->id,
+                            'channel'  => 'admin-panel',
+                            'store_id' => $storeId,
+                            'products' => json_encode($products),
+                        ],
+                    ], $stripeOptions, 'dashboard_payment_');
+                } catch (\App\Exceptions\StripePaymentIntentMismatchException $mismatch) {
+                    DB::rollBack();
+                    return response()->json(['status' => false, 'message' => $mismatch->getMessage()], 422);
+                }
 
                 if (in_array($intent->status, ['requires_action', 'requires_source_action'])) {
+                    // Nothing is kept. After Stripe.js completes the action,
+                    // resubmit the same request with paymentIntentId and
+                    // paymentMethod.paymentMethodId set to these values.
                     DB::rollBack();
-                    return response()->json(['status' => 'requires_action', 'payment_intent_client_secret' => $intent->client_secret]);
+                    return response()->json([
+                        'status' => 'requires_action',
+                        'payment_intent_client_secret' => $intent->client_secret,
+                        'payment_intent_id' => $intent->id,
+                        'payment_method_id' => $paymentMethodId,
+                    ]);
+                }
+
+                // A retry of a request whose order was already saved.
+                $alreadyRecorded = Payment::where('stripe_session_id', $intent->id)->first();
+                if ($this->isRecordedDashboardPayment($alreadyRecorded)) {
+                    DB::rollBack();
+                    $order = Order::with('items.product.images', 'billingInformation', 'customer')->find($alreadyRecorded->order_id);
+                    return response()->json(['status' => true, 'message' => 'Order already placed successfully.', 'data' => new OrderResource($order)]);
                 }
                 if ($intent->status !== 'requires_capture') {
                     DB::rollBack();
@@ -7328,15 +7520,18 @@ class OrderController extends Controller
                 }
 
                 try {
-                    $freshIntent = \Stripe\PaymentIntent::retrieve($intent->id, ['expand' => ['latest_charge', 'latest_charge.outcome', 'latest_charge.review', 'review']], $stripeOptions);
+                    // retrieve(['id' => ..., 'expand' => ...], $opts): the
+                    // account context must be the second argument.
+                    $expandedIntent = ['id' => $intent->id, 'expand' => ['latest_charge', 'latest_charge.outcome', 'latest_charge.review', 'review']];
+                    $freshIntent = \Stripe\PaymentIntent::retrieve($expandedIntent, $stripeOptions);
                     if (empty($freshIntent->latest_charge)) {
                         usleep(800000);
-                        $freshIntent = \Stripe\PaymentIntent::retrieve($intent->id, ['expand' => ['latest_charge', 'latest_charge.outcome', 'latest_charge.review', 'review']], $stripeOptions);
+                        $freshIntent = \Stripe\PaymentIntent::retrieve($expandedIntent, $stripeOptions);
                     }
                     $charge = null;
                     if (!empty($freshIntent->latest_charge)) {
                         $charge = is_string($freshIntent->latest_charge)
-                            ? \Stripe\Charge::retrieve($freshIntent->latest_charge, ['expand' => ['outcome', 'review']], $stripeOptions)
+                            ? \Stripe\Charge::retrieve(['id' => $freshIntent->latest_charge, 'expand' => ['outcome', 'review']], $stripeOptions)
                             : $freshIntent->latest_charge;
                     }
                     $score = null;
@@ -7672,8 +7867,11 @@ class OrderController extends Controller
                         $customerEmailState = 'sent';
                         \App\Services\StoreLogService::orderEmailSent($order, $email, $logContext);
                     }
-                    $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
-                    Mail::to($adminEmail)->send(new OrderPlacedMail($order, $customer, $storeId));
+                    // Admin copy goes to the configured address (MAIL_FROM_SB_ADMIN); skipped when unset.
+                    $adminEmail = config('mail.admin_notification_address');
+                    if ($adminEmail) {
+                        Mail::to($adminEmail)->send(new OrderPlacedMail($order, $customer, $storeId));
+                    }
                 } catch (\Exception $mailError) {
                     \Log::error('DASHBOARD ORDER EMAIL FAILED', ['error' => $mailError->getMessage()]);
                     if ($customerEmailState === 'attempt') {
@@ -7711,12 +7909,16 @@ class OrderController extends Controller
             return response()->json(['status' => false, 'message' => $e->getError()->message], 402);
         } catch (\Exception $e) {
             DB::rollBack();
-            return response()->json([
+            // The payment may already be authorized; the order was not saved.
+            if (isset($intent) && $intent instanceof \Stripe\PaymentIntent && isset($stripeOptions)) {
+                app(\App\Services\StripeConnectedPaymentService::class)
+                    ->releaseUnrecordedIntent($intent, $stripeOptions, 'order_creation_failed');
+            }
+            $details = $this->orderFailureDetails($e);
+            return response()->json(array_merge([
                 'status'  => false,
-                'message' => $e->getMessage(),
-                'line'    => $e->getLine(),
-                'file'    => $e->getFile(),
-            ], 500);
+                'message' => config('app.debug') ? $e->getMessage() : 'Order creation failed.',
+            ], array_diff_key($details, ['error' => true])), 500);
         }
     }
 
@@ -8312,9 +8514,20 @@ class OrderController extends Controller
         return $errors;
     }
 
-    private function createStripePaymentMethod(array $pm): array
+    /**
+     * Build a PaymentMethod server-side (test card tokens only).
+     *
+     * $stripeOptions is the resolved account context. When given, the
+     * PaymentMethod is created on that same account (the resolver already
+     * set the matching API key), so it can be used by the PaymentIntent.
+     * Without it, the legacy platform account is used, as before.
+     */
+    private function createStripePaymentMethod(array $pm, ?array $stripeOptions = null): array
     {
-        \Stripe\Stripe::setApiKey(config('services.stripe.secret'));
+        if ($stripeOptions === null) {
+            \Stripe\Stripe::setApiKey(config('services.stripe.secret'));
+        }
+        $stripeOptions ??= [];
 
         if (!empty($pm['paymentMethodId'])) {
             return [
@@ -8346,7 +8559,7 @@ class OrderController extends Controller
                 'billing_details' => [
                     'name' => $pm['cardholderName'] ?? null,
                 ],
-            ]);
+            ], $stripeOptions);
 
             return [
                 'ok'                => true,
@@ -8380,6 +8593,91 @@ class OrderController extends Controller
                 'errors'            => ['paymentMethod' => [$e->getMessage()]],
             ];
         }
+    }
+
+    /**
+     * Dashboard manual orders: create the PaymentIntent on the resolved
+     * account, or continue the one from a previous requires_action response
+     * (request field paymentIntentId) after the card holder completed 3D
+     * Secure. Throws StripePaymentIntentMismatchException with a message that
+     * is safe to show when the PaymentMethod or intent belongs elsewhere.
+     */
+    private function createOrResumeDashboardIntent(
+        Request $request,
+        array $createParameters,
+        array $stripeOptions,
+        string $idempotencyPrefix
+    ): \Stripe\PaymentIntent {
+        $payments = app(\App\Services\StripeConnectedPaymentService::class);
+        $resumeIntentId = $request->input('paymentIntentId');
+
+        if (is_string($resumeIntentId) && $resumeIntentId !== '') {
+            return $payments->resumePaymentIntent($resumeIntentId, [
+                'amount' => $createParameters['amount'],
+                'currency' => $createParameters['currency'],
+                'paymentMethodId' => $createParameters['payment_method'],
+                'storeId' => $createParameters['metadata']['store_id'],
+            ], $stripeOptions);
+        }
+
+        if (!$payments->isPaymentMethodAvailable($createParameters['payment_method'], $stripeOptions)) {
+            throw new \App\Exceptions\StripePaymentIntentMismatchException(
+                \App\Services\StripeConnectAccountResolver::connectEnabled()
+                    ? 'The card was not created for the Stripe account of this currency. Re-enter the card for the selected currency.'
+                    : 'The card was not created for the platform Stripe account. Re-enter the card.'
+            );
+        }
+
+        return $payments->createPaymentIntent($createParameters, array_merge($stripeOptions, [
+            'idempotency_key' => $idempotencyPrefix . (string) ($request->header('Idempotency-Key') ?: ($request->input('checkout_id') ?: \Illuminate\Support\Str::uuid())),
+        ]));
+    }
+
+    /**
+     * Error details for an unexpected order failure. The exception is always
+     * reported to the log; message, file and line are only returned to the
+     * client when APP_DEBUG is enabled (never in production).
+     */
+    private function orderFailureDetails(\Throwable $e): array
+    {
+        report($e);
+
+        if (!config('app.debug')) {
+            return ['error' => 'An unexpected error occurred. Please try again or contact support.'];
+        }
+
+        return [
+            'error' => $e->getMessage(),
+            'line'  => $e->getLine(),
+            'file'  => $e->getFile(),
+        ];
+    }
+
+    /**
+     * Release authorizations created in a request whose orders were rolled
+     * back. Intents already referenced by a saved payment are left alone.
+     */
+    private function releaseDashboardIntents(array $intents, ?array $stripeOptions, string $reason): void
+    {
+        if ($stripeOptions === null) {
+            return;
+        }
+
+        $payments = app(\App\Services\StripeConnectedPaymentService::class);
+        foreach ($intents as $intent) {
+            if ($intent instanceof \Stripe\PaymentIntent) {
+                $payments->releaseUnrecordedIntent($intent, $stripeOptions, $reason);
+            }
+        }
+    }
+
+    /**
+     * Payment authorized (or captured) and recorded: the order exists.
+     */
+    private function isRecordedDashboardPayment(?Payment $payment): bool
+    {
+        return $payment !== null
+            && in_array($payment->payment_status, ['authorized', 'completed'], true);
     }
 
     private function mapTestCardToStripeToken(?string $cardNumber): ?string
@@ -9805,6 +10103,8 @@ class OrderController extends Controller
             $validated = $request->validate([
                 'email'          => ['required', 'email', Rule::unique(Customer::class, 'email')],
                 'password'       => 'required|string|min:6|confirmed',
+                // Resubmission after 3D Secure for a requires_action response.
+                'paymentIntentId' => 'nullable|string|starts_with:pi_|max:255',
                 'firstName'      => 'required|string|max:255',
                 'lastName'       => 'required|string|max:255',
                 'companyName'    => 'nullable|string|max:255',
@@ -9916,6 +10216,9 @@ class OrderController extends Controller
             ], true);
 
             $paymentMethodId = $validated['paymentMethod']['paymentMethodId'] ?? null;
+            // Connect mode: the card must be created on the currency's account,
+            // which is only known once the currency is resolved below.
+            $createServerPaymentMethod = false;
 
             if (!$isDraft && $isCard && empty($paymentMethodId)) {
                 $cardErrors = $this->validateStripeCard($validated['paymentMethod']);
@@ -9928,6 +10231,10 @@ class OrderController extends Controller
                     ], 422);
                 }
 
+                $createServerPaymentMethod = \App\Services\StripeConnectAccountResolver::connectEnabled();
+            }
+
+            if (!$isDraft && $isCard && empty($paymentMethodId) && !$createServerPaymentMethod) {
                 $stripeResult = $this->createStripePaymentMethod($validated['paymentMethod']);
 
                 if (!$stripeResult['ok']) {
@@ -10042,7 +10349,10 @@ class OrderController extends Controller
             }
 
             // ===== WELCOME EMAIL =====
-            // Follows the store's "account_created" template toggle.
+            // Follows the store's "account_created" template toggle. Sent only
+            // after the orders and payments are committed: a declined card or
+            // a 3D Secure step rolls the new customer back.
+            $sendWelcomeEmail = function () use ($storeId, $storeUser, $validated) {
             if (app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'account_created')) {
                 try {
                     $frontendUrl = store_frontend_url($storeId);
@@ -10064,6 +10374,7 @@ class OrderController extends Controller
                     ]);
                 }
             }
+            };
 
             $formAddress  = $validated['billingAddress'] ?? [];
             $billingInput = $validated['billingInformation'] ?? [];
@@ -10191,6 +10502,11 @@ class OrderController extends Controller
 
             $orders = [];
             $requiresAction = null;
+            // Intents authorized earlier in this request; released if a later
+            // step fails and the orders are rolled back.
+            $pendingIntents = [];
+            $stripeOptions = null;
+            $destinationIndex = -1;
 
             // Coupon rules checked once for the whole order (all destinations)
             // before any order or payment is created.
@@ -10310,37 +10626,93 @@ class OrderController extends Controller
                     'risk_level' => null,
                 ];
 
-                if (!$isDraft && $paymentMethodId) {
-                    $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
-                        ->optionsForRequest($request, true, $currencyCode);
+                $destinationIndex++;
+
+                if (!$isDraft && ($paymentMethodId || $createServerPaymentMethod)) {
+                    if ($stripeOptions === null) {
+                        try {
+                            $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
+                                ->optionsForRequest($request, true, $currencyCode);
+                        } catch (\App\Exceptions\StripeAccountUnavailableException $unavailable) {
+                            DB::rollBack();
+                            return response()->json(['status' => false, 'message' => $unavailable->getMessage()], 422);
+                        }
+                    }
                     $stripeCurrencyConnection = \App\Services\StripeConnectAccountResolver::connectEnabled()
                         ? app(\App\Services\StripeCurrencyConnectionResolver::class)
                             ->resolveForRequest($request, $currencyCode)
                         : null;
 
-                    $intent = \Stripe\PaymentIntent::create([
-                        'amount'               => (int) round($totalAmount * 100),
-                        'currency'             => strtolower($currencyCode),
-                        'payment_method'       => $paymentMethodId,
-                        'confirmation_method'  => 'manual',
-                        'payment_method_types' => ['card'],
-                        'confirm'              => true,
-                        'capture_method'       => 'manual',
-                        'metadata'             => [
-                            'user_id'     => $storeUser->id,
-                            'customer_id' => $customer->id,
-                            'channel'     => 'admin-panel',
-                            'store_id'    => $storeId,
-                            'products'    => json_encode($products),
-                        ],
-                    ], array_merge($stripeOptions, [
-                        'idempotency_key' => 'dashboard_new_customer_payment_' . (string) ($request->header('Idempotency-Key') ?: ($request->input('checkout_id') ?: \Illuminate\Support\Str::uuid())),
-                    ]));
+                    if ($createServerPaymentMethod) {
+                        // One PaymentMethod on the currency's account, reused
+                        // for every destination of this request.
+                        $stripeResult = $this->createStripePaymentMethod($validated['paymentMethod'], $stripeOptions);
+                        if (!$stripeResult['ok']) {
+                            DB::rollBack();
+                            return response()->json([
+                                'status'  => false,
+                                'message' => $stripeResult['message'],
+                                'errors'  => $stripeResult['errors'] ?? null,
+                            ], 422);
+                        }
+                        $paymentMethodId = $stripeResult['payment_method_id'];
+                        $createServerPaymentMethod = false;
+                    }
+
+                    if ($request->filled('paymentIntentId') && count($shippingDestinations) !== 1) {
+                        DB::rollBack();
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'Resuming a 3D Secure payment is only supported for single-destination orders.',
+                        ], 422);
+                    }
+
+                    try {
+                        $intent = $this->createOrResumeDashboardIntent($request, [
+                            'amount'               => (int) round($totalAmount * 100),
+                            'currency'             => strtolower($currencyCode),
+                            'payment_method'       => $paymentMethodId,
+                            'confirmation_method'  => 'manual',
+                            'payment_method_types' => ['card'],
+                            'confirm'              => true,
+                            'capture_method'       => 'manual',
+                            'metadata'             => [
+                                'user_id'     => $storeUser->id,
+                                'customer_id' => $customer->id,
+                                'channel'     => 'admin-panel',
+                                'store_id'    => $storeId,
+                                'products'    => json_encode($products),
+                            ],
+                        // One key per destination: each destination is its own intent.
+                        ], $stripeOptions, 'dashboard_new_customer_payment_' . $destinationIndex . '_');
+                    } catch (\App\Exceptions\StripePaymentIntentMismatchException $mismatch) {
+                        DB::rollBack();
+                        $this->releaseDashboardIntents($pendingIntents, $stripeOptions, 'payment_method_mismatch');
+                        return response()->json(['status' => false, 'message' => $mismatch->getMessage()], 422);
+                    }
 
                     if (in_array($intent->status, ['requires_action', 'requires_source_action'])) {
-                        $requiresAction = $intent->client_secret;
+                        // Nothing is kept until every payment is authorized.
+                        DB::rollBack();
+
+                        if (count($shippingDestinations) !== 1) {
+                            $this->releaseDashboardIntents([...$pendingIntents, $intent], $stripeOptions, 'multi_destination_requires_action');
+                            return response()->json([
+                                'status'  => false,
+                                'message' => 'This card requires authentication (3D Secure), which is not supported for multi-destination orders. Create one order per destination or use another card.',
+                            ], 422);
+                        }
+
+                        return response()->json([
+                            'status'                       => 'requires_action',
+                            'payment_intent_client_secret' => $intent->client_secret,
+                            'payment_intent_id'            => $intent->id,
+                            'payment_method_id'            => $paymentMethodId,
+                            'data'                         => [],
+                        ]);
                     } elseif ($intent->status !== 'requires_capture') {
                         DB::rollBack();
+                        $this->releaseDashboardIntents($pendingIntents, $stripeOptions, 'later_destination_failed');
                         // New customer and order were rolled back: log by email only.
                         \App\Services\StoreLogService::paymentFailed(
                             null,
@@ -10359,7 +10731,7 @@ class OrderController extends Controller
                         if ($existingPayment) {
                             DB::rollBack();
 
-                            if ($existingPayment->payment_status === 'completed') {
+                            if ($this->isRecordedDashboardPayment($existingPayment)) {
                                 $existingOrder = Order::with('items.product.images', 'billingInformation', 'customer')
                                     ->find($existingPayment->order_id);
 
@@ -10375,6 +10747,8 @@ class OrderController extends Controller
                                 'message' => 'Payment has already been processed.',
                             ], 409);
                         }
+
+                        $pendingIntents[] = $intent;
                     }
                 }
 
@@ -10820,8 +11194,11 @@ class OrderController extends Controller
                             $customerEmailState = 'sent';
                             \App\Services\StoreLogService::orderEmailSent($order, $email, $logContext);
                         }
-                        $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
-                        Mail::to($adminEmail)->send(new OrderPlacedMail($order, $customer, $storeId));
+                        // Admin copy goes to the configured address (MAIL_FROM_SB_ADMIN); skipped when unset.
+                        $adminEmail = config('mail.admin_notification_address');
+                        if ($adminEmail) {
+                            Mail::to($adminEmail)->send(new OrderPlacedMail($order, $customer, $storeId));
+                        }
                     } catch (\Exception $mailError) {
                         \Log::error('NEW CUSTOMER ORDER EMAIL FAILED', [
                             'error' => $mailError->getMessage(),
@@ -10841,6 +11218,8 @@ class OrderController extends Controller
 
             DB::commit();
 
+            $sendWelcomeEmail();
+
             if ($requiresAction) {
                 return response()->json([
                     'status'                       => 'requires_action',
@@ -10856,6 +11235,8 @@ class OrderController extends Controller
             ]);
         } catch (\Stripe\Exception\CardException $e) {
             DB::rollBack();
+            // Earlier destinations may already be authorized: release them.
+            $this->releaseDashboardIntents($pendingIntents ?? [], $stripeOptions ?? null, 'card_declined');
             // New customer and order were rolled back: log by email only.
             \App\Services\StoreLogService::paymentFailed(
                 null,
@@ -10878,13 +11259,11 @@ class OrderController extends Controller
             ], 402);
         } catch (\Exception $e) {
             DB::rollBack();
-            return response()->json([
+            $this->releaseDashboardIntents($pendingIntents ?? [], $stripeOptions ?? null, 'order_creation_failed');
+            return response()->json(array_merge([
                 'status'  => false,
                 'message' => 'Order creation failed.',
-                'error'   => $e->getMessage(),
-                'line'    => $e->getLine(),
-                'file'    => $e->getFile(),
-            ], 500);
+            ], $this->orderFailureDetails($e)), 500);
         }
     }
 

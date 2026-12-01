@@ -118,6 +118,27 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->andReturn($store);
         $tenantResolver->shouldReceive('disconnect')->zeroOrMoreTimes();
         $this->app->instance(TenantCredentialResolver::class, $tenantResolver);
+
+        // Apply the real tenant migrations that extend this schema.
+        foreach ([
+            '2026_12_01_000001_create_stripe_webhook_events_table.php',
+            '2026_12_01_000002_add_account_status_to_store_stripe_currency_connections.php',
+        ] as $migration) {
+            (require database_path('migrations/tenant/' . $migration))->up();
+        }
+
+        // No test may reach Stripe; unknown API calls get resource_missing.
+        $this->stripeApi = new \Tests\Support\FakeStripeHttpClient();
+        \Stripe\ApiRequestor::setHttpClient($this->stripeApi);
+    }
+
+    protected \Tests\Support\FakeStripeHttpClient $stripeApi;
+
+    protected function tearDown(): void
+    {
+        \Stripe\ApiRequestor::setHttpClient(null);
+        \Stripe\Stripe::setApiKey(null);
+        parent::tearDown();
     }
 
     public function test_only_enabled_configured_methods_are_returned_and_credentials_are_not_exposed(): void
@@ -1529,10 +1550,10 @@ class StorefrontPaymentMethodsTest extends TestCase
         $service = app(\App\Services\StripeCurrencyConnectionService::class);
         $service->connect(self::STORE_ID, 'GBP', [
             'stripe_user_id' => 'acct_gbp', 'access_token' => 'gbp-token', 'livemode' => false,
-        ]);
+        ], $this->verifiedStatus('GBP'));
         $service->connect(self::STORE_ID, 'EUR', [
             'stripe_user_id' => 'acct_eur', 'access_token' => 'eur-token', 'livemode' => true,
-        ]);
+        ], $this->verifiedStatus('EUR'));
 
         $resolver = app(\App\Services\StripeCurrencyConnectionResolver::class);
         $this->assertSame('acct_existing_usd', $resolver->resolve(self::STORE_ID, 'USD')['stripeAccountId']);
@@ -1583,10 +1604,10 @@ class StorefrontPaymentMethodsTest extends TestCase
         ], null, ['*']);
         app(\App\Services\StripeCurrencyConnectionService::class)->connect(self::STORE_ID, 'USD', [
             'stripe_user_id' => 'acct_usd', 'access_token' => 'usd-private-token', 'livemode' => false,
-        ]);
+        ], $this->verifiedStatus('USD'));
         app(\App\Services\StripeCurrencyConnectionService::class)->connect(self::STORE_ID, 'GBP', [
             'stripe_user_id' => 'acct_gbp', 'access_token' => 'gbp-private-token', 'livemode' => false,
-        ]);
+        ], $this->verifiedStatus('GBP'));
         app(\App\Services\PaymentSettingsService::class)->saveCurrencyConfiguration(self::STORE_ID, 'stripe', 'GBP', [
             'transaction_type' => 'authorize_capture', 'payment_methods' => ['card' => true, 'apple_pay' => false, 'google_pay' => false, 'link' => false],
         ]);
@@ -1857,6 +1878,15 @@ class StorefrontPaymentMethodsTest extends TestCase
         );
     }
 
+    /** Capability record of an account that can charge in $currency. */
+    private function verifiedStatus(string $currency): array
+    {
+        return [
+            'chargesEnabled' => true, 'cardPayments' => 'active',
+            'supportedCurrencies' => [strtoupper($currency)], 'verifiedAt' => now()->toIso8601String(),
+        ];
+    }
+
     private function currencyConnection(string $currency, string $accountId, bool $enabled, bool $configured, array $configuration, bool $livemode = false): void
     {
         $centralStore = DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->first();
@@ -1864,6 +1894,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             'store_id' => self::STORE_ID, 'currency' => $currency, 'stripe_account_id' => $accountId,
             'connection_type' => 'standard', 'livemode' => $livemode, 'is_connected' => true,
             'is_enabled' => $enabled, 'is_configured' => $configured, 'configuration' => $configuration,
+            'account_status' => $this->verifiedStatus($currency),
             'credentials' => ['stripe_user_id' => $accountId, 'access_token' => 'test-token-' . $accountId, 'livemode' => $livemode],
         ]);
         DB::connection('central')->table('stripe_currency_accounts')->insert([

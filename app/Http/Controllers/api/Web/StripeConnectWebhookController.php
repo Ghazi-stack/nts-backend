@@ -5,6 +5,10 @@ namespace App\Http\Controllers\api\Web;
 use App\Http\Controllers\Controller;
 use App\Models\OrderTimeline;
 use App\Models\Payment;
+use App\Services\StripeAccountStatusService;
+use App\Services\StripeCurrencyConnectionService;
+use App\Services\StripeRefundWebhookRecorder;
+use App\Services\StripeWebhookEventLedger;
 use App\Services\TenantCredentialResolver;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -17,20 +21,33 @@ class StripeConnectWebhookController extends Controller
 
     public function handle(Request $request)
     {
-        $secret = config('services.stripe.connect.webhook_secret');
+        // Test and live Connect endpoints are signed with different secrets.
+        $secrets = array_values(array_filter([
+            config('services.stripe.connect.webhook_secret'),
+            config('services.stripe.connect.live_webhook_secret'),
+        ], fn ($secret) => is_string($secret) && $secret !== ''));
 
-        if (!$secret) {
+        if (!$secrets) {
             Log::error('Stripe Connect webhook secret is not configured.');
             return response()->json(['error' => 'Webhook is not configured.'], 500);
         }
 
-        try {
-            $event = Webhook::constructEvent(
-                $request->getContent(),
-                $request->header('Stripe-Signature'),
-                $secret
-            );
-        } catch (\UnexpectedValueException | \Stripe\Exception\SignatureVerificationException $e) {
+        $event = null;
+        foreach ($secrets as $secret) {
+            try {
+                $event = Webhook::constructEvent(
+                    $request->getContent(),
+                    (string) $request->header('Stripe-Signature'),
+                    $secret
+                );
+                break;
+            } catch (\UnexpectedValueException $e) {
+                return response()->json(['error' => 'Invalid webhook signature or payload.'], 400);
+            } catch (\Stripe\Exception\SignatureVerificationException $e) {
+                // Try the other environment's secret.
+            }
+        }
+        if (!$event) {
             return response()->json(['error' => 'Invalid webhook signature or payload.'], 400);
         }
 
@@ -76,13 +93,49 @@ class StripeConnectWebhookController extends Controller
             return response()->json(['error' => 'Connected account environment mismatch.'], 400);
         }
 
+        $ledger = app(StripeWebhookEventLedger::class);
+        $claimedEventId = null;
+        $storeId = null;
+
         try {
             $this->tenantResolver->connectByStoreHash($store->store_hash);
             $storeId = (int) ($store->legacy_store_id ?? $store->id);
             $object = $event->data->object ?? null;
-            $intentId = $object->id ?? null;
 
-            if ($intentId && str_starts_with($intentId, 'pi_')) {
+            // Apply each Stripe event at most once (Stripe redelivers).
+            $claim = $ledger->claim($storeId, $event, 'connect');
+            if ($claim === StripeWebhookEventLedger::DUPLICATE) {
+                return response()->json(['received' => true, 'duplicate' => true]);
+            }
+            if ($claim === StripeWebhookEventLedger::IN_PROGRESS) {
+                return response()->json(['error' => 'Event is being processed.'], 409);
+            }
+            $claimedEventId = (string) $event->id;
+
+            if ($event->type === 'account.application.deauthorized') {
+                // The merchant revoked access in Stripe: close every local
+                // connection to this account. Payments keep their snapshot.
+                $closed = app(StripeCurrencyConnectionService::class)->markRevoked($storeId, (string) $accountId);
+                Log::warning('Stripe Connect account access revoked by merchant.', [
+                    'event_id' => $event->id,
+                    'store_id' => $storeId,
+                    'stripe_account_id' => $accountId,
+                    'connections_closed' => $closed,
+                ]);
+            } elseif ($event->type === 'account.updated' && is_object($object)) {
+                app(StripeCurrencyConnectionService::class)->recordAccountStatus(
+                    $storeId,
+                    (string) $accountId,
+                    app(StripeAccountStatusService::class)->fromAccountObject($object, null)
+                );
+            }
+
+            // Charge events (e.g. charge.refunded) reference their intent.
+            $intentId = ($object->object ?? null) === 'charge'
+                ? ($object->payment_intent ?? null)
+                : ($object->id ?? null);
+
+            if (is_string($intentId) && str_starts_with($intentId, 'pi_')) {
                 $payment = Payment::where('stripe_session_id', $intentId)->first();
 
                 if ($payment) {
@@ -92,9 +145,15 @@ class StripeConnectWebhookController extends Controller
                             'event_id' => $event->id,
                             'payment_id' => $payment->id,
                         ]);
+                        // Deliberately ignored: record it so redelivery is a no-op.
+                        $ledger->markProcessed($storeId, $claimedEventId);
+                        $claimedEventId = null;
+
                         return response()->json(['received' => true]);
                     }
-                    if ($event->type === 'payment_intent.amount_capturable_updated') {
+                    if ($event->type === 'charge.refunded') {
+                        app(StripeRefundWebhookRecorder::class)->record($payment, $object, $storeId);
+                    } elseif ($event->type === 'payment_intent.amount_capturable_updated') {
                         if ($payment->payment_status !== 'completed') {
                             $payment->update(['payment_status' => 'authorized']);
                         }
@@ -177,8 +236,19 @@ class StripeConnectWebhookController extends Controller
                 }
             }
 
+            $ledger->markProcessed($storeId, $claimedEventId);
+            $claimedEventId = null;
+
             return response()->json(['received' => true]);
         } catch (\Throwable $e) {
+            // Let Stripe redeliver an event whose processing failed.
+            if ($claimedEventId !== null && $storeId !== null) {
+                try {
+                    $ledger->release($storeId, $claimedEventId);
+                } catch (\Throwable) {
+                }
+            }
+
             Log::error('Stripe Connect webhook processing failed.', [
                 'event_id' => $event->id,
                 'event_type' => $event->type,

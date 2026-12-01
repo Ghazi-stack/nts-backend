@@ -39,17 +39,24 @@ return [
             'client_id' => env('STRIPE_CONNECT_CLIENT_ID'),
             'redirect_uri' => env('STRIPE_CONNECT_REDIRECT_URI'),
             'webhook_secret' => env('STRIPE_CONNECT_WEBHOOK_SECRET'),
+            // Stripe signs test and live Connect endpoints with different
+            // secrets; the Connect webhook accepts either when both are set.
+            'live_webhook_secret' => env('STRIPE_LIVE_CONNECT_WEBHOOK_SECRET'),
 
             'connect_enabled' => env('STRIPE_CONNECT_ENABLED', false),
             'dynamic_settings_enabled' => env('STRIPE_DYNAMIC_SETTINGS_ENABLED', false),
 
-            // Environment-specific credentials
+            // Environment-specific credentials.
+            // Sandbox falls back to the legacy STRIPE_* values (unchanged
+            // behaviour). Set STRIPE_SANDBOX_* when STRIPE_SECRET/STRIPE_KEY
+            // hold live keys for legacy platform mode, so test-mode
+            // connections never use live credentials.
             'sandbox' => [
-                'secret' => env('STRIPE_SECRET'),
-                'key' => env('STRIPE_KEY'),
-                'client_id' => env('STRIPE_CONNECT_CLIENT_ID'),
-                'redirect_uri' => env('STRIPE_CONNECT_REDIRECT_URI'),
-                'webhook_secret' => env('STRIPE_WEBHOOK_SECRET'),
+                'secret' => env('STRIPE_SANDBOX_SECRET', env('STRIPE_SECRET')),
+                'key' => env('STRIPE_SANDBOX_KEY', env('STRIPE_KEY')),
+                'client_id' => env('STRIPE_SANDBOX_CONNECT_CLIENT_ID', env('STRIPE_CONNECT_CLIENT_ID')),
+                'redirect_uri' => env('STRIPE_SANDBOX_CONNECT_REDIRECT_URI', env('STRIPE_CONNECT_REDIRECT_URI')),
+                'webhook_secret' => env('STRIPE_SANDBOX_WEBHOOK_SECRET', env('STRIPE_WEBHOOK_SECRET')),
             ],
 
             'live' => [

@@ -1,0 +1,104 @@
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\StoreStripeCurrencyConnection;
+use App\Services\StripeAccountStatusService;
+use App\Services\TenantCredentialResolver;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Throwable;
+
+/**
+ * Records Stripe capability data for currency connections, e.g. connections
+ * made before capability tracking existed. Without it those connections are
+ * reported as account_unverified and are not used for payments.
+ *
+ * Read-only against Stripe (account + country spec). Dry run by default.
+ */
+class RefreshStripeAccountStatus extends Command
+{
+    protected $signature = 'stripe:refresh-account-status
+                            {--store= : Only this central registry store ID}
+                            {--only-missing : Only connections with no recorded status}
+                            {--apply : Save the refreshed status (default is a dry run)}';
+
+    protected $description = 'Refresh connected Stripe account capabilities for currency connections';
+
+    public function handle(TenantCredentialResolver $tenantResolver, StripeAccountStatusService $statusService): int
+    {
+        $apply = (bool) $this->option('apply');
+        $stores = DB::connection('central')->table('stores')
+            ->where('provisioning_status', 'active')
+            ->when($this->option('store'), fn ($query, $id) => $query->where('id', $id))
+            ->orderBy('id')
+            ->get();
+
+        $this->info($apply ? 'Applying refreshed account status.' : 'Dry run: nothing will be saved (use --apply).');
+        $refreshed = 0;
+        $failed = 0;
+
+        foreach ($stores as $store) {
+            try {
+                $tenantResolver->connectByStoreHash($store->store_hash);
+                $tenantStoreId = (int) ($store->legacy_store_id ?? $store->id);
+
+                $connections = StoreStripeCurrencyConnection::forStore($tenantStoreId)
+                    ->where('is_connected', true)
+                    ->whereNotNull('stripe_account_id')
+                    ->when($this->option('only-missing'), fn ($query) => $query->whereNull('account_status'))
+                    ->get();
+
+                foreach ($connections as $connection) {
+                    $environment = $connection->livemode ? 'live' : 'sandbox';
+                    try {
+                        $status = $statusService->fetch($connection->stripe_account_id, $environment);
+                        $evaluation = $statusService->evaluate($status, $connection->currency);
+                        $this->line(sprintf(
+                            'Store %d %s %s (%s): %s',
+                            $store->id,
+                            $connection->currency,
+                            $connection->stripe_account_id,
+                            $environment,
+                            $evaluation['available'] ? 'available' : 'unavailable: ' . $evaluation['reason']
+                        ));
+
+                        if ($apply) {
+                            $connection->account_status = $status;
+                            $connection->save();
+                        }
+                        $refreshed++;
+                    } catch (Throwable $e) {
+                        $failed++;
+                        $this->error(sprintf(
+                            'Store %d %s %s: %s',
+                            $store->id,
+                            $connection->currency,
+                            $connection->stripe_account_id,
+                            get_class($e)
+                        ));
+                        Log::warning('Stripe account status refresh failed', [
+                            'store_id' => $store->id,
+                            'currency' => $connection->currency,
+                            'stripe_account_id' => $connection->stripe_account_id,
+                            'exception_type' => get_class($e),
+                        ]);
+                    }
+                }
+            } catch (Throwable $e) {
+                $failed++;
+                $this->error("Store {$store->id}: " . get_class($e));
+            } finally {
+                try {
+                    $tenantResolver->disconnect();
+                } catch (Throwable) {
+                }
+            }
+        }
+
+        $this->info("Refreshed: {$refreshed}. Failed: {$failed}.");
+
+        return $failed === 0 ? self::SUCCESS : self::FAILURE;
+    }
+}
