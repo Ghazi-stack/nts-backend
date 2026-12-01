@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [nts]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  migrations:
+    name: Migrations on an empty database
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    env:
+      COLUMNS: "1000"
+      APP_ENV: testing
+      APP_DEBUG: "false"
+      LOG_CHANNEL: stderr
+      CACHE_STORE: array
+      CACHE_DRIVER: array
+      SESSION_DRIVER: array
+      QUEUE_CONNECTION: sync
+      BROADCAST_CONNECTION: log
+      DB_CONNECTION: mysql
+      DB_HOST: 127.0.0.1
+      DB_PORT: "3306"
+      DB_DATABASE: ci_app
+      DB_USERNAME: root
+      DB_PASSWORD: ci
+      CENTRAL_DB_DATABASE: ci_central
+      TENANT_DB_DATABASE: ci_tenant
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: mbstring, xml, curl, zip, gd, pdo_mysql
+          tools: composer:v2
+          coverage: none
+
+      - name: Install dependencies
+        run: composer install --no-dev --no-interaction --prefer-dist --no-progress
+
+      - name: Create empty databases
+        run: |
+          mysql -h 127.0.0.1 -uroot -pci -e "CREATE DATABASE ci_app; CREATE DATABASE ci_central; CREATE DATABASE ci_tenant;"
+          echo "APP_KEY=base64:$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+
+      # Report only: a fresh install has no legacy roles table for the central roles copy to read
+      - name: Central migrations (report only)
+        id: central
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          php artisan app:migrate-central --force --no-interaction 2>&1 | tee "$RUNNER_TEMP/central.log"
+
+      # Blocks deploys: this is the schema every new store gets from tenant:provision
+      - name: New-store schema (tenant migrations)
+        id: tenant
+        run: |
+          set -o pipefail
+          php <<'PHP' 2>&1 | tee "$RUNNER_TEMP/tenant.log"
+          <?php
+          require 'vendor/autoload.php';
+          $app = require 'bootstrap/app.php';
+          $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+          try {
+              $code = app(App\Services\TenantMigrationRunner::class)->migrateCurrentTenant();
+          } catch (Throwable $e) {
+              echo Illuminate\Support\Facades\Artisan::output();
+              fwrite(STDERR, $e->getMessage() . PHP_EOL);
+              exit(1);
+          }
+          echo Illuminate\Support\Facades\Artisan::output();
+          exit($code);
+          PHP
+
+      - name: Summary
+        if: always()
+        env:
+          CENTRAL: ${{ steps.central.outcome }}
+          TENANT: ${{ steps.tenant.outcome }}
+        run: |
+          why() {
+            local clean m e
+            clean=$(perl -pe 's/\e\[[0-9;]*[A-Za-z]//g' "$1" 2>/dev/null || true)
+            m=$(printf '%s\n' "$clean" | grep -m1 ' FAIL' | awk '{print $1}' || true)
+            [ -n "$m" ] || m=$(printf '%s\n' "$clean" | grep -m1 -oE 'database/migrations/[a-z]+/[0-9]{4}_[0-9a-z_]+\.php' | sed -E 's#.*/##; s#\.php$##' || true)
+            e=$(printf '%s\n' "$clean" | grep -m1 -oE 'SQLSTATE.*' | sed -E 's/ \{"exception".*//' | cut -c1-400 || true)
+            printf '%s' "${m:+$m: }${e}"
+          }
+          {
+            echo "## Migrations on an empty MySQL 8.4 database"
+            echo
+            echo "| Check | Result | Blocks deploy |"
+            echo "| --- | --- | --- |"
+            echo "| New-store schema (tenant) | ${TENANT:-skipped} | yes |"
+            echo "| Central from empty | ${CENTRAL:-skipped} | no, report only |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for part in tenant central; do
+            if [ "$part" = tenant ]; then outcome=$TENANT; level=error; else outcome=$CENTRAL; level=warning; fi
+            [ "$outcome" = failure ] || continue
+            reason=$(why "$RUNNER_TEMP/$part.log")
+            { echo; echo "### ${part} migrations failed"; echo '```'; echo "${reason:-see the step log}"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            reason=${reason//%/%25}
+            echo "::${level} title=${part} migrations fail on an empty database::${reason:-see the step log}"
+          done
