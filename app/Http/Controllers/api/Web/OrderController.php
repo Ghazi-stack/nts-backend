@@ -3902,10 +3902,25 @@ class OrderController extends Controller
                 return response()->json(['status' => false, 'message' => 'Currency not found'], 404);
             }
 
+            // Display-only currency (transacting currency = default, BigCommerce):
+            // shopper saw prices in it, but the order is charged and recorded
+            // in the store default currency.
+            $displayCurrency = $currency;
+            $displayCurrencyResult = $this->resolveChargeCurrency($storeId, $currency);
+            if ($displayCurrencyResult instanceof \Illuminate\Http\JsonResponse) {
+                return $displayCurrencyResult;
+            }
+            $currency = $displayCurrencyResult;
+
             $exchangeRate = (float) $currency->exchange_rate;
             $currencyCode = $currency->code;
             $currencySymbol = $currency->symbol;
             $decimalPlaces = (int) ($currency->decimal_places ?? 2);
+            $displayCurrencyFields = [
+                'display_currency_code'   => $displayCurrency->code,
+                'display_currency_symbol' => $displayCurrency->symbol,
+                'display_exchange_rate'   => (float) $displayCurrency->exchange_rate,
+            ];
 
             $stripeSettings = app(\App\Services\StripePaymentSettingsResolver::class)
                 ->resolve((int) $storeId, $currencyCode);
@@ -3924,8 +3939,10 @@ class OrderController extends Controller
             // (no Stripe-Account header) and no currency connection is used.
             $stripeConnectEnabled = \App\Services\StripeConnectAccountResolver::connectEnabled();
 
-            // Currency-specific accounts only exist for transactional
-            // currencies; a display-only currency cannot be charged.
+            // Safety net: a display-only selection was already switched to the
+            // store default currency above (resolveChargeCurrency), so the
+            // charge currency here is always transactional. Currency-specific
+            // Stripe accounts only exist for transactional currencies.
             if ($stripeConnectEnabled && !$currency->is_transactional) {
                 return response()->json([
                     'status' => false,
@@ -4384,7 +4401,7 @@ class OrderController extends Controller
                     'coupon_code'            => $couponCode,
                     'is_multi_address'       => false,
                     'newsletter'             => $validated['newsletter'] ?? false,
-                ], $commonOrderFields);
+                ], $commonOrderFields, $displayCurrencyFields);
 
                 if ($existingDraft) {
                     $existingDraft->items()->delete();
@@ -4464,7 +4481,7 @@ class OrderController extends Controller
                         'coupon_code'            => $couponCode,
                         'is_multi_address'       => true,
                         'newsletter'             => $validated['newsletter'] ?? false,
-                    ], $commonOrderFields);
+                    ], $commonOrderFields, $displayCurrencyFields);
 
                     if ($existingDraft && $destIndex === 0) {
                         $existingDraft->items()->delete();
@@ -5125,6 +5142,33 @@ class OrderController extends Controller
      * price in the order currency. Accepts the shapes used in this controller
      * (productId/convertedPrice, product_id/price).
      */
+    /**
+     * BigCommerce "Transacting currency": a currency with is_transactional =
+     * false is display-only, so the order is charged in the store default
+     * currency. Returns the currency to charge in, or an error response
+     * when the store has no enabled default currency.
+     */
+    private function resolveChargeCurrency($storeId, \App\Models\Currency $selected)
+    {
+        if ($selected->is_default || $selected->is_transactional) {
+            return $selected;
+        }
+
+        $default = \App\Models\Currency::where('store_id', $storeId)
+            ->where('is_default', true)
+            ->where('enabled', true)
+            ->first();
+
+        if (!$default) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Store default currency is not configured.',
+            ], 422);
+        }
+
+        return $default;
+    }
+
     private function couponItems(array $lines): array
     {
         return array_map(fn($line) => [
@@ -5186,6 +5230,16 @@ class OrderController extends Controller
                 return response()->json(['status' => false, 'message' => 'Currency not found'], 404);
             }
 
+            // Display-only currency → totals are calculated (and later charged)
+            // in the store default currency. `currency` in the response is the
+            // charge currency; `displayCurrency` is what the shopper selected.
+            $displayCurrency = $currency;
+            $chargeCurrency = $this->resolveChargeCurrency($storeId, $currency);
+            if ($chargeCurrency instanceof \Illuminate\Http\JsonResponse) {
+                return $chargeCurrency;
+            }
+            $currency = $chargeCurrency;
+
             $exchangeRate = (float) $currency->exchange_rate;
             $decimalPlaces = (int) ($currency->decimal_places ?? 2);
 
@@ -5196,6 +5250,14 @@ class OrderController extends Controller
                 'symbol'       => $currency->symbol,
                 'exchangeRate' => number_format($exchangeRate, 6, '.', ''),
             ];
+            $displayCurrencyData = [
+                'id'           => $displayCurrency->id,
+                'code'         => $displayCurrency->code,
+                'name'         => $displayCurrency->name,
+                'symbol'       => $displayCurrency->symbol,
+                'exchangeRate' => number_format((float) $displayCurrency->exchange_rate, 6, '.', ''),
+            ];
+            $isDisplayOnlyCurrency = $displayCurrency->id !== $currency->id;
 
             // ===== COUPON FETCH =====
             $discount = 0;
@@ -5431,6 +5493,8 @@ class OrderController extends Controller
                     'amount'                  => $amountInCents,
                     'amountDecimal'           => round($calculatedTotal, $decimalPlaces),
                     'currency'                => $currencyData,
+                    'displayCurrency'         => $displayCurrencyData,
+                    'isDisplayOnlyCurrency'   => $isDisplayOnlyCurrency,
                     'coupon'                  => $couponData,
                     'manualDiscount'          => $manualDiscount,
                     'convertedCouponDiscount' => $convertedCouponDiscount ?? 0,

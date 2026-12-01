@@ -7,9 +7,20 @@ use Illuminate\Http\Request;
 use App\Models\Currency;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use App\Services\CurrencyCatalog;
+use App\Services\CurrencyConverter;
+use App\Services\CurrencyRateService;
+use App\Services\PaymentSettingsService;
 
 class CurrencyController extends Controller
 {
+    private function rates(): CurrencyRateService
+    {
+        return app(CurrencyRateService::class);
+    }
+
     /**
      * Store ID header se lo
      */
@@ -52,15 +63,112 @@ class CurrencyController extends Controller
             'enabled'             => $currency->enabled,
             'createdAt'           => $currency->created_at,
             'updatedAt'           => $currency->updated_at,
+            // Added (BigCommerce-style currency module). Read-only.
+            'isDisplayOnly'       => $currency->isDisplayOnly(),
+            'rateMode'            => $currency->is_default ? 'base' : ($currency->usesDynamicRate() ? 'dynamic' : 'static'),
+            'rateSource'          => $currency->rate_source,
+            'rateUpdatedAt'       => $currency->rate_updated_at,
+            'rateLastAttemptAt'   => $currency->rate_last_attempt_at,
+            'rateLastError'       => $currency->rate_last_error,
+        ];
+    }
+
+    private function catalog(): CurrencyCatalog
+    {
+        return app(CurrencyCatalog::class);
+    }
+
+    /** Enabled + configured payment methods that accept this currency at checkout. */
+    private function paymentMethodsFor($storeId, string $code): array
+    {
+        try {
+            return app(PaymentSettingsService::class)
+                ->getStorefrontMethods((int) $storeId, $code)
+                ->map(fn($m) => ['code' => $m->method_code, 'name' => $m->display_name])
+                ->values()
+                ->all();
+        } catch (\Throwable $e) {
+            Log::warning('Currency payment availability check failed', ['code' => $code, 'error' => $e->getMessage()]);
+            return [];
+        }
+    }
+
+    private function paymentAvailability(Currency $currency): array
+    {
+        // A display-only currency is charged in the default currency, so its
+        // checkout uses the default currency's payment methods.
+        $chargeCode = $currency->code;
+        if ($currency->isDisplayOnly()) {
+            $chargeCode = Currency::getDefaultForStore($currency->store_id)?->code ?? $currency->code;
+        }
+
+        $methods = $this->paymentMethodsFor($currency->store_id, $chargeCode);
+
+        return [
+            'chargeCurrency' => $chargeCode,
+            'eligible'       => $methods !== [],
+            'methods'        => $methods,
         ];
     }
 
     /**
-     * Currencies List (Default + Additional)
+     * Validate defaultForCountries: ISO alpha-2 codes known to the catalog,
+     * and not already the default for another currency of this store.
+     * Returns [normalizedCountries, errorResponse|null].
      */
-    public function index()
+    private function validateCountryDefaults($storeId, ?array $countries, ?int $ignoreId = null): array
+    {
+        if ($countries === null) {
+            return [null, null];
+        }
+
+        $normalized = array_values(array_unique(array_map(
+            fn($c) => strtoupper(trim((string) $c)),
+            $countries
+        )));
+
+        $invalid = array_values(array_filter($normalized, fn($c) => !$this->catalog()->isCountry($c)));
+        if ($invalid !== []) {
+            return [null, response()->json([
+                'status'  => false,
+                'message' => 'Invalid country code(s): ' . implode(', ', $invalid),
+                'errors'  => ['defaultForCountries' => ['Use ISO 3166-1 alpha-2 country codes.']],
+            ], 422)];
+        }
+
+        $conflicts = [];
+        $others = Currency::where('store_id', $storeId)
+            ->when($ignoreId, fn($q) => $q->where('id', '!=', $ignoreId))
+            ->get(['id', 'code', 'default_for_countries']);
+
+        foreach ($others as $other) {
+            foreach ((array) $other->default_for_countries as $country) {
+                if (in_array(strtoupper((string) $country), $normalized, true)) {
+                    $conflicts[] = ['country' => strtoupper((string) $country), 'currency' => $other->code];
+                }
+            }
+        }
+
+        if ($conflicts !== []) {
+            return [null, response()->json([
+                'status'    => false,
+                'message'   => 'Each country can be the default for only one currency.',
+                'conflicts' => $conflicts,
+            ], 422)];
+        }
+
+        return [$normalized, null];
+    }
+
+    /**
+     * Currencies List (Default + Additional)
+     * Optional ?status=enabled|disabled filters the additional currencies.
+     */
+    public function index(Request $request)
     {
         $storeId = $this->getStoreId();
+
+        $request->validate(['status' => 'nullable|in:enabled,disabled,all']);
 
         $currencies = Currency::where('store_id', $storeId)
             ->orderBy('is_default', 'desc')
@@ -69,6 +177,12 @@ class CurrencyController extends Controller
 
         $default    = $currencies->firstWhere('is_default', true);
         $additional = $currencies->where('is_default', false)->values();
+
+        if ($request->input('status') === 'enabled') {
+            $additional = $additional->where('enabled', true)->values();
+        } elseif ($request->input('status') === 'disabled') {
+            $additional = $additional->where('enabled', false)->values();
+        }
 
         return response()->json([
             'status' => true,
@@ -87,7 +201,9 @@ class CurrencyController extends Controller
     {
         $storeId = $this->getStoreId();
 
+        // Storefront: only currencies the merchant enabled (BigCommerce).
         $currencies = Currency::where('store_id', $storeId)
+            ->where('enabled', true)
             ->orderBy('is_default', 'desc')
             ->orderBy('code')
             ->get();
@@ -114,14 +230,46 @@ class CurrencyController extends Controller
 
         return response()->json([
             'status' => true,
-            'data'   => $this->formatCurrency($currency),
+            'data'   => $this->formatCurrency($currency) + [
+                'paymentAvailability' => $this->paymentAvailability($currency),
+            ],
         ]);
     }
 
     /**
-     * Currency Codes Dropdown (200+ currencies)
+     * Currency Codes Dropdown — ISO 4217 currencies in current use.
+     * Source: bundled Unicode CLDR catalog (no external call). Keeps the
+     * original keys (code, name, label) and adds symbol, decimalPlaces,
+     * countries and whether the store already added the currency.
      */
     public function options()
+    {
+        $storeId = $this->getStoreId();
+        $added   = Currency::where('store_id', $storeId)->pluck('code')->map(fn($c) => strtoupper($c))->all();
+
+        $options = array_map(fn($c) => [
+            'code'          => $c['code'],
+            'name'          => $c['name'],
+            'label'         => $c['code'] . ' - ' . $c['name'],
+            'symbol'        => $c['symbol'],
+            'narrowSymbol'  => $c['narrowSymbol'],
+            'decimalPlaces' => $c['decimalPlaces'],
+            'countries'     => $c['countries'],
+            'isAdded'       => in_array($c['code'], $added, true),
+        ], $this->catalog()->all());
+
+        return response()->json([
+            'status' => true,
+            'data'   => $options,
+            'source' => $this->catalog()->source(),
+        ]);
+    }
+
+    /**
+     * Previous options() implementation (countries.dev, external call).
+     * Kept for reference; no route points to it.
+     */
+    public function optionsFromCountriesApi()
     {
         $options = Cache::remember('currency_options_all_countries_v1', now()->addDays(7), function () {
             try {
@@ -228,15 +376,26 @@ class CurrencyController extends Controller
             'decimalToken'        => 'nullable|string|size:1',
             'thousandsToken'      => 'nullable|string|size:1',
             'decimalPlaces'       => 'integer|min:0|max:6',
-            'exchangeRate'        => 'nullable|numeric|min:0',
+            'exchangeRate'        => 'nullable|numeric|gt:0|max:999999999',
             'isTransactional'     => 'boolean',
             'autoUpdate'          => 'boolean',
             'defaultForCountries' => 'nullable|array',
+            'defaultForCountries.*' => 'string|size:2',
             'enabled'             => 'boolean',
             'isDefault'           => 'boolean',
         ]);
 
         $code = strtoupper($validated['code']);
+
+        // ISO 4217 code in current use (bundled CLDR catalog).
+        $catalogEntry = $this->catalog()->find($code);
+        if (!$catalogEntry) {
+            return response()->json([
+                'status'  => false,
+                'message' => "Unsupported currency code: {$code}.",
+                'errors'  => ['code' => ['Use an ISO 4217 currency code that is currently in use.']],
+            ], 422);
+        }
 
         // Duplicate check (same store)
         if (Currency::where('store_id', $storeId)->where('code', $code)->exists()) {
@@ -246,36 +405,100 @@ class CurrencyController extends Controller
             ], 422);
         }
 
-        $isDefault = $request->boolean('isDefault', false);
-
-        // Agar isDefault true hai to pehle wali hata do
-        if ($isDefault) {
-            Currency::where('store_id', $storeId)
-                ->where('is_default', true)
-                ->update(['is_default' => false]);
+        [$countries, $countryError] = $this->validateCountryDefaults($storeId, $validated['defaultForCountries'] ?? null);
+        if ($countryError) {
+            return $countryError;
         }
 
-        $currency = Currency::create([
-            'store_id'              => $storeId,
-            'code'                  => $code,
-            'name'                  => $validated['name'],
-            'symbol'                => $validated['symbol'] ?? null,
-            'symbol_location'       => $validated['symbolLocation'] ?? 'left',
-            'decimal_token'         => $validated['decimalToken'] ?? '.',
-            'thousands_token'       => $validated['thousandsToken'] ?? ',',
-            'decimal_places'        => $validated['decimalPlaces'] ?? 2,
-            'exchange_rate'         => $validated['exchangeRate'] ?? 1,
-            'is_transactional'      => $request->boolean('isTransactional', false),
-            'auto_update'           => $request->boolean('autoUpdate', true),
-            'default_for_countries' => $validated['defaultForCountries'] ?? null,
-            'enabled'               => $request->boolean('enabled', true),
-            'is_default'            => $isDefault,
-        ]);
+        $existingDefault = Currency::getDefaultForStore($storeId);
+
+        // The first currency of a store always becomes its default.
+        $isDefault       = $request->boolean('isDefault', false) || !$existingDefault;
+        $isTransactional = $isDefault || $request->boolean('isTransactional', false);
+        // BigCommerce: only display-only currencies (transacting currency =
+        // default) can auto-update; transactional rates are static.
+        $autoUpdate      = !$isTransactional && $request->boolean('autoUpdate', true);
+
+        // The default currency must always be enabled.
+        if ($isDefault && $request->has('enabled') && !$request->boolean('enabled')) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'The default currency must be enabled.',
+            ], 422);
+        }
+
+        // A transactional currency needs a payment method that accepts it.
+        if ($isTransactional && !$isDefault && $this->paymentMethodsFor($storeId, $code) === []) {
+            return response()->json([
+                'status'  => false,
+                'message' => "No enabled payment method accepts {$code}. Configure a payment method for {$code}, or add it as display-only (transacting currency = default).",
+                'errors'  => ['isTransactional' => ['No eligible payment method for this currency.']],
+            ], 422);
+        }
+
+        // Rate = "1 current default currency = X of this currency".
+        // Not sent → take the live rate (same source as "Get current rate").
+        $exchangeRate = $validated['exchangeRate'] ?? null;
+        $rateSource   = Currency::RATE_SOURCE_MANUAL;
+        if ($exchangeRate === null && $existingDefault) {
+            $exchangeRate = $this->rates()->fetchRate($existingDefault->code, $code);
+            if ($exchangeRate === null) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => "Could not load a live rate for {$existingDefault->code}→{$code}. Enter the exchange rate manually.",
+                    'errors'  => ['exchangeRate' => ['Exchange rate is required.']],
+                ], 422);
+            }
+            $exchangeRate = round($exchangeRate, 6);
+            $rateSource   = Currency::RATE_SOURCE_PROVIDER;
+        }
+        if (!$existingDefault) {
+            $exchangeRate = 1;
+        }
+
+        $currency = DB::connection('tenant')->transaction(function () use (
+            $storeId, $code, $validated, $request, $isDefault, $isTransactional, $autoUpdate, $exchangeRate,
+            $catalogEntry, $countries, $rateSource
+        ) {
+            // Agar isDefault true hai to pehle wali hata do
+            if ($isDefault) {
+                Currency::where('store_id', $storeId)
+                    ->where('is_default', true)
+                    ->update(['is_default' => false]);
+            }
+
+            $currency = Currency::create([
+                'store_id'              => $storeId,
+                'code'                  => $code,
+                'name'                  => $validated['name'],
+                // Not sent → catalog (CLDR) values.
+                'symbol'                => $validated['symbol'] ?? $catalogEntry['symbol'],
+                'symbol_location'       => $validated['symbolLocation'] ?? 'left',
+                'decimal_token'         => $validated['decimalToken'] ?? '.',
+                'thousands_token'       => $validated['thousandsToken'] ?? ',',
+                'decimal_places'        => $validated['decimalPlaces'] ?? $catalogEntry['decimalPlaces'],
+                'exchange_rate'         => $exchangeRate,
+                'rate_source'           => $rateSource,
+                'rate_updated_at'       => now(),
+                'is_transactional'      => $isTransactional,
+                'auto_update'           => $isDefault ? false : $autoUpdate,
+                'default_for_countries' => $countries,
+                'enabled'               => $isDefault ? true : $request->boolean('enabled', true),
+                'is_default'            => $isDefault,
+            ]);
+
+            // New default: re-express all rates against it (its rate → 1).
+            if ($isDefault) {
+                $this->rates()->rebaseToDefault((int) $storeId);
+            }
+
+            return $currency;
+        });
 
         return response()->json([
             'status'  => true,
             'message' => 'Currency added successfully',
-            'data'    => $this->formatCurrency($currency),
+            'data'    => $this->formatCurrency($currency->fresh()),
         ], 201);
     }
 
@@ -333,12 +556,43 @@ class CurrencyController extends Controller
             'decimalToken'        => 'nullable|string|size:1',
             'thousandsToken'      => 'nullable|string|size:1',
             'decimalPlaces'       => 'integer|min:0|max:6',
-            'exchangeRate'        => 'nullable|numeric|min:0',
+            'exchangeRate'        => 'nullable|numeric|gt:0|max:999999999',
             'isTransactional'     => 'boolean',
             'autoUpdate'          => 'boolean',
             'defaultForCountries' => 'nullable|array',
+            'defaultForCountries.*' => 'string|size:2',
             'enabled'             => 'boolean',
         ]);
+
+        // The default currency must always be enabled.
+        if ($currency->is_default && $request->has('enabled') && !$request->boolean('enabled')) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'The default currency cannot be disabled. Set another currency as default first.',
+            ], 422);
+        }
+
+        if (isset($validated['defaultForCountries'])) {
+            [$countries, $countryError] = $this->validateCountryDefaults(
+                $storeId,
+                $validated['defaultForCountries'],
+                $currency->id
+            );
+            if ($countryError) {
+                return $countryError;
+            }
+            $validated['defaultForCountries'] = $countries;
+        }
+
+        // Becoming transactional needs a payment method that accepts it.
+        if (!$currency->is_default && $request->boolean('isTransactional') && !$currency->is_transactional
+            && $this->paymentMethodsFor($storeId, $currency->code) === []) {
+            return response()->json([
+                'status'  => false,
+                'message' => "No enabled payment method accepts {$currency->code}. Configure a payment method for {$currency->code} first, or keep it display-only.",
+                'errors'  => ['isTransactional' => ['No eligible payment method for this currency.']],
+            ], 422);
+        }
 
         $data = [];
 
@@ -348,11 +602,43 @@ class CurrencyController extends Controller
         if (isset($validated['decimalToken'])) $data['decimal_token'] = $validated['decimalToken'];
         if (isset($validated['thousandsToken'])) $data['thousands_token'] = $validated['thousandsToken'];
         if (isset($validated['decimalPlaces'])) $data['decimal_places'] = $validated['decimalPlaces'];
-        if (isset($validated['exchangeRate'])) $data['exchange_rate'] = $validated['exchangeRate'];
+        if (isset($validated['exchangeRate'])) {
+            $data['exchange_rate']   = $validated['exchangeRate'];
+            $data['rate_source']     = Currency::RATE_SOURCE_MANUAL;
+            $data['rate_updated_at'] = now();
+        }
         if ($request->has('isTransactional')) $data['is_transactional'] = $request->boolean('isTransactional');
         if ($request->has('autoUpdate')) $data['auto_update'] = $request->boolean('autoUpdate');
         if (isset($validated['defaultForCountries'])) $data['default_for_countries'] = $validated['defaultForCountries'];
         if ($request->has('enabled')) $data['enabled'] = $request->boolean('enabled');
+
+        if ($currency->is_default) {
+            // Default currency: rate is always 1, always transactional,
+            // never auto-updated (it is the base of every other rate).
+            $data['exchange_rate']    = 1;
+            $data['is_transactional'] = true;
+            $data['auto_update']      = false;
+            unset($data['rate_source'], $data['rate_updated_at']);
+        } else {
+            $willBeTransactional = $data['is_transactional'] ?? $currency->is_transactional;
+            $willAutoUpdate      = $data['auto_update'] ?? $currency->auto_update;
+
+            // BigCommerce: transactional currencies use a static rate.
+            if ($willBeTransactional) {
+                $data['auto_update'] = false;
+            } elseif ($willAutoUpdate && !isset($validated['exchangeRate'])
+                && (!$currency->auto_update || $currency->is_transactional)) {
+                // Automatic rate switched on now → load the live rate at once
+                // instead of waiting for the 4-hour job.
+                $default = Currency::getDefaultForStore($storeId);
+                $live    = $default ? $this->rates()->fetchRate($default->code, $currency->code) : null;
+                if ($live !== null) {
+                    $data['exchange_rate']   = round($live, 6);
+                    $data['rate_source']     = Currency::RATE_SOURCE_PROVIDER;
+                    $data['rate_updated_at'] = now();
+                }
+            }
+        }
 
         $currency->update($data);
 
@@ -374,14 +660,40 @@ class CurrencyController extends Controller
             return response()->json(['status' => false, 'message' => 'Unauthorized'], 403);
         }
 
-        Currency::where('store_id', $storeId)
-            ->where('is_default', true)
-            ->update(['is_default' => false]);
+        // Protected operation: the default must be an enabled currency.
+        // Catalog prices are NOT recalculated and historical orders keep
+        // their own currency snapshot; only exchange rates are re-based.
+        if (!$currency->enabled) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Enable this currency before setting it as the default.',
+            ], 422);
+        }
 
-        $currency->update([
-            'is_default'       => true,
-            'is_transactional' => true,
-        ]);
+        if ($currency->is_default) {
+            return response()->json([
+                'status'  => true,
+                'message' => 'Currency is already the default',
+                'data'    => $this->formatCurrency($currency),
+            ]);
+        }
+
+        DB::connection('tenant')->transaction(function () use ($storeId, $currency) {
+            Currency::where('store_id', $storeId)
+                ->where('is_default', true)
+                ->update(['is_default' => false]);
+
+            $currency->update([
+                'is_default'       => true,
+                'is_transactional' => true,
+                'auto_update'      => false,
+                'enabled'          => true,
+            ]);
+
+            // Rates were relative to the old default; re-express them
+            // against the new one (new default → 1, others ÷ its old rate).
+            $this->rates()->rebaseToDefault((int) $storeId);
+        });
 
         return response()->json([
             'status'  => true,
@@ -422,11 +734,22 @@ class CurrencyController extends Controller
     public function getCurrentRate(Request $request)
     {
         $request->validate([
-            'from' => 'required|string|size:3',
+            'from' => 'nullable|string|size:3',
             'to'   => 'required|string|size:3',
         ]);
 
-        $from = strtoupper($request->from);
+        // `from` omitted → the store's default currency (rates are always
+        // "1 default = X currency").
+        $from = $request->from;
+        if (!$from) {
+            $default = Currency::getDefaultForStore($this->getStoreId());
+            if (!$default) {
+                return response()->json(['status' => false, 'message' => 'No default currency found.'], 404);
+            }
+            $from = $default->code;
+        }
+
+        $from = strtoupper($from);
         $to   = strtoupper($request->to);
 
         try {
@@ -446,5 +769,250 @@ class CurrencyController extends Controller
         } catch (\Exception $e) {
             return response()->json(['status' => false, 'message' => 'Rate service unavailable'], 503);
         }
+    }
+
+    /**
+     * POST /currencies/{currency}/refresh-rate
+     * Fetch the live rate (default → this currency) and save it now.
+     * On provider failure the previous rate is kept (503).
+     */
+    public function refreshRate(Currency $currency)
+    {
+        $storeId = $this->getStoreId();
+
+        if ($currency->store_id != $storeId) {
+            return response()->json(['status' => false, 'message' => 'Unauthorized'], 403);
+        }
+
+        if ($currency->is_default) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'The default currency rate is always 1.',
+            ], 422);
+        }
+
+        $result = $this->rates()->refreshOne($currency);
+
+        if (!$result['ok']) {
+            return response()->json([
+                'status'  => false,
+                'message' => $result['error'] . ' The previous rate was kept.',
+                'data'    => $this->formatCurrency($currency->fresh()),
+            ], 503);
+        }
+
+        return response()->json([
+            'status'  => true,
+            'message' => 'Exchange rate updated',
+            'data'    => $this->formatCurrency($currency->fresh()),
+        ]);
+    }
+
+    /**
+     * POST /currencies/refresh-rates
+     * Run the automatic update now for this store (same rules as the
+     * 4-hour job: display-only currencies with autoUpdate on).
+     */
+    public function refreshRates()
+    {
+        $storeId = $this->getStoreId();
+        $result  = $this->rates()->refreshAutoRates((int) $storeId);
+
+        return response()->json([
+            'status' => true,
+            'data'   => [
+                'updated' => $result['updated'],
+                'failed'  => $result['missing'],
+            ],
+        ]);
+    }
+
+    /**
+     * GET /currencies/convert-preview?amount=100[&currencyId=5]
+     * Converts a default-currency amount into one (or every enabled)
+     * store currency using the saved rates. Read-only.
+     */
+    public function convertPreview(Request $request)
+    {
+        $storeId = $this->getStoreId();
+
+        $validated = $request->validate([
+            'amount'     => 'required|numeric|min:0|max:999999999',
+            'currencyId' => 'nullable|integer',
+        ]);
+
+        $currencies = Currency::where('store_id', $storeId)
+            ->when($validated['currencyId'] ?? null, fn($q, $id) => $q->where('id', $id))
+            ->orderBy('is_default', 'desc')
+            ->orderBy('code')
+            ->get();
+
+        if ($currencies->isEmpty()) {
+            return response()->json(['status' => false, 'message' => 'Currency not found'], 404);
+        }
+
+        return response()->json([
+            'status' => true,
+            'data'   => $this->conversionRows((string) $validated['amount'], $currencies, $storeId),
+        ]);
+    }
+
+    /**
+     * Shared by dashboard preview and storefront convert.
+     */
+    private function conversionRows(string $amount, $currencies, $storeId): array
+    {
+        $converter = app(CurrencyConverter::class);
+        $default   = Currency::getDefaultForStore($storeId);
+
+        return $currencies->map(function (Currency $currency) use ($converter, $amount, $default) {
+            try {
+                $converted = $converter->fromDefault($amount, $currency);
+            } catch (\InvalidArgumentException $e) {
+                return [
+                    'currencyId' => $currency->id,
+                    'code'       => $currency->code,
+                    'error'      => $e->getMessage(),
+                ];
+            }
+
+            $chargeCurrency = $currency->isDisplayOnly() ? $default : $currency;
+
+            return [
+                'currencyId'      => $currency->id,
+                'code'            => $currency->code,
+                'exchangeRate'    => $currency->is_default ? '1.000000' : (string) $currency->exchange_rate,
+                'amount'          => $converted,
+                'formatted'       => $converter->format($converted, $currency),
+                'isDisplayOnly'   => $currency->isDisplayOnly(),
+                // What checkout would charge for this amount.
+                'chargeCurrency'  => $chargeCurrency?->code,
+                'chargeAmount'    => $chargeCurrency ? $converter->fromDefault($amount, $chargeCurrency) : null,
+            ];
+        })->values()->all();
+    }
+
+    // ------------------------------------------------------------------
+    // Storefront (public, X-Store-Hash) endpoints
+    // ------------------------------------------------------------------
+
+    /**
+     * Storefront-safe currency payload (no internal tracking fields).
+     */
+    private function formatStorefrontCurrency(Currency $currency): array
+    {
+        return [
+            'id'                  => $currency->id,
+            'code'                => $currency->code,
+            'name'                => $currency->name,
+            'symbol'              => $currency->symbol,
+            'symbolLocation'      => $currency->symbol_location,
+            'decimalToken'        => $currency->decimal_token,
+            'thousandsToken'      => $currency->thousands_token,
+            'decimalPlaces'       => $currency->decimal_places,
+            'exchangeRate'        => $currency->is_default ? '1.000000' : $currency->exchange_rate,
+            'isDefault'           => $currency->is_default,
+            'isTransactional'     => $currency->is_transactional,
+            'isDisplayOnly'       => $currency->isDisplayOnly(),
+            'defaultForCountries' => $currency->default_for_countries ?? [],
+            'rateUpdatedAt'       => $currency->rate_updated_at,
+        ];
+    }
+
+    /**
+     * GET /web/currencies/default
+     */
+    public function webDefault()
+    {
+        $storeId = $this->getStoreId();
+        $default = Currency::where('store_id', $storeId)->where('is_default', true)->where('enabled', true)->first();
+
+        if (!$default) {
+            return response()->json(['status' => false, 'message' => 'No default currency found.'], 404);
+        }
+
+        return response()->json(['status' => true, 'data' => $this->formatStorefrontCurrency($default)]);
+    }
+
+    /**
+     * GET /web/currencies/for-country?country=PK
+     * The enabled currency the merchant mapped to this country, or the store
+     * default (fallback). `matched` tells the storefront which one it got.
+     */
+    public function webForCountry(Request $request)
+    {
+        $storeId = $this->getStoreId();
+
+        $validated = $request->validate(['country' => 'required|string|size:2']);
+        $country   = strtoupper($validated['country']);
+
+        $enabled = Currency::where('store_id', $storeId)->where('enabled', true)
+            ->orderBy('is_default', 'desc')->orderBy('code')->get();
+        $default = $enabled->firstWhere('is_default', true);
+
+        if (!$default) {
+            return response()->json(['status' => false, 'message' => 'No default currency found.'], 404);
+        }
+
+        $mapped = $enabled->first(fn(Currency $c) => in_array(
+            $country,
+            array_map(fn($x) => strtoupper((string) $x), (array) $c->default_for_countries),
+            true
+        ));
+
+        return response()->json([
+            'status' => true,
+            'data'   => [
+                'country'  => $country,
+                'matched'  => (bool) $mapped,
+                'currency' => $this->formatStorefrontCurrency($mapped ?? $default),
+            ],
+        ]);
+    }
+
+    /**
+     * GET /web/currencies/convert?currencyId=5&amounts[]=10&amounts[]=19.99
+     * Server-side conversion of default-currency amounts for display.
+     * Uses only saved rates; client-provided rates are never accepted.
+     */
+    public function webConvert(Request $request)
+    {
+        $storeId = $this->getStoreId();
+
+        $validated = $request->validate([
+            'currencyId' => 'required|integer',
+            'amounts'    => 'required|array|min:1|max:200',
+            'amounts.*'  => 'numeric|min:0|max:999999999',
+        ]);
+
+        $currency = Currency::where('store_id', $storeId)->where('enabled', true)
+            ->where('id', $validated['currencyId'])->first();
+
+        if (!$currency) {
+            return response()->json(['status' => false, 'message' => 'Currency not found or disabled.'], 404);
+        }
+
+        $converter = app(CurrencyConverter::class);
+
+        try {
+            $amounts = array_map(fn($amount) => [
+                'original'  => (string) $amount,
+                'amount'    => $converter->fromDefault((string) $amount, $currency),
+                'formatted' => $converter->format($converter->fromDefault((string) $amount, $currency), $currency),
+            ], array_values($validated['amounts']));
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+        }
+
+        $default = Currency::getDefaultForStore($storeId);
+
+        return response()->json([
+            'status' => true,
+            'data'   => [
+                'currency'       => $this->formatStorefrontCurrency($currency),
+                'chargeCurrency' => $currency->isDisplayOnly() ? $default?->code : $currency->code,
+                'amounts'        => $amounts,
+            ],
+        ]);
     }
 }

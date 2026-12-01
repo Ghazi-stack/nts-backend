@@ -22,6 +22,10 @@ class Currency extends Model
         'thousands_token',
         'decimal_places',
         'exchange_rate',
+        'rate_source',
+        'rate_updated_at',
+        'rate_last_attempt_at',
+        'rate_last_error',
         'is_default',
         'is_transactional',
         'auto_update',
@@ -36,7 +40,24 @@ class Currency extends Model
         'auto_update'           => 'boolean',
         'enabled'               => 'boolean',
         'exchange_rate'         => 'decimal:6',
+        'rate_updated_at'       => 'datetime',
+        'rate_last_attempt_at'  => 'datetime',
     ];
+
+    public const RATE_SOURCE_MANUAL   = 'manual';
+    public const RATE_SOURCE_PROVIDER = 'frankfurter';
+
+    /** Display-only (BigCommerce "active") currency: shown, but charged in the default. */
+    public function isDisplayOnly(): bool
+    {
+        return !$this->is_default && !$this->is_transactional;
+    }
+
+    /** BigCommerce: dynamic (auto-updated) rates apply to display-only currencies only. */
+    public function usesDynamicRate(): bool
+    {
+        return $this->isDisplayOnly() && (bool) $this->auto_update;
+    }
 
     public function store()
     {

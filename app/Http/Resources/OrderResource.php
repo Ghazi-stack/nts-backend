@@ -30,6 +30,11 @@ class OrderResource extends JsonResource
             'currencyCode'       => $this->currency_code,
             'currencySymbol'     => $this->currency_symbol,
             'exchangeRate'       => $this->exchange_rate,
+            // Currency the shopper saw prices in (differs from currencyCode
+            // when a display-only currency was charged in the default currency).
+            'displayCurrencyCode'   => $this->display_currency_code ?? $this->currency_code,
+            'displayCurrencySymbol' => $this->display_currency_symbol ?? $this->currency_symbol,
+            'displayExchangeRate'   => $this->display_exchange_rate ?? $this->exchange_rate,
             'discountAmount'     => $this->discountAmount,
             'couponCode'         => $this->coupon_code,
             'manualDiscount' => $this->manual_discount !== null

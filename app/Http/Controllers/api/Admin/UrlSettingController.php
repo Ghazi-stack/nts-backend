@@ -648,7 +648,7 @@ class UrlSettingController extends Controller
     public function updateRedirect(Request $request, $id)
     {
         try {
-            $storeId = $this->getStoreId();
+            $storeId  = $this->getStoreId();
             $redirect = Redirect::where('store_id', $storeId)->find($id);
 
             if (!$redirect) {
@@ -668,7 +668,12 @@ class UrlSettingController extends Controller
             ]);
 
             if (isset($validated['oldUrl']) && $validated['oldUrl'] !== $redirect->old_url) {
-                if (Redirect::where('store_id', $storeId)->where('old_url', $validated['oldUrl'])->where('id', '!=', $id)->exists()) {
+                $exists = Redirect::where('store_id', $storeId)
+                    ->where('old_url', $validated['oldUrl'])
+                    ->where('id', '!=', $id)
+                    ->exists();
+
+                if ($exists) {
                     return response()->json([
                         'status'  => false,
                         'message' => 'Old URL already exists for this store.',
@@ -677,7 +682,9 @@ class UrlSettingController extends Controller
             }
 
             $redirectType = $validated['redirectType'] ?? $redirect->redirect_type;
-            $newUrl = $validated['newUrl'] ?? $redirect->new_url;
+            $entityType   = $validated['entityType'] ?? $redirect->entity_type;
+            $entityId     = $validated['entityId'] ?? $redirect->entity_id;
+            $newUrl       = $validated['newUrl'] ?? $redirect->new_url;
 
             if ($redirectType === 'dynamic' && isset($validated['entityType'], $validated['entityId'])) {
                 $generated = $this->generateDynamicUrl($validated['entityType'], $validated['entityId'], $storeId);
@@ -686,18 +693,45 @@ class UrlSettingController extends Controller
                 }
             }
 
-            $redirect->update([
-                'old_url'       => $validated['oldUrl'] ?? $redirect->old_url,
-                'redirect_type' => $redirectType,
-                'entity_type'   => $validated['entityType'] ?? $redirect->entity_type,
-                'entity_id'     => $validated['entityId'] ?? $redirect->entity_id,
-                'product_id'    => (($validated['entityType'] ?? $redirect->entity_type) === 'product')
-                    ? ($validated['entityId'] ?? $redirect->entity_id)
-                    : $redirect->product_id,
-                'domain'        => $this->getDomain(),
-                'new_url'       => $newUrl,
-                'is_active'     => $validated['isActive'] ?? $redirect->is_active,
-            ]);
+            // Redirect jis connection (tenant DB) par hai, web_pages bhi wahi hai.
+            $connection = DB::connection($redirect->getConnectionName());
+            $webPageUpdated = false;
+
+            $connection->transaction(function () use (
+                $connection,
+                $redirect,
+                $validated,
+                $redirectType,
+                $entityType,
+                $entityId,
+                $newUrl,
+                $storeId,
+                &$webPageUpdated
+            ) {
+                $redirect->update([
+                    'old_url'       => $validated['oldUrl'] ?? $redirect->old_url,
+                    'redirect_type' => $redirectType,
+                    'entity_type'   => $entityType,
+                    'entity_id'     => $entityId,
+                    'product_id'    => $entityType === 'product' ? $entityId : $redirect->product_id,
+                    'domain'        => $this->getDomain(),
+                    'new_url'       => $newUrl,
+                    'is_active'     => $validated['isActive'] ?? $redirect->is_active,
+                ]);
+
+                // Page redirect ho to web_pages ki row ka slug_with_url bhi update karo.
+                if (in_array($entityType, ['page', 'webpage'], true) && $entityId && $newUrl) {
+                    $affected = $connection->table('web_pages')
+                        ->where('id', $entityId)
+                        ->where('store_id', $storeId)
+                        ->update([
+                            'slug_with_url' => $newUrl,
+                            'updated_at'    => now(),
+                        ]);
+
+                    $webPageUpdated = $affected > 0;
+                }
+            });
 
             $fresh = $redirect->fresh();
 
@@ -705,22 +739,28 @@ class UrlSettingController extends Controller
                 'status'  => true,
                 'message' => 'Redirect updated successfully',
                 'data'    => [
-                    'id'           => $fresh->id,
-                    'storeId'      => $fresh->store_id,
-                    'productId'    => $fresh->product_id,
-                    'entityId'     => $fresh->entity_id,
-                    'entityType'   => $fresh->entity_type,
-                    'redirectType' => $fresh->redirect_type,
-                    'domain'       => $fresh->domain,
-                    'oldUrl'       => $fresh->old_url,
-                    'newUrl'       => $fresh->new_url,
-                    'isActive'     => (bool) $fresh->is_active,
-                    'createdAt'    => $fresh->created_at,
-                    'updatedAt'    => $fresh->updated_at,
+                    'id'             => $fresh->id,
+                    'storeId'        => $fresh->store_id,
+                    'productId'      => $fresh->product_id,
+                    'entityId'       => $fresh->entity_id,
+                    'entityType'     => $fresh->entity_type,
+                    'redirectType'   => $fresh->redirect_type,
+                    'domain'         => $fresh->domain,
+                    'oldUrl'         => $fresh->old_url,
+                    'newUrl'         => $fresh->new_url,
+                    'isActive'       => (bool) $fresh->is_active,
+                    'webPageUpdated' => $webPageUpdated,
+                    'createdAt'      => $fresh->created_at,
+                    'updatedAt'      => $fresh->updated_at,
                 ],
             ]);
-        } catch (\Exception $e) {
-            Log::error('Update Redirect Error: ' . $e->getMessage());
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            throw $e; // Laravel khud 422 response bhejega
+        } catch (\Throwable $e) {
+            Log::error('Update Redirect Error: ' . $e->getMessage(), [
+                'redirect_id' => $id,
+            ]);
+
             return response()->json([
                 'status'  => false,
                 'message' => 'Failed to update redirect',

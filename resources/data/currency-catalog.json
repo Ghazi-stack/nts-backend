@@ -1,0 +1,2436 @@
+{
+    "source": "Unicode CLDR 46 (cldr-numbers-full en/currencies.json, cldr-core supplemental/currencyData.json, cldr-localenames-full en/territories.json)",
+    "generatedAt": "2026-12-01",
+    "currencies": [
+        {
+            "code": "AED",
+            "name": "United Arab Emirates Dirham",
+            "symbol": "AED",
+            "narrowSymbol": "AED",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "AE",
+                    "name": "United Arab Emirates"
+                }
+            ]
+        },
+        {
+            "code": "AFN",
+            "name": "Afghan Afghani",
+            "symbol": "AFN",
+            "narrowSymbol": "؋",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "AF",
+                    "name": "Afghanistan"
+                }
+            ]
+        },
+        {
+            "code": "ALL",
+            "name": "Albanian Lek",
+            "symbol": "ALL",
+            "narrowSymbol": "ALL",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "AL",
+                    "name": "Albania"
+                }
+            ]
+        },
+        {
+            "code": "AMD",
+            "name": "Armenian Dram",
+            "symbol": "AMD",
+            "narrowSymbol": "֏",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "AM",
+                    "name": "Armenia"
+                }
+            ]
+        },
+        {
+            "code": "AOA",
+            "name": "Angolan Kwanza",
+            "symbol": "AOA",
+            "narrowSymbol": "Kz",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "AO",
+                    "name": "Angola"
+                }
+            ]
+        },
+        {
+            "code": "ARS",
+            "name": "Argentine Peso",
+            "symbol": "ARS",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "AR",
+                    "name": "Argentina"
+                }
+            ]
+        },
+        {
+            "code": "AUD",
+            "name": "Australian Dollar",
+            "symbol": "A$",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "AU",
+                    "name": "Australia"
+                },
+                {
+                    "code": "CC",
+                    "name": "Cocos (Keeling) Islands"
+                },
+                {
+                    "code": "CX",
+                    "name": "Christmas Island"
+                },
+                {
+                    "code": "HM",
+                    "name": "Heard & McDonald Islands"
+                },
+                {
+                    "code": "KI",
+                    "name": "Kiribati"
+                },
+                {
+                    "code": "NF",
+                    "name": "Norfolk Island"
+                },
+                {
+                    "code": "NR",
+                    "name": "Nauru"
+                },
+                {
+                    "code": "TV",
+                    "name": "Tuvalu"
+                }
+            ]
+        },
+        {
+            "code": "AWG",
+            "name": "Aruban Florin",
+            "symbol": "AWG",
+            "narrowSymbol": "AWG",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "AW",
+                    "name": "Aruba"
+                }
+            ]
+        },
+        {
+            "code": "AZN",
+            "name": "Azerbaijani Manat",
+            "symbol": "AZN",
+            "narrowSymbol": "₼",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "AZ",
+                    "name": "Azerbaijan"
+                }
+            ]
+        },
+        {
+            "code": "BAM",
+            "name": "Bosnia-Herzegovina Convertible Mark",
+            "symbol": "BAM",
+            "narrowSymbol": "KM",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BA",
+                    "name": "Bosnia & Herzegovina"
+                }
+            ]
+        },
+        {
+            "code": "BBD",
+            "name": "Barbadian Dollar",
+            "symbol": "BBD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BB",
+                    "name": "Barbados"
+                }
+            ]
+        },
+        {
+            "code": "BDT",
+            "name": "Bangladeshi Taka",
+            "symbol": "BDT",
+            "narrowSymbol": "৳",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BD",
+                    "name": "Bangladesh"
+                }
+            ]
+        },
+        {
+            "code": "BGN",
+            "name": "Bulgarian Lev",
+            "symbol": "BGN",
+            "narrowSymbol": "BGN",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BG",
+                    "name": "Bulgaria"
+                }
+            ]
+        },
+        {
+            "code": "BHD",
+            "name": "Bahraini Dinar",
+            "symbol": "BHD",
+            "narrowSymbol": "BHD",
+            "decimalPlaces": 3,
+            "countries": [
+                {
+                    "code": "BH",
+                    "name": "Bahrain"
+                }
+            ]
+        },
+        {
+            "code": "BIF",
+            "name": "Burundian Franc",
+            "symbol": "BIF",
+            "narrowSymbol": "BIF",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "BI",
+                    "name": "Burundi"
+                }
+            ]
+        },
+        {
+            "code": "BMD",
+            "name": "Bermudan Dollar",
+            "symbol": "BMD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BM",
+                    "name": "Bermuda"
+                }
+            ]
+        },
+        {
+            "code": "BND",
+            "name": "Brunei Dollar",
+            "symbol": "BND",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BN",
+                    "name": "Brunei"
+                }
+            ]
+        },
+        {
+            "code": "BOB",
+            "name": "Bolivian Boliviano",
+            "symbol": "BOB",
+            "narrowSymbol": "Bs",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BO",
+                    "name": "Bolivia"
+                }
+            ]
+        },
+        {
+            "code": "BRL",
+            "name": "Brazilian Real",
+            "symbol": "R$",
+            "narrowSymbol": "R$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BR",
+                    "name": "Brazil"
+                }
+            ]
+        },
+        {
+            "code": "BSD",
+            "name": "Bahamian Dollar",
+            "symbol": "BSD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BS",
+                    "name": "Bahamas"
+                }
+            ]
+        },
+        {
+            "code": "BTN",
+            "name": "Bhutanese Ngultrum",
+            "symbol": "BTN",
+            "narrowSymbol": "BTN",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BT",
+                    "name": "Bhutan"
+                }
+            ]
+        },
+        {
+            "code": "BWP",
+            "name": "Botswanan Pula",
+            "symbol": "BWP",
+            "narrowSymbol": "P",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BW",
+                    "name": "Botswana"
+                }
+            ]
+        },
+        {
+            "code": "BYN",
+            "name": "Belarusian Ruble",
+            "symbol": "BYN",
+            "narrowSymbol": "BYN",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BY",
+                    "name": "Belarus"
+                }
+            ]
+        },
+        {
+            "code": "BZD",
+            "name": "Belize Dollar",
+            "symbol": "BZD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BZ",
+                    "name": "Belize"
+                }
+            ]
+        },
+        {
+            "code": "CAD",
+            "name": "Canadian Dollar",
+            "symbol": "CA$",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "CA",
+                    "name": "Canada"
+                }
+            ]
+        },
+        {
+            "code": "CDF",
+            "name": "Congolese Franc",
+            "symbol": "CDF",
+            "narrowSymbol": "CDF",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "CD",
+                    "name": "Congo - Kinshasa"
+                }
+            ]
+        },
+        {
+            "code": "CHF",
+            "name": "Swiss Franc",
+            "symbol": "CHF",
+            "narrowSymbol": "CHF",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "CH",
+                    "name": "Switzerland"
+                },
+                {
+                    "code": "LI",
+                    "name": "Liechtenstein"
+                }
+            ]
+        },
+        {
+            "code": "CLP",
+            "name": "Chilean Peso",
+            "symbol": "CLP",
+            "narrowSymbol": "$",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "CL",
+                    "name": "Chile"
+                }
+            ]
+        },
+        {
+            "code": "CNY",
+            "name": "Chinese Yuan",
+            "symbol": "CN¥",
+            "narrowSymbol": "¥",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "CN",
+                    "name": "China"
+                }
+            ]
+        },
+        {
+            "code": "COP",
+            "name": "Colombian Peso",
+            "symbol": "COP",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "CO",
+                    "name": "Colombia"
+                }
+            ]
+        },
+        {
+            "code": "CRC",
+            "name": "Costa Rican Colón",
+            "symbol": "CRC",
+            "narrowSymbol": "₡",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "CR",
+                    "name": "Costa Rica"
+                }
+            ]
+        },
+        {
+            "code": "CUP",
+            "name": "Cuban Peso",
+            "symbol": "CUP",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "CU",
+                    "name": "Cuba"
+                }
+            ]
+        },
+        {
+            "code": "CVE",
+            "name": "Cape Verdean Escudo",
+            "symbol": "CVE",
+            "narrowSymbol": "CVE",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "CV",
+                    "name": "Cape Verde"
+                }
+            ]
+        },
+        {
+            "code": "CZK",
+            "name": "Czech Koruna",
+            "symbol": "CZK",
+            "narrowSymbol": "Kč",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "CZ",
+                    "name": "Czechia"
+                }
+            ]
+        },
+        {
+            "code": "DJF",
+            "name": "Djiboutian Franc",
+            "symbol": "DJF",
+            "narrowSymbol": "DJF",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "DJ",
+                    "name": "Djibouti"
+                }
+            ]
+        },
+        {
+            "code": "DKK",
+            "name": "Danish Krone",
+            "symbol": "DKK",
+            "narrowSymbol": "kr",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "DK",
+                    "name": "Denmark"
+                },
+                {
+                    "code": "FO",
+                    "name": "Faroe Islands"
+                },
+                {
+                    "code": "GL",
+                    "name": "Greenland"
+                }
+            ]
+        },
+        {
+            "code": "DOP",
+            "name": "Dominican Peso",
+            "symbol": "DOP",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "DO",
+                    "name": "Dominican Republic"
+                }
+            ]
+        },
+        {
+            "code": "DZD",
+            "name": "Algerian Dinar",
+            "symbol": "DZD",
+            "narrowSymbol": "DZD",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "DZ",
+                    "name": "Algeria"
+                }
+            ]
+        },
+        {
+            "code": "EGP",
+            "name": "Egyptian Pound",
+            "symbol": "EGP",
+            "narrowSymbol": "E£",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "EG",
+                    "name": "Egypt"
+                }
+            ]
+        },
+        {
+            "code": "ERN",
+            "name": "Eritrean Nakfa",
+            "symbol": "ERN",
+            "narrowSymbol": "ERN",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "ER",
+                    "name": "Eritrea"
+                }
+            ]
+        },
+        {
+            "code": "ETB",
+            "name": "Ethiopian Birr",
+            "symbol": "ETB",
+            "narrowSymbol": "ETB",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "ET",
+                    "name": "Ethiopia"
+                }
+            ]
+        },
+        {
+            "code": "EUR",
+            "name": "Euro",
+            "symbol": "€",
+            "narrowSymbol": "€",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "AD",
+                    "name": "Andorra"
+                },
+                {
+                    "code": "AT",
+                    "name": "Austria"
+                },
+                {
+                    "code": "AX",
+                    "name": "Åland Islands"
+                },
+                {
+                    "code": "BE",
+                    "name": "Belgium"
+                },
+                {
+                    "code": "BL",
+                    "name": "St. Barthélemy"
+                },
+                {
+                    "code": "CY",
+                    "name": "Cyprus"
+                },
+                {
+                    "code": "DE",
+                    "name": "Germany"
+                },
+                {
+                    "code": "EA",
+                    "name": "Ceuta & Melilla"
+                },
+                {
+                    "code": "EE",
+                    "name": "Estonia"
+                },
+                {
+                    "code": "ES",
+                    "name": "Spain"
+                },
+                {
+                    "code": "FI",
+                    "name": "Finland"
+                },
+                {
+                    "code": "FR",
+                    "name": "France"
+                },
+                {
+                    "code": "GF",
+                    "name": "French Guiana"
+                },
+                {
+                    "code": "GP",
+                    "name": "Guadeloupe"
+                },
+                {
+                    "code": "GR",
+                    "name": "Greece"
+                },
+                {
+                    "code": "HR",
+                    "name": "Croatia"
+                },
+                {
+                    "code": "IC",
+                    "name": "Canary Islands"
+                },
+                {
+                    "code": "IE",
+                    "name": "Ireland"
+                },
+                {
+                    "code": "IT",
+                    "name": "Italy"
+                },
+                {
+                    "code": "LT",
+                    "name": "Lithuania"
+                },
+                {
+                    "code": "LU",
+                    "name": "Luxembourg"
+                },
+                {
+                    "code": "LV",
+                    "name": "Latvia"
+                },
+                {
+                    "code": "MC",
+                    "name": "Monaco"
+                },
+                {
+                    "code": "ME",
+                    "name": "Montenegro"
+                },
+                {
+                    "code": "MF",
+                    "name": "St. Martin"
+                },
+                {
+                    "code": "MQ",
+                    "name": "Martinique"
+                },
+                {
+                    "code": "MT",
+                    "name": "Malta"
+                },
+                {
+                    "code": "NL",
+                    "name": "Netherlands"
+                },
+                {
+                    "code": "PM",
+                    "name": "St. Pierre & Miquelon"
+                },
+                {
+                    "code": "PT",
+                    "name": "Portugal"
+                },
+                {
+                    "code": "RE",
+                    "name": "Réunion"
+                },
+                {
+                    "code": "SI",
+                    "name": "Slovenia"
+                },
+                {
+                    "code": "SK",
+                    "name": "Slovakia"
+                },
+                {
+                    "code": "SM",
+                    "name": "San Marino"
+                },
+                {
+                    "code": "TF",
+                    "name": "French Southern Territories"
+                },
+                {
+                    "code": "VA",
+                    "name": "Vatican City"
+                },
+                {
+                    "code": "XK",
+                    "name": "Kosovo"
+                },
+                {
+                    "code": "YT",
+                    "name": "Mayotte"
+                }
+            ]
+        },
+        {
+            "code": "FJD",
+            "name": "Fijian Dollar",
+            "symbol": "FJD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "FJ",
+                    "name": "Fiji"
+                }
+            ]
+        },
+        {
+            "code": "FKP",
+            "name": "Falkland Islands Pound",
+            "symbol": "FKP",
+            "narrowSymbol": "£",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "FK",
+                    "name": "Falkland Islands"
+                }
+            ]
+        },
+        {
+            "code": "GBP",
+            "name": "British Pound",
+            "symbol": "£",
+            "narrowSymbol": "£",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "GB",
+                    "name": "United Kingdom"
+                },
+                {
+                    "code": "GG",
+                    "name": "Guernsey"
+                },
+                {
+                    "code": "GS",
+                    "name": "South Georgia & South Sandwich Islands"
+                },
+                {
+                    "code": "IM",
+                    "name": "Isle of Man"
+                },
+                {
+                    "code": "JE",
+                    "name": "Jersey"
+                },
+                {
+                    "code": "TA",
+                    "name": "Tristan da Cunha"
+                }
+            ]
+        },
+        {
+            "code": "GEL",
+            "name": "Georgian Lari",
+            "symbol": "GEL",
+            "narrowSymbol": "₾",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "GE",
+                    "name": "Georgia"
+                }
+            ]
+        },
+        {
+            "code": "GHS",
+            "name": "Ghanaian Cedi",
+            "symbol": "GHS",
+            "narrowSymbol": "GH₵",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "GH",
+                    "name": "Ghana"
+                }
+            ]
+        },
+        {
+            "code": "GIP",
+            "name": "Gibraltar Pound",
+            "symbol": "GIP",
+            "narrowSymbol": "£",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "GI",
+                    "name": "Gibraltar"
+                }
+            ]
+        },
+        {
+            "code": "GMD",
+            "name": "Gambian Dalasi",
+            "symbol": "GMD",
+            "narrowSymbol": "GMD",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "GM",
+                    "name": "Gambia"
+                }
+            ]
+        },
+        {
+            "code": "GNF",
+            "name": "Guinean Franc",
+            "symbol": "GNF",
+            "narrowSymbol": "FG",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "GN",
+                    "name": "Guinea"
+                }
+            ]
+        },
+        {
+            "code": "GTQ",
+            "name": "Guatemalan Quetzal",
+            "symbol": "GTQ",
+            "narrowSymbol": "Q",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "GT",
+                    "name": "Guatemala"
+                }
+            ]
+        },
+        {
+            "code": "GYD",
+            "name": "Guyanaese Dollar",
+            "symbol": "GYD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "GY",
+                    "name": "Guyana"
+                }
+            ]
+        },
+        {
+            "code": "HKD",
+            "name": "Hong Kong Dollar",
+            "symbol": "HK$",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "HK",
+                    "name": "Hong Kong SAR China"
+                }
+            ]
+        },
+        {
+            "code": "HNL",
+            "name": "Honduran Lempira",
+            "symbol": "HNL",
+            "narrowSymbol": "L",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "HN",
+                    "name": "Honduras"
+                }
+            ]
+        },
+        {
+            "code": "HTG",
+            "name": "Haitian Gourde",
+            "symbol": "HTG",
+            "narrowSymbol": "HTG",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "HT",
+                    "name": "Haiti"
+                }
+            ]
+        },
+        {
+            "code": "HUF",
+            "name": "Hungarian Forint",
+            "symbol": "HUF",
+            "narrowSymbol": "Ft",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "HU",
+                    "name": "Hungary"
+                }
+            ]
+        },
+        {
+            "code": "IDR",
+            "name": "Indonesian Rupiah",
+            "symbol": "IDR",
+            "narrowSymbol": "Rp",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "ID",
+                    "name": "Indonesia"
+                }
+            ]
+        },
+        {
+            "code": "ILS",
+            "name": "Israeli New Shekel",
+            "symbol": "₪",
+            "narrowSymbol": "₪",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "IL",
+                    "name": "Israel"
+                },
+                {
+                    "code": "PS",
+                    "name": "Palestinian Territories"
+                }
+            ]
+        },
+        {
+            "code": "INR",
+            "name": "Indian Rupee",
+            "symbol": "₹",
+            "narrowSymbol": "₹",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BT",
+                    "name": "Bhutan"
+                },
+                {
+                    "code": "IN",
+                    "name": "India"
+                }
+            ]
+        },
+        {
+            "code": "IQD",
+            "name": "Iraqi Dinar",
+            "symbol": "IQD",
+            "narrowSymbol": "IQD",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "IQ",
+                    "name": "Iraq"
+                }
+            ]
+        },
+        {
+            "code": "IRR",
+            "name": "Iranian Rial",
+            "symbol": "IRR",
+            "narrowSymbol": "IRR",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "IR",
+                    "name": "Iran"
+                }
+            ]
+        },
+        {
+            "code": "ISK",
+            "name": "Icelandic Króna",
+            "symbol": "ISK",
+            "narrowSymbol": "kr",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "IS",
+                    "name": "Iceland"
+                }
+            ]
+        },
+        {
+            "code": "JMD",
+            "name": "Jamaican Dollar",
+            "symbol": "JMD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "JM",
+                    "name": "Jamaica"
+                }
+            ]
+        },
+        {
+            "code": "JOD",
+            "name": "Jordanian Dinar",
+            "symbol": "JOD",
+            "narrowSymbol": "JOD",
+            "decimalPlaces": 3,
+            "countries": [
+                {
+                    "code": "JO",
+                    "name": "Jordan"
+                },
+                {
+                    "code": "PS",
+                    "name": "Palestinian Territories"
+                }
+            ]
+        },
+        {
+            "code": "JPY",
+            "name": "Japanese Yen",
+            "symbol": "¥",
+            "narrowSymbol": "¥",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "JP",
+                    "name": "Japan"
+                }
+            ]
+        },
+        {
+            "code": "KES",
+            "name": "Kenyan Shilling",
+            "symbol": "KES",
+            "narrowSymbol": "KES",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "KE",
+                    "name": "Kenya"
+                }
+            ]
+        },
+        {
+            "code": "KGS",
+            "name": "Kyrgystani Som",
+            "symbol": "KGS",
+            "narrowSymbol": "⃀",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "KG",
+                    "name": "Kyrgyzstan"
+                }
+            ]
+        },
+        {
+            "code": "KHR",
+            "name": "Cambodian Riel",
+            "symbol": "KHR",
+            "narrowSymbol": "៛",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "KH",
+                    "name": "Cambodia"
+                }
+            ]
+        },
+        {
+            "code": "KMF",
+            "name": "Comorian Franc",
+            "symbol": "KMF",
+            "narrowSymbol": "CF",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "KM",
+                    "name": "Comoros"
+                }
+            ]
+        },
+        {
+            "code": "KPW",
+            "name": "North Korean Won",
+            "symbol": "KPW",
+            "narrowSymbol": "₩",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "KP",
+                    "name": "North Korea"
+                }
+            ]
+        },
+        {
+            "code": "KRW",
+            "name": "South Korean Won",
+            "symbol": "₩",
+            "narrowSymbol": "₩",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "KR",
+                    "name": "South Korea"
+                }
+            ]
+        },
+        {
+            "code": "KWD",
+            "name": "Kuwaiti Dinar",
+            "symbol": "KWD",
+            "narrowSymbol": "KWD",
+            "decimalPlaces": 3,
+            "countries": [
+                {
+                    "code": "KW",
+                    "name": "Kuwait"
+                }
+            ]
+        },
+        {
+            "code": "KYD",
+            "name": "Cayman Islands Dollar",
+            "symbol": "KYD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "KY",
+                    "name": "Cayman Islands"
+                }
+            ]
+        },
+        {
+            "code": "KZT",
+            "name": "Kazakhstani Tenge",
+            "symbol": "KZT",
+            "narrowSymbol": "₸",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "KZ",
+                    "name": "Kazakhstan"
+                }
+            ]
+        },
+        {
+            "code": "LAK",
+            "name": "Laotian Kip",
+            "symbol": "LAK",
+            "narrowSymbol": "₭",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "LA",
+                    "name": "Laos"
+                }
+            ]
+        },
+        {
+            "code": "LBP",
+            "name": "Lebanese Pound",
+            "symbol": "LBP",
+            "narrowSymbol": "L£",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "LB",
+                    "name": "Lebanon"
+                }
+            ]
+        },
+        {
+            "code": "LKR",
+            "name": "Sri Lankan Rupee",
+            "symbol": "LKR",
+            "narrowSymbol": "Rs",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "LK",
+                    "name": "Sri Lanka"
+                }
+            ]
+        },
+        {
+            "code": "LRD",
+            "name": "Liberian Dollar",
+            "symbol": "LRD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "LR",
+                    "name": "Liberia"
+                }
+            ]
+        },
+        {
+            "code": "LSL",
+            "name": "Lesotho Loti",
+            "symbol": "LSL",
+            "narrowSymbol": "LSL",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "LS",
+                    "name": "Lesotho"
+                }
+            ]
+        },
+        {
+            "code": "LYD",
+            "name": "Libyan Dinar",
+            "symbol": "LYD",
+            "narrowSymbol": "LYD",
+            "decimalPlaces": 3,
+            "countries": [
+                {
+                    "code": "LY",
+                    "name": "Libya"
+                }
+            ]
+        },
+        {
+            "code": "MAD",
+            "name": "Moroccan Dirham",
+            "symbol": "MAD",
+            "narrowSymbol": "MAD",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "EH",
+                    "name": "Western Sahara"
+                },
+                {
+                    "code": "MA",
+                    "name": "Morocco"
+                }
+            ]
+        },
+        {
+            "code": "MDL",
+            "name": "Moldovan Leu",
+            "symbol": "MDL",
+            "narrowSymbol": "MDL",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "MD",
+                    "name": "Moldova"
+                }
+            ]
+        },
+        {
+            "code": "MGA",
+            "name": "Malagasy Ariary",
+            "symbol": "MGA",
+            "narrowSymbol": "Ar",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "MG",
+                    "name": "Madagascar"
+                }
+            ]
+        },
+        {
+            "code": "MKD",
+            "name": "Macedonian Denar",
+            "symbol": "MKD",
+            "narrowSymbol": "MKD",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "MK",
+                    "name": "North Macedonia"
+                }
+            ]
+        },
+        {
+            "code": "MMK",
+            "name": "Myanmar Kyat",
+            "symbol": "MMK",
+            "narrowSymbol": "K",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "MM",
+                    "name": "Myanmar (Burma)"
+                }
+            ]
+        },
+        {
+            "code": "MNT",
+            "name": "Mongolian Tugrik",
+            "symbol": "MNT",
+            "narrowSymbol": "₮",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "MN",
+                    "name": "Mongolia"
+                }
+            ]
+        },
+        {
+            "code": "MOP",
+            "name": "Macanese Pataca",
+            "symbol": "MOP",
+            "narrowSymbol": "MOP",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "MO",
+                    "name": "Macao SAR China"
+                }
+            ]
+        },
+        {
+            "code": "MRU",
+            "name": "Mauritanian Ouguiya",
+            "symbol": "MRU",
+            "narrowSymbol": "MRU",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "MR",
+                    "name": "Mauritania"
+                }
+            ]
+        },
+        {
+            "code": "MUR",
+            "name": "Mauritian Rupee",
+            "symbol": "MUR",
+            "narrowSymbol": "Rs",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "MU",
+                    "name": "Mauritius"
+                }
+            ]
+        },
+        {
+            "code": "MVR",
+            "name": "Maldivian Rufiyaa",
+            "symbol": "MVR",
+            "narrowSymbol": "MVR",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "MV",
+                    "name": "Maldives"
+                }
+            ]
+        },
+        {
+            "code": "MWK",
+            "name": "Malawian Kwacha",
+            "symbol": "MWK",
+            "narrowSymbol": "MWK",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "MW",
+                    "name": "Malawi"
+                }
+            ]
+        },
+        {
+            "code": "MXN",
+            "name": "Mexican Peso",
+            "symbol": "MX$",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "MX",
+                    "name": "Mexico"
+                }
+            ]
+        },
+        {
+            "code": "MYR",
+            "name": "Malaysian Ringgit",
+            "symbol": "MYR",
+            "narrowSymbol": "RM",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "MY",
+                    "name": "Malaysia"
+                }
+            ]
+        },
+        {
+            "code": "MZN",
+            "name": "Mozambican Metical",
+            "symbol": "MZN",
+            "narrowSymbol": "MZN",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "MZ",
+                    "name": "Mozambique"
+                }
+            ]
+        },
+        {
+            "code": "NAD",
+            "name": "Namibian Dollar",
+            "symbol": "NAD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "NA",
+                    "name": "Namibia"
+                }
+            ]
+        },
+        {
+            "code": "NGN",
+            "name": "Nigerian Naira",
+            "symbol": "NGN",
+            "narrowSymbol": "₦",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "NG",
+                    "name": "Nigeria"
+                }
+            ]
+        },
+        {
+            "code": "NIO",
+            "name": "Nicaraguan Córdoba",
+            "symbol": "NIO",
+            "narrowSymbol": "C$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "NI",
+                    "name": "Nicaragua"
+                }
+            ]
+        },
+        {
+            "code": "NOK",
+            "name": "Norwegian Krone",
+            "symbol": "NOK",
+            "narrowSymbol": "kr",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "BV",
+                    "name": "Bouvet Island"
+                },
+                {
+                    "code": "NO",
+                    "name": "Norway"
+                },
+                {
+                    "code": "SJ",
+                    "name": "Svalbard & Jan Mayen"
+                }
+            ]
+        },
+        {
+            "code": "NPR",
+            "name": "Nepalese Rupee",
+            "symbol": "NPR",
+            "narrowSymbol": "Rs",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "NP",
+                    "name": "Nepal"
+                }
+            ]
+        },
+        {
+            "code": "NZD",
+            "name": "New Zealand Dollar",
+            "symbol": "NZ$",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "CK",
+                    "name": "Cook Islands"
+                },
+                {
+                    "code": "NU",
+                    "name": "Niue"
+                },
+                {
+                    "code": "NZ",
+                    "name": "New Zealand"
+                },
+                {
+                    "code": "PN",
+                    "name": "Pitcairn Islands"
+                },
+                {
+                    "code": "TK",
+                    "name": "Tokelau"
+                }
+            ]
+        },
+        {
+            "code": "OMR",
+            "name": "Omani Rial",
+            "symbol": "OMR",
+            "narrowSymbol": "OMR",
+            "decimalPlaces": 3,
+            "countries": [
+                {
+                    "code": "OM",
+                    "name": "Oman"
+                }
+            ]
+        },
+        {
+            "code": "PAB",
+            "name": "Panamanian Balboa",
+            "symbol": "PAB",
+            "narrowSymbol": "PAB",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "PA",
+                    "name": "Panama"
+                }
+            ]
+        },
+        {
+            "code": "PEN",
+            "name": "Peruvian Sol",
+            "symbol": "PEN",
+            "narrowSymbol": "PEN",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "PE",
+                    "name": "Peru"
+                }
+            ]
+        },
+        {
+            "code": "PGK",
+            "name": "Papua New Guinean Kina",
+            "symbol": "PGK",
+            "narrowSymbol": "PGK",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "PG",
+                    "name": "Papua New Guinea"
+                }
+            ]
+        },
+        {
+            "code": "PHP",
+            "name": "Philippine Peso",
+            "symbol": "₱",
+            "narrowSymbol": "₱",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "PH",
+                    "name": "Philippines"
+                }
+            ]
+        },
+        {
+            "code": "PKR",
+            "name": "Pakistani Rupee",
+            "symbol": "PKR",
+            "narrowSymbol": "Rs",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "PK",
+                    "name": "Pakistan"
+                }
+            ]
+        },
+        {
+            "code": "PLN",
+            "name": "Polish Zloty",
+            "symbol": "PLN",
+            "narrowSymbol": "zł",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "PL",
+                    "name": "Poland"
+                }
+            ]
+        },
+        {
+            "code": "PYG",
+            "name": "Paraguayan Guarani",
+            "symbol": "PYG",
+            "narrowSymbol": "₲",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "PY",
+                    "name": "Paraguay"
+                }
+            ]
+        },
+        {
+            "code": "QAR",
+            "name": "Qatari Riyal",
+            "symbol": "QAR",
+            "narrowSymbol": "QAR",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "QA",
+                    "name": "Qatar"
+                }
+            ]
+        },
+        {
+            "code": "RON",
+            "name": "Romanian Leu",
+            "symbol": "RON",
+            "narrowSymbol": "lei",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "RO",
+                    "name": "Romania"
+                }
+            ]
+        },
+        {
+            "code": "RSD",
+            "name": "Serbian Dinar",
+            "symbol": "RSD",
+            "narrowSymbol": "RSD",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "RS",
+                    "name": "Serbia"
+                }
+            ]
+        },
+        {
+            "code": "RUB",
+            "name": "Russian Ruble",
+            "symbol": "RUB",
+            "narrowSymbol": "₽",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "RU",
+                    "name": "Russia"
+                }
+            ]
+        },
+        {
+            "code": "RWF",
+            "name": "Rwandan Franc",
+            "symbol": "RWF",
+            "narrowSymbol": "RF",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "RW",
+                    "name": "Rwanda"
+                }
+            ]
+        },
+        {
+            "code": "SAR",
+            "name": "Saudi Riyal",
+            "symbol": "SAR",
+            "narrowSymbol": "SAR",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "SA",
+                    "name": "Saudi Arabia"
+                }
+            ]
+        },
+        {
+            "code": "SBD",
+            "name": "Solomon Islands Dollar",
+            "symbol": "SBD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "SB",
+                    "name": "Solomon Islands"
+                }
+            ]
+        },
+        {
+            "code": "SCR",
+            "name": "Seychellois Rupee",
+            "symbol": "SCR",
+            "narrowSymbol": "SCR",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "SC",
+                    "name": "Seychelles"
+                }
+            ]
+        },
+        {
+            "code": "SDG",
+            "name": "Sudanese Pound",
+            "symbol": "SDG",
+            "narrowSymbol": "SDG",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "SD",
+                    "name": "Sudan"
+                }
+            ]
+        },
+        {
+            "code": "SEK",
+            "name": "Swedish Krona",
+            "symbol": "SEK",
+            "narrowSymbol": "kr",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "SE",
+                    "name": "Sweden"
+                }
+            ]
+        },
+        {
+            "code": "SGD",
+            "name": "Singapore Dollar",
+            "symbol": "SGD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "SG",
+                    "name": "Singapore"
+                }
+            ]
+        },
+        {
+            "code": "SHP",
+            "name": "St. Helena Pound",
+            "symbol": "SHP",
+            "narrowSymbol": "£",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "AC",
+                    "name": "Ascension Island"
+                },
+                {
+                    "code": "SH",
+                    "name": "St. Helena"
+                }
+            ]
+        },
+        {
+            "code": "SLE",
+            "name": "Sierra Leonean Leone",
+            "symbol": "SLE",
+            "narrowSymbol": "SLE",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "SL",
+                    "name": "Sierra Leone"
+                }
+            ]
+        },
+        {
+            "code": "SOS",
+            "name": "Somali Shilling",
+            "symbol": "SOS",
+            "narrowSymbol": "SOS",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "SO",
+                    "name": "Somalia"
+                }
+            ]
+        },
+        {
+            "code": "SRD",
+            "name": "Surinamese Dollar",
+            "symbol": "SRD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "SR",
+                    "name": "Suriname"
+                }
+            ]
+        },
+        {
+            "code": "SSP",
+            "name": "South Sudanese Pound",
+            "symbol": "SSP",
+            "narrowSymbol": "£",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "SS",
+                    "name": "South Sudan"
+                }
+            ]
+        },
+        {
+            "code": "STN",
+            "name": "São Tomé & Príncipe Dobra",
+            "symbol": "STN",
+            "narrowSymbol": "Db",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "ST",
+                    "name": "São Tomé & Príncipe"
+                }
+            ]
+        },
+        {
+            "code": "SYP",
+            "name": "Syrian Pound",
+            "symbol": "SYP",
+            "narrowSymbol": "£",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "SY",
+                    "name": "Syria"
+                }
+            ]
+        },
+        {
+            "code": "SZL",
+            "name": "Swazi Lilangeni",
+            "symbol": "SZL",
+            "narrowSymbol": "SZL",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "SZ",
+                    "name": "Eswatini"
+                }
+            ]
+        },
+        {
+            "code": "THB",
+            "name": "Thai Baht",
+            "symbol": "THB",
+            "narrowSymbol": "฿",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "TH",
+                    "name": "Thailand"
+                }
+            ]
+        },
+        {
+            "code": "TJS",
+            "name": "Tajikistani Somoni",
+            "symbol": "TJS",
+            "narrowSymbol": "TJS",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "TJ",
+                    "name": "Tajikistan"
+                }
+            ]
+        },
+        {
+            "code": "TMT",
+            "name": "Turkmenistani Manat",
+            "symbol": "TMT",
+            "narrowSymbol": "TMT",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "TM",
+                    "name": "Turkmenistan"
+                }
+            ]
+        },
+        {
+            "code": "TND",
+            "name": "Tunisian Dinar",
+            "symbol": "TND",
+            "narrowSymbol": "TND",
+            "decimalPlaces": 3,
+            "countries": [
+                {
+                    "code": "TN",
+                    "name": "Tunisia"
+                }
+            ]
+        },
+        {
+            "code": "TOP",
+            "name": "Tongan Paʻanga",
+            "symbol": "TOP",
+            "narrowSymbol": "T$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "TO",
+                    "name": "Tonga"
+                }
+            ]
+        },
+        {
+            "code": "TRY",
+            "name": "Turkish Lira",
+            "symbol": "TRY",
+            "narrowSymbol": "₺",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "TR",
+                    "name": "Türkiye"
+                }
+            ]
+        },
+        {
+            "code": "TTD",
+            "name": "Trinidad & Tobago Dollar",
+            "symbol": "TTD",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "TT",
+                    "name": "Trinidad & Tobago"
+                }
+            ]
+        },
+        {
+            "code": "TWD",
+            "name": "New Taiwan Dollar",
+            "symbol": "NT$",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "TW",
+                    "name": "Taiwan"
+                }
+            ]
+        },
+        {
+            "code": "TZS",
+            "name": "Tanzanian Shilling",
+            "symbol": "TZS",
+            "narrowSymbol": "TZS",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "TZ",
+                    "name": "Tanzania"
+                }
+            ]
+        },
+        {
+            "code": "UAH",
+            "name": "Ukrainian Hryvnia",
+            "symbol": "UAH",
+            "narrowSymbol": "₴",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "UA",
+                    "name": "Ukraine"
+                }
+            ]
+        },
+        {
+            "code": "UGX",
+            "name": "Ugandan Shilling",
+            "symbol": "UGX",
+            "narrowSymbol": "UGX",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "UG",
+                    "name": "Uganda"
+                }
+            ]
+        },
+        {
+            "code": "USD",
+            "name": "US Dollar",
+            "symbol": "$",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "AS",
+                    "name": "American Samoa"
+                },
+                {
+                    "code": "BQ",
+                    "name": "Caribbean Netherlands"
+                },
+                {
+                    "code": "DG",
+                    "name": "Diego Garcia"
+                },
+                {
+                    "code": "EC",
+                    "name": "Ecuador"
+                },
+                {
+                    "code": "FM",
+                    "name": "Micronesia"
+                },
+                {
+                    "code": "GU",
+                    "name": "Guam"
+                },
+                {
+                    "code": "HT",
+                    "name": "Haiti"
+                },
+                {
+                    "code": "IO",
+                    "name": "British Indian Ocean Territory"
+                },
+                {
+                    "code": "MH",
+                    "name": "Marshall Islands"
+                },
+                {
+                    "code": "MP",
+                    "name": "Northern Mariana Islands"
+                },
+                {
+                    "code": "PA",
+                    "name": "Panama"
+                },
+                {
+                    "code": "PR",
+                    "name": "Puerto Rico"
+                },
+                {
+                    "code": "PW",
+                    "name": "Palau"
+                },
+                {
+                    "code": "SV",
+                    "name": "El Salvador"
+                },
+                {
+                    "code": "TC",
+                    "name": "Turks & Caicos Islands"
+                },
+                {
+                    "code": "TL",
+                    "name": "Timor-Leste"
+                },
+                {
+                    "code": "UM",
+                    "name": "U.S. Outlying Islands"
+                },
+                {
+                    "code": "US",
+                    "name": "United States"
+                },
+                {
+                    "code": "VG",
+                    "name": "British Virgin Islands"
+                },
+                {
+                    "code": "VI",
+                    "name": "U.S. Virgin Islands"
+                },
+                {
+                    "code": "ZW",
+                    "name": "Zimbabwe"
+                }
+            ]
+        },
+        {
+            "code": "UYU",
+            "name": "Uruguayan Peso",
+            "symbol": "UYU",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "UY",
+                    "name": "Uruguay"
+                }
+            ]
+        },
+        {
+            "code": "UZS",
+            "name": "Uzbekistani Som",
+            "symbol": "UZS",
+            "narrowSymbol": "UZS",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "UZ",
+                    "name": "Uzbekistan"
+                }
+            ]
+        },
+        {
+            "code": "VES",
+            "name": "Venezuelan Bolívar",
+            "symbol": "VES",
+            "narrowSymbol": "VES",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "VE",
+                    "name": "Venezuela"
+                }
+            ]
+        },
+        {
+            "code": "VND",
+            "name": "Vietnamese Dong",
+            "symbol": "₫",
+            "narrowSymbol": "₫",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "VN",
+                    "name": "Vietnam"
+                }
+            ]
+        },
+        {
+            "code": "VUV",
+            "name": "Vanuatu Vatu",
+            "symbol": "VUV",
+            "narrowSymbol": "VUV",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "VU",
+                    "name": "Vanuatu"
+                }
+            ]
+        },
+        {
+            "code": "WST",
+            "name": "Samoan Tala",
+            "symbol": "WST",
+            "narrowSymbol": "WST",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "WS",
+                    "name": "Samoa"
+                }
+            ]
+        },
+        {
+            "code": "XAF",
+            "name": "Central African CFA Franc",
+            "symbol": "FCFA",
+            "narrowSymbol": "FCFA",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "CF",
+                    "name": "Central African Republic"
+                },
+                {
+                    "code": "CG",
+                    "name": "Congo - Brazzaville"
+                },
+                {
+                    "code": "CM",
+                    "name": "Cameroon"
+                },
+                {
+                    "code": "GA",
+                    "name": "Gabon"
+                },
+                {
+                    "code": "GQ",
+                    "name": "Equatorial Guinea"
+                },
+                {
+                    "code": "TD",
+                    "name": "Chad"
+                }
+            ]
+        },
+        {
+            "code": "XCD",
+            "name": "East Caribbean Dollar",
+            "symbol": "EC$",
+            "narrowSymbol": "$",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "AG",
+                    "name": "Antigua & Barbuda"
+                },
+                {
+                    "code": "AI",
+                    "name": "Anguilla"
+                },
+                {
+                    "code": "DM",
+                    "name": "Dominica"
+                },
+                {
+                    "code": "GD",
+                    "name": "Grenada"
+                },
+                {
+                    "code": "KN",
+                    "name": "St. Kitts & Nevis"
+                },
+                {
+                    "code": "LC",
+                    "name": "St. Lucia"
+                },
+                {
+                    "code": "MS",
+                    "name": "Montserrat"
+                },
+                {
+                    "code": "VC",
+                    "name": "St. Vincent & Grenadines"
+                }
+            ]
+        },
+        {
+            "code": "XCG",
+            "name": "Caribbean guilder",
+            "symbol": "Cg.",
+            "narrowSymbol": "Cg.",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "CW",
+                    "name": "Curaçao"
+                },
+                {
+                    "code": "SX",
+                    "name": "Sint Maarten"
+                }
+            ]
+        },
+        {
+            "code": "XOF",
+            "name": "West African CFA Franc",
+            "symbol": "F CFA",
+            "narrowSymbol": "F CFA",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "BF",
+                    "name": "Burkina Faso"
+                },
+                {
+                    "code": "BJ",
+                    "name": "Benin"
+                },
+                {
+                    "code": "CI",
+                    "name": "Côte d’Ivoire"
+                },
+                {
+                    "code": "GW",
+                    "name": "Guinea-Bissau"
+                },
+                {
+                    "code": "ML",
+                    "name": "Mali"
+                },
+                {
+                    "code": "NE",
+                    "name": "Niger"
+                },
+                {
+                    "code": "SN",
+                    "name": "Senegal"
+                },
+                {
+                    "code": "TG",
+                    "name": "Togo"
+                }
+            ]
+        },
+        {
+            "code": "XPF",
+            "name": "CFP Franc",
+            "symbol": "CFPF",
+            "narrowSymbol": "CFPF",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "NC",
+                    "name": "New Caledonia"
+                },
+                {
+                    "code": "PF",
+                    "name": "French Polynesia"
+                },
+                {
+                    "code": "WF",
+                    "name": "Wallis & Futuna"
+                }
+            ]
+        },
+        {
+            "code": "YER",
+            "name": "Yemeni Rial",
+            "symbol": "YER",
+            "narrowSymbol": "YER",
+            "decimalPlaces": 0,
+            "countries": [
+                {
+                    "code": "YE",
+                    "name": "Yemen"
+                }
+            ]
+        },
+        {
+            "code": "ZAR",
+            "name": "South African Rand",
+            "symbol": "ZAR",
+            "narrowSymbol": "R",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "LS",
+                    "name": "Lesotho"
+                },
+                {
+                    "code": "NA",
+                    "name": "Namibia"
+                },
+                {
+                    "code": "ZA",
+                    "name": "South Africa"
+                }
+            ]
+        },
+        {
+            "code": "ZMW",
+            "name": "Zambian Kwacha",
+            "symbol": "ZMW",
+            "narrowSymbol": "ZK",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "ZM",
+                    "name": "Zambia"
+                }
+            ]
+        },
+        {
+            "code": "ZWG",
+            "name": "Zimbabwean Gold",
+            "symbol": "ZWG",
+            "narrowSymbol": "ZWG",
+            "decimalPlaces": 2,
+            "countries": [
+                {
+                    "code": "ZW",
+                    "name": "Zimbabwe"
+                }
+            ]
+        }
+    ]
+}

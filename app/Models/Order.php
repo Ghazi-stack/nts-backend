@@ -45,6 +45,9 @@ class Order extends Model
         'currency_code',
         'currency_symbol',
         'exchange_rate',
+        'display_currency_code',
+        'display_currency_symbol',
+        'display_exchange_rate',
         'discountAmount',
         'manual_discount',
         'coupon_code',
@@ -73,6 +76,7 @@ class Order extends Model
         'billing_same' => 'boolean',
         'billing_address' => 'array',
         'exchange_rate' => 'decimal:6',
+        'display_exchange_rate' => 'decimal:6',
     ];
 
     /**

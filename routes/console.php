@@ -21,3 +21,6 @@ Artisan::command('inspire', function () {
 
 
 Schedule::command('checkout:clean-expired')->hourly();
+
+// BigCommerce-style automatic exchange rates for display-only currencies.
+Schedule::command('currencies:update-rates')->everyFourHours()->withoutOverlapping();

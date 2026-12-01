@@ -76,7 +76,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->stripeApi = new FakeStripeHttpClient();
         ApiRequestor::setHttpClient($this->stripeApi);
         // Every intent below has a latest_charge, as real confirmed intents do.
-        foreach (['pi_ok', 'pi_gb', 'pi_3ds', 'pi_once', 'pi_held', 'pi_dash', 'pi_dash3ds', 'pi_server', 'pi_new3ds', 'pi_newok', 'pi_cap'] as $intentId) {
+        foreach (['pi_ok', 'pi_gb', 'pi_3ds', 'pi_once', 'pi_held', 'pi_dash', 'pi_dash3ds', 'pi_server', 'pi_new3ds', 'pi_newok', 'pi_cap', 'pi_us'] as $intentId) {
             $this->stripeApi->on('GET', "/v1/charges/ch_{$intentId}", [
                 'id' => "ch_{$intentId}", 'object' => 'charge',
                 'outcome' => ['risk_level' => 'normal', 'risk_score' => 12],
@@ -275,17 +275,43 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame(0, DB::table('customers')->count());
     }
 
-    public function test_dynamic_checkout_refuses_unverified_and_display_only_currencies(): void
+    public function test_dynamic_checkout_refuses_unverified_currency_accounts(): void
     {
         $this->enableDynamicMode();
         $this->connect('GBP', 'acct_gb', status: null);
         $this->placeOrder(['selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1]])->assertStatus(422)
             ->assertJsonPath('message', 'The Stripe account connected for GBP has not been verified yet. Refresh its status in payment settings.');
-
-        $eurId = $this->currency('EUR', transactional: false);
-        $this->placeOrder(['selectedCurrency' => ['id' => $eurId, 'exchangeRate' => 1]])->assertStatus(422)
-            ->assertJsonPath('message', 'This currency is display-only. Select a transactional currency to check out.');
         $this->assertSame([], $this->stripeApi->requests);
+    }
+
+    /**
+     * BigCommerce: a display-only currency is shown to the shopper, but the
+     * order is transacted in the store default currency. The charge must use
+     * the default currency's connected account; the order keeps the shopper's
+     * currency as its display currency.
+     */
+    public function test_dynamic_checkout_charges_display_only_currency_in_the_default_currency(): void
+    {
+        $this->enableDynamicMode();
+        $this->connect('USD', 'acct_us');
+        $eurId = $this->currency('EUR', transactional: false);
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_us', 'requires_capture', 'usd'));
+
+        $this->placeOrder(['selectedCurrency' => ['id' => $eurId, 'exchangeRate' => 1]])
+            ->assertOk()->assertJsonPath('status', true);
+
+        foreach (array_keys($this->stripeApi->requests) as $i) {
+            $this->assertSame('acct_us', $this->stripeApi->stripeAccountHeaderFor($i));
+        }
+        $payment = DB::table('payments')->first();
+        $this->assertSame('acct_us', $payment->stripe_account_id);
+        $this->assertSame('USD', $payment->stripe_currency);
+
+        $order = DB::table('orders')->first();
+        $this->assertSame('USD', $order->currency_code);
+        $this->assertSame('EUR', $order->display_currency_code);
     }
 
     public function test_failure_after_authorization_rolls_back_and_releases_the_hold(): void

@@ -31,7 +31,7 @@ Connection management (connecting/disconnecting accounts in the dashboard) works
 
 - Each store can connect a separate Stripe account per **transactional** currency, e.g. USD → `acct_A`, GBP → `acct_B`, EUR → `acct_C`.
 - A Stripe account can currently be connected for **one currency only** (the central registry enforces a unique account ID). Using one account for several currencies is not supported in this phase.
-- Display-only currencies (`is_transactional = false`) cannot have a Stripe connection and cannot be charged in Connect mode.
+- Display-only currencies (`is_transactional = false`) cannot have a Stripe connection. Checkout in a display-only currency is charged in the store **default** currency (on the default currency's connection). See `docs/currency-module-frontend-integration.md`.
 - Being connected is not enough. A currency's account is **available** only when the backend has a verified capability record showing:
   - `charges_enabled = true`,
   - the `card_payments` capability is `active`,
@@ -489,9 +489,9 @@ Rules:
 
 ### D.2 Transactional vs display-only currencies
 
-- Only currencies marked transactional can be charged in Connect mode. A display-only currency gets `422 "This currency is display-only. Select a transactional currency to check out."` from place-order.
+- Only transactional currencies are charged in their own currency. When the shopper selected a display-only currency, `order-calculate` and `place-order` switch the charge to the store default currency (the default is always transactional).
 - BigCommerce documents the equivalent behaviour: a display-only currency is shown to shoppers but the order is transacted in the store's default currency.
-- This backend **does not convert** at checkout. The storefront must switch the checkout to a transactional currency (or block checkout) itself.
+- `order-calculate` returns `currency` (charge currency), `displayCurrency` and `isDisplayOnlyCurrency`; send `amount` and create the Stripe intent in the charge currency. The `422 "This currency is display-only…"` branch in place-order remains in the code but is not reached, because the charge currency is resolved first.
 
 ### D.3 Place order — `POST /api/web/orders/place-order`
 
@@ -576,7 +576,7 @@ Note that `status` is the **string** `"requires_action"`, not a boolean.
 | 422 | `{"status":false,"message":"Validation …"}` (Laravel validation format) | Missing/invalid fields |
 | 404 | `Currency not found` | `selectedCurrency.id` not enabled for the store |
 | 422 | `Stripe is not enabled for this currency.` | Dynamic settings disabled Stripe for the currency |
-| 422 | `This currency is display-only. Select a transactional currency to check out.` | Connect mode |
+| 422 | `This currency is display-only. Select a transactional currency to check out.` | Connect mode — not reached since display-only checkout is charged in the default currency |
 | 422 | `Stripe is not connected and enabled for this currency.` | No connection |
 | 422 | `The Stripe account connected for GBP has not been verified yet. Refresh its status in payment settings.` | `account_unverified` |
 | 422 | `The Stripe account connected for GBP cannot accept charges yet. Complete the account setup in Stripe.` | `charges_disabled` |
@@ -919,7 +919,7 @@ Safety rules applied:
 | Situation | Backend signal | Frontend behaviour |
 |---|---|---|
 | Unsupported currency (account cannot charge it) | Stripe missing from `/payment-methods`; place-order `422 …does not support charging in…`; dashboard `unavailableReason: currency_not_supported` | Hide card payment for that currency; suggest another currency |
-| Display-only currency | place-order `422 This currency is display-only…` | Switch checkout to a transactional currency |
+| Display-only currency | Charged in the store default currency | Show "You will be billed in {default}"; use `currency` from order-calculate |
 | Account disconnected | Stripe missing; `422 Stripe is not connected and enabled for this currency.`; dashboard `not_connected` | Storefront: hide card; dashboard: offer Connect |
 | Account restricted / onboarding incomplete | `charges_disabled` or `card_payments_inactive` | Dashboard: link merchant to Stripe, then Refresh status |
 | Account not verified yet | `account_unverified` | Dashboard: Refresh status (C.6) |
@@ -961,7 +961,7 @@ Safety rules applied:
 - [ ] If no `methodCode: "stripe"` entry: hide the card form and wallets for that currency.
 - [ ] Build `StripeContext` from the Stripe entry (`publishableKey`, `stripeAccountId`, `stripeAccountMode`, `stripeEnvironment`, `stripeCurrency`); `loadStripe(publishableKey, stripeAccountId ? { stripeAccount: stripeAccountId } : undefined)`.
 - [ ] When the context changes: unmount Elements, discard the PaymentMethod, new Idempotency-Key (F.2).
-- [ ] Only allow checkout in transactional currencies (block or switch display-only currencies).
+- [ ] For display-only currencies, show the billing currency and charge the amount returned by order-calculate (default currency).
 - [ ] `createPaymentMethod` with the current instance → `POST /api/web/orders/place-order` with `paymentMethodId`, `amount` in minor units, `selectedCurrency.id`, and the `Idempotency-Key` header.
 - [ ] `status: "requires_action"` → `handleCardAction(payment_intent_client_secret)` → resubmit the same body + `paymentIntentId`, same Idempotency-Key.
 - [ ] `status: true` → confirmation page with `order_number`.
@@ -991,7 +991,7 @@ Use Stripe **test mode** and test cards only:
    - Run checkout in each currency.
    - In the Stripe dashboard, each payment must appear on the right account.
 4. **Unsupported / unverified**: connect an account whose country does not support a currency (expect callback `422`). Make an account restricted and check that Stripe disappears from the storefront after `account.updated` or refresh-status.
-5. **Display-only currency**: place-order returns `422`.
+5. **Display-only currency**: order is charged and recorded in the default currency; the selected currency is stored as the display currency.
 6. **Dashboard manual orders (dynamic)**:
    - Card via Stripe.js with the currency context.
    - 3D Secure round trip.

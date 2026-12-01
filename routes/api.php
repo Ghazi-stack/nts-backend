@@ -716,6 +716,8 @@ Route::prefix('dashboard')->middleware([
         Route::get('/countries', [CurrencyController::class, 'countries']);
         Route::get('/current-rate', [CurrencyController::class, 'getCurrentRate']);
         Route::get('/default', [CurrencyController::class, 'getDefault']);
+        Route::get('/convert-preview', [CurrencyController::class, 'convertPreview']);
+        Route::post('/refresh-rates', [CurrencyController::class, 'refreshRates']);
 
         // List
         Route::get('/', [CurrencyController::class, 'index']);
@@ -728,6 +730,7 @@ Route::prefix('dashboard')->middleware([
         Route::put('/{currency}', [CurrencyController::class, 'update']);
         Route::delete('/{currency}', [CurrencyController::class, 'destroy']);
         Route::post('/{currency}/set-default', [CurrencyController::class, 'setAsDefault']);
+        Route::post('/{currency}/refresh-rate', [CurrencyController::class, 'refreshRate']);
     });
 
 
@@ -1185,6 +1188,9 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     Route::get('/search', [SearchController::class, 'globalSearch']);
     //get Currency
     Route::get('/currencies', [CurrencyController::class, 'allCurrencyWeb']);
+    Route::get('/currencies/default', [CurrencyController::class, 'webDefault']);
+    Route::get('/currencies/for-country', [CurrencyController::class, 'webForCountry']);
+    Route::get('/currencies/convert', [CurrencyController::class, 'webConvert']);
 
     // 💳 Stripe - User/Guest (token optional)
     // Route::post('/stripe/pay', [StripePaymentController::class, 'pay']);
