@@ -49,6 +49,35 @@ class PaymentSettingsService
         StorePaymentMethod $method,
         ?string $currency = null
     ): array {
+        if ($method->method_code === 'stripe' && $currency !== null) {
+            $currency = strtoupper(trim($currency));
+            $resolvedConnection = app(StripeCurrencyConnectionResolver::class)->resolve((int) $method->store_id, $currency);
+            if ($resolvedConnection && !$resolvedConnection['legacy']) {
+                return [
+                    'isEnabled' => (bool) $resolvedConnection['isEnabled'],
+                    'isConfigured' => (bool) $resolvedConnection['isConfigured'],
+                    'configuration' => $resolvedConnection['configuration'] ?? [],
+                    'availableCountries' => $resolvedConnection['availableCountries'] ?? null,
+                    'isCurrencySpecific' => true,
+                ];
+            }
+            if ($resolvedConnection && $resolvedConnection['legacy']) {
+                $configuration = $resolvedConnection['configuration'] ?? [];
+                $entry = $method->configuration['currencySettings'][$currency] ?? null;
+                unset($configuration['isEnabled'], $configuration['isConfigured'], $configuration['available_countries']);
+                return [
+                    'isEnabled' => (bool) ($entry['isEnabled'] ?? $resolvedConnection['isEnabled']),
+                    'isConfigured' => (bool) ($entry['isConfigured'] ?? $resolvedConnection['isConfigured']),
+                    'configuration' => $configuration,
+                    'availableCountries' => $entry['available_countries'] ?? $method->available_countries,
+                    'isCurrencySpecific' => true,
+                ];
+            }
+            return [
+                'isEnabled' => false, 'isConfigured' => false, 'configuration' => [],
+                'availableCountries' => null, 'isCurrencySpecific' => true,
+            ];
+        }
         $storedConfiguration = $method->configuration ?? [];
         $currencySettings = $storedConfiguration['currencySettings'] ?? [];
 
@@ -86,6 +115,24 @@ class PaymentSettingsService
                     'isCurrencySpecific' => true,
                 ];
             }
+
+        }
+
+        // Stripe OAuth is a shared connection, not a currency-level
+        // enablement decision. Once the record has entered the
+        // currencySettings architecture, an unlisted (or unspecified)
+        // currency is unavailable instead of falling back to legacy
+        // store-wide flags. Records without this map retain legacy behavior.
+        if ($method->method_code === 'stripe'
+            && array_key_exists('currencySettings', $storedConfiguration)
+            && is_array($currencySettings)) {
+            return [
+                'isEnabled' => false,
+                'isConfigured' => false,
+                'configuration' => [],
+                'availableCountries' => null,
+                'isCurrencySpecific' => true,
+            ];
         }
 
         unset($storedConfiguration['currencySettings']);
@@ -531,11 +578,18 @@ class PaymentSettingsService
                 ];
             }
 
+            $stripeConnection = $methodCode === 'stripe'
+                ? \App\Models\StoreStripeCurrencyConnection::forStore($storeId)->forCurrency($currency)->first()
+                : null;
+            $currencyCredentials = $stripeConnection?->credentials ?? ($method->credentials ?? []);
             $isConfigured = $this->isConfigurationComplete(
                 $methodCode,
                 $entry,
-                $method->credentials ?? []
+                $currencyCredentials
             );
+            if ($methodCode === 'stripe' && (!$stripeConnection || !$stripeConnection->is_connected)) {
+                $isConfigured = false;
+            }
 
             // A new currency starts with legacy enablement. A complete first
             // setup follows the legacy save behavior and enables that currency.
@@ -555,6 +609,14 @@ class PaymentSettingsService
                 ]
             );
             $stored['currencySettings'] = $currencySettings;
+
+            if ($methodCode === 'stripe' && $stripeConnection) {
+                $stripeConnection->configuration = $entry;
+                $stripeConnection->available_countries = $entry['available_countries'] ?? $stripeConnection->available_countries ?? $method->available_countries;
+                $stripeConnection->is_enabled = $isEnabled;
+                $stripeConnection->is_configured = $isConfigured;
+                $stripeConnection->save();
+            }
 
             $method->configuration = $stored;
             $method->save();
@@ -609,7 +671,9 @@ class PaymentSettingsService
             if (!$this->isConfigurationComplete(
                 $methodCode,
                 $entry,
-                $method->credentials ?? []
+                $methodCode === 'stripe'
+                    ? ((\App\Models\StoreStripeCurrencyConnection::forStore($storeId)->forCurrency($currency)->first()?->credentials) ?? [])
+                    : ($method->credentials ?? [])
             )) {
                 throw new RuntimeException(
                     'Please complete the required configuration for this currency before enabling this payment method.'
@@ -621,6 +685,16 @@ class PaymentSettingsService
                 ['isEnabled' => true, 'isConfigured' => true]
             );
             $stored['currencySettings'] = $currencySettings;
+            if ($methodCode === 'stripe') {
+                $connection = \App\Models\StoreStripeCurrencyConnection::forStore($storeId)->forCurrency($currency)->first();
+                if (!$connection || !$connection->is_connected) {
+                    throw new RuntimeException('Connect a Stripe account for this currency before enabling Stripe.');
+                }
+                $connection->configuration = $entry;
+                $connection->is_enabled = true;
+                $connection->is_configured = true;
+                $connection->save();
+            }
             $method->configuration = $stored;
             $method->save();
 
@@ -657,6 +731,15 @@ class PaymentSettingsService
                 'isEnabled' => false,
                 'isConfigured' => false,
             ];
+            if ($methodCode === 'stripe') {
+                $connection = \App\Models\StoreStripeCurrencyConnection::forStore($storeId)->forCurrency($currency)->first();
+                if ($connection) {
+                    $connection->configuration = [];
+                    $connection->is_enabled = false;
+                    $connection->is_configured = false;
+                    $connection->save();
+                }
+            }
             $stored['currencySettings'] = $currencySettings;
 
             $method->configuration = $stored;
@@ -911,8 +994,27 @@ class PaymentSettingsService
                 ]
             );
 
+            $configuration = $method->configuration ?? [];
+            $hasLegacySettings = array_diff_key($configuration, [
+                'currencySettings' => true,
+                'connection_type' => true,
+                'account_id' => true,
+                'livemode' => true,
+            ]) !== [];
+
+            // A fresh OAuth connection must not become a global Stripe
+            // enablement for every currency. Preserve genuine legacy global
+            // setups, but initialize the currency-scoped structure for a
+            // connection that has no prior payment configuration.
+            if (!array_key_exists('currencySettings', $configuration)
+                && !$hasLegacySettings
+                && !$method->is_enabled
+                && !$method->is_configured) {
+                $configuration['currencySettings'] = [];
+            }
+
             $method->configuration = array_replace_recursive(
-                $method->configuration ?? [],
+                $configuration,
                 [
                     'connection_type' => 'standard',
                     'account_id' => $oauthData['stripe_user_id'],
@@ -957,6 +1059,24 @@ class PaymentSettingsService
 
     public function getStripeConnectionStatus(int $storeId): array
     {
+        $resolver = app(StripeCurrencyConnectionResolver::class);
+        $defaultCurrency = $resolver->defaultCurrency($storeId);
+        $currencyConnection = $defaultCurrency
+            ? \App\Models\StoreStripeCurrencyConnection::forStore($storeId)->forCurrency($defaultCurrency)->first()
+            : null;
+        if ($currencyConnection) {
+            $resolved = $resolver->resolve($storeId, $defaultCurrency);
+            return [
+                'connected' => (bool) ($resolved['isConnected'] ?? false),
+                'account_id' => $resolved['stripeAccountId'] ?? null,
+                'livemode' => $resolved['livemode'] ?? null,
+                'is_enabled' => (bool) $currencyConnection->is_enabled,
+                'is_configured' => (bool) $currencyConnection->is_configured,
+                'currency' => $defaultCurrency,
+                'connection_type' => $resolved['connectionType'] ?? null,
+            ];
+        }
+
         $method = $this->getMethod($storeId, 'stripe');
         $credentials = $method?->credentials ?? [];
 
@@ -973,6 +1093,20 @@ class PaymentSettingsService
                 : null,
             'is_enabled' => (bool) ($method?->is_enabled ?? false),
             'is_configured' => (bool) ($method?->is_configured ?? false),
+        ];
+    }
+
+    public function getStripeCurrencyConnectionStatus(int $storeId, string $currency): array
+    {
+        $connection = app(StripeCurrencyConnectionResolver::class)->resolve($storeId, $currency);
+        return [
+            'connected' => (bool) ($connection['isConnected'] ?? false),
+            'account_id' => $connection['stripeAccountId'] ?? null,
+            'livemode' => $connection['livemode'] ?? null,
+            'is_enabled' => (bool) ($connection['isEnabled'] ?? false),
+            'is_configured' => (bool) ($connection['isConfigured'] ?? false),
+            'currency' => strtoupper($currency),
+            'connection_type' => $connection['connectionType'] ?? null,
         ];
     }
 

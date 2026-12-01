@@ -40,7 +40,13 @@ class StripeConnectWebhookController extends Controller
             return response()->json(['received' => true]);
         }
 
-        $store = DB::connection('central')
+        $accountMapping = DB::connection('central')
+            ->table('stripe_currency_accounts')
+            ->where('stripe_account_id', $accountId)
+            ->first();
+        $store = $accountMapping
+            ? DB::connection('central')->table('stores')->where('id', $accountMapping->store_id)->where('provisioning_status', 'active')->first()
+            : DB::connection('central')
             ->table('stores')
             ->where('stripe_account_id', $accountId)
             ->where('provisioning_status', 'active')
@@ -53,6 +59,22 @@ class StripeConnectWebhookController extends Controller
             ]);
             return response()->json(['received' => true]);
         }
+        if ($accountMapping && (bool) ($event->livemode ?? false) !== (bool) $accountMapping->livemode) {
+            Log::warning('Stripe Connect webhook environment does not match account mapping.', [
+                'event_id' => $event->id,
+            ]);
+            return response()->json(['error' => 'Connected account environment mismatch.'], 400);
+        }
+        if (!$accountMapping && ($store->stripe_livemode === null
+            || (bool) ($event->livemode ?? false) !== (bool) $store->stripe_livemode)) {
+            Log::warning('Legacy Stripe Connect webhook environment does not match store configuration.', [
+                'event_id' => $event->id,
+                'store_id' => $store->id,
+                'event_livemode' => (bool) ($event->livemode ?? false),
+                'configured_livemode' => $store->stripe_livemode === null ? null : (bool) $store->stripe_livemode,
+            ]);
+            return response()->json(['error' => 'Connected account environment mismatch.'], 400);
+        }
 
         try {
             $this->tenantResolver->connectByStoreHash($store->store_hash);
@@ -64,6 +86,14 @@ class StripeConnectWebhookController extends Controller
                 $payment = Payment::where('stripe_session_id', $intentId)->first();
 
                 if ($payment) {
+                    $expectedAccount = $payment->stripe_account_id ?: $store->stripe_account_id;
+                    if (!$expectedAccount || !hash_equals((string) $expectedAccount, (string) $accountId)) {
+                        Log::warning('Stripe Connect webhook account does not match payment snapshot.', [
+                            'event_id' => $event->id,
+                            'payment_id' => $payment->id,
+                        ]);
+                        return response()->json(['received' => true]);
+                    }
                     if ($event->type === 'payment_intent.amount_capturable_updated') {
                         if ($payment->payment_status !== 'completed') {
                             $payment->update(['payment_status' => 'authorized']);

@@ -113,6 +113,10 @@ class User extends Authenticatable
 
     public function getConnectionName()
     {
+        if (str_starts_with(request()->path(), 'api/dashboard/')) {
+            return 'central';
+        }
+
         if (request()->attributes->get('tenant_store')) {
             return 'tenant';
         }

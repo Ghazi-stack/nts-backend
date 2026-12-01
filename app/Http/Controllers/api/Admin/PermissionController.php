@@ -5,7 +5,7 @@ namespace App\Http\Controllers\api\Admin;
 use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use App\Models\Permission;
-use App\Models\User;
+use App\Models\CentralUser;
 use Illuminate\Support\Facades\DB;
 
 class PermissionController extends Controller
@@ -41,7 +41,7 @@ class PermissionController extends Controller
     public function getUserPermissions($userId)
     {
         $storeId = current_store_id();
-        $user = User::findOrFail($userId);
+        $user = CentralUser::findOrFail($userId);
 
         if ($user->userRole == 2) {
             return response()->json([
@@ -86,7 +86,7 @@ class PermissionController extends Controller
         ]);
 
         $storeId = current_store_id();
-        $user = User::findOrFail($userId);
+        $user = CentralUser::findOrFail($userId);
 
         if ($user->userRole == 2) {
             return response()->json([
@@ -109,7 +109,7 @@ class PermissionController extends Controller
         }
 
         // Remove old permissions for this store
-        DB::table('user_permissions')
+        DB::connection('central')->table('user_permissions')
             ->where('user_id', $user->id)
             ->where('store_id', $storeId)
             ->delete();
@@ -126,7 +126,7 @@ class PermissionController extends Controller
             ];
         }
 
-        DB::table('user_permissions')->insert($inserts);
+        DB::connection('central')->table('user_permissions')->insert($inserts);
 
         $this->logPermissionsChanged($user, $logPermissionIdsBefore, array_map('intval', $request->permissions));
 

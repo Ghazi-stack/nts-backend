@@ -11,7 +11,6 @@ class TenantDataMigrator
     private array $excludedTables = [
         'stores',
         'store_user',
-        'staff_logs',
         'permissions',
         'user_permissions',
         'plans',
@@ -19,6 +18,7 @@ class TenantDataMigrator
         'jobs',
         'failed_jobs',
         'migrations',
+        'tenant_migrations',
     ];
 
     private array $parentAliases = [

@@ -77,7 +77,10 @@ class StripePaymentSettingsController extends Controller
             $this->defaultConfiguration(),
             $effective['configuration']
         );
-        $credentials = $method->credentials ?? [];
+        $connection = $currency !== null
+            ? app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve($storeId, $currency)
+            : null;
+        $credentials = $connection['credentials'] ?? ($method->credentials ?? []);
         if (array_key_exists('livemode', $credentials)) {
             // Stripe's shared OAuth connection is authoritative for mode.
             $configuration['test_mode'] = !(bool) $credentials['livemode'];
@@ -99,11 +102,11 @@ class StripePaymentSettingsController extends Controller
                     \App\Services\PaymentSettingsService::class
                 )->getResolvedStripeSettings($storeId, $currency),
                 'connection' => [
-                    'connected' => !empty(
-                        $method->credentials['stripe_user_id'] ?? null
-                    ),
-                    'accountId' => $method->credentials['stripe_user_id'] ?? null,
-                    'livemode' => $method->credentials['livemode'] ?? null,
+                    'connected' => !empty($credentials['stripe_user_id']),
+                    'accountId' => $connection['stripeAccountId'] ?? ($credentials['stripe_user_id'] ?? null),
+                    'livemode' => $connection['livemode'] ?? ($credentials['livemode'] ?? null),
+                    'currency' => $currency,
+                    'connectionType' => $connection['connectionType'] ?? ($credentials['connection_type'] ?? null),
                 ],
             ],
         ]);
@@ -187,7 +190,9 @@ class StripePaymentSettingsController extends Controller
 
         $normalized = $this->normalizeKeys($input, $keyMap);
 
-        $credentials = $method->credentials ?? [];
+        $credentials = $currency !== null
+            ? (app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve($storeId, $currency)['credentials'] ?? [])
+            : ($method->credentials ?? []);
         if (array_key_exists('testMode', $input)
             && array_key_exists('livemode', $credentials)
             && (bool) $input['testMode'] === (bool) $credentials['livemode']) {

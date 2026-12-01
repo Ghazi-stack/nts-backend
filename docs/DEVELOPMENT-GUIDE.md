@@ -6,6 +6,7 @@
 - Route definitions live mainly in `routes/api.php`; controllers use `api/Admin`, `api/Web`, and `api/FedEx` namespaces.
 - Tenant API work must establish trusted store context before using models that inherit the default connection. Console commands/jobs must resolve tenant credentials explicitly.
 - Central and tenant migrations are separate deployment domains. Never run a tenant schema operation on the default or central connection.
+- Use `php artisan app:migrate-central` for central migrations and `php artisan app:migrate-all-tenants [--tenant=<central-store-id>]` for tenant migrations. See [MIGRATION-DEPLOYMENT.md](MIGRATION-DEPLOYMENT.md) for production order, history handling, and current same-name tenant auth tables.
 - Reuse existing domain services/resources/models and preserve existing response shapes. Keep secrets in environment/config or encrypted tenant registry fields; never add credentials to docs or source.
 - No app code was changed during the architecture audit. The existing `.gitignore` working-tree edit was present before this work and was not touched.
 

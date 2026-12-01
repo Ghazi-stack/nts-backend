@@ -4,6 +4,7 @@ namespace App\Http\Controllers\api\Web;
 
 use App\Http\Controllers\Controller;
 use App\Services\PaymentSettingsService;
+use App\Models\Currency;
 use App\Services\TenantCredentialResolver;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -117,6 +118,7 @@ class StripeConnectController extends Controller
                     'string',
                     'in:sandbox,live',
                 ],
+                'currency' => ['sometimes', 'string', 'size:3', 'alpha'],
             ]
         );
 
@@ -138,6 +140,17 @@ class StripeConnectController extends Controller
         }
 
         $environment = $request->input('environment');
+        $currency = strtoupper($request->input('currency', app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency((int) $storeId) ?? ''));
+        if (!preg_match('/^[A-Z]{3}$/', $currency)) {
+            return response()->json(['status' => false, 'message' => 'A valid store currency is required.'], 422);
+        }
+        if (!Currency::where('store_id', $storeId)
+            ->where('code', $currency)
+            ->where('enabled', true)
+            ->where('is_transactional', true)
+            ->exists()) {
+            return response()->json(['status' => false, 'message' => 'The selected currency is not enabled for transactions in this store.'], 422);
+        }
 
         $store = DB::connection('central')
             ->table('stores')
@@ -173,6 +186,7 @@ class StripeConnectController extends Controller
             [
                 'store_hash' => $store->store_hash,
                 'environment' => $environment,
+                'currency' => $currency,
                 'created_at' => now()->timestamp,
             ],
             now()->addMinutes(10)
@@ -206,6 +220,7 @@ class StripeConnectController extends Controller
         return response()->json([
             'status' => true,
             'environment' => $environment,
+            'currency' => $currency,
             'authorization_url' => $authorizationUrl,
         ]);
     }
@@ -405,6 +420,7 @@ class StripeConnectController extends Controller
             !$stateData ||
             empty($stateData['store_hash']) ||
             empty($stateData['environment']) ||
+            empty($stateData['currency']) ||
             !in_array($stateData['environment'], ['sandbox', 'live'], true)
         ) {
             Log::warning('Stripe Connect callback stage failed', [
@@ -419,6 +435,7 @@ class StripeConnectController extends Controller
         }
 
         $environment = $stateData['environment'];
+        $currency = strtoupper($stateData['currency']);
         Log::info('Stripe Connect callback stage', [
             'correlation_id' => $correlationId,
             'stage' => 'state_validated',
@@ -432,6 +449,7 @@ class StripeConnectController extends Controller
                 'stage' => 'authorization_denied',
                 'store_hash' => $stateData['store_hash'],
                 'environment' => $environment,
+                'currency' => $currency,
                 'stripe_error_code' => $this->safeStripeErrorValue(
                     $request->input('error')
                 ),
@@ -611,32 +629,12 @@ class StripeConnectController extends Controller
             );
 
             $stage = 'tenant_connection_persistence_attempted';
-            $this->paymentSettings->connectStripeAccount(
+            app(\App\Services\StripeCurrencyConnectionService::class)->connect(
                 $tenantStoreId,
+                $currency,
                 $oauthData
             );
             $stage = 'tenant_connection_persisted';
-
-            // Save account reference in the central store registry.
-            DB::connection('central')
-                ->table('stores')
-                ->where('store_hash', $stateData['store_hash'])
-                ->where('provisioning_status', 'active')
-                ->update([
-                    'stripe_account_id' => $oauthData['stripe_user_id'],
-                    'stripe_livemode' => $actualLivemode,
-                    'stripe_connected_at' => now(),
-                    'updated_at' => now(),
-                ]);
-
-            if (!DB::connection('central')->table('stores')
-                ->where('store_hash', $stateData['store_hash'])
-                ->where('stripe_account_id', $oauthData['stripe_user_id'])
-                ->where('stripe_livemode', $actualLivemode)
-                ->exists()) {
-                throw new RuntimeException('Stripe account reference was not persisted to the central store registry.');
-            }
-            $stage = 'central_registry_persisted';
 
             $this->tenantResolver->disconnect();
 
@@ -653,7 +651,7 @@ class StripeConnectController extends Controller
 
             if ($frontendUrl) {
                 return redirect(
-                    $frontendUrl . '/manage/settings/payment/stripeocs'
+                    $frontendUrl . '/manage/settings/payment/stripeocs?currency=' . urlencode($currency)
                 );
             }
 
@@ -790,8 +788,14 @@ class StripeConnectController extends Controller
     /**
      * Get Stripe connection status for the current store.
      */
-    public function status()
+    public function status(Request $request)
     {
+        $currencyValidation = \Illuminate\Support\Facades\Validator::make($request->query(), [
+            'currency' => ['nullable', 'string', 'size:3', 'alpha'],
+        ]);
+        if ($currencyValidation->fails()) {
+            return response()->json(['status' => false, 'message' => 'Invalid currency.'], 422);
+        }
         $storeId = current_store_id();
 
         if (!$storeId) {
@@ -817,24 +821,22 @@ class StripeConnectController extends Controller
         try {
             $this->tenantResolver->connectByStoreHash($store->store_hash);
 
-            $connection = $this->paymentSettings
-                ->getStripeConnectionStatus((int) (
-                    $store->legacy_store_id ?? $store->id
-                ));
+            $tenantStoreId = (int) ($store->legacy_store_id ?? $store->id);
+            $currency = $request->query('currency');
+            $connection = $currency
+                ? $this->paymentSettings->getStripeCurrencyConnectionStatus($tenantStoreId, strtoupper($currency))
+                : $this->paymentSettings->getStripeConnectionStatus($tenantStoreId);
 
             // Determine the environment from the central store registry.
-            $environment = $store->stripe_account_id
-                ? ((bool) $store->stripe_livemode ? 'live' : 'sandbox')
-                : null;
-
-            $connection['environment'] = $environment;
-
-            // Keep the central registry and tenant connection consistent.
-            if ($connection['connected']) {
-                $connection['account_id'] = $store->stripe_account_id
-                    ?: $connection['account_id'];
-
-                $connection['livemode'] = (bool) $store->stripe_livemode;
+            if (!$currency) {
+                $environment = $store->stripe_account_id
+                    ? ((bool) $store->stripe_livemode ? 'live' : 'sandbox')
+                    : null;
+                $connection['environment'] = $environment;
+                if ($connection['connected']) {
+                    $connection['account_id'] = $store->stripe_account_id ?: $connection['account_id'];
+                    $connection['livemode'] = (bool) $store->stripe_livemode;
+                }
             }
 
             return response()->json([
@@ -1097,7 +1099,7 @@ class StripeConnectController extends Controller
     // }
 
 
-    public function disconnect()
+    public function disconnect(Request $request)
     {
         $storeId = current_store_id();
 
@@ -1109,6 +1111,15 @@ class StripeConnectController extends Controller
         }
 
         try {
+            $currency = $request->input('currency') ?? $request->query('currency');
+            if ($currency !== null) {
+                if (!is_string($currency) || !preg_match('/^[A-Za-z]{3}$/', $currency)) {
+                    return response()->json(['status' => false, 'message' => 'A valid currency is required.'], 422);
+                }
+                app(\App\Services\StripeCurrencyConnectionService::class)
+                    ->disconnect((int) $storeId, strtoupper($currency));
+                return response()->json(['status' => true, 'message' => 'Stripe disconnected for this currency.']);
+            }
             $this->stripeDisconnector->disconnectForStoreId(
                 (int) $storeId
             );

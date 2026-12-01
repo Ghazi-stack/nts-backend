@@ -58,7 +58,6 @@ return new class extends Migration
 
     public function down(): void
     {
-        Schema::connection('central')->dropIfExists('store_subscriptions');
-        Schema::connection('central')->dropIfExists('plans');
+        // Keep central billing records intact during migration rollback.
     }
 };

@@ -4,8 +4,8 @@ namespace App\Console\Commands;
 
 use App\Models\Store;
 use App\Services\TenantDatabaseManager;
+use App\Services\TenantMigrationRunner;
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -17,7 +17,10 @@ class MigrateAllTenants extends Command
 
     protected $description = 'Run pending tenant migrations across all tenant databases';
 
-    public function handle(TenantDatabaseManager $tenantDatabaseManager): int
+    public function handle(
+        TenantDatabaseManager $tenantDatabaseManager,
+        TenantMigrationRunner $migrationRunner
+    ): int
     {
         $migrationPath = database_path('migrations/tenant');
 
@@ -76,20 +79,9 @@ class MigrateAllTenants extends Command
 
                 /*
                  * Run pending migrations for this tenant only.
-                 * Each tenant must maintain its own migrations table.
+                 * Each tenant maintains its own tenant_migrations table.
                  */
-                $exitCode = Artisan::call('migrate', [
-                    '--database' => 'tenant',
-                    '--path' => 'database/migrations/tenant',
-                    '--realpath' => false,
-                    '--force' => true,
-                ]);
-
-                $output = Artisan::output();
-
-                if ($output !== '') {
-                    $this->line($output);
-                }
+                $exitCode = $migrationRunner->migrateCurrentTenant();
 
                 if ($exitCode !== self::SUCCESS) {
                     throw new \RuntimeException(

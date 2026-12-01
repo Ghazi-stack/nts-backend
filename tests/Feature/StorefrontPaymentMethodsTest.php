@@ -10,6 +10,7 @@ use App\Services\TenantCredentialResolver;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
@@ -52,6 +53,12 @@ class StorefrontPaymentMethodsTest extends TestCase
             $table->timestamp('stripe_connected_at')->nullable();
             $table->timestamp('updated_at')->nullable();
         });
+        Schema::connection('central')->create('stripe_currency_accounts', function (Blueprint $table) {
+            $table->id(); $table->unsignedBigInteger('store_id'); $table->char('currency', 3);
+            $table->string('stripe_account_id')->unique(); $table->string('connection_type')->default('standard');
+            $table->boolean('livemode')->default(false); $table->boolean('is_active')->default(true);
+            $table->timestamp('connected_at')->nullable(); $table->timestamps();
+        });
         DB::connection('central')->table('stores')->insert([
             'store_hash' => self::STORE_HASH,
             'legacy_store_id' => self::STORE_ID,
@@ -70,6 +77,23 @@ class StorefrontPaymentMethodsTest extends TestCase
             $table->json('configuration')->nullable();
             $table->text('credentials')->nullable();
             $table->timestamps();
+        });
+        Schema::connection('tenant')->create('currencies', function (Blueprint $table) {
+            $table->id(); $table->unsignedBigInteger('store_id'); $table->char('code', 3);
+            $table->boolean('enabled')->default(true); $table->boolean('is_default')->default(false);
+            $table->boolean('is_transactional')->default(true);
+        });
+        DB::connection('tenant')->table('currencies')->insert([
+            'store_id' => self::STORE_ID, 'code' => 'USD', 'enabled' => true,
+            'is_default' => true, 'is_transactional' => true,
+        ]);
+        Schema::connection('tenant')->create('store_stripe_currency_connections', function (Blueprint $table) {
+            $table->id(); $table->unsignedBigInteger('store_id'); $table->char('currency', 3);
+            $table->string('stripe_account_id')->nullable(); $table->string('connection_type')->default('standard');
+            $table->boolean('livemode')->nullable(); $table->boolean('is_connected')->default(false);
+            $table->boolean('is_enabled')->default(false); $table->boolean('is_configured')->default(false);
+            $table->json('configuration')->nullable(); $table->json('available_countries')->nullable();
+            $table->text('credentials')->nullable(); $table->timestamp('connected_at')->nullable(); $table->timestamps();
         });
 
         Schema::connection('tenant')->create('store_payment_method_providers', function (Blueprint $table) {
@@ -175,6 +199,9 @@ class StorefrontPaymentMethodsTest extends TestCase
             'access_token' => 'STRIPE-ACCESS-SECRET',
             'livemode' => false,
         ]);
+        $this->currencyConnection('USD', 'acct_public_id', true, true, [
+            'payment_methods' => ['card' => true],
+        ]);
         StorePaymentMethodProvider::create([
             'store_id' => self::STORE_ID,
             'method_code' => 'apple_pay',
@@ -184,7 +211,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         ]);
 
         $stripeResolver = Mockery::mock(StripePaymentSettingsResolver::class);
-        $stripeResolver->shouldReceive('resolve')->with(self::STORE_ID, null)->andReturn([
+        $stripeResolver->shouldReceive('resolve')->with(self::STORE_ID, 'USD')->andReturn([
             'active' => true,
             'settings' => [
                 'stripeLinkEnabled' => true,
@@ -384,6 +411,9 @@ class StorefrontPaymentMethodsTest extends TestCase
             'access_token' => 'SHARED-STRIPE-TOKEN',
             'livemode' => false,
         ]);
+        $this->currencyConnection('USD', 'acct_shared', true, true, [
+            'statement_descriptor' => 'USD STORE', 'payment_methods' => ['card' => true],
+        ]);
 
         $this->withoutMiddleware()
             ->getJson('/api/dashboard/payment-settings/stripe/configuration?currency=USD', [
@@ -403,6 +433,8 @@ class StorefrontPaymentMethodsTest extends TestCase
             'access_token' => 'SHARED-STRIPE-TOKEN',
             'livemode' => false,
         ]);
+        $this->currencyConnection('GBP', 'acct_gbp', true, true, []);
+        $this->currencyConnection('USD', 'acct_usd', true, true, []);
         $headers = ['storeId' => (string) self::STORE_ID];
 
         $this->withoutMiddleware()
@@ -476,6 +508,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             'access_token' => 'SHARED-STRIPE-TOKEN',
             'livemode' => false,
         ]);
+        $this->currencyConnection('GBP', 'acct_gbp', true, true, []);
 
         $this->withoutMiddleware()
             ->putJson('/api/dashboard/payment-settings/stripe/configuration', [
@@ -506,7 +539,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             ], ['storeId' => (string) self::STORE_ID])->assertStatus(422);
     }
 
-    public function test_stripe_resolver_uses_currency_specific_settings_with_shared_credentials(): void
+    public function test_stripe_resolver_never_reuses_default_currency_account_for_other_currency(): void
     {
         config(['services.stripe.connect.dynamic_settings_enabled' => true]);
         $this->method('stripe', true, true, [
@@ -531,6 +564,9 @@ class StorefrontPaymentMethodsTest extends TestCase
             'access_token' => 'SHARED-STRIPE-TOKEN',
             'livemode' => false,
         ]);
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update([
+            'stripe_account_id' => 'acct_shared', 'stripe_livemode' => false,
+        ]);
 
         $resolver = app(StripePaymentSettingsResolver::class);
         $usd = $resolver->resolve(self::STORE_ID, 'USD');
@@ -539,13 +575,139 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertTrue($usd['active']);
         $this->assertSame('USD descriptor', $usd['settings']['statementDescriptor']);
         $this->assertTrue($usd['settings']['paymentMethods']['card']);
-        $this->assertTrue($eur['active']);
-        $this->assertSame('EUR descriptor', $eur['settings']['statementDescriptor']);
-        $this->assertFalse($eur['settings']['paymentMethods']['card']);
+        $this->assertFalse($eur['active']);
         $this->assertStringNotContainsString(
             'SHARED-STRIPE-TOKEN',
             json_encode([$usd, $eur])
         );
+    }
+
+    public function test_stripe_currency_settings_override_global_flags_and_currency_wildcard(): void
+    {
+        config(['services.stripe.connect.dynamic_settings_enabled' => true]);
+        DB::connection('central')->table('stores')
+            ->where('store_hash', self::STORE_HASH)
+            ->update([
+                'stripe_account_id' => 'acct_currency_scoped',
+                'stripe_livemode' => false,
+            ]);
+
+        $method = $this->method('stripe', true, true, [
+            'transaction_type' => 'authorize_only',
+            'payment_methods' => ['card' => false],
+            'currencySettings' => [
+                'USD' => [
+                    'isEnabled' => true,
+                    'isConfigured' => true,
+                    'transaction_type' => 'authorize_capture',
+                    'payment_methods' => ['card' => true],
+                ],
+            ],
+        ], [
+            'stripe_user_id' => 'acct_currency_scoped',
+            'access_token' => 'SHARED-STRIPE-TOKEN',
+            'livemode' => false,
+        ], null, ['*']);
+        $this->currencyConnection('USD', 'acct_currency_scoped', true, true, [
+            'transaction_type' => 'authorize_capture', 'payment_methods' => ['card' => true],
+        ]);
+
+        $headers = ['storeId' => (string) self::STORE_ID];
+        foreach (['USD' => true, 'GBP' => false, 'EUR' => false] as $currency => $enabled) {
+            $this->withoutMiddleware()
+                ->getJson('/api/dashboard/payment-settings?currency=' . $currency, $headers)
+                ->assertOk()
+                ->assertJsonPath('data.online.0.methodCode', 'stripe')
+                ->assertJsonPath('data.online.0.isEnabled', $enabled)
+                ->assertJsonPath('data.online.0.isConfigured', $enabled)
+                ->assertJsonPath('data.online.0.availableCurrencies', ['*']);
+        }
+
+        $this->withMiddleware()
+            ->getJson('/api/web/payment-methods?currency=USD&country=US', [
+                'X-Store-Hash' => self::STORE_HASH,
+            ])->assertOk()
+            ->assertJsonCount(1, 'data.paymentMethods')
+            ->assertJsonPath('data.paymentMethods.0.methodCode', 'stripe');
+
+        foreach (['GBP', 'EUR'] as $currency) {
+            $this->withMiddleware()
+                ->getJson('/api/web/payment-methods?currency=' . $currency . '&country=US', [
+                    'X-Store-Hash' => self::STORE_HASH,
+                ])->assertOk()->assertJsonCount(0, 'data.paymentMethods');
+        }
+
+        $this->currencyConnection('GBP', 'acct_gbp', false, true, []);
+
+        $configuration = $method->fresh()->configuration;
+        $configuration['currencySettings']['GBP'] = [
+            'isEnabled' => false,
+            'isConfigured' => true,
+            'transaction_type' => 'authorize_capture',
+            'payment_methods' => ['card' => true],
+        ];
+        $method->configuration = $configuration;
+        $method->save();
+
+        $this->withoutMiddleware()
+            ->patchJson('/api/dashboard/payment-settings/stripe/enable', [
+                'currency' => 'GBP',
+            ], $headers)->assertOk()
+            ->assertJsonPath('data.isEnabled', true)
+            ->assertJsonPath('data.isConfigured', true);
+
+        $stored = $method->fresh();
+        $this->assertTrue($stored->configuration['currencySettings']['USD']['isEnabled']);
+        $this->assertSame(
+            ['card' => true],
+            $stored->configuration['currencySettings']['USD']['payment_methods']
+        );
+        $this->assertTrue($stored->configuration['currencySettings']['GBP']['isEnabled']);
+
+        $this->withMiddleware()
+            ->getJson('/api/web/payment-methods?currency=GBP&country=US', [
+                'X-Store-Hash' => self::STORE_HASH,
+            ])->assertOk()
+            ->assertJsonCount(1, 'data.paymentMethods')
+            ->assertJsonPath('data.paymentMethods.0.methodCode', 'stripe');
+
+        $this->withoutMiddleware()
+            ->patchJson('/api/dashboard/payment-settings/stripe/disable', [
+                'currency' => 'GBP',
+            ], $headers)->assertOk()
+            ->assertJsonPath('data.isEnabled', false)
+            ->assertJsonPath('data.isConfigured', false);
+
+        $stored = $method->fresh();
+        $this->assertTrue($stored->configuration['currencySettings']['USD']['isEnabled']);
+        $this->assertSame(['card' => true], $stored->configuration['currencySettings']['USD']['payment_methods']);
+        $this->assertSame('SHARED-STRIPE-TOKEN', $stored->credentials['access_token']);
+    }
+
+    public function test_legacy_global_stripe_configuration_does_not_fall_back_to_non_default_currency(): void
+    {
+        config(['services.stripe.connect.dynamic_settings_enabled' => true]);
+        DB::connection('central')->table('stores')
+            ->where('store_hash', self::STORE_HASH)
+            ->update([
+                'stripe_account_id' => 'acct_legacy_global',
+                'stripe_livemode' => false,
+            ]);
+
+        $this->method('stripe', true, true, [
+            'payment_methods' => ['card' => true],
+        ], [
+            'stripe_user_id' => 'acct_legacy_global',
+            'access_token' => 'LEGACY-SHARED-TOKEN',
+            'livemode' => false,
+        ], null, ['*']);
+
+        $this->withMiddleware()
+            ->getJson('/api/web/payment-methods?currency=GBP&country=US', [
+                'X-Store-Hash' => self::STORE_HASH,
+            ])->assertOk()
+            ->assertJsonCount(0, 'data.paymentMethods')
+            ->assertDontSee('LEGACY-SHARED-TOKEN');
     }
 
     public function test_stripe_currency_configuration_update_preserves_other_currency_and_credentials(): void
@@ -565,6 +727,9 @@ class StorefrontPaymentMethodsTest extends TestCase
                 ],
             ],
         ], $credentials);
+        $this->currencyConnection('USD', 'acct_usd', true, true, [
+            'statement_descriptor' => 'USD descriptor', 'payment_methods' => ['card' => true],
+        ]);
 
         $this->withoutMiddleware()
             ->putJson('/api/dashboard/payment-settings/stripe/configuration?currency=USD', [
@@ -1002,10 +1167,17 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertFalse((bool) DB::connection('central')->table('stores')
             ->where('store_hash', self::STORE_HASH)
             ->value('stripe_livemode'));
-        $credentials = $method->fresh()->credentials;
+        $credentials = \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first()->credentials;
         $this->assertSame('acct_fresh_test', $credentials['stripe_user_id']);
         $this->assertSame('tok_fresh_oauth_secret', $credentials['access_token']);
         $this->assertSame('rt_fresh_oauth_secret', $credentials['refresh_token']);
+        $settingsService = app(\App\Services\PaymentSettingsService::class);
+        foreach ([null, 'GBP'] as $currency) {
+            $connectedOnlySettings = $settingsService
+                ->getEffectiveSettings($method->fresh(), $currency);
+            $this->assertFalse($connectedOnlySettings['isEnabled']);
+            $this->assertFalse($connectedOnlySettings['isConfigured']);
+        }
 
         $this->getJson('/api/web/stripe/connect/callback?code=fresh_mock_authorization_code&state=' . $state)
             ->assertStatus(400)
@@ -1222,18 +1394,20 @@ class StorefrontPaymentMethodsTest extends TestCase
         $controller = app(\App\Http\Controllers\api\Admin\PaymentSettingsController::class);
         $method = new \ReflectionMethod($controller, 'generateStripeAuthorizationUrls');
         $method->setAccessible(true);
-        $urls = $method->invoke($controller, self::STORE_ID);
+        $urls = $method->invoke($controller, self::STORE_ID, 'USD');
 
         foreach ([
             'sandbox' => [
                 'client_id' => 'ca_sandbox_client',
                 'redirect_uri' => 'https://sandbox.example.test/api/web/stripe/connect/callback',
                 'state_environment' => 'sandbox',
+                'currency' => 'USD',
             ],
             'live' => [
                 'client_id' => 'ca_live_client',
                 'redirect_uri' => 'https://live.example.test/api/web/stripe/connect/callback',
                 'state_environment' => 'live',
+                'currency' => 'USD',
             ],
         ] as $environment => $expected) {
             parse_str((string) parse_url($urls[$environment], PHP_URL_QUERY), $query);
@@ -1247,20 +1421,378 @@ class StorefrontPaymentMethodsTest extends TestCase
                 $expected['state_environment'],
                 Cache::get('stripe_connect_state:' . hash('sha256', $query['state']))['environment']
             );
+            $this->assertSame($expected['currency'], Cache::get('stripe_connect_state:' . hash('sha256', $query['state']))['currency']);
         }
     }
 
-    private function cacheStripeState(string $state, string $storeHash, string $environment): void
+    public function test_currency_connections_preserve_legacy_usd_and_disconnect_only_selected_currency(): void
+    {
+        DB::connection('tenant')->table('currencies')->insert([
+            ['store_id' => self::STORE_ID, 'code' => 'GBP', 'enabled' => true, 'is_default' => false, 'is_transactional' => true],
+            ['store_id' => self::STORE_ID, 'code' => 'EUR', 'enabled' => true, 'is_default' => false, 'is_transactional' => true],
+        ]);
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update([
+            'stripe_account_id' => 'acct_existing_usd', 'stripe_livemode' => false,
+        ]);
+        $this->method('stripe', true, true, [
+            'transaction_type' => 'authorize_only',
+            'payment_methods' => ['card' => true],
+            'currencySettings' => [
+                'GBP' => ['isEnabled' => true, 'isConfigured' => true],
+                'EUR' => ['isEnabled' => true, 'isConfigured' => true],
+            ],
+        ], [
+            'stripe_user_id' => 'acct_existing_usd',
+            'access_token' => 'existing-usd-token',
+            'refresh_token' => 'existing-usd-refresh',
+            'livemode' => false,
+        ], null, ['*']);
+
+        $service = app(\App\Services\StripeCurrencyConnectionService::class);
+        $service->connect(self::STORE_ID, 'GBP', [
+            'stripe_user_id' => 'acct_gbp', 'access_token' => 'gbp-token', 'livemode' => false,
+        ]);
+        $service->connect(self::STORE_ID, 'EUR', [
+            'stripe_user_id' => 'acct_eur', 'access_token' => 'eur-token', 'livemode' => true,
+        ]);
+
+        $resolver = app(\App\Services\StripeCurrencyConnectionResolver::class);
+        $this->assertSame('acct_existing_usd', $resolver->resolve(self::STORE_ID, 'USD')['stripeAccountId']);
+        $this->assertSame('acct_gbp', $resolver->resolve(self::STORE_ID, 'GBP')['stripeAccountId']);
+        $this->assertSame('acct_eur', $resolver->resolve(self::STORE_ID, 'EUR')['stripeAccountId']);
+        $this->assertSame('acct_existing_usd', DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->value('stripe_account_id'));
+        $this->assertSame('existing-usd-token', StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->first()->credentials['access_token']);
+
+        config([
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform',
+            'services.stripe.connect.sandbox.client_id' => 'ca_sandbox',
+            'services.stripe.connect.live.secret' => 'sk_live_platform',
+            'services.stripe.connect.live.client_id' => 'ca_live',
+        ]);
+        $request = \Illuminate\Http\Request::create('/api/web/payment-methods');
+        $request->attributes->set('resolved_store', DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->first());
+        app(\App\Services\StripeConnectAccountResolver::class)->optionsForRequest($request, true, 'GBP');
+        $this->assertSame('sk_test_platform', \Stripe\Stripe::getApiKey());
+        app(\App\Services\StripeConnectAccountResolver::class)->optionsForRequest($request, true, 'EUR');
+        $this->assertSame('sk_live_platform', \Stripe\Stripe::getApiKey());
+
+        config([
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform',
+            'services.stripe.connect.sandbox.client_id' => 'ca_sandbox',
+        ]);
+        Http::fake(['https://connect.stripe.com/oauth/deauthorize' => Http::response([], 200)]);
+        $service->disconnect(self::STORE_ID, 'GBP');
+
+        $this->assertNull($resolver->resolve(self::STORE_ID, 'GBP'));
+        $this->assertSame('acct_existing_usd', $resolver->resolve(self::STORE_ID, 'USD')['stripeAccountId']);
+        $this->assertSame('acct_eur', $resolver->resolve(self::STORE_ID, 'EUR')['stripeAccountId']);
+        Http::assertSentCount(1);
+        Http::assertSent(fn ($request) => ($request['stripe_user_id'] ?? null) === 'acct_gbp');
+    }
+
+    public function test_currency_specific_storefront_uses_the_requested_stripe_account_and_configuration(): void
+    {
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update([
+            'stripe_account_id' => 'acct_usd', 'stripe_livemode' => false,
+        ]);
+        $method = $this->method('stripe', true, true, [
+            'currencySettings' => [
+                'USD' => ['isEnabled' => true, 'isConfigured' => true, 'transaction_type' => 'authorize_only', 'payment_methods' => ['card' => true]],
+                'GBP' => ['isEnabled' => true, 'isConfigured' => true, 'transaction_type' => 'authorize_capture', 'payment_methods' => ['card' => true]],
+            ],
+        ], [
+            'stripe_user_id' => 'acct_usd', 'access_token' => 'usd-private-token', 'livemode' => false,
+        ], null, ['*']);
+        app(\App\Services\StripeCurrencyConnectionService::class)->connect(self::STORE_ID, 'USD', [
+            'stripe_user_id' => 'acct_usd', 'access_token' => 'usd-private-token', 'livemode' => false,
+        ]);
+        app(\App\Services\StripeCurrencyConnectionService::class)->connect(self::STORE_ID, 'GBP', [
+            'stripe_user_id' => 'acct_gbp', 'access_token' => 'gbp-private-token', 'livemode' => false,
+        ]);
+        app(\App\Services\PaymentSettingsService::class)->saveCurrencyConfiguration(self::STORE_ID, 'stripe', 'GBP', [
+            'transaction_type' => 'authorize_capture', 'payment_methods' => ['card' => true, 'apple_pay' => false, 'google_pay' => false, 'link' => false],
+        ]);
+        config(['services.stripe.connect.dynamic_settings_enabled' => true]);
+
+        $this->getJson('/api/web/payment-methods?currency=GBP&country=GB', ['X-Store-Hash' => self::STORE_HASH])
+            ->assertOk()->assertJsonPath('data.paymentMethods.0.methodCode', 'stripe')
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.card', true)
+            ->assertDontSee('acct_usd')->assertDontSee('private-token');
+        $this->assertSame('acct_gbp', DB::connection('tenant')->table('store_stripe_currency_connections')->where('currency', 'GBP')->value('stripe_account_id'));
+        $this->assertSame('acct_usd', DB::connection('tenant')->table('store_stripe_currency_connections')->where('currency', 'USD')->value('stripe_account_id'));
+    }
+
+    public function test_oauth_callback_persists_account_to_currency_saved_in_state(): void
+    {
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update([
+            'stripe_account_id' => 'acct_usd_original', 'stripe_livemode' => false,
+        ]);
+        $method = $this->method('stripe', true, true, [], [
+            'stripe_user_id' => 'acct_usd_original', 'access_token' => 'keep-usd-token', 'livemode' => false,
+        ]);
+        DB::connection('tenant')->table('currencies')->insert([
+            'store_id' => self::STORE_ID, 'code' => 'GBP', 'enabled' => true, 'is_default' => false, 'is_transactional' => true,
+        ]);
+        config([
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform',
+            'services.stripe.connect.sandbox.client_id' => 'ca_sandbox',
+            'app.dashboard_url' => '',
+        ]);
+        $this->cacheStripeState('state-for-gbp', self::STORE_HASH, 'sandbox', 'GBP');
+        Http::fake(['https://connect.stripe.com/oauth/token' => Http::response([
+            'stripe_user_id' => 'acct_gbp_callback', 'access_token' => 'gbp-callback-token', 'livemode' => false,
+        ], 200)]);
+
+        $this->getJson('/api/web/stripe/connect/callback?code=fresh_gbp_code&state=state-for-gbp')
+            ->assertOk()->assertJsonPath('status', true);
+        $this->assertSame('acct_gbp_callback', \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first()->stripe_account_id);
+        $this->assertSame('acct_usd_original', DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->value('stripe_account_id'));
+        $this->assertSame('keep-usd-token', $method->fresh()->credentials['access_token']);
+    }
+
+    public function test_payment_account_snapshot_remains_stable_for_capture_and_refund_resolution(): void
+    {
+        $this->method('stripe', true, true);
+        $this->currencyConnection('GBP', 'acct_original_gbp', true, true, []);
+        Schema::connection('tenant')->create('orders', function (Blueprint $table) {
+            $table->id(); $table->unsignedBigInteger('store_id'); $table->string('currency_code'); $table->softDeletes();
+        });
+        Schema::connection('tenant')->create('payments', function (Blueprint $table) {
+            $table->id(); $table->unsignedBigInteger('order_id'); $table->string('stripe_session_id')->nullable();
+            $table->string('stripe_account_id')->nullable(); $table->boolean('stripe_livemode')->nullable();
+            $table->char('stripe_currency', 3)->nullable(); $table->string('payment_status')->default('authorized');
+            $table->decimal('amount', 12, 2)->default(0); $table->timestamps();
+        });
+        $orderId = DB::connection('tenant')->table('orders')->insertGetId([
+            'store_id' => self::STORE_ID, 'currency_code' => 'GBP',
+        ]);
+        $payment = \App\Models\Payment::create([
+            'order_id' => $orderId, 'stripe_session_id' => 'pi_gbp_snapshot', 'stripe_account_id' => 'acct_original_gbp',
+            'stripe_livemode' => false, 'stripe_currency' => 'GBP', 'payment_status' => 'authorized', 'amount' => 12.34,
+        ]);
+
+        $resolved = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolveForPayment($payment);
+        $this->assertSame('acct_original_gbp', $resolved['stripeAccountId']);
+        $this->assertSame('GBP', $resolved['currency']);
+
+        DB::connection('central')->table('stripe_currency_accounts')->where('stripe_account_id', 'acct_original_gbp')->update(['is_active' => false]);
+        $afterDisconnect = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolveForPayment($payment);
+        $this->assertSame('acct_original_gbp', $afterDisconnect['stripeAccountId']);
+        $this->assertFalse($afterDisconnect['isConnected']);
+    }
+
+    public function test_legacy_connect_webhook_checks_test_and_live_modes(): void
+    {
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update([
+            'stripe_account_id' => 'acct_legacy', 'stripe_livemode' => false,
+        ]);
+        $this->signedConnectWebhook(false)->assertOk();
+        $this->signedConnectWebhook(true)->assertStatus(400);
+
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update(['stripe_livemode' => true]);
+        $this->signedConnectWebhook(true)->assertOk();
+        $this->signedConnectWebhook(false)->assertStatus(400);
+    }
+
+    public function test_connect_webhook_registry_mode_validation_remains_in_effect(): void
+    {
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update([
+            'stripe_account_id' => 'acct_legacy', 'stripe_livemode' => false,
+        ]);
+        DB::connection('central')->table('stripe_currency_accounts')->insert([
+            'store_id' => 1, 'currency' => 'USD', 'stripe_account_id' => 'acct_registry',
+            'connection_type' => 'standard', 'livemode' => true, 'is_active' => true,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $this->signedConnectWebhook(true, 'acct_registry')->assertOk();
+        $this->signedConnectWebhook(false, 'acct_registry')->assertStatus(400);
+    }
+
+    public function test_backfill_dry_run_reports_usd_account_and_does_not_write(): void
+    {
+        $this->prepareBackfill('acct_usd');
+
+        $exitCode = Artisan::call('stripe:backfill-currency-connections', ['--dry-run' => true]);
+        $output = Artisan::output();
+
+        $this->assertSame(0, $exitCode);
+        $this->assertStringContainsString('"centralStoreId":1', $output);
+        $this->assertStringContainsString('"storeHash":"' . self::STORE_HASH . '"', $output);
+        $this->assertStringContainsString('"currency":"USD"', $output);
+        $this->assertStringContainsString('"existingStripeAccountId":"acct_usd"', $output);
+        $this->assertStringContainsString('"livemode":false', $output);
+        $this->assertStringContainsString('"action":"create"', $output);
+        $this->assertSame(0, DB::connection('central')->table('stripe_currency_accounts')->count());
+        $this->assertSame(0, DB::connection('tenant')->table('store_stripe_currency_connections')->count());
+    }
+
+    public function test_backfill_uses_verified_default_currency_and_preserves_existing_usd_connection(): void
+    {
+        $this->prepareBackfill('acct_legacy');
+        DB::connection('tenant')->table('currencies')->where('code', 'USD')->update(['is_default' => false]);
+        DB::connection('tenant')->table('currencies')->insert([
+            'store_id' => self::STORE_ID, 'code' => 'GBP', 'enabled' => true, 'is_default' => true, 'is_transactional' => true,
+        ]);
+        app(\App\Services\StripeCurrencyConnectionService::class)->connect(self::STORE_ID, 'USD', [
+            'stripe_user_id' => 'acct_usd_existing', 'access_token' => 'usd-token-preserved', 'livemode' => false,
+        ]);
+
+        $this->assertSame(0, Artisan::call('stripe:backfill-currency-connections'));
+        $this->assertSame('acct_legacy', DB::connection('tenant')->table('store_stripe_currency_connections')->where('currency', 'GBP')->value('stripe_account_id'));
+        $this->assertSame('acct_usd_existing', DB::connection('tenant')->table('store_stripe_currency_connections')->where('currency', 'USD')->value('stripe_account_id'));
+        $this->assertSame('usd-token-preserved', \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first()->credentials['access_token']);
+        $this->assertSame('GBP', DB::connection('central')->table('stripe_currency_accounts')->where('stripe_account_id', 'acct_legacy')->value('currency'));
+    }
+
+    public function test_backfill_skips_ambiguous_default_currency(): void
+    {
+        $this->prepareBackfill('acct_usd');
+        DB::connection('tenant')->table('currencies')->insert([
+            'store_id' => self::STORE_ID, 'code' => 'EUR', 'enabled' => true, 'is_default' => true, 'is_transactional' => true,
+        ]);
+
+        $this->assertNull(app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency(self::STORE_ID));
+        $this->assertSame(0, Artisan::call('stripe:backfill-currency-connections', ['--dry-run' => true]));
+        $this->assertStringContainsString('"action":"skip"', Artisan::output());
+    }
+
+    public function test_backfill_reactivates_matching_inactive_mapping_and_is_repeatable(): void
+    {
+        $this->prepareBackfill('acct_usd');
+        DB::connection('central')->table('stripe_currency_accounts')->insert([
+            'store_id' => 1, 'currency' => 'USD', 'stripe_account_id' => 'acct_usd',
+            'connection_type' => 'standard', 'livemode' => false, 'is_active' => false,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        $this->assertSame(0, Artisan::call('stripe:backfill-currency-connections'));
+        $this->assertTrue((bool) DB::connection('central')->table('stripe_currency_accounts')->where('stripe_account_id', 'acct_usd')->value('is_active'));
+        $this->assertSame(0, Artisan::call('stripe:backfill-currency-connections'));
+        $this->assertSame(1, DB::connection('central')->table('stripe_currency_accounts')->count());
+        $this->assertSame(1, DB::connection('tenant')->table('store_stripe_currency_connections')->count());
+    }
+
+    public function test_backfill_recovers_tenant_only_partial_write_without_overwriting_it(): void
+    {
+        $this->prepareBackfill('acct_usd');
+        \App\Models\StoreStripeCurrencyConnection::create([
+            'store_id' => self::STORE_ID, 'currency' => 'USD', 'stripe_account_id' => 'acct_usd',
+            'connection_type' => 'standard', 'livemode' => false, 'is_connected' => true,
+            'is_enabled' => true, 'is_configured' => true, 'configuration' => ['preserve' => true],
+            'credentials' => ['stripe_user_id' => 'acct_usd', 'access_token' => 'keep-existing-token', 'livemode' => false],
+        ]);
+
+        $this->assertSame(0, Artisan::call('stripe:backfill-currency-connections'));
+        $this->assertSame(1, DB::connection('tenant')->table('store_stripe_currency_connections')->count());
+        $this->assertSame(['preserve' => true], \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first()->configuration);
+        $this->assertSame('keep-existing-token', \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first()->credentials['access_token']);
+        $this->assertSame('acct_usd', DB::connection('central')->table('stripe_currency_accounts')->value('stripe_account_id'));
+    }
+
+    public function test_backfill_rejects_central_account_and_livemode_mismatches(): void
+    {
+        $this->prepareBackfill('acct_usd');
+        DB::connection('central')->table('stripe_currency_accounts')->insert([
+            'store_id' => 2, 'currency' => 'USD', 'stripe_account_id' => 'acct_usd',
+            'connection_type' => 'standard', 'livemode' => false, 'is_active' => true,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $this->assertSame(1, Artisan::call('stripe:backfill-currency-connections', ['--dry-run' => true]));
+        $this->assertStringContainsString('different store, currency, or livemode', Artisan::output());
+
+        DB::connection('central')->table('stripe_currency_accounts')->delete();
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update(['stripe_livemode' => true]);
+        $this->assertSame(1, Artisan::call('stripe:backfill-currency-connections', ['--dry-run' => true]));
+        $this->assertStringContainsString('account ID/livemode do not match', Artisan::output());
+    }
+
+    public function test_backfill_rejects_account_mismatch_and_snapshots_only_verified_payment_intents(): void
+    {
+        $this->prepareBackfill('acct_usd');
+        foreach (['pi_legacy123', 'cs_session123', 'opaque-transaction'] as $identifier) {
+            $orderId = DB::connection('tenant')->table('orders')->insertGetId(['store_id' => self::STORE_ID, 'currency_code' => 'USD']);
+            DB::connection('tenant')->table('payments')->insert(['order_id' => $orderId, 'stripe_session_id' => $identifier]);
+        }
+
+        $this->assertSame(0, Artisan::call('stripe:backfill-currency-connections'));
+        $this->assertSame('acct_usd', DB::connection('tenant')->table('payments')->where('stripe_session_id', 'pi_legacy123')->value('stripe_account_id'));
+        $this->assertNull(DB::connection('tenant')->table('payments')->where('stripe_session_id', 'cs_session123')->value('stripe_account_id'));
+        $this->assertNull(DB::connection('tenant')->table('payments')->where('stripe_session_id', 'opaque-transaction')->value('stripe_account_id'));
+        $this->assertStringContainsString('Manual reconciliation required', Artisan::output());
+
+        DB::connection('tenant')->table('store_stripe_currency_connections')->update(['stripe_account_id' => 'acct_conflict']);
+        $this->assertSame(1, Artisan::call('stripe:backfill-currency-connections', ['--dry-run' => true]));
+        $this->assertStringContainsString('different account ID', Artisan::output());
+    }
+
+    private function prepareBackfill(string $accountId): void
+    {
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update([
+            'stripe_account_id' => $accountId, 'stripe_livemode' => false,
+        ]);
+        $this->method('stripe', true, true, [], [
+            'stripe_user_id' => $accountId, 'access_token' => 'private-test-token', 'livemode' => false,
+        ]);
+        if (!Schema::connection('tenant')->hasTable('orders')) {
+            Schema::connection('tenant')->create('orders', function (Blueprint $table) {
+                $table->id(); $table->unsignedBigInteger('store_id'); $table->char('currency_code', 3);
+            });
+        }
+        if (!Schema::connection('tenant')->hasTable('payments')) {
+            Schema::connection('tenant')->create('payments', function (Blueprint $table) {
+                $table->id(); $table->unsignedBigInteger('order_id'); $table->string('stripe_session_id')->nullable();
+                $table->string('stripe_account_id')->nullable(); $table->boolean('stripe_livemode')->nullable();
+                $table->char('stripe_currency', 3)->nullable();
+            });
+        }
+    }
+
+    private function signedConnectWebhook(bool $livemode, string $accountId = 'acct_legacy')
+    {
+        $secret = 'whsec_test_secret';
+        config(['services.stripe.connect.webhook_secret' => $secret]);
+        $payload = json_encode([
+            'id' => 'evt_test_' . bin2hex(random_bytes(4)), 'object' => 'event', 'type' => 'account.updated',
+            'account' => $accountId, 'livemode' => $livemode,
+            'data' => ['object' => ['id' => $accountId, 'object' => 'account']],
+        ]);
+        $timestamp = time();
+        $signature = hash_hmac('sha256', $timestamp . '.' . $payload, $secret);
+
+        return $this->call('POST', '/api/stripe/connect/webhook', [], [], [], [
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_STRIPE_SIGNATURE' => 't=' . $timestamp . ',v1=' . $signature,
+        ], $payload);
+    }
+
+    private function cacheStripeState(string $state, string $storeHash, string $environment, string $currency = 'USD'): void
     {
         Cache::put(
             'stripe_connect_state:' . hash('sha256', $state),
             [
                 'store_hash' => $storeHash,
                 'environment' => $environment,
+                'currency' => $currency,
                 'created_at' => now()->timestamp,
             ],
             now()->addMinutes(10)
         );
+    }
+
+    private function currencyConnection(string $currency, string $accountId, bool $enabled, bool $configured, array $configuration, bool $livemode = false): void
+    {
+        $centralStore = DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->first();
+        \App\Models\StoreStripeCurrencyConnection::create([
+            'store_id' => self::STORE_ID, 'currency' => $currency, 'stripe_account_id' => $accountId,
+            'connection_type' => 'standard', 'livemode' => $livemode, 'is_connected' => true,
+            'is_enabled' => $enabled, 'is_configured' => $configured, 'configuration' => $configuration,
+            'credentials' => ['stripe_user_id' => $accountId, 'access_token' => 'test-token-' . $accountId, 'livemode' => $livemode],
+        ]);
+        DB::connection('central')->table('stripe_currency_accounts')->insert([
+            'store_id' => $centralStore->id, 'currency' => $currency, 'stripe_account_id' => $accountId,
+            'connection_type' => 'standard', 'livemode' => $livemode, 'is_active' => true,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
     }
 
     private function method(

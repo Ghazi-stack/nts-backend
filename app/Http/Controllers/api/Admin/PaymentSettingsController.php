@@ -61,10 +61,11 @@ class PaymentSettingsController extends Controller
             return null;
         }
 
-        return [
+        $result = [
             'allCountries' => (bool) ($availability['all_countries'] ?? false),
             'countries' => array_values($availability['countries'] ?? []),
         ];
+        return $result;
     }
 
     private function getStoreId(): int
@@ -81,7 +82,7 @@ class PaymentSettingsController extends Controller
         return (int) $storeId;
     }
 
-    private function generateStripeAuthorizationUrls(int $storeId): array
+    private function generateStripeAuthorizationUrls(int $storeId, string $currency): array
     {
         $store = DB::connection('central')
             ->table('stores')
@@ -115,6 +116,7 @@ class PaymentSettingsController extends Controller
                 [
                     'store_hash' => $store->store_hash,
                     'environment' => $environment,
+                    'currency' => strtoupper($currency),
                     'created_at' => now()->timestamp,
                 ],
                 now()->addMinutes(10)
@@ -206,7 +208,7 @@ class PaymentSettingsController extends Controller
             );
         }
 
-        return [
+        $result = [
             'id' => $method->id,
             'storeId' => $method->store_id,
             'methodCode' => $method->method_code,
@@ -223,6 +225,18 @@ class PaymentSettingsController extends Controller
             'createdAt' => $method->created_at,
             'updatedAt' => $method->updated_at,
         ];
+        if ($method->method_code === 'stripe' && $currency !== null) {
+            $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve($method->store_id, $currency);
+            $result['hasCredentials'] = !empty($connection['credentials']['access_token'] ?? null);
+            $result['connection'] = [
+                'currency' => strtoupper($currency),
+                'connected' => (bool) ($connection['isConnected'] ?? false),
+                'accountId' => $connection['stripeAccountId'] ?? null,
+                'connectionType' => $connection['connectionType'] ?? null,
+                'livemode' => $connection['livemode'] ?? null,
+            ];
+        }
+        return $result;
     }
 
     
@@ -333,13 +347,16 @@ class PaymentSettingsController extends Controller
             // Add actual Stripe OAuth URLs when Stripe is not configured.
             if (isset($data['online'])) {
                 foreach ($data['online'] as $index => $method) {
+                    $connectCurrency = $currency
+                        ?: app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
                     if (
                         $method['methodCode'] === 'stripe' &&
                         !$method['isConfigured'] &&
-                        (!$currency || !$method['hasCredentials'])
+                        (!$currency || empty($method['connection']['connected'])) &&
+                        $connectCurrency !== null
                     ) {
                         $data['online'][$index]['connectUrls'] =
-                            $this->generateStripeAuthorizationUrls($storeId);
+                            $this->generateStripeAuthorizationUrls($storeId, $connectCurrency);
 
                         break;
                     }

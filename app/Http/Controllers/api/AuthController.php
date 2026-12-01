@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\api;
 
 use App\Models\Cart;
+use App\Models\CentralUser;
 use App\Models\User;
 use App\Models\Customer;
 use Illuminate\Http\Request;
@@ -38,7 +39,6 @@ use App\Mail\MagicLinkMail;
 use App\Services\StoreRegistryService;
 use App\Services\TenantProvisioningService;
 use App\Services\TransactionalEmailService;
-use App\Models\CentralUser;
 
 class AuthController extends Controller
 {
@@ -637,7 +637,7 @@ class AuthController extends Controller
             if ($userRole !== 1) {
                 $central->beginTransaction();
 
-                $existingUser = User::on('central')
+                $existingUser = CentralUser::on('central')
                     ->where('email', $request->email)
                     ->first();
 
@@ -668,7 +668,7 @@ class AuthController extends Controller
                     $user = $existingUser;
                 } else {
                     // Use only fields confirmed to belong to central.users.
-                    $user = User::on('central')->create([
+                    $user = CentralUser::on('central')->create([
                         'name'         => trim(
                             $request->firstName . ' ' . ($request->lastName ?? '')
                         ),
@@ -787,7 +787,7 @@ class AuthController extends Controller
 
             $central->beginTransaction();
 
-            $existingUser = User::on('central')
+            $existingUser = CentralUser::on('central')
                 ->where('email', $request->email)
                 ->first();
 
@@ -813,7 +813,7 @@ class AuthController extends Controller
                 $user = $existingUser;
             } else {
                 // No store_id or store-detail fields are written to central.users.
-                $user = User::on('central')->create([
+                $user = CentralUser::on('central')->create([
                     'name'         => trim(
                         $request->firstName . ' ' . ($request->lastName ?? '')
                     ),
@@ -1382,9 +1382,10 @@ class AuthController extends Controller
             */
 
             if ($isStaffRegistration) {
-                DB::beginTransaction();
+                $central = DB::connection('central');
+                $central->beginTransaction();
 
-                $existingUser = User::where('email', $request->email)
+                $existingUser = CentralUser::where('email', $request->email)
                     ->where('userRole', '!=', 2)
                     ->first();
 
@@ -1396,7 +1397,7 @@ class AuthController extends Controller
                         ->exists();
 
                     if ($alreadyInStore) {
-                        DB::rollBack();
+                        $central->rollBack();
 
                         return response()->json([
                             'status'  => false,
@@ -1416,14 +1417,12 @@ class AuthController extends Controller
                         ];
                     }
 
-                    DB::connection('central')
-                        ->table('user_permissions')
-                        ->insert($inserts);
+                    $central->table('user_permissions')->insert($inserts);
 
-                    DB::commit();
+                    $central->commit();
 
                     try {
-                        $resetToken = app('auth.password.broker')
+                        $resetToken = Password::broker('central_users')
                             ->createToken($existingUser);
 
                         $resetLink =
@@ -1446,7 +1445,7 @@ class AuthController extends Controller
                         ]);
                     }
 
-                    $userPermissions = Permission::whereIn(
+                    $userPermissions = Permission::on('central')->whereIn(
                         'id',
                         $request->permissions
                     )
@@ -1474,7 +1473,7 @@ class AuthController extends Controller
                         ->distinct()
                         ->pluck('store_id');
 
-                    $allStores = Store::whereIn('id', $storeIds)->get();
+                    $allStores = Store::on('central')->whereIn('id', $storeIds)->get();
 
                     $token = $existingUser->createToken('auth_token')
                         ->plainTextToken;
@@ -1496,17 +1495,12 @@ class AuthController extends Controller
                     ], 201);
                 }
 
-                $user = User::create([
+                $user = CentralUser::create([
                     'name'          => trim($request->firstName . ' ' . $request->lastName),
                     'email'         => $request->email,
                     'password'      => bcrypt(Str::random(16)),
                     'userRole'      => $userRole,
                     'phone_number'  => $request->phoneNumber,
-                    'store_name'    => $request->storeName,
-                    'business_size' => $request->businessSize,
-                    'region'        => $request->region,
-                    'store_id'      => $registryStoreId,
-                    'customer_id'   => null,
                 ]);
 
                 $inserts = [];
@@ -1521,14 +1515,12 @@ class AuthController extends Controller
                     ];
                 }
 
-                DB::connection('central')
-                    ->table('user_permissions')
-                    ->insert($inserts);
+                $central->table('user_permissions')->insert($inserts);
 
-                DB::commit();
+                $central->commit();
 
                 try {
-                    $resetToken = app('auth.password.broker')->createToken($user);
+                    $resetToken = Password::broker('central_users')->createToken($user);
 
                     $resetLink =
                         'https://dashboard.advertsedge.com/forgot-password?token='
@@ -1550,7 +1542,7 @@ class AuthController extends Controller
                     ]);
                 }
 
-                $userPermissions = Permission::whereIn(
+                $userPermissions = Permission::on('central')->whereIn(
                     'id',
                     $request->permissions
                 )
@@ -4784,7 +4776,7 @@ class AuthController extends Controller
                 ], 422);
             }
 
-            $user = User::where('email', $request->email)->first();
+            $user = CentralUser::where('email', $request->email)->first();
 
             if (!$user) {
                 return response()->json([
@@ -4793,13 +4785,14 @@ class AuthController extends Controller
                 ], 404);
             }
 
-            DB::table('password_reset_tokens')
+            $central = DB::connection('central');
+            $central->table('password_reset_tokens')
                 ->where('email', $user->email)
                 ->delete();
 
             $plainToken = Str::random(64);
 
-            DB::table('password_reset_tokens')->insert([
+            $central->table('password_reset_tokens')->insert([
                 'email' => $user->email,
                 'token' => Hash::make($plainToken),
                 'created_at' => Carbon::now(),
@@ -4951,7 +4944,7 @@ class AuthController extends Controller
             }
 
             // Users are stored in the central database.
-            $user = User::on('central')
+            $user = CentralUser::on('central')
                 ->where('email', $request->email)
                 ->first();
 

@@ -2,7 +2,6 @@
 
 namespace App\Services;
 
-use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 use Throwable;
@@ -10,7 +9,8 @@ use Throwable;
 class TenantSchemaInstaller
 {
     public function __construct(
-        private TenantCredentialCrypt $crypt
+        private TenantCredentialCrypt $crypt,
+        private TenantMigrationRunner $migrationRunner
     ) {}
 
     public function install(int $registryStoreId): object
@@ -80,16 +80,10 @@ class TenantSchemaInstaller
                 );
             }
 
-            $exitCode = Artisan::call('migrate', [
-                '--database' => 'tenant',
-                '--path' => 'database/migrations/tenant',
-                '--force' => true,
-            ]);
+            $exitCode = $this->migrationRunner->migrateCurrentTenant();
 
             if ($exitCode !== 0) {
-                throw new RuntimeException(
-                    'Tenant migration command failed: ' . Artisan::output()
-                );
+                throw new RuntimeException('Tenant migration command failed.');
             }
 
             // Confirm the migration command left the connection on

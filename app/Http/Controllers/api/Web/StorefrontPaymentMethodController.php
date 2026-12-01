@@ -118,17 +118,18 @@ class StorefrontPaymentMethodController extends Controller
 
         $paymentOptions = null;
         if ($methodCode === 'stripe') {
+            $stripeCurrency = $currency ?? app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
             try {
                 // Match the account and environment against the central store
                 // registry, as the existing Stripe payment flow does.
-                $this->stripeConnect->optionsForRequest($request);
+                $this->stripeConnect->optionsForRequest($request, true, $stripeCurrency);
             } catch (Throwable) {
                 return null;
             }
 
             $stripeResolved ??= $this->stripeSettings->resolve(
                 $storeId,
-                $currency
+                $stripeCurrency
             );
 
             if (!($stripeResolved['active'] ?? false)) {

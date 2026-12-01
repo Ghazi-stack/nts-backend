@@ -41,12 +41,10 @@ class PersonalAccessToken extends SanctumPersonalAccessToken
         $hasTenantContext =
             $resolvedStore !== null || $tenantStore !== null;
 
-        // Dashboard tokens are stored in the central database,
-        // even when the dashboard request has connected a tenant.
+        // Dashboard tokens are stored centrally, even when a tenant is open.
         if (str_starts_with($path, 'api/dashboard/')) {
             $connection = 'central';
-        } elseif (str_starts_with($path, 'api/web/')) {
-            // Storefront customer tokens must remain tenant-specific.
+        } elseif (str_starts_with($path, 'api/web/') || $path === 'api/user/logout') {
             if (!$hasTenantContext) {
                 Log::warning(
                     'Sanctum rejected tenant request: context missing',
@@ -62,8 +60,7 @@ class PersonalAccessToken extends SanctumPersonalAccessToken
 
             $connection = 'tenant';
         } else {
-            // Preserve the existing central-database behavior
-            // for other routes.
+            // Preserve the existing central-database behavior for other routes.
             $connection = 'central';
         }
 

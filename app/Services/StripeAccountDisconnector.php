@@ -33,6 +33,19 @@ class StripeAccountDisconnector
                 $store->legacy_store_id ?? $store->id
             );
 
+            $defaultCurrency = app(StripeCurrencyConnectionResolver::class)->defaultCurrency($tenantStoreId);
+            $currencyConnection = $defaultCurrency
+                ? \App\Models\StoreStripeCurrencyConnection::forStore($tenantStoreId)->forCurrency($defaultCurrency)->first()
+                : null;
+            if ($currencyConnection && $currencyConnection->is_connected) {
+                // The no-currency legacy disconnect applies to the store's
+                // default currency account. Additional currency connections
+                // remain independent and are not revoked by this operation.
+                app(StripeCurrencyConnectionService::class)->disconnect($tenantStoreId, $defaultCurrency);
+                $this->paymentSettings->disconnectStripeAccount($tenantStoreId);
+                return;
+            }
+
             $credentials = $this->paymentSettings->getCredentials(
                 $tenantStoreId,
                 'stripe'

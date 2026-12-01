@@ -18,10 +18,15 @@ class Payment extends Model
         'discountAmount',
         'risk_score',
         'risk_level',
+        'stripe_account_id',
+        'stripe_livemode',
+        'stripe_currency',
     ];
 
     public function order()
     {
         return $this->belongsTo(Order::class);
     }
+
+    protected $casts = ['stripe_livemode' => 'boolean'];
 }

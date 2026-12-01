@@ -4463,10 +4463,10 @@ class OrderController extends Controller
             $generatedOrderNumber = $orders[0]->order_number ?? null;
 
             // ===== CREATE PAYMENT INTENT (after order, with order_number) =====
-            Stripe::setApiKey(config('services.stripe.secret'));
-            $stripeOptions = config('services.stripe.connect_enabled', false)
-                ? app(\App\Services\StripeConnectAccountResolver::class)->optionsForRequest($request)
-                : [];
+            $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
+                ->optionsForRequest($request, true, $currencyCode);
+            $stripeCurrencyConnection = app(\App\Services\StripeCurrencyConnectionResolver::class)
+                ->resolveForRequest($request, $currencyCode);
 
             $intent = PaymentIntent::create([
                 'amount' => $frontendAmount,
@@ -4627,6 +4627,9 @@ class OrderController extends Controller
                 'amount'            => $totalOrderAmount,
                 'discountAmount'    => $convertedDiscount,
                 'payment_status'    => $localPaymentStatus,
+                'stripe_account_id' => $stripeOptions['stripe_account'] ?? null,
+                'stripe_livemode' => (bool) ($stripeCurrencyConnection['livemode'] ?? false),
+                'stripe_currency' => strtoupper($currencyCode),
             ], $riskData));
 
             foreach ($orders as $ord) {
@@ -7254,10 +7257,10 @@ class OrderController extends Controller
             $riskData = ['risk_score' => null, 'risk_level' => null];
 
             if (!$isDraft && $paymentMethodId) {
-                \Stripe\Stripe::setApiKey(config('services.stripe.secret'));
-                $stripeOptions = config('services.stripe.connect_enabled', false)
-                ? app(\App\Services\StripeConnectAccountResolver::class)->optionsForRequest($request)
-                : [];
+                $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
+                    ->optionsForRequest($request, true, $currencyCode);
+                $stripeCurrencyConnection = app(\App\Services\StripeCurrencyConnectionResolver::class)
+                    ->resolveForRequest($request, $currencyCode);
                 $intent = \Stripe\PaymentIntent::create([
                     'amount'               => (int) round($totalAmount * 100),
                     'currency'             => strtolower($currencyCode),
@@ -7557,6 +7560,9 @@ class OrderController extends Controller
                     'amount'            => $totalAmount,
                     'discountAmount'    => $convertedDiscount,
                     'payment_status'    => 'authorized',
+                    'stripe_account_id' => $stripeOptions['stripe_account'] ?? null,
+                    'stripe_livemode' => (bool) ($stripeCurrencyConnection['livemode'] ?? false),
+                    'stripe_currency' => strtoupper($currencyCode),
                 ], $riskData));
             }
 
@@ -10278,10 +10284,10 @@ class OrderController extends Controller
                 ];
 
                 if (!$isDraft && $paymentMethodId) {
-                    \Stripe\Stripe::setApiKey(config('services.stripe.secret'));
-                    $stripeOptions = config('services.stripe.connect_enabled', false)
-                    ? app(\App\Services\StripeConnectAccountResolver::class)->optionsForRequest($request)
-                    : [];
+                    $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
+                        ->optionsForRequest($request, true, $currencyCode);
+                    $stripeCurrencyConnection = app(\App\Services\StripeCurrencyConnectionResolver::class)
+                        ->resolveForRequest($request, $currencyCode);
 
                     $intent = \Stripe\PaymentIntent::create([
                         'amount'               => (int) round($totalAmount * 100),
@@ -10684,6 +10690,9 @@ class OrderController extends Controller
                         'amount'            => $totalAmount,
                         'discountAmount'    => $convertedDiscount,
                         'payment_status'    => 'authorized',
+                        'stripe_account_id' => $stripeOptions['stripe_account'] ?? null,
+                        'stripe_livemode' => (bool) ($stripeCurrencyConnection['livemode'] ?? false),
+                        'stripe_currency' => strtoupper($currencyCode),
                         'risk_score'        => $riskData['risk_score'],
                         'risk_level'        => $riskData['risk_level'],
                     ]);
@@ -11717,6 +11726,27 @@ class OrderController extends Controller
                     'status'  => false,
                     'message' => 'Order already refunded or cancelled.',
                 ], 400);
+            }
+
+            $payment = $order->payment()->whereNotNull('stripe_session_id')->first();
+            if ($payment) {
+                $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolveForPayment($payment);
+                if (!$connection) {
+                    return response()->json(['status' => false, 'message' => 'Original Stripe account could not be resolved.'], 422);
+                }
+                $platformSecret = config("services.stripe.connect.{$connection['environment']}.secret");
+                if (!$platformSecret) {
+                    return response()->json(['status' => false, 'message' => 'Stripe platform configuration is unavailable.'], 422);
+                }
+                \Stripe\Stripe::setApiKey($platformSecret);
+                \Stripe\Refund::create(
+                    ['payment_intent' => $payment->stripe_session_id],
+                    [
+                        'stripe_account' => $connection['stripeAccountId'],
+                        'idempotency_key' => 'order_refund_' . $order->id,
+                    ]
+                );
+                $payment->update(['payment_status' => 'refunded']);
             }
 
             $previousStatus = $order->status;

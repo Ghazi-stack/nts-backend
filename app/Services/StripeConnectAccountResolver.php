@@ -11,7 +11,8 @@ class StripeConnectAccountResolver
 {
     public function optionsForRequest(
         Request $request,
-        bool $requireEnabled = true
+        bool $requireEnabled = true,
+        ?string $currency = null
     ): array {
         $store = $request->attributes->get('resolved_store')
             ?? $request->attributes->get('tenant_store');
@@ -20,94 +21,25 @@ class StripeConnectAccountResolver
             throw new RuntimeException('Store context is missing.');
         }
 
-        $centralStore = DB::connection('central')
-            ->table('stores')
-            ->where('store_hash', $store->store_hash)
-            ->where('provisioning_status', 'active')
-            ->first();
-
-        if (!$centralStore || empty($centralStore->stripe_account_id)) {
-            throw new RuntimeException(
-                'This store has not connected a Stripe account.'
-            );
+        if (!$currency) {
+            $centralStore = DB::connection('central')->table('stores')->where('store_hash', $store->store_hash)->first();
+            $tenantStoreId = (int) ($centralStore->legacy_store_id ?? $centralStore->id ?? 0);
+            $currency = app(StripeCurrencyConnectionResolver::class)->defaultCurrency($tenantStoreId);
         }
-
-        $storeId = (int) (
-            $centralStore->legacy_store_id ?? $centralStore->id
-        );
-
-        $method = StorePaymentMethod::forStore($storeId)
-            ->where('method_code', 'stripe')
-            ->first();
-
-        $credentials = $method?->credentials ?? [];
-
-        if (
-            !$method ||
-            !$method->is_configured ||
-            empty($credentials['stripe_user_id'])
-        ) {
-            throw new RuntimeException(
-                'Stripe connection credentials are not configured for this store.'
-            );
+        if (!$currency) throw new RuntimeException('Transaction currency is required to resolve Stripe Connect.');
+        $connection = app(StripeCurrencyConnectionResolver::class)
+            ->resolveForRequest($request, $currency);
+        if (!$connection || empty($connection['isConnected']) || empty($connection['isConfigured']) || ($requireEnabled && empty($connection['isEnabled']))) {
+            throw new RuntimeException('Stripe is not connected and enabled for this currency.');
         }
-
-        if ($requireEnabled && !$method->is_enabled) {
-            throw new RuntimeException(
-                'Stripe payments are disabled for this store.'
-            );
+        $environment = $connection['environment'];
+        $platformSecret = config("services.stripe.connect.{$environment}.secret");
+        if (!$platformSecret) {
+            throw new RuntimeException("Stripe {$environment} API secret is not configured.");
         }
-
-        $accountId = (string) $credentials['stripe_user_id'];
-
-        if (!hash_equals(
-            (string) $centralStore->stripe_account_id,
-            $accountId
-        )) {
-            throw new RuntimeException(
-                'Stripe account configuration does not match the central store registry.'
-            );
-        }
-
-        // The OAuth credentials must explicitly contain their environment.
-        if (!array_key_exists('livemode', $credentials)) {
-            throw new RuntimeException(
-                'Stripe account environment is missing from connection credentials.'
-            );
-        }
-
-        $credentialsLivemode = filter_var(
-            $credentials['livemode'],
-            FILTER_VALIDATE_BOOLEAN,
-            FILTER_NULL_ON_FAILURE
-        );
-
-        if ($credentialsLivemode === null) {
-            throw new RuntimeException(
-                'Stripe account environment is invalid.'
-            );
-        }
-
-        $centralLivemode = filter_var(
-            $centralStore->stripe_livemode,
-            FILTER_VALIDATE_BOOLEAN,
-            FILTER_NULL_ON_FAILURE
-        );
-
-        if ($centralLivemode === null) {
-            throw new RuntimeException(
-                'Stripe environment is missing from the central store registry.'
-            );
-        }
-
-        if ($credentialsLivemode !== $centralLivemode) {
-            throw new RuntimeException(
-                'Stripe account environment does not match the central store registry.'
-            );
-        }
-
+        \Stripe\Stripe::setApiKey($platformSecret);
         return [
-            'stripe_account' => $centralStore->stripe_account_id,
+            'stripe_account' => $connection['stripeAccountId'],
         ];
     }
 }

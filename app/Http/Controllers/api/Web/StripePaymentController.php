@@ -36,68 +36,24 @@ class StripePaymentController extends Controller
 
     
     
-    private function connectedStripeOptions(Request $request): array
+    private function connectedStripeOptions(Request $request, ?string $currency = null, ?Payment $payment = null): array
     {
-        $connectEnabled = (bool) config(
-            'services.stripe.connect.connect_enabled',
-            config('services.stripe.connect_enabled', false)
-        );
-
-        // Preserve the existing platform Stripe behavior
-        // when Stripe Connect is disabled.
-        if (!$connectEnabled) {
-            $secret = config('services.stripe.secret');
-
-            if (empty($secret)) {
-                throw new \RuntimeException(
-                    'Stripe Sandbox API secret is not configured.'
-                );
-            }
-
-            Stripe::setApiKey($secret);
-
-            return [];
+        if ($payment) {
+            $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolveForPayment($payment);
+            if (!$connection) throw new \RuntimeException('Stripe account snapshot is unavailable for payment.');
+            $environment = $connection['environment'];
+            $options = ['stripe_account' => $connection['stripeAccountId']];
+        } else {
+            if (!$currency) throw new \RuntimeException('Transaction currency is required for Stripe Connect.');
+            $options = app(StripeConnectAccountResolver::class)->optionsForRequest($request, true, $currency);
+            $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolveForRequest($request, $currency);
+            if (!$connection) throw new \RuntimeException('Stripe currency connection is unavailable.');
+            $environment = $connection['environment'];
         }
-
-        // Resolve and validate the connected account.
-        $stripeOptions = app(StripeConnectAccountResolver::class)
-            ->optionsForRequest($request);
-
-        $store = $request->attributes->get('resolved_store')
-            ?? $request->attributes->get('tenant_store');
-
-        if (!$store || empty($store->store_hash)) {
-            throw new \RuntimeException('Store context is missing.');
-        }
-
-        $centralStore = DB::connection('central')
-            ->table('stores')
-            ->where('store_hash', $store->store_hash)
-            ->where('provisioning_status', 'active')
-            ->first();
-
-        if (!$centralStore) {
-            throw new \RuntimeException('Active store not found.');
-        }
-
-        $environment = (bool) $centralStore->stripe_livemode
-            ? 'live'
-            : 'sandbox';
-
-        $secret = config(
-            "services.stripe.connect.{$environment}.secret"
-        );
-
-        if (empty($secret)) {
-            throw new \RuntimeException(
-                "Stripe {$environment} API secret is not configured."
-            );
-        }
-
-        // Use the platform secret matching the connected account environment.
+        $secret = config("services.stripe.connect.{$environment}.secret");
+        if (!$secret) throw new \RuntimeException("Stripe {$environment} API secret is not configured.");
         Stripe::setApiKey($secret);
-
-        return $stripeOptions;
+        return $options;
     }
 
 
@@ -605,10 +561,6 @@ class StripePaymentController extends Controller
             ], 422);
         }
 
-        Stripe::setApiKey(config('services.stripe.secret'));
-
-        $stripeOptions = $this->connectedStripeOptions($request);
-
         $results = [];
         $successCount = 0;
         $failedCount = 0;
@@ -634,6 +586,8 @@ class StripePaymentController extends Controller
 
                     continue;
                 }
+
+                $stripeOptions = $this->connectedStripeOptions($request, null, $payment);
 
                 if ($payment->payment_status === 'completed') {
                     $failedCount++;
@@ -1170,7 +1124,7 @@ class StripePaymentController extends Controller
         try {
             // Resolve the tenant using the store hash.
             $store = $resolver->connectByStoreHash($storeHash);
-            $storeId = (int) $store->id;
+            $storeId = (int) ($store->legacy_store_id ?? $store->id);
 
             // Find this store's webhook configuration.
             $endpoint = StoreStripeWebhookEndpoint::forStore($storeId)
@@ -1289,6 +1243,25 @@ class StripePaymentController extends Controller
                 return response()->json([
                     'error' => 'Payment record not found yet.',
                 ], 500);
+            }
+
+            $eventAccount = $event->account ?? null;
+            if ($eventAccount) {
+                try {
+                    $paymentConnection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolveForPayment($payment);
+                } catch (\Throwable) {
+                    $paymentConnection = null;
+                }
+                if (!$paymentConnection || !hash_equals((string) $paymentConnection['stripeAccountId'], (string) $eventAccount)) {
+                    Log::warning('Stripe webhook account does not match payment snapshot.', [
+                        'store_id' => $storeId,
+                        'payment_id' => $payment->id,
+                    ]);
+                    return response()->json(['error' => 'Payment account mismatch.'], 400);
+                }
+            }
+            if ($payment->stripe_livemode !== null && (bool) $payment->stripe_livemode !== $eventIsLive) {
+                return response()->json(['error' => 'Payment environment mismatch.'], 400);
             }
 
             $order = $payment->order;
@@ -1626,10 +1599,8 @@ class StripePaymentController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            Stripe::setApiKey(
-                config('services.stripe.secret')
-            );
-            $stripeOptions = $this->connectedStripeOptions($request);
+            $paymentCurrency = strtoupper($validated['currency'] ?? 'USD');
+            $stripeOptions = $this->connectedStripeOptions($request, $paymentCurrency);
 
             /*
             |--------------------------------------------------------------------------
@@ -1643,7 +1614,6 @@ class StripePaymentController extends Controller
             |
             */
 
-            $paymentCurrency = strtoupper($validated['currency'] ?? 'USD');
             $stripeSettings = app(StripePaymentSettingsResolver::class)
                 ->resolve($storeId, $paymentCurrency);
 
@@ -1675,6 +1645,7 @@ class StripePaymentController extends Controller
                 'metadata' => [
                     'store_id' => (string) $storeId,
                     'checkout_type' => 'express_checkout',
+                    'currency' => strtolower($paymentCurrency),
                 ],
             ];
 
@@ -1818,10 +1789,8 @@ class StripePaymentController extends Controller
                 ], 400);
             }
 
-            Stripe::setApiKey(
-                config('services.stripe.secret')
-            );
-            $stripeOptions = $this->connectedStripeOptions($request);
+            $paymentCurrency = strtoupper($validated['currency'] ?? $request->input('currency', 'USD'));
+            $stripeOptions = $this->connectedStripeOptions($request, $paymentCurrency);
 
             /*
             |--------------------------------------------------------------------------
@@ -1849,6 +1818,11 @@ class StripePaymentController extends Controller
                     'status' => false,
                     'message' => 'Invalid payment intent.',
                 ], 403);
+            }
+
+            if (!empty($intent->metadata->currency)
+                && strtoupper((string) $intent->metadata->currency) !== $paymentCurrency) {
+                return response()->json(['status' => false, 'message' => 'PaymentIntent currency does not match the requested currency.'], 422);
             }
 
             if (

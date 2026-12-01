@@ -42,8 +42,17 @@ class StripePaymentSettingsResolver
             ];
         }
 
-        $effective = app(PaymentSettingsService::class)
-            ->getEffectiveSettings($method, $currency);
+        $connection = $currency !== null
+            ? app(StripeCurrencyConnectionResolver::class)->resolve($storeId, $currency)
+            : null;
+        $credentials = $connection['credentials'] ?? ($method->credentials ?? []);
+        if ($currency !== null && (!$connection || empty($connection['isConnected']) || empty($connection['isEnabled']) || empty($connection['isConfigured']))) {
+            return ['active' => false, 'reason' => 'stripe_currency_connection_missing', 'storeId' => $storeId, 'settings' => null];
+        }
+
+        $effective = $connection && !$connection['legacy']
+            ? ['isEnabled' => (bool) $connection['isEnabled'], 'isConfigured' => (bool) $connection['isConfigured'], 'configuration' => $connection['configuration'] ?? []]
+            : app(PaymentSettingsService::class)->getEffectiveSettings($method, $currency);
 
         if (!$effective['isEnabled'] || !$effective['isConfigured']) {
             return [
@@ -53,8 +62,6 @@ class StripePaymentSettingsResolver
                 'settings' => null,
             ];
         }
-
-        $credentials = $method->credentials ?? [];
 
         if (
             empty($credentials['stripe_user_id']) ||
@@ -85,7 +92,7 @@ class StripePaymentSettingsResolver
 
         $paymentMethods = $configuration['payment_methods'] ?? [];
 
-        $livemode = (bool) $credentials['livemode'];
+        $livemode = (bool) ($connection['livemode'] ?? $credentials['livemode']);
 
         return [
             'active' => true,
