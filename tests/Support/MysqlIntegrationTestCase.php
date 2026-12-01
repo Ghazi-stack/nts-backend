@@ -112,104 +112,13 @@ abstract class MysqlIntegrationTestCase extends TestCase
             throw new \RuntimeException('Central migrations failed: ' . Artisan::output());
         }
 
-        // The consolidated tenant schema adds some foreign keys before the
-        // referenced table's primary key exists (MariaDB 10.4 rejects this
-        // with error 1822). Install that one file statement by statement,
-        // retrying failed statements once their indexes exist, then let the
-        // application's runner apply every later tenant migration.
-        $this->installConsolidatedTenantSchema();
-
-        // The application's own tenant migration runner.
+        // The application's own tenant migration runner installs the complete
+        // tenant schema, including the consolidated schema migration, exactly
+        // as tenant provisioning does. No statement retries or test-only keys.
         $exit = app(TenantMigrationRunner::class)->migrateCurrentTenant();
         if ($exit !== 0) {
             throw new \RuntimeException('Tenant migrations failed: ' . Artisan::output());
         }
-    }
-
-    private function installConsolidatedTenantSchema(): void
-    {
-        $file = '2026_10_20_000002_create_consolidated_tenant_schema';
-        $source = file_get_contents(database_path("migrations/tenant/{$file}.php"));
-        preg_match_all("/base64_decode\\('([^']+)'\\)/", $source, $matches);
-        $pending = array_map('base64_decode', $matches[1]);
-        $tenant = DB::connection('tenant');
-        $errors = [];
-
-        for ($pass = 0; $pending && $pass < 5; $pass++) {
-            $failed = [];
-            $errors = [];
-            foreach ($pending as $statement) {
-                try {
-                    $tenant->unprepared($statement);
-                } catch (\Illuminate\Database\QueryException $e) {
-                    $message = (string) $e->errorInfo[2];
-                    // The dump declares some foreign keys twice; once one
-                    // exists, the duplicate (or its FK clauses) is satisfied.
-                    if (str_contains($message, 'errno: 121')) {
-                        $stripped = $this->withoutForeignKeys($statement);
-                        if ($stripped === null) {
-                            continue;
-                        }
-                        try {
-                            $tenant->unprepared($stripped);
-                            continue;
-                        } catch (\Illuminate\Database\QueryException) {
-                        }
-                    }
-                    // KNOWN DEFECT (not fixed here): the dump has no PRIMARY
-                    // KEY for carts, checkout_form_data and reviews, so their
-                    // AUTO_INCREMENT fails on a fresh database. Test-only
-                    // workaround: add the primary key, then retry.
-                    if (str_contains($message, 'must be defined as a key')
-                        && preg_match('/^\s*ALTER TABLE `([^`]+)`\s+MODIFY\s+`id`/', $statement, $table)) {
-                        try {
-                            $tenant->unprepared("ALTER TABLE `{$table[1]}` ADD PRIMARY KEY (`id`)");
-                            $tenant->unprepared($statement);
-                            continue;
-                        } catch (\Illuminate\Database\QueryException) {
-                        }
-                    }
-                    $failed[] = $statement;
-                    $errors[] = substr(preg_replace('/\s+/', ' ', $statement), 0, 80) . ' => ' . $e->errorInfo[2];
-                }
-            }
-            if (count($failed) === count($pending)) {
-                break;
-            }
-            $pending = $failed;
-        }
-        if ($pending) {
-            throw new \RuntimeException("Consolidated tenant schema statements could not be applied:\n" . implode("\n", $errors));
-        }
-
-        app(\App\Services\TenantMigrationHistory::class)->prepare($tenant);
-        $tenant->table(\App\Services\TenantMigrationHistory::TABLE)->insert(['migration' => $file, 'batch' => 1]);
-    }
-
-    /** ALTER TABLE statement minus its ADD CONSTRAINT ... FOREIGN KEY clauses; null if nothing remains. */
-    private function withoutForeignKeys(string $statement): ?string
-    {
-        if (!preg_match('/^\s*(ALTER TABLE `[^`]+`)\s*(.*?);?\s*$/s', $statement, $parts)) {
-            return null;
-        }
-
-        $clauses = [];
-        $depth = 0;
-        $current = '';
-        foreach (str_split($parts[2]) as $char) {
-            $depth += $char === '(' ? 1 : ($char === ')' ? -1 : 0);
-            if ($char === ',' && $depth === 0) {
-                $clauses[] = trim($current);
-                $current = '';
-                continue;
-            }
-            $current .= $char;
-        }
-        $clauses[] = trim($current);
-
-        $kept = array_filter($clauses, fn ($clause) => !preg_match('/^ADD CONSTRAINT .* FOREIGN KEY/si', $clause));
-
-        return $kept ? $parts[1] . "\n  " . implode(",\n  ", $kept) . ';' : null;
     }
 
     /** Each test starts from an empty tenant and central data set. */
