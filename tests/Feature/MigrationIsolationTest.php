@@ -104,6 +104,149 @@ class MigrationIsolationTest extends TestCase
         $this->assertFalse(Schema::connection('central')->hasTable('tenant_migrations'));
     }
 
+    public function test_existing_compatible_transactional_email_tables_are_reconciled_without_recreation(): void
+    {
+        $this->createTransactionalEmailTables();
+        DB::connection('tenant')->table('transactional_email_templates')->insert([
+            'store_id' => 41,
+            'key' => 'order_email',
+            'name' => 'Existing order template',
+            'enabled' => true,
+        ]);
+
+        $templateId = DB::connection('tenant')->table('transactional_email_templates')->value('id');
+        $this->runTransactionalEmailMigration();
+
+        $this->assertSame($templateId, DB::connection('tenant')->table('transactional_email_templates')->value('id'));
+        $this->assertSame('Existing order template', DB::connection('tenant')->table('transactional_email_templates')->value('name'));
+        $this->assertSame(1, DB::connection('tenant')->table('tenant_migrations')->where('migration', '2026_10_23_000010_create_transactional_email_templates_table')->count());
+
+        // Laravel now sees the migration in tenant_migrations and a repeat is a no-op.
+        $this->runTransactionalEmailMigration();
+        $this->assertSame(1, DB::connection('tenant')->table('transactional_email_templates')->count());
+        $this->assertSame(1, DB::connection('tenant')->table('tenant_migrations')->where('migration', '2026_10_23_000010_create_transactional_email_templates_table')->count());
+    }
+
+    public function test_missing_transactional_email_tables_are_created_by_the_normal_migration(): void
+    {
+        $this->runTransactionalEmailMigration();
+
+        $this->assertTrue(Schema::connection('tenant')->hasTable('transactional_email_templates'));
+        $this->assertTrue(Schema::connection('tenant')->hasTable('transactional_email_phrases'));
+        $this->assertSame(1, DB::connection('tenant')->table('tenant_migrations')->where('migration', '2026_10_23_000010_create_transactional_email_templates_table')->count());
+    }
+
+    public function test_incompatible_transactional_email_table_is_reported_without_modification(): void
+    {
+        Schema::connection('tenant')->create('transactional_email_templates', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+        });
+        DB::connection('tenant')->table('transactional_email_templates')->insert(['name' => 'Preserve me']);
+
+        try {
+            $this->runTransactionalEmailMigration();
+            $this->fail('An incompatible existing table must prevent migration reconciliation.');
+        } catch (\RuntimeException $exception) {
+            $this->assertStringContainsString('Cannot reconcile existing transactional_email_templates', $exception->getMessage());
+            $this->assertStringContainsString('missing column store_id', $exception->getMessage());
+        }
+
+        $this->assertSame(['id', 'name'], Schema::connection('tenant')->getColumnListing('transactional_email_templates'));
+        $this->assertSame('Preserve me', DB::connection('tenant')->table('transactional_email_templates')->value('name'));
+        $this->assertFalse(Schema::connection('tenant')->hasTable('transactional_email_phrases'));
+        $this->assertSame(0, DB::connection('tenant')->table('tenant_migrations')->where('migration', '2026_10_23_000010_create_transactional_email_templates_table')->count());
+    }
+
+    public function test_transactional_email_migration_history_is_independent_per_tenant_database(): void
+    {
+        $firstPath = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'tenant-migration-a-' . uniqid('', true) . '.sqlite';
+        $secondPath = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'tenant-migration-b-' . uniqid('', true) . '.sqlite';
+
+        try {
+            foreach ([$firstPath, $secondPath] as $path) {
+                touch($path);
+                config(['database.connections.tenant.database' => $path]);
+                DB::purge('tenant');
+                $this->runTransactionalEmailMigration();
+                $this->assertSame(1, DB::connection('tenant')->table('tenant_migrations')->where('migration', '2026_10_23_000010_create_transactional_email_templates_table')->count());
+            }
+
+            foreach ([$firstPath, $secondPath] as $path) {
+                config(['database.connections.tenant.database' => $path]);
+                DB::purge('tenant');
+                $this->assertSame(1, DB::connection('tenant')->table('tenant_migrations')->where('migration', '2026_10_23_000010_create_transactional_email_templates_table')->count());
+            }
+        } finally {
+            DB::purge('tenant');
+            foreach ([$firstPath, $secondPath] as $path) {
+                if (is_file($path)) {
+                    unlink($path);
+                }
+            }
+        }
+    }
+
+    private function runTransactionalEmailMigration(): void
+    {
+        app(TenantMigrationHistory::class)->prepare(DB::connection('tenant'));
+        $previousTable = config('database.migrations');
+        $previousFlag = config('migration.safe_tenant');
+        config([
+            'database.migrations' => TenantMigrationHistory::TABLE,
+            'migration.safe_tenant' => true,
+        ]);
+
+        try {
+            $exitCode = Artisan::call('migrate', [
+                '--database' => 'tenant',
+                '--path' => 'database/migrations/tenant/2026_10_23_000010_create_transactional_email_templates_table.php',
+                '--force' => true,
+            ]);
+            $this->assertSame(0, $exitCode, Artisan::output());
+        } finally {
+            config([
+                'database.migrations' => $previousTable,
+                'migration.safe_tenant' => $previousFlag,
+            ]);
+        }
+    }
+
+    private function createTransactionalEmailTables(): void
+    {
+        Schema::connection('tenant')->create('transactional_email_templates', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('store_id')->index();
+            $table->string('key')->index();
+            $table->string('name');
+            $table->text('description')->nullable();
+            $table->boolean('enabled')->default(true);
+            $table->string('from_name')->nullable();
+            $table->string('from_email')->nullable();
+            $table->string('reply_to')->nullable();
+            $table->string('cc')->nullable();
+            $table->string('bcc')->nullable();
+            $table->string('subject')->nullable();
+            $table->longText('body_html')->nullable();
+            $table->longText('body_text')->nullable();
+            $table->json('variables')->nullable();
+            $table->string('locale', 12)->nullable();
+            $table->unsignedBigInteger('updated_by')->nullable();
+            $table->timestamps();
+            $table->unique(['store_id', 'key']);
+        });
+        Schema::connection('tenant')->create('transactional_email_phrases', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('template_id');
+            $table->string('phrase_name');
+            $table->text('phrase_value')->nullable();
+            $table->boolean('is_system')->default(false);
+            $table->timestamps();
+            $table->foreign('template_id')->references('id')->on('transactional_email_templates')->cascadeOnDelete();
+            $table->unique(['template_id', 'phrase_name']);
+        });
+    }
+
     public function test_new_tenant_schema_preserves_tenant_users_and_customer_auth_tables(): void
     {
         $migration = file_get_contents(database_path('migrations/tenant/2026_10_20_000002_create_consolidated_tenant_schema.php'));
