@@ -229,7 +229,7 @@ class AuthController extends Controller
     //             //     $resetToken = app('auth.password.broker')->createToken($user);
 
     //             //     $resetLink =
-    //             //         'https://dashboard.advertsedge.com/forgot-password?token='
+    //             //         rtrim(config('app.dashboard_url'), '/') . '/forgot-password?token='
     //             //         . $resetToken
     //             //         . '&email=' . urlencode($user->email);
 
@@ -262,7 +262,7 @@ class AuthController extends Controller
     //                 );
 
     //                 $resetLink =
-    //                     'https://dashboard.advertsedge.com/forgot-password?token='
+    //                     rtrim(config('app.dashboard_url'), '/') . '/forgot-password?token='
     //                     . urlencode($resetToken)
     //                     . '&email=' . urlencode($user->email);
 
@@ -714,7 +714,7 @@ class AuthController extends Controller
                     $resetToken = Password::broker('central_users')->createToken($user);
 
                     $resetLink =
-                        'https://xlcommerce.wexldigital.com/forgot-password?token='
+                        rtrim(config('app.dashboard_url'), '/') . '/forgot-password?token='
                         . $resetToken
                         . '&email=' . urlencode($user->email);
 
@@ -1426,7 +1426,7 @@ class AuthController extends Controller
                             ->createToken($existingUser);
 
                         $resetLink =
-                            'https://xlcommerce.wexldigital.com/forgot-password?token='
+                            rtrim(config('app.dashboard_url'), '/') . '/forgot-password?token='
                             . $resetToken
                             . '&email=' . urlencode($existingUser->email);
 
@@ -1523,7 +1523,7 @@ class AuthController extends Controller
                     $resetToken = Password::broker('central_users')->createToken($user);
 
                     $resetLink =
-                        'https://xlcommerce.wexldigital.com/forgot-password?token='
+                        rtrim(config('app.dashboard_url'), '/') . '/forgot-password?token='
                         . $resetToken
                         . '&email=' . urlencode($user->email);
 
@@ -1998,7 +1998,7 @@ class AuthController extends Controller
     //                 try {
     //                     $token = app('auth.password.broker')->createToken($existingUser);
 
-    //                     $resetLink = 'https://dashboard.advertsedge.com/forgot-password?token=' . $token .
+    //                     $resetLink = rtrim(config('app.dashboard_url'), '/') . '/forgot-password?token=' . $token .
     //                         '&email=' . urlencode($existingUser->email);
 
     //                     Mail::to($existingUser->email)->send(
@@ -2088,7 +2088,7 @@ class AuthController extends Controller
     //             try {
     //                 $token = app('auth.password.broker')->createToken($user);
 
-    //                 $resetLink = 'https://dashboard.advertsedge.com/forgot-password?token=' . $token .
+    //                 $resetLink = rtrim(config('app.dashboard_url'), '/') . '/forgot-password?token=' . $token .
     //                     '&email=' . urlencode($user->email);
 
     //                 Mail::to($user->email)->send(
@@ -4802,12 +4802,21 @@ class AuthController extends Controller
             '/forgot-password?token=' . urlencode($plainToken) .
             '&email=' . urlencode($user->email);
 
+            // Public route: there is usually no store context, so fall back
+            // to a store the user belongs to (used only for email branding).
+            $storeId = current_store_id();
+
+            if (!$storeId) {
+                $userStore = $user->stores()->orderBy('stores.id')->first();
+                $storeId = $userStore?->legacy_store_id ?? $userStore?->id;
+            }
+
             Mail::to($user->email)->send(
                 new AdminForgotPasswordMail(
                     $user->name,
                     $user->email,
                     $resetLink,
-                    current_store_id()
+                    $storeId
                 )
             );
 

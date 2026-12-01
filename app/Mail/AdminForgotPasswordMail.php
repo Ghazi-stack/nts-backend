@@ -27,11 +27,17 @@ class AdminForgotPasswordMail extends StoreMailable
         $this->userEmail = $userEmail;
         $this->resetLink = $resetLink;
 
-        $this->store = $this->findStoreByLegacyId($storeId);
-        $this->storeName = $this->store?->name ?? 'Store';
+        // This email is sent from a public route without store/tenant
+        // context, so the store ID may be missing. Resolve it without failing.
+        $this->store = $storeId
+            ? (Store::on('central')->where('legacy_store_id', $storeId)->first()
+                ?? Store::on('central')->find($storeId))
+            : null;
+        $this->storeName = $this->store?->name ?? config('app.name', 'Store');
 
-        $logo = Logo::where('store_id', $storeId)->first();
-        $this->logoUrl = $logo ? $logo->logo_url : null;
+        // Do not query tenant logos: no tenant database connection is
+        // configured on this route (same as StoreAccessMail).
+        $this->logoUrl = null;
 
         $this->storePath = rtrim($this->store?->base_url ?? '#', '/');
     }
