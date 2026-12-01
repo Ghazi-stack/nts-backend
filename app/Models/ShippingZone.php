@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use App\Services\CouponDiscountCalculator;
 
 class ShippingZone extends Model
 {
@@ -42,5 +43,209 @@ class ShippingZone extends Model
         $states = $this->states ?? [];
         if (!empty($states) && $stateCode) return in_array($stateCode, $states);
         return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Zone types (BigCommerce: zip, state, country, global)
+    // ------------------------------------------------------------------
+
+    /** Stored `zone_type` values. `zip_range` is the existing stored name for ZIP zones. */
+    public const TYPE_COUNTRY       = 'country';
+    public const TYPE_STATE         = 'state';
+    public const TYPE_ZIP           = 'zip_range';
+    public const TYPE_REST_OF_WORLD = 'rest_of_world';
+
+    /** Normalized match types used by checkout matching and the API (`matchType`). */
+    public const MATCH_ZIP           = 'zip';
+    public const MATCH_STATE         = 'state';
+    public const MATCH_COUNTRY       = 'country';
+    public const MATCH_REST_OF_WORLD = 'rest_of_world';
+
+    /**
+     * How the zone matches addresses. Inferred from the stored data so rows
+     * created before zone types were enforced keep working: a `*` country
+     * means Rest of World; a ZIP zone needs postcodes; any zone with states
+     * is a state zone (as the previous matcher treated it); otherwise country.
+     */
+    public function matchType(): string
+    {
+        $type = strtolower((string) $this->zone_type);
+
+        if (in_array($type, [self::TYPE_REST_OF_WORLD, 'global'], true) || in_array('*', (array) ($this->countries ?? []), true)) {
+            return self::MATCH_REST_OF_WORLD;
+        }
+        if (in_array($type, [self::TYPE_ZIP, 'zip'], true) && !empty($this->zip_ranges)) {
+            return self::MATCH_ZIP;
+        }
+        if (!empty($this->states)) {
+            return self::MATCH_STATE;
+        }
+
+        return self::MATCH_COUNTRY;
+    }
+
+    /**
+     * Specificity of this zone for an address (higher = more specific within
+     * the zone's level), or null when the zone does not cover the address.
+     * Inputs must already be normalized (country ISO-2 uppercase, state code
+     * without country prefix, postcode uppercase without spaces).
+     */
+    public function matchScore(string $country, string $state = '', string $postal = ''): ?float
+    {
+        $countries = array_map(fn($c) => strtoupper(trim((string) $c)), (array) ($this->countries ?? []));
+
+        switch ($this->matchType()) {
+            case self::MATCH_REST_OF_WORLD:
+                return 0.0;
+
+            case self::MATCH_COUNTRY:
+                return in_array($country, $countries, true) ? 0.0 : null;
+
+            case self::MATCH_STATE:
+                if ($state === '') {
+                    return null;
+                }
+                foreach ((array) $this->states as $entry) {
+                    $entry = strtoupper(trim((string) $entry));
+                    if (preg_match('/^([A-Z]{2})-([A-Z0-9]{1,3})$/', $entry, $m)) {
+                        if ($m[1] === $country && $m[2] === $state) {
+                            return 0.0;
+                        }
+                    } elseif ($entry === $state && in_array($country, $countries, true)) {
+                        return 0.0;
+                    }
+                }
+                return null;
+
+            case self::MATCH_ZIP:
+                if ($postal === '' || !in_array($country, $countries, true)) {
+                    return null;
+                }
+                $best = null;
+                foreach ((array) $this->zip_ranges as $entry) {
+                    $score = self::postcodeScore($postal, $entry);
+                    if ($score !== null && ($best === null || $score > $best)) {
+                        $best = $score;
+                    }
+                }
+                return $best;
+        }
+
+        return null;
+    }
+
+    /**
+     * Score of one ZIP entry: exact code 3, range {from, to} 2, wildcard
+     * pattern (`*` any characters, `?` one character) 1 + fixed characters.
+     */
+    public static function postcodeScore(string $postal, $entry): ?float
+    {
+        if (is_array($entry)) {
+            $from = \App\Services\CouponDiscountCalculator::normalizePostalCode($entry['from'] ?? '');
+            $to   = \App\Services\CouponDiscountCalculator::normalizePostalCode($entry['to'] ?? '');
+            if ($from === '' || $to === '') {
+                return null;
+            }
+            foreach (self::postcodeCandidates($postal) as $candidate) {
+                if (strlen($candidate) === strlen($from) && strcmp($candidate, $from) >= 0 && strcmp($candidate, $to) <= 0) {
+                    return 2.0;
+                }
+            }
+            return null;
+        }
+
+        $pattern = \App\Services\CouponDiscountCalculator::normalizePostalCode($entry);
+        if ($pattern === '') {
+            return null;
+        }
+        if (!\App\Services\CouponDiscountCalculator::postalCodeMatches($postal, [$pattern])) {
+            return null;
+        }
+        if (strpbrk($pattern, '*?') === false) {
+            return 3.0;
+        }
+
+        $fixed = strlen(str_replace(['*', '?'], '', $pattern));
+        return 1.0 + min($fixed, 99) / 100;
+    }
+
+    /** The postcode, plus the first part of a US ZIP+4 ("90001-1234" → "90001"). */
+    private static function postcodeCandidates(string $postal): array
+    {
+        $candidates = [$postal];
+        if (str_contains($postal, '-')) {
+            $candidates[] = strstr($postal, '-', true);
+        }
+        return $candidates;
+    }
+
+    /**
+     * BigCommerce-style location list (camelCase), derived from the stored
+     * countries/states/zip_ranges columns.
+     */
+    public function locations(): array
+    {
+        $type      = $this->matchType();
+        $countries = array_values(array_filter((array) ($this->countries ?? []), fn($c) => $c !== '*'));
+        $locations = [];
+
+        if ($type === self::MATCH_REST_OF_WORLD) {
+            return [];
+        }
+
+        if ($type === self::MATCH_COUNTRY) {
+            foreach ($countries as $country) {
+                $locations[] = ['countryCode' => $country, 'stateCode' => null, 'zip' => null, 'zipFrom' => null, 'zipTo' => null];
+            }
+            return $locations;
+        }
+
+        if ($type === self::MATCH_STATE) {
+            foreach ((array) $this->states as $state) {
+                $state = strtoupper((string) $state);
+                if (preg_match('/^([A-Z]{2})-([A-Z0-9]{1,3})$/', $state, $m)) {
+                    $locations[] = ['countryCode' => $m[1], 'stateCode' => $m[2], 'zip' => null, 'zipFrom' => null, 'zipTo' => null];
+                } else {
+                    foreach ($countries as $country) {
+                        $locations[] = ['countryCode' => $country, 'stateCode' => $state, 'zip' => null, 'zipFrom' => null, 'zipTo' => null];
+                    }
+                }
+            }
+            return $locations;
+        }
+
+        foreach ((array) $this->zip_ranges as $entry) {
+            foreach ($countries as $country) {
+                $locations[] = is_array($entry)
+                    ? ['countryCode' => $country, 'stateCode' => null, 'zip' => null, 'zipFrom' => $entry['from'] ?? null, 'zipTo' => $entry['to'] ?? null]
+                    : ['countryCode' => $country, 'stateCode' => null, 'zip' => (string) $entry, 'zipFrom' => null, 'zipTo' => null];
+            }
+        }
+
+        return $locations;
+    }
+
+    /**
+     * Existing response fields (snake_case, unchanged) plus the new
+     * camelCase fields added by the zones module.
+     */
+    public function toApiArray(): array
+    {
+        $data = $this->toArray();
+
+        $data['matchType']     = $this->matchType();
+        $data['isRestOfWorld'] = $this->matchType() === self::MATCH_REST_OF_WORLD;
+        $data['isActive']      = (bool) $this->is_active;
+        $data['locations']     = $this->locations();
+
+        if ($this->relationLoaded('shippingMethods')) {
+            $active = $this->shippingMethods->where('is_active', true)->count();
+            $data['methodsCount']       = $this->shippingMethods->count();
+            $data['activeMethodsCount'] = $active;
+            // An enabled zone without active methods blocks shipping to its area.
+            $data['blocksShipping']     = (bool) $this->is_active && $active === 0;
+        }
+
+        return $data;
     }
 }

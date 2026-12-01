@@ -1260,6 +1260,35 @@ class CheckoutShippingController extends Controller
 
             /*
             |--------------------------------------------------------------------------
+            | No eligible zone / method
+            |--------------------------------------------------------------------------
+            |
+            | NO_SHIPPING_ZONE       no enabled zone covers the address
+            | SHIPPING_NOT_AVAILABLE the matching zone has no active methods (blocked)
+            | NO_ELIGIBLE_RATES      the zone's methods returned no rate for this order
+            |
+            | Same data shape as the success response, with status false.
+            |
+            */
+            if (is_array($rates) && ($rates['success'] ?? true) === false) {
+                return response()->json([
+                    'status'    => false,
+                    'message'   => $rates['error'] ?? 'No shipping methods are available for this address.',
+                    'errorCode' => $rates['code'] ?? 'NO_ELIGIBLE_RATES',
+                    'data'      => [
+                        'rates' => $rates,
+
+                        'package' => [
+                            'total_weight' => $packageInfo['total_weight'],
+                            'weight_unit'  => $packageInfo['weight_unit'],
+                            'item_count'   => $packageInfo['item_count'],
+                        ],
+                    ],
+                ], 422);
+            }
+
+            /*
+            |--------------------------------------------------------------------------
             | Response
             |--------------------------------------------------------------------------
             |

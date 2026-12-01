@@ -4,25 +4,42 @@ namespace App\Http\Controllers\API\FedEx;
 
 use App\Http\Controllers\Controller;
 use App\Models\ShippingZone;
+use App\Services\Shipping\ShippingZoneMatcher;
+use App\Services\Shipping\ShippingZoneService;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 
+/**
+ * Dashboard shipping zones (BigCommerce-style: ZIP/Postcode, State/Province,
+ * Country and Rest of World). Responses keep the existing snake_case zone
+ * fields and add camelCase fields (matchType, locations, isActive, ...).
+ */
 class ShippingZoneController extends Controller
 {
-    public function index(): JsonResponse
+    public function __construct(private ShippingZoneService $zones)
+    {
+    }
+
+    public function index(Request $request): JsonResponse
     {
         $storeId = current_store_id();
         if (!$storeId) {
-            return response()->json([
-                'status' => false,
-                'message' => 'Store not selected or token invalid.'
-            ], 400);
+            return $this->storeMissing();
         }
+
+        $status = $request->query('status');
+        $type   = $request->query('type');
 
         $zones = ShippingZone::where('store_id', $storeId)
             ->with(['shippingMethods.fedexConfiguration'])
+            ->when($status === 'enabled', fn($q) => $q->where('is_active', true))
+            ->when($status === 'disabled', fn($q) => $q->where('is_active', false))
             ->orderBy('sort_order')
-            ->get();
+            ->orderBy('id')
+            ->get()
+            ->filter(fn(ShippingZone $zone) => !$type || $zone->matchType() === $this->matchTypeFilter($type))
+            ->values()
+            ->map(fn(ShippingZone $zone) => $zone->toApiArray());
 
         return response()->json(['success' => true, 'data' => $zones]);
     }
@@ -31,36 +48,26 @@ class ShippingZoneController extends Controller
     {
         $storeId = current_store_id();
         if (!$storeId) {
-            return response()->json([
-                'status' => false,
-                'message' => 'Store not selected or token invalid.'
-            ], 400);
+            return $this->storeMissing();
         }
 
-        $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'zone_type' => 'sometimes|string|in:country,state,zip_range',
-            'countries' => 'required|array',
-            'countries.*' => 'string|max:10',
-            'states' => 'sometimes|array',
-            'states.*' => 'string|max:10',
-            'zip_ranges' => 'sometimes|array',
-            'is_active' => 'sometimes|boolean',
-            'sort_order' => 'sometimes|integer',
-        ]);
-        $validated['store_id'] = $storeId;
-        $zone = ShippingZone::create($validated);
-        return response()->json(['success' => true, 'message' => 'Shipping zone created successfully.', 'data' => $zone->load('shippingMethods')], 201);
+        $attributes = $this->zones->validatedAttributes($request->all(), $storeId);
+        $attributes['store_id'] = $storeId;
+
+        $zone = ShippingZone::create($attributes);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Shipping zone created successfully.',
+            'data'    => $zone->load('shippingMethods')->toApiArray(),
+        ], 201);
     }
 
     public function show(int $id): JsonResponse
     {
         $storeId = current_store_id();
         if (!$storeId) {
-            return response()->json([
-                'status' => false,
-                'message' => 'Store not selected or token invalid.'
-            ], 400);
+            return $this->storeMissing();
         }
 
         $zone = ShippingZone::with(['shippingMethods.fedexConfiguration'])
@@ -69,56 +76,139 @@ class ShippingZoneController extends Controller
             ->first();
 
         if (!$zone) {
-            return response()->json(['success' => false, 'message' => 'Shipping zone not found.'], 404);
+            return $this->notFound();
         }
-        return response()->json(['success' => true, 'data' => $zone]);
+        return response()->json(['success' => true, 'data' => $zone->toApiArray()]);
     }
 
     public function update(Request $request, int $id): JsonResponse
     {
         $storeId = current_store_id();
         if (!$storeId) {
-            return response()->json([
-                'status' => false,
-                'message' => 'Store not selected or token invalid.'
-            ], 400);
+            return $this->storeMissing();
         }
 
         $zone = ShippingZone::where('id', $id)->where('store_id', $storeId)->first();
         if (!$zone) {
-            return response()->json(['success' => false, 'message' => 'Shipping zone not found.'], 404);
+            return $this->notFound();
         }
 
-        $validated = $request->validate([
-            'name' => 'sometimes|string|max:255',
-            'zone_type' => 'sometimes|string|in:country,state,zip_range',
-            'countries' => 'sometimes|array',
-            'countries.*' => 'string|max:10',
-            'states' => 'sometimes|array',
-            'states.*' => 'string|max:10',
-            'zip_ranges' => 'sometimes|array',
-            'is_active' => 'sometimes|boolean',
-            'sort_order' => 'sometimes|integer',
+        $attributes = $this->zones->validatedAttributes($request->all(), $storeId, $zone);
+        $zone->update($attributes);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Shipping zone updated successfully.',
+            'data'    => $zone->fresh()->load('shippingMethods')->toApiArray(),
         ]);
-        $zone->update($validated);
-        return response()->json(['success' => true, 'message' => 'Shipping zone updated successfully.', 'data' => $zone->load('shippingMethods')]);
     }
 
     public function destroy(int $id): JsonResponse
     {
         $storeId = current_store_id();
         if (!$storeId) {
-            return response()->json([
-                'status' => false,
-                'message' => 'Store not selected or token invalid.'
-            ], 400);
+            return $this->storeMissing();
         }
 
         $zone = ShippingZone::where('id', $id)->where('store_id', $storeId)->first();
         if (!$zone) {
-            return response()->json(['success' => false, 'message' => 'Shipping zone not found.'], 404);
+            return $this->notFound();
         }
-        $zone->delete();
+
+        // Also removes the zone's shipping methods: the tenant schema has no
+        // cascading foreign key from shipping_methods to shipping_zones.
+        $this->zones->delete($zone);
+
         return response()->json(['success' => true, 'message' => 'Shipping zone deleted successfully.']);
+    }
+
+    /** PATCH /toggle-zone/{id}: enable/disable, or set it with {"isActive": bool}. */
+    public function toggle(Request $request, int $id): JsonResponse
+    {
+        $storeId = current_store_id();
+        if (!$storeId) {
+            return $this->storeMissing();
+        }
+
+        $zone = ShippingZone::where('id', $id)->where('store_id', $storeId)->first();
+        if (!$zone) {
+            return $this->notFound();
+        }
+
+        $request->validate(['isActive' => 'sometimes|boolean']);
+        $active = $request->has('isActive') ? $request->boolean('isActive') : !$zone->is_active;
+        $zone->update(['is_active' => $active]);
+
+        return response()->json([
+            'success' => true,
+            'message' => $zone->is_active ? 'Shipping zone enabled.' : 'Shipping zone disabled.',
+            'data'    => ['id' => $zone->id, 'is_active' => $zone->is_active, 'isActive' => $zone->is_active],
+        ]);
+    }
+
+    /**
+     * GET /match-zone?countryCode=US&stateCode=CA&postalCode=90210
+     * Which zone (and methods) checkout would use for an address.
+     */
+    public function match(Request $request, ShippingZoneMatcher $matcher): JsonResponse
+    {
+        $storeId = current_store_id();
+        if (!$storeId) {
+            return $this->storeMissing();
+        }
+
+        $validated = $request->validate([
+            'countryCode' => 'required|string|size:2',
+            'stateCode'   => 'nullable|string|max:10',
+            'postalCode'  => 'nullable|string|max:20',
+        ]);
+
+        $zone = $matcher->match($storeId, $validated['countryCode'], $validated['stateCode'] ?? null, $validated['postalCode'] ?? null);
+
+        if (!$zone) {
+            return response()->json([
+                'success' => true,
+                'message' => 'No enabled shipping zone covers this address.',
+                'data'    => ['zone' => null, 'methods' => [], 'shippingAvailable' => false],
+            ]);
+        }
+
+        $zone->load('shippingMethods');
+        $methods = $zone->activeShippingMethods()->where('store_id', $storeId)->get();
+
+        return response()->json([
+            'success' => true,
+            'message' => $methods->isEmpty() ? 'The matching zone has no active shipping methods, so shipping is blocked.' : 'Matching shipping zone found.',
+            'data'    => [
+                'zone'              => $zone->toApiArray(),
+                'methods'           => $methods,
+                'shippingAvailable' => $methods->isNotEmpty(),
+            ],
+        ]);
+    }
+
+    // ------------------------------------------------------------------
+
+    private function matchTypeFilter(string $type): string
+    {
+        return match (strtolower($type)) {
+            'zip', 'zip_range' => ShippingZone::MATCH_ZIP,
+            'state' => ShippingZone::MATCH_STATE,
+            'rest_of_world', 'global' => ShippingZone::MATCH_REST_OF_WORLD,
+            default => ShippingZone::MATCH_COUNTRY,
+        };
+    }
+
+    private function storeMissing(): JsonResponse
+    {
+        return response()->json([
+            'status' => false,
+            'message' => 'Store not selected or token invalid.'
+        ], 400);
+    }
+
+    private function notFound(): JsonResponse
+    {
+        return response()->json(['success' => false, 'message' => 'Shipping zone not found.'], 404);
     }
 }

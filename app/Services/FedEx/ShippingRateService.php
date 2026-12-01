@@ -6,15 +6,19 @@ use App\Models\ShippingZone;
 use App\Models\StoreShippingAddress;
 use Illuminate\Support\Facades\Log;
 use App\Services\CurrencyConversionService;
+use App\Services\Shipping\ShippingZoneMatcher;
 
 class ShippingRateService
 {
     protected FedExRateService $fedexRateService;
 
-    public function __construct(FedExRateService $fedexRateService, CurrencyConversionService $currencyConversionService)
+    protected ?ShippingZoneMatcher $zoneMatcher = null;
+
+    public function __construct(FedExRateService $fedexRateService, CurrencyConversionService $currencyConversionService, ?ShippingZoneMatcher $zoneMatcher = null)
     {
         $this->fedexRateService = $fedexRateService;
         $this->currencyConversionService = $currencyConversionService;
+        $this->zoneMatcher = $zoneMatcher ?? new ShippingZoneMatcher();
     }
 
     /**
@@ -47,16 +51,41 @@ class ShippingRateService
             }
         }
 
-        $zone = $this->findMatchingZone($destination['country_code'], $destination['state'] ?? null, $storeId);
+        // Most specific enabled zone: ZIP/Postcode → State → Country → Rest of World.
+        // Only that zone's methods are used (never inherited from broader zones).
+        $zone = $this->findMatchingZone(
+            (string) ($destination['country_code'] ?? ''),
+            $destination['state'] ?? null,
+            $storeId,
+            $destination['postal_code'] ?? null
+        );
 
         if (!$zone) {
-            return ['success' => false, 'error' => 'No shipping zone configured for this destination.', 'rates' => []];
+            return [
+                'success' => false,
+                'code'    => 'NO_SHIPPING_ZONE',
+                'error'   => 'No shipping zone configured for this destination.',
+                'rates'   => [],
+            ];
         }
+
+        $zoneSummary = ['id' => $zone->id, 'name' => $zone->name, 'type' => $zone->matchType()];
 
         $methods = $zone->activeShippingMethods()
             ->when($storeId, fn($q) => $q->where('store_id', $storeId))
             ->with('fedexConfiguration')
             ->get();
+
+        // A zone without active methods blocks shipping to its area.
+        if ($methods->isEmpty()) {
+            return [
+                'success' => false,
+                'code'    => 'SHIPPING_NOT_AVAILABLE',
+                'error'   => 'Shipping is not available to this destination.',
+                'zone'    => $zoneSummary,
+                'rates'   => [],
+            ];
+        }
 
         foreach ($methods as $method) {
             // Static methods
@@ -125,7 +154,7 @@ class ShippingRateService
                 'origin_country_code'      => $origin['country_code'],
                 'origin_state'             => $origin['state'] ?? null,
                 'origin_city'              => $origin['city'] ?? null,
-                'destination_postal_code'  => $destination['postal_code'],
+                'destination_postal_code'  => $destination['postal_code'] ?? null,
                 'destination_country_code' => $destination['country_code'],
                 'destination_state'        => $destination['state'] ?? null,
                 'destination_city'         => $destination['city'] ?? null,
@@ -160,43 +189,27 @@ class ShippingRateService
             return $a['total_charge'] <=> $b['total_charge'];
         });
 
+        if (empty($allRates)) {
+            return [
+                'success' => false,
+                'code'    => 'NO_ELIGIBLE_RATES',
+                'error'   => 'No shipping method is available for this destination and order.',
+                'zone'    => $zoneSummary,
+                'origin'  => $origin,
+                'rates'   => [],
+            ];
+        }
+
         return [
             'success' => true,
-            'zone'    => ['id' => $zone->id, 'name' => $zone->name],
+            'zone'    => $zoneSummary,
             'origin'  => $origin,
             'rates'   => $allRates,
         ];
     }
 
-    protected function findMatchingZone(string $countryCode, ?string $stateCode = null, ?int $storeId = null): ?ShippingZone
+    protected function findMatchingZone(string $countryCode, ?string $stateCode = null, ?int $storeId = null, ?string $postalCode = null): ?ShippingZone
     {
-        $zones = ShippingZone::active()
-            ->when($storeId, fn($q) => $q->where('store_id', $storeId))
-            ->orderBy('sort_order')
-            ->get();
-
-        $bestMatch    = null;
-        $bestPriority = -1;
-
-        foreach ($zones as $zone) {
-            if (!$zone->matchesDestination($countryCode, $stateCode)) continue;
-
-            $countries = $zone->countries ?? [];
-
-            if (in_array('*', $countries)) {
-                $priority = 0;
-            } elseif (!empty($zone->states)) {
-                $priority = 2;
-            } else {
-                $priority = 1;
-            }
-
-            if ($priority > $bestPriority) {
-                $bestPriority = $priority;
-                $bestMatch    = $zone;
-            }
-        }
-
-        return $bestMatch;
+        return $this->zoneMatcher->match($storeId, $countryCode, $stateCode, $postalCode);
     }
 }

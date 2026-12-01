@@ -835,6 +835,8 @@ Route::prefix('dashboard')->middleware([
             Route::get('/get-zone/{id}', 'show');
             Route::put('/update-zone/{id}', 'update');
             Route::delete('/delete-zone/{id}', 'destroy');
+            Route::patch('/toggle-zone/{id}', 'toggle');
+            Route::get('/match-zone', 'match');
         });
 
         // Shipping Methods
