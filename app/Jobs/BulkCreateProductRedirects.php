@@ -173,10 +173,11 @@ class BulkCreateProductRedirects implements ShouldQueue
     {
         $format = $format ?? $this->setting->format_type;
         $custom = $this->setting->custom_format;
-        $titleSlug = Str::slug($product->name ?? '');
+        $productName = Str::slug($product->name ?? '');
         $sku = $product->sku ?? '';
 
-        $categorySlug = 'uncategorized';
+        // First category lo
+        $categorySlug = '';
         if ($product->category_id) {
             $category = Category::on('tenant')->find($product->category_id);
             if ($category) {
@@ -186,23 +187,33 @@ class BulkCreateProductRedirects implements ShouldQueue
 
         switch ($format) {
             case 'seo_optimized_short':
-                return '/' . $titleSlug . '/';
+                return '/' . $productName . '/';
+
             case 'seo_optimized_long':
-                return '/products/' . $titleSlug . '.html';
+                return '/products/' . $productName . '.html';
+
             case 'seo_optimized_category':
-                return '/' . $categorySlug . '/' . $titleSlug . '/';
+                // First category + product name
+                if ($categorySlug) {
+                    return '/' . $categorySlug . '/' . $productName . '/';
+                }
+                return '/' . $productName . '/';
+
             case 'custom':
-                if (empty($custom)) return '/' . $titleSlug . '/';
+                if (empty($custom)) return '/' . $productName . '/';
+
                 $url = str_replace(
-                    ['%title%', '%sku%', '%id%', '%categoryname%', '%parent%'],
-                    [$titleSlug, $sku, $product->id, $categorySlug, $categorySlug],
+                    ['%productname%', '%sku%', '%id%', '%category%', '%categoryname%', '%parent%'],
+                    [$productName, $sku, $product->id, $categorySlug, $categorySlug, $categorySlug],
                     $custom
                 );
+
                 if (!str_starts_with($url, '/')) $url = '/' . $url;
                 if (!str_ends_with($url, '/') && !str_contains($url, '.')) $url .= '/';
                 return $url;
+
             default:
-                return '/' . $titleSlug . '/';
+                return '/' . $productName . '/';
         }
     }
 }
