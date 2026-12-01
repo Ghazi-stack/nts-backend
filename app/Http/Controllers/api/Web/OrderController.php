@@ -4505,6 +4505,23 @@ class OrderController extends Controller
             }
 
             if ($intent->status !== $expectedStripeStatus) {
+                \App\Services\StoreLogService::paymentFailed(
+                    $orders[0] ?? null,
+                    $storeId,
+                    'Payment verification failed. Stripe status: ' . $intent->status,
+                    [
+                        'transaction_id' => $intent->id,
+                        'amount'         => $totalOrderAmount,
+                        'currency'       => $currencyCode,
+                        'payment_method' => $validated['paymentMethod'] ?? 'card',
+                    ],
+                    [
+                        'user_id'       => $user?->id,
+                        'customer_type' => $isGuest ? 'guest' : 'registered',
+                        'email'         => $validated['email'] ?? null,
+                    ]
+                );
+
                 return response()->json([
                     'status' => false,
                     'message' => 'Payment verification failed.',
@@ -4909,6 +4926,25 @@ class OrderController extends Controller
                 'data'              => \App\Http\Resources\OrderResource::collection($orders),
             ]);
         } catch (\Exception $e) {
+            // Declined / failed card payment -> System log error (response unchanged).
+            if ($e instanceof \Stripe\Exception\CardException) {
+                \App\Services\StoreLogService::paymentFailed(
+                    $orders[0] ?? null,
+                    $storeId ?? null,
+                    $e->getError()->message ?? $e->getMessage(),
+                    array_merge(\App\Services\StoreLogService::stripeErrorData($e), [
+                        'amount'         => $totalOrderAmount ?? null,
+                        'currency'       => $currencyCode ?? null,
+                        'payment_method' => $validated['paymentMethod'] ?? 'card',
+                    ]),
+                    [
+                        'user_id'       => isset($user) ? $user?->id : null,
+                        'customer_type' => !empty($isGuest) ? 'guest' : 'registered',
+                        'email'         => $validated['email'] ?? null,
+                    ]
+                );
+            }
+
             return response()->json([
                 'status'  => false,
                 'message' => 'Order creation failed',
@@ -7246,6 +7282,14 @@ class OrderController extends Controller
                 }
                 if ($intent->status !== 'requires_capture') {
                     DB::rollBack();
+                    // Order was rolled back, so the log has no order number.
+                    \App\Services\StoreLogService::paymentFailed(
+                        null,
+                        $storeId,
+                        'Payment authorization failed. Status: ' . $intent->status,
+                        ['transaction_id' => $intent->id, 'amount' => $totalAmount, 'currency' => $currencyCode, 'payment_method' => 'card', 'channel' => 'admin-panel'],
+                        ['user_id' => $user?->id, 'customer_id' => $customer->id ?? null, 'email' => $customer->email ?? null]
+                    );
                     return response()->json(['status' => false, 'message' => 'Payment authorization failed. Status: ' . $intent->status], 400);
                 }
 
@@ -7618,6 +7662,23 @@ class OrderController extends Controller
             ]);
         } catch (\Stripe\Exception\CardException $e) {
             DB::rollBack();
+            // Written after the rollback so the error log is kept; the order itself was not saved.
+            \App\Services\StoreLogService::paymentFailed(
+                null,
+                $storeId,
+                $e->getError()->message ?? $e->getMessage(),
+                array_merge(\App\Services\StoreLogService::stripeErrorData($e), [
+                    'amount'         => $totalAmount ?? null,
+                    'currency'       => $currencyCode ?? null,
+                    'payment_method' => 'card',
+                    'channel'        => 'admin-panel',
+                ]),
+                [
+                    'user_id'     => auth('sanctum')->id(),
+                    'customer_id' => isset($customer) ? ($customer->id ?? null) : null,
+                    'email'       => isset($customer) ? ($customer->email ?? null) : null,
+                ]
+            );
             return response()->json(['status' => false, 'message' => $e->getError()->message], 402);
         } catch (\Exception $e) {
             DB::rollBack();
@@ -10245,6 +10306,14 @@ class OrderController extends Controller
                         $requiresAction = $intent->client_secret;
                     } elseif ($intent->status !== 'requires_capture') {
                         DB::rollBack();
+                        // New customer and order were rolled back: log by email only.
+                        \App\Services\StoreLogService::paymentFailed(
+                            null,
+                            $storeId,
+                            'Payment authorization failed. Status: ' . $intent->status,
+                            ['transaction_id' => $intent->id, 'amount' => $totalAmount, 'currency' => $currencyCode, 'payment_method' => 'card', 'channel' => 'admin-panel'],
+                            ['user_id' => auth('sanctum')->id(), 'email' => $customer->email ?? null]
+                        );
                         return response()->json([
                             'status'  => false,
                             'message' => 'Payment authorization failed. Status: ' . $intent->status,
@@ -10749,6 +10818,22 @@ class OrderController extends Controller
             ]);
         } catch (\Stripe\Exception\CardException $e) {
             DB::rollBack();
+            // New customer and order were rolled back: log by email only.
+            \App\Services\StoreLogService::paymentFailed(
+                null,
+                $storeId,
+                $e->getError()->message ?? $e->getMessage(),
+                array_merge(\App\Services\StoreLogService::stripeErrorData($e), [
+                    'amount'         => $totalAmount ?? null,
+                    'currency'       => $currencyCode ?? null,
+                    'payment_method' => 'card',
+                    'channel'        => 'admin-panel',
+                ]),
+                [
+                    'user_id' => auth('sanctum')->id(),
+                    'email'   => isset($customer) ? ($customer->email ?? null) : ($request->input('email') ?? null),
+                ]
+            );
             return response()->json([
                 'status'  => false,
                 'message' => $e->getError()->message,

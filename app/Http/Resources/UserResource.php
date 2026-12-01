@@ -23,6 +23,7 @@ class UserResource extends JsonResource
             'businessSize'  => $this->business_size,   // ✅ map to DB field
             'storeName'     => $this->store_name,      // ✅ map to DB field
             'region'        => $this->region,
+            'is_owner' => (int) $this->id === (int) optional(current_store_registry())->user_id,
             'region' => $this->region,
             'created_at' => $this->created_at,
         ];

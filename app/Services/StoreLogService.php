@@ -51,6 +51,59 @@ class StoreLogService
     }
 
     /**
+     * System log (error): a card payment attempt was declined or did not succeed.
+     * $order is null when the order was rolled back together with the failed payment
+     * (dashboard flows); then the summary has no order number.
+     */
+    public static function paymentFailed(?Order $order, $storeId, string $error, array $logData = [], array $context = []): void
+    {
+        $number = $order ? self::orderNumber($order) : null;
+
+        self::system(array_merge([
+            'store_id'    => $order->store_id ?? $storeId,
+            'order_id'    => $order->id ?? null,
+            'customer_id' => $order->customer_id ?? null,
+            'severity'    => 'error',
+            'type'        => 'Payment gateway',
+            'module'      => 'Credit Card (via Stripe)',
+            'summary'     => 'Payments: Payment with Credit Card (via Stripe) did not process successfully'
+                . ($number ? ' for Order ID: ' . $number : ''),
+            'log_data'    => array_merge([
+                'order_number' => $number,
+                'status'       => 'failed',
+                'message'      => $error,
+            ], $logData),
+        ], $context));
+    }
+
+    /**
+     * Payment-failure details from a Stripe card exception (decline code, intent id ...).
+     */
+    public static function stripeErrorData(\Throwable $e): array
+    {
+        $data = [];
+
+        if ($e instanceof \Stripe\Exception\ApiErrorException) {
+            $error = $e->getError();
+            $data = array_filter([
+                'error_code'     => $error->code ?? $e->getStripeCode(),
+                'decline_code'   => $error->decline_code ?? null,
+                'transaction_id' => $error->payment_intent->id ?? null,
+            ], fn ($v) => $v !== null && $v !== '');
+        }
+
+        return $data;
+    }
+
+    /**
+     * Staff action log for a store user (staff account) managed in Users & permissions.
+     */
+    public static function staffStoreUser(int $userId, string $action, string $actionType, ?array $oldValues = null, ?array $newValues = null): void
+    {
+        self::staffAction($action, $actionType, 'User', $userId, $oldValues, $newValues);
+    }
+
+    /**
      * System log: order confirmation email was sent to the customer.
      */
     public static function orderEmailSent(Order $order, ?string $email, array $context = []): void

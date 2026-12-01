@@ -53,6 +53,32 @@ class StoreLogServiceTest extends TestCase
         $this->assertSame([], StoreLogService::diff(['newsletter' => 0], ['newsletter' => false]));
     }
 
+    public function test_stripe_error_data_extracts_decline_details(): void
+    {
+        $e = \Stripe\Exception\CardException::factory(
+            'Your card was declined.',
+            402,
+            null,
+            ['error' => [
+                'message'        => 'Your card was declined.',
+                'code'           => 'card_declined',
+                'decline_code'   => 'insufficient_funds',
+                'payment_intent' => ['id' => 'pi_123', 'object' => 'payment_intent'],
+            ]],
+            null,
+            'card_declined',
+            'insufficient_funds'
+        );
+
+        $this->assertSame([
+            'error_code'     => 'card_declined',
+            'decline_code'   => 'insufficient_funds',
+            'transaction_id' => 'pi_123',
+        ], StoreLogService::stripeErrorData($e));
+
+        $this->assertSame([], StoreLogService::stripeErrorData(new \RuntimeException('x')));
+    }
+
     public function test_diff_respects_custom_ignore_list(): void
     {
         $changes = StoreLogService::diff(['password' => 'a', 'email' => 'x@y.z'], ['password' => 'b', 'email' => 'x@y.z'], ['password']);

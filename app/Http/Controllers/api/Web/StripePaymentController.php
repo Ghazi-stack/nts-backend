@@ -549,6 +549,32 @@ class StripePaymentController extends Controller
 
 
 
+    /**
+     * System log (error) for a failed capture from the dashboard. Fail-safe.
+     */
+    private function logCaptureFailed(string $intentId, string $error, \Throwable $e): void
+    {
+        try {
+            $payment = Payment::where('stripe_session_id', $intentId)->first();
+            $order   = $payment?->order;
+
+            \App\Services\StoreLogService::paymentFailed(
+                $order,
+                current_store_id(),
+                'Payment capture failed: ' . $error,
+                array_merge(['transaction_id' => $intentId], \App\Services\StoreLogService::stripeErrorData($e), [
+                    'payment_method' => 'card',
+                ]),
+                [
+                    'user_id' => auth('sanctum')->id(),
+                    'email'   => $order ? ($order->billing_address['email'] ?? null) : null,
+                ]
+            );
+        } catch (\Throwable $logEx) {
+            \Illuminate\Support\Facades\Log::warning('Capture failure store log failed', ['error' => $logEx->getMessage()]);
+        }
+    }
+
     public function capturePayment(Request $request)
     {
         $request->validate([
@@ -588,6 +614,9 @@ class StripePaymentController extends Controller
         $failedCount = 0;
 
         foreach ($intentIds as $intentId) {
+            // Store logs: true once Stripe confirms the capture (failures after that are not payment failures).
+            $captureSucceeded = false;
+
             try {
                 $payment = Payment::where(
                     'stripe_session_id',
@@ -659,6 +688,8 @@ class StripePaymentController extends Controller
                         'Stripe capture did not complete. Status: ' . $captured->status
                     );
                 }
+
+                $captureSucceeded = true;
 
                 $payment->update([
                     'payment_status' => 'completed',
@@ -751,6 +782,8 @@ class StripePaymentController extends Controller
             } catch (\Stripe\Exception\CardException $e) {
                 $failedCount++;
 
+                $this->logCaptureFailed($intentId, $e->getError()->message ?? $e->getMessage(), $e);
+
                 $results[] = [
                     'payment_intent_id' => $intentId,
                     'status' => false,
@@ -763,6 +796,11 @@ class StripePaymentController extends Controller
                     'payment_intent_id' => $intentId,
                     'error' => $e->getMessage(),
                 ]);
+
+                // Only Stripe / capture-status failures; DB errors after a successful capture are not payment failures.
+                if (!$captureSucceeded && ($e instanceof \Stripe\Exception\ApiErrorException || $e instanceof \RuntimeException)) {
+                    $this->logCaptureFailed($intentId, $e->getMessage(), $e);
+                }
 
                 $results[] = [
                     'payment_intent_id' => $intentId,
@@ -1358,6 +1396,8 @@ class StripePaymentController extends Controller
                 case 'payment_intent.payment_failed':
 
                     if ($payment->payment_status !== 'completed') {
+                        $alreadyFailed = $payment->payment_status === 'failed';
+
                         $payment->update([
                             'payment_status' => 'failed',
                         ]);
@@ -1366,6 +1406,26 @@ class StripePaymentController extends Controller
                             $order->update([
                                 'status' => 'Payment Failed',
                             ]);
+                        }
+
+                        // System log once (Stripe may retry the same event).
+                        if (!$alreadyFailed) {
+                            \App\Services\StoreLogService::paymentFailed(
+                                $order,
+                                // Without an order, use the tenant (legacy) store id like other system logs.
+                                (int) (!empty($store->legacy_store_id) ? $store->legacy_store_id : $orderStoreId),
+                                $intent->last_payment_error->message ?? 'Payment failed (Stripe webhook)',
+                                array_filter([
+                                    'transaction_id' => $intent->id,
+                                    'error_code'     => $intent->last_payment_error->code ?? null,
+                                    'decline_code'   => $intent->last_payment_error->decline_code ?? null,
+                                    'amount'         => isset($intent->amount) ? $intent->amount / 100 : null,
+                                    'currency'       => isset($intent->currency) ? strtoupper($intent->currency) : null,
+                                    'payment_method' => 'card',
+                                    'source'         => 'webhook',
+                                ], fn ($v) => $v !== null),
+                                ['email' => $order ? ($order->billing_address['email'] ?? null) : null]
+                            );
                         }
                     }
 

@@ -3857,17 +3857,19 @@ class AuthController extends Controller
                 ], 401);
             }
 
+            // Selected store ka owner (central registry record se).
+            $ownerId = (int) $registryStore->user_id;
+
             // Check access using the central registry store ID.
             $hasAccess = $central->table('user_permissions')
                 ->where('user_id', $currentUser->id)
                 ->where('store_id', $storeId)
                 ->exists();
 
-            // Ownership is checked against the resolved registry record.
-            $isOwner = (int) $registryStore->user_id
-                === (int) $currentUser->id;
+            $isOwner      = $ownerId === (int) $currentUser->id;
+            $isSuperAdmin = (int) $currentUser->userRole === 1;
 
-            if (!$hasAccess && !$isOwner) {
+            if (!$hasAccess && !$isOwner && !$isSuperAdmin) {
                 return response()->json([
                     'status'  => false,
                     'message' => 'You do not have access to this store.',
@@ -3881,9 +3883,22 @@ class AuthController extends Controller
                 ->pluck('user_id');
 
             $users = CentralUser::on('central')
-                ->whereIn('id', $userIds)
-                ->whereIn('userRole', [3, 4, 5, 6])
-                ->where('id', '!=', $currentUser->id)
+                ->where(function ($q) use ($userIds, $ownerId) {
+                    // Store staff with allowed roles...
+                    $q->where(function ($q) use ($userIds) {
+                        $q->whereIn('id', $userIds)
+                            ->whereIn('userRole', [3, 4, 5, 6]);
+                    })
+                        // ...ya store ka owner (role filter ke baghair).
+                        ->orWhere('id', $ownerId);
+                })
+                // Current user exclude, lekin owner kabhi exclude nahi hoga.
+                ->where(function ($q) use ($currentUser, $ownerId) {
+                    $q->where('id', '!=', $currentUser->id)
+                        ->orWhere('id', $ownerId);
+                })
+                // Owner sabse upar, baaki latest first.
+                ->orderByRaw('CASE WHEN id = ? THEN 0 ELSE 1 END', [$ownerId])
                 ->latest()
                 ->get();
 
@@ -3895,12 +3910,13 @@ class AuthController extends Controller
         } catch (\Throwable $e) {
             Log::error('Failed to fetch admin users', [
                 'error' => $e->getMessage(),
+                'trace' => $e->getTraceAsString(),
             ]);
 
             return response()->json([
                 'status'  => false,
                 'message' => 'Failed to fetch admin users.',
-                'error'   => $e->getMessage(),
+                'error'   => config('app.debug') ? $e->getMessage() : null,
             ], 500);
         }
     }
@@ -4059,6 +4075,15 @@ class AuthController extends Controller
                         })->values(),
                     ];
                 })->values();
+
+            // Staff action log (BigCommerce: "Store user 123 viewed").
+            \App\Services\StoreLogService::staffStoreUser(
+                (int) $user->id,
+                'Store user ' . $user->id . ' viewed',
+                'store_user_view',
+                null,
+                ['email' => $user->email]
+            );
 
             return response()->json([
                 'status'      => true,
@@ -4266,6 +4291,20 @@ class AuthController extends Controller
                 ],
             ]);
 
+            // Snapshot for the staff action log (taken before any change).
+            $logUserBefore = ['name' => $user->name, 'email' => $user->email];
+            $logPermissionIdsBefore = [];
+            try {
+                $logPermissionIdsBefore = $central->table('user_permissions')
+                    ->where('user_id', $user->id)
+                    ->where('store_id', $storeId)
+                    ->pluck('permission_id')
+                    ->map(fn($id) => (int) $id)
+                    ->all();
+            } catch (\Throwable $logEx) {
+                Log::warning('Store user log snapshot failed', ['error' => $logEx->getMessage()]);
+            }
+
             $central->beginTransaction();
 
             try {
@@ -4364,6 +4403,56 @@ class AuthController extends Controller
                         })->values(),
                     ];
                 })->values();
+
+            // ===================== STAFF ACTION LOG =====================
+            try {
+                $logUserAfter = ['name' => $user->name, 'email' => $user->email];
+                $logChanges   = \App\Services\StoreLogService::diff($logUserBefore, $logUserAfter);
+
+                \App\Services\StoreLogService::staffStoreUser(
+                    (int) $user->id,
+                    'Store user ' . $user->id . ' updated',
+                    'store_user_update',
+                    $logChanges ? array_map(fn($c) => $c['old'], $logChanges) : null,
+                    $logChanges ? array_map(fn($c) => $c['new'], $logChanges) : null
+                );
+
+                if ($request->has('permissions')) {
+                    $permissionIdsAfter = array_map('intval', $request->input('permissions', []));
+                    $added   = array_values(array_diff($permissionIdsAfter, $logPermissionIdsBefore));
+                    $removed = array_values(array_diff($logPermissionIdsBefore, $permissionIdsAfter));
+
+                    if ($added || $removed) {
+                        $names = Permission::on('central')
+                            ->whereIn('id', array_unique(array_merge($permissionIdsAfter, $logPermissionIdsBefore)))
+                            ->pluck('name', 'id');
+
+                        $toNames = fn(array $ids) => collect($ids)
+                            ->map(fn($id) => $names[$id] ?? (string) $id)
+                            ->values()
+                            ->all();
+
+                        $currentNames = $toNames($permissionIdsAfter);
+
+                        // BigCommerce: "( 123's permissions changed Manage_Orders, Edit_Orders, ... )"
+                        \App\Services\StoreLogService::staffStoreUser(
+                            (int) $user->id,
+                            '( ' . $user->id . "'s permissions changed "
+                                . ($currentNames ? implode(', ', $currentNames) : 'No permissions') . ' )',
+                            'store_user_permissions',
+                            ['permissions' => $toNames($logPermissionIdsBefore)],
+                            [
+                                'permissions' => $currentNames,
+                                'added'       => $toNames($added),
+                                'removed'     => $toNames($removed),
+                            ]
+                        );
+                    }
+                }
+            } catch (\Throwable $logEx) {
+                Log::warning('Store user update log failed', ['error' => $logEx->getMessage()]);
+            }
+            // ===================== STAFF ACTION LOG END =====================
 
             return response()->json([
                 'status'      => true,
@@ -4538,6 +4627,15 @@ class AuthController extends Controller
                 $central->rollBack();
                 throw $e;
             }
+
+            // Staff action log (BigCommerce: "Store user 123 deleted").
+            \App\Services\StoreLogService::staffStoreUser(
+                (int) $id,
+                'Store user ' . (int) $id . ' deleted',
+                'store_user_delete',
+                ['email' => $user->email, 'name' => $user->name],
+                null
+            );
 
             return response()->json([
                 'status'  => true,

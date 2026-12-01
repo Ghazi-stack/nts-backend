@@ -119,8 +119,29 @@ class StripeConnectWebhookController extends Controller
                         }
                     } elseif ($event->type === 'payment_intent.payment_failed') {
                         if ($payment->payment_status !== 'completed') {
+                            $alreadyFailed = $payment->payment_status === 'failed';
                             $payment->update(['payment_status' => 'failed']);
                             $payment->order?->update(['status' => 'Payment Failed']);
+
+                            // System log once (Stripe may retry the same event).
+                            if (!$alreadyFailed) {
+                                $failedOrder = $payment->order;
+                                \App\Services\StoreLogService::paymentFailed(
+                                    $failedOrder,
+                                    $storeId,
+                                    $object->last_payment_error->message ?? 'Payment failed (Stripe webhook)',
+                                    array_filter([
+                                        'transaction_id' => $intentId,
+                                        'error_code'     => $object->last_payment_error->code ?? null,
+                                        'decline_code'   => $object->last_payment_error->decline_code ?? null,
+                                        'amount'         => isset($object->amount) ? $object->amount / 100 : null,
+                                        'currency'       => isset($object->currency) ? strtoupper($object->currency) : null,
+                                        'payment_method' => 'card',
+                                        'source'         => 'webhook',
+                                    ], fn ($v) => $v !== null),
+                                    ['email' => $failedOrder ? ($failedOrder->billing_address['email'] ?? null) : null]
+                                );
+                            }
                         }
                     }
                 }

@@ -95,6 +95,19 @@ class PermissionController extends Controller
             ], 422);
         }
 
+        // Snapshot for the staff action log.
+        $logPermissionIdsBefore = [];
+        try {
+            $logPermissionIdsBefore = DB::table('user_permissions')
+                ->where('user_id', $user->id)
+                ->where('store_id', $storeId)
+                ->pluck('permission_id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning('Permission log snapshot failed', ['error' => $e->getMessage()]);
+        }
+
         // Remove old permissions for this store
         DB::table('user_permissions')
             ->where('user_id', $user->id)
@@ -115,10 +128,43 @@ class PermissionController extends Controller
 
         DB::table('user_permissions')->insert($inserts);
 
+        $this->logPermissionsChanged($user, $logPermissionIdsBefore, array_map('intval', $request->permissions));
+
         return response()->json([
             'status'  => true,
             'message' => 'Permissions assigned successfully.',
         ]);
+    }
+
+    /**
+     * Staff action log (BigCommerce: "( 123's permissions changed Manage_Orders, ... )").
+     * Only written when the permission set really changed. Fail-safe.
+     */
+    private function logPermissionsChanged(User $user, array $before, array $after): void
+    {
+        try {
+            $added   = array_values(array_diff($after, $before));
+            $removed = array_values(array_diff($before, $after));
+
+            if (!$added && !$removed) {
+                return;
+            }
+
+            $names = Permission::whereIn('id', array_unique(array_merge($before, $after)))->pluck('name', 'id');
+            $toNames = fn (array $ids) => collect($ids)->map(fn ($id) => $names[$id] ?? (string) $id)->values()->all();
+            $currentNames = $toNames(array_values(array_unique($after)));
+
+            \App\Services\StoreLogService::staffStoreUser(
+                (int) $user->id,
+                '( ' . $user->id . "'s permissions changed "
+                    . ($currentNames ? implode(', ', $currentNames) : 'No permissions') . ' )',
+                'store_user_permissions',
+                ['permissions' => $toNames($before)],
+                ['permissions' => $currentNames, 'added' => $toNames($added), 'removed' => $toNames($removed)]
+            );
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning('Permission change log failed', ['error' => $e->getMessage()]);
+        }
     }
 
     // Get my permissions (logged in user)

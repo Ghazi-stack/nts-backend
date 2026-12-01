@@ -306,6 +306,13 @@ class StaffLogController extends Controller
             if ($log->severity === 'notice') {
                 $data['detail'] = $payment['message'] ?? 'Additional payment step required';
             }
+
+            // Failed card payment: show the decline reason.
+            if ($log->severity === 'error') {
+                $data['detail'] = trim(($payment['message'] ?? 'Payment failed')
+                    . (!empty($payment['decline_code']) ? ' (Decline code: ' . $payment['decline_code'] . ')' : '')
+                    . (!empty($payment['transaction_id']) ? ', Transaction ID: ' . $payment['transaction_id'] : ''));
+            }
         }
 
         // ===================== EMAIL INTEGRATION =====================

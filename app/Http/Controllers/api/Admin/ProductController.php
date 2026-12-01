@@ -3112,6 +3112,20 @@ class ProductController extends Controller
         // Add total from cache (calculated in background)
         $progress['total'] = Cache::get($progressKey . "_total", 0);
 
+        // Staff action log once per import, when the dashboard sees it finished
+        // (the import runs in a queue worker without the staff user / tenant context).
+        if (($progress['status'] ?? null) === 'completed' && Cache::add($progressKey . '_staff_logged', true, 7200)) {
+            $imported = (int) ($progress['current'] ?? 0);
+            \App\Services\StoreLogService::staffAction(
+                'Imported ' . $imported . ' ' . ($imported === 1 ? 'product' : 'products'),
+                'product_import',
+                'Product',
+                null,
+                null,
+                ['imported' => $imported, 'total' => (int) $progress['total']]
+            );
+        }
+
         return response()->json($progress);
     }
 
@@ -3128,6 +3142,20 @@ class ProductController extends Controller
 
         // Set cancel flag
         Cache::put($progressKey . "_cancel", true, 7200);
+
+        // Staff action log once per import (repeat cancel clicks are not logged again).
+        if (Cache::add($progressKey . '_staff_cancel_logged', true, 7200)) {
+            $importedSoFar = (int) Cache::get($progressKey . '_count', 0);
+            \App\Services\StoreLogService::staffAction(
+                'Product import cancelled (' . $importedSoFar . ' '
+                    . ($importedSoFar === 1 ? 'product' : 'products') . ' imported before cancel)',
+                'product_import_cancel',
+                'Product',
+                null,
+                null,
+                ['imported' => $importedSoFar, 'total' => (int) Cache::get($progressKey . '_total', 0)]
+            );
+        }
 
         return response()->json([
             'status' => 'cancel_requested'
@@ -3423,6 +3451,16 @@ class ProductController extends Controller
             }
 
             $handle = null;
+
+            // Staff action log (BigCommerce: "Export data downloaded for Products").
+            \App\Services\StoreLogService::staffAction(
+                'Export data downloaded for Products',
+                'product_export',
+                'Product',
+                null,
+                null,
+                ['exported' => $total, 'selected_only' => !empty($productIds)]
+            );
 
             // All database queries have finished before this response returns.
             return response()
