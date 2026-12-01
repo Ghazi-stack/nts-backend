@@ -169,17 +169,24 @@ class BulkCreateProductRedirects implements ShouldQueue
         return true;
     }
 
-    private function generateProductUrl($product, ?string $format = null): string
+    private function generateProductUrlFromSetting($product, $setting): string
     {
-        $format = $format ?? $this->setting->format_type;
-        $custom = $this->setting->custom_format;
+        $format = $setting->format_type;
+        $custom = $setting->custom_format;
         $productName = Str::slug($product->name ?? '');
         $sku = $product->sku ?? '';
 
-        // First category lo
+        // First category lo (many-to-many se)
         $categorySlug = '';
-        if ($product->category_id) {
-            $category = Category::on('tenant')->find($product->category_id);
+
+        // Pehle categories relationship check karo
+        if ($product->categories && $product->categories->count() > 0) {
+            $firstCategory = $product->categories->first();
+            $categorySlug = $firstCategory->slug ?? Str::slug($firstCategory->name ?? '');
+        }
+        // Fallback: category_id se
+        elseif ($product->category_id) {
+            $category = Category::find($product->category_id);
             if ($category) {
                 $categorySlug = $category->slug ?? Str::slug($category->name);
             }
@@ -193,7 +200,6 @@ class BulkCreateProductRedirects implements ShouldQueue
                 return '/products/' . $productName . '.html';
 
             case 'seo_optimized_category':
-                // First category + product name
                 if ($categorySlug) {
                     return '/' . $categorySlug . '/' . $productName . '/';
                 }

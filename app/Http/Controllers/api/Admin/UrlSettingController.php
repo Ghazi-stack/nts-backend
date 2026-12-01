@@ -85,6 +85,16 @@ class UrlSettingController extends Controller
             'custom_format' => 'required_if:format_type,custom|nullable|string|max:500',
         ]);
 
+        // %title% check karo
+        if ($validated['format_type'] === 'custom' && !empty($validated['custom_format'])) {
+            if (str_contains($validated['custom_format'], '%title%')) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Use %productname% instead of %title%. Available placeholders: %productname%, %sku%, %category%, %id%',
+                ], 400);
+            }
+        }
+
         $setting = UrlSetting::updateOrCreate(
             ['store_id' => $storeId, 'entity_type' => 'product'],
             [
