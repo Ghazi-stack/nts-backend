@@ -804,8 +804,9 @@ class PaymentSettingsController extends Controller
             }
 
             if ($currency !== null) {
-                // Currency-specific Stripe disablement must retain the shared
-                // OAuth connection and only clear this currency's settings.
+                // Currency-specific disablement clears only this currency's
+                // settings. Shared legacy Stripe credentials are retained; a
+                // dedicated Stripe connection for this currency is revoked.
                 $method = $this->paymentSettings->disableCurrency(
                     $storeId,
                     $methodCode,
