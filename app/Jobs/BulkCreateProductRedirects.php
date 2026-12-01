@@ -176,16 +176,21 @@ class BulkCreateProductRedirects implements ShouldQueue
         $productName = Str::slug($product->name ?? '');
         $sku = $product->sku ?? '';
 
-        // First category lo (many-to-many)
+        // First category lo (category_product table se)
         $categorySlug = '';
 
-        // Categories relationship se first category
-        $firstCategory = $product->categories()->first();
-        if ($firstCategory) {
-            $categorySlug = $firstCategory->slug ?? Str::slug($firstCategory->name ?? '');
-        }
-        // Fallback: category_id
-        elseif ($product->category_id) {
+        $categoryProduct = DB::connection('tenant')
+            ->table('category_product')
+            ->where('product_id', $product->id)
+            ->orderBy('id', 'asc')
+            ->first();
+
+        if ($categoryProduct && $categoryProduct->category_id) {
+            $category = Category::on('tenant')->find($categoryProduct->category_id);
+            if ($category) {
+                $categorySlug = $category->slug ?? Str::slug($category->name ?? '');
+            }
+        } elseif ($product->category_id) {
             $category = Category::on('tenant')->find($product->category_id);
             if ($category) {
                 $categorySlug = $category->slug ?? Str::slug($category->name);
