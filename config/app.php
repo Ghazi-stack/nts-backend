@@ -59,7 +59,7 @@ return [
 
     'url' => env('APP_URL', 'http://localhost'),
     'frontend_url' => env('FRONTEND_URL', 'https://server-blink.vercel.app'),
-    'dashboard_url' => env('DASHBOARD_URL', 'https://dashboard.advertsedge.com'),
+    'dashboard_url' => env('DASHBOARD_URL', 'https://xlcommerce.wexldigital.com'),
 
     'asset_url' => env('ASSET_URL'),
 

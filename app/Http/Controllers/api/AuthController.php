@@ -714,7 +714,7 @@ class AuthController extends Controller
                     $resetToken = Password::broker('central_users')->createToken($user);
 
                     $resetLink =
-                        'https://dashboard.advertsedge.com/forgot-password?token='
+                        'https://xlcommerce.wexldigital.com/forgot-password?token='
                         . $resetToken
                         . '&email=' . urlencode($user->email);
 
@@ -1426,7 +1426,7 @@ class AuthController extends Controller
                             ->createToken($existingUser);
 
                         $resetLink =
-                            'https://dashboard.advertsedge.com/forgot-password?token='
+                            'https://xlcommerce.wexldigital.com/forgot-password?token='
                             . $resetToken
                             . '&email=' . urlencode($existingUser->email);
 
@@ -1523,7 +1523,7 @@ class AuthController extends Controller
                     $resetToken = Password::broker('central_users')->createToken($user);
 
                     $resetLink =
-                        'https://dashboard.advertsedge.com/forgot-password?token='
+                        'https://xlcommerce.wexldigital.com/forgot-password?token='
                         . $resetToken
                         . '&email=' . urlencode($user->email);
 
