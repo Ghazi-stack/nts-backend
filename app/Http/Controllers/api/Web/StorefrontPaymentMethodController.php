@@ -117,12 +117,26 @@ class StorefrontPaymentMethodController extends Controller
         }
 
         $paymentOptions = null;
+        $stripePublicContext = null;
         if ($methodCode === 'stripe') {
             $stripeCurrency = $currency ?? app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
             try {
                 // Match the account and environment against the central store
                 // registry, as the existing Stripe payment flow does.
                 $this->stripeConnect->optionsForRequest($request, true, $stripeCurrency);
+                $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)
+                    ->resolveForRequest($request, $stripeCurrency);
+                $publishableKey = $connection
+                    ? config("services.stripe.connect.{$connection['environment']}.key")
+                    : null;
+                if (!$connection || !is_string($publishableKey) || $publishableKey === '') {
+                    return null;
+                }
+
+                $stripePublicContext = [
+                    'stripeAccountId' => $connection['stripeAccountId'],
+                    'publishableKey' => $publishableKey,
+                ];
             } catch (Throwable) {
                 return null;
             }
@@ -195,6 +209,7 @@ class StorefrontPaymentMethodController extends Controller
 
         if ($paymentOptions !== null) {
             $result['paymentOptions'] = $paymentOptions;
+            $result = array_merge($result, $stripePublicContext ?? []);
         }
 
         // These merchant-authored instructions are intended for shoppers.

@@ -187,6 +187,10 @@ class StorefrontPaymentMethodsTest extends TestCase
 
     public function test_stripe_returns_only_enabled_public_payment_options(): void
     {
+        config([
+            'services.stripe.connect.sandbox.key' => 'pk_test_platform',
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform',
+        ]);
         DB::connection('central')->table('stores')
             ->where('store_hash', self::STORE_HASH)
             ->update([
@@ -233,8 +237,46 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->assertJsonPath('data.paymentMethods.0.paymentOptions.applePay', true)
             ->assertJsonPath('data.paymentMethods.0.paymentOptions.googlePay', false)
             ->assertJsonPath('data.paymentMethods.0.paymentOptions.link', true)
+            ->assertJsonPath('data.paymentMethods.0.stripeAccountId', 'acct_public_id')
+            ->assertJsonPath('data.paymentMethods.0.publishableKey', 'pk_test_platform')
             ->assertDontSee('STRIPE-ACCESS-SECRET')
-            ->assertDontSee('acct_public_id');
+            ->assertDontSee('sk_test_platform');
+    }
+
+    public function test_stripe_storefront_context_matches_each_currency_and_environment(): void
+    {
+        config([
+            'services.stripe.connect.sandbox.key' => 'pk_test_platform',
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform',
+            'services.stripe.connect.live.key' => 'pk_live_platform',
+            'services.stripe.connect.live.secret' => 'sk_live_platform',
+        ]);
+        $this->method('stripe', true, true, [], [], null, ['*']);
+        $this->currencyConnection('USD', 'acct_usd_test', true, true, [], false);
+        $this->currencyConnection('CAD', 'acct_cad_live', true, true, [], true);
+
+        $stripeResolver = Mockery::mock(StripePaymentSettingsResolver::class);
+        $stripeResolver->shouldReceive('resolve')->andReturn([
+            'active' => true,
+            'settings' => [
+                'stripeLinkEnabled' => false,
+                'paymentMethods' => ['card' => true, 'applePay' => false, 'googlePay' => false, 'link' => false],
+            ],
+        ]);
+        $this->app->instance(StripePaymentSettingsResolver::class, $stripeResolver);
+
+        $this->getJson('/api/web/payment-methods?currency=USD', [
+            'X-Store-Hash' => self::STORE_HASH,
+        ])->assertOk()
+            ->assertJsonPath('data.paymentMethods.0.stripeAccountId', 'acct_usd_test')
+            ->assertJsonPath('data.paymentMethods.0.publishableKey', 'pk_test_platform');
+
+        $this->getJson('/api/web/payment-methods?currency=CAD', [
+            'X-Store-Hash' => self::STORE_HASH,
+        ])->assertOk()
+            ->assertJsonPath('data.paymentMethods.0.stripeAccountId', 'acct_cad_live')
+            ->assertJsonPath('data.paymentMethods.0.publishableKey', 'pk_live_platform')
+            ->assertDontSee('sk_live_platform');
     }
 
     public function test_disconnected_stripe_is_not_returned(): void

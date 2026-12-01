@@ -113,6 +113,12 @@ class User extends Authenticatable
 
     public function getConnectionName()
     {
+        // Explicit relationship/query connection choices take precedence over
+        // the dashboard path fallback (for example Customer::user()).
+        if ($this->connection !== null) {
+            return parent::getConnectionName();
+        }
+
         if (str_starts_with(request()->path(), 'api/dashboard/')) {
             return 'central';
         }

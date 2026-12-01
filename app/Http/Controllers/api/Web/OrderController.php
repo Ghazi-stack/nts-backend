@@ -47,6 +47,7 @@ use App\Models\OrderTimeline;
 use App\Models\CustomerAddress;
 use App\Models\Store;
 use Illuminate\Validation\ValidationException;
+use Illuminate\Validation\Rule;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Stripe\Stripe;
 use Stripe\PaymentIntent;
@@ -3913,6 +3914,22 @@ class OrderController extends Controller
                 ], 422);
             }
 
+            // Resolve the connected account before creating/updating any
+            // customer or order records. A platform-owned PaymentMethod cannot
+            // be silently reused for a direct charge on a connected account.
+            $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
+                ->optionsForRequest($request, true, $currencyCode);
+            $stripeCurrencyConnection = app(\App\Services\StripeCurrencyConnectionResolver::class)
+                ->resolveForRequest($request, $currencyCode);
+
+            $connectedStripe = app(\App\Services\StripeConnectedPaymentService::class);
+            if (!$connectedStripe->isPaymentMethodAvailable($validated['paymentMethodId'], $stripeOptions)) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'The selected payment method is not available on this currency’s connected Stripe account. Recreate it using Stripe.js initialized with this store’s connected account for the selected currency.',
+                ], 422);
+            }
+
             $captureMethod = $stripeSettings['active']
                 && $stripeSettings['settings']['transactionType'] === 'authorize_capture'
                     ? 'automatic'
@@ -4463,12 +4480,7 @@ class OrderController extends Controller
             $generatedOrderNumber = $orders[0]->order_number ?? null;
 
             // ===== CREATE PAYMENT INTENT (after order, with order_number) =====
-            $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
-                ->optionsForRequest($request, true, $currencyCode);
-            $stripeCurrencyConnection = app(\App\Services\StripeCurrencyConnectionResolver::class)
-                ->resolveForRequest($request, $currencyCode);
-
-            $intent = PaymentIntent::create([
+            $intent = $connectedStripe->createPaymentIntent([
                 'amount' => $frontendAmount,
                 'currency' => strtolower($currencyCode),
                 'payment_method' => $validated['paymentMethodId'],
@@ -4548,7 +4560,7 @@ class OrderController extends Controller
             $stripeBillingDetails = null;
             try {
                 if ($intent->payment_method) {
-                    $paymentMethod = \Stripe\PaymentMethod::retrieve($intent->payment_method, [], $stripeOptions);
+                    $paymentMethod = \Stripe\PaymentMethod::retrieve($intent->payment_method, $stripeOptions);
                     if ($paymentMethod->billing_details) {
                         $bd = $paymentMethod->billing_details;
                         $stripeBillingDetails = [
@@ -9780,7 +9792,7 @@ class OrderController extends Controller
 
         try {
             $validated = $request->validate([
-                'email'          => 'required|email|unique:customers,email',
+                'email'          => ['required', 'email', Rule::unique(Customer::class, 'email')],
                 'password'       => 'required|string|min:6|confirmed',
                 'firstName'      => 'required|string|max:255',
                 'lastName'       => 'required|string|max:255',
@@ -9991,12 +10003,16 @@ class OrderController extends Controller
             ]);
 
             // ===== CREATE / RESOLVE USER =====
-            $storeUser = User::where('email', $validated['email'])
+            // Dashboard authentication is central, but this account belongs to
+            // the tenant customer domain. Pin every lookup/write to tenant so
+            // User::getConnectionName() cannot route it to central by URL path.
+            $tenantUsers = User::on('tenant');
+            $storeUser = (clone $tenantUsers)->where('email', $validated['email'])
                 ->where('store_id', $storeId)
                 ->first();
 
             if (!$storeUser) {
-                $storeUser = User::create([
+                $storeUser = (clone $tenantUsers)->create([
                     'store_id'    => $storeId,
                     'name'        => trim($validated['firstName'] . ' ' . $validated['lastName']),
                     'email'       => $validated['email'],

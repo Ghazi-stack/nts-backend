@@ -48,7 +48,17 @@ class Customer extends Model
     }
     public function user()
     {
-        return $this->hasOne(User::class);
+        // Dashboard requests authenticate against central users, but this
+        // relationship always targets the tenant commerce user linked to the
+        // tenant customer. Do not let User::getConnectionName() redirect it.
+        $user = (new User())->setConnection('tenant');
+
+        return $this->newHasOne(
+            $user->newQuery(),
+            $this,
+            $user->qualifyColumn('customer_id'),
+            $this->getKeyName()
+        );
     }
 
     public function orders()

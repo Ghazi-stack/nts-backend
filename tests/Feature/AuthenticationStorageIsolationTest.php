@@ -14,6 +14,8 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
 use Tests\TestCase;
 
 class AuthenticationStorageIsolationTest extends TestCase
@@ -189,6 +191,83 @@ class AuthenticationStorageIsolationTest extends TestCase
         $this->assertNull(PersonalAccessToken::findToken($tenantToken));
     }
 
+    public function test_dashboard_manual_order_customer_relationship_stays_on_tenant_users(): void
+    {
+        $request = request()->create('/api/dashboard/orders/existing-customer', 'POST');
+        $request->attributes->set('tenant_store', (object) ['id' => 701]);
+        $this->app->instance('request', $request);
+
+        $customer = Customer::create([
+            'store_id' => 701,
+            'first_name' => 'Existing',
+            'email' => 'existing@example.test',
+        ]);
+        $tenantUser = User::on('tenant')->create([
+            'store_id' => 701,
+            'customer_id' => $customer->id,
+            'name' => 'Existing Customer User',
+            'email' => 'existing@example.test',
+            'password' => 'tenant-password',
+            'userRole' => 2,
+        ]);
+
+        $resolvedUser = Customer::where('store_id', 701)->findOrFail($customer->id)->user;
+
+        $this->assertSame($tenantUser->id, $resolvedUser->id);
+        $this->assertSame('tenant', $resolvedUser->getConnectionName());
+        $this->assertFalse(Schema::connection('central')->hasColumn('users', 'customer_id'));
+    }
+
+    public function test_new_dashboard_customer_account_lookup_and_duplicate_email_validation_use_tenant_storage(): void
+    {
+        $request = request()->create('/api/dashboard/orders/new-customer', 'POST');
+        $request->attributes->set('tenant_store', (object) ['id' => 701]);
+        $this->app->instance('request', $request);
+
+        $centralUser = CentralUser::create([
+            'name' => 'Dashboard Staff',
+            'email' => 'new-buyer@example.test',
+            'password' => 'central-password',
+            'userRole' => 3,
+        ]);
+        $customer = Customer::create([
+            'store_id' => 701,
+            'first_name' => 'New',
+            'last_name' => 'Buyer',
+            'email' => 'new-buyer@example.test',
+        ]);
+        $tenantUser = User::on('tenant')->create([
+            'store_id' => 701,
+            'customer_id' => $customer->id,
+            'name' => 'New Buyer',
+            'email' => 'new-buyer@example.test',
+            'password' => 'tenant-password',
+            'userRole' => 2,
+        ]);
+
+        // Mirrors the new-customer endpoint's explicit tenant lookup. The
+        // dashboard request still resolves the authenticated identity centrally.
+        $resolvedTenantUser = User::on('tenant')
+            ->where('email', 'new-buyer@example.test')
+            ->where('store_id', 701)
+            ->first();
+
+        $duplicateEmail = Validator::make(
+            ['email' => 'new-buyer@example.test'],
+            ['email' => ['required', 'email', Rule::unique(Customer::class, 'email')]]
+        );
+
+        $this->assertSame('central', $centralUser->getConnectionName());
+        $this->assertSame('central', (new User())->getConnectionName());
+        $this->assertSame($tenantUser->id, $resolvedTenantUser->id);
+        $this->assertSame($customer->id, $resolvedTenantUser->customer->id);
+        $this->assertTrue($duplicateEmail->fails());
+        $this->assertSame(1, DB::connection('tenant')->table('customers')
+            ->where('email', 'new-buyer@example.test')->count());
+        $this->assertSame(1, DB::connection('central')->table('users')
+            ->where('email', 'new-buyer@example.test')->count());
+    }
+
     public function test_customers_remain_domain_models_and_do_not_receive_a_separate_auth_store(): void
     {
         $customer = new Customer();
@@ -204,9 +283,11 @@ class AuthenticationStorageIsolationTest extends TestCase
 
     private function createAuthTables(string $connection): void
     {
-        Schema::connection($connection)->create('users', function (Blueprint $table) {
+        Schema::connection($connection)->create('users', function (Blueprint $table) use ($connection) {
             $table->id();
-            $table->unsignedBigInteger('customer_id')->nullable();
+            if ($connection === 'tenant') {
+                $table->unsignedBigInteger('customer_id')->nullable();
+            }
             $table->unsignedBigInteger('store_id')->nullable();
             $table->string('name');
             $table->string('email');
