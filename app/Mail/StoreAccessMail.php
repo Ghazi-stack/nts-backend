@@ -46,8 +46,7 @@ class StoreAccessMail extends StoreMailable
             '/'
         );
 
-        $this->loginLink =
-            'https://dashboard.advertsedge.com/login';
+        $this->loginLink = rtrim(config('app.dashboard_url'), '/') . '/login';
     }
 
     public function build()
