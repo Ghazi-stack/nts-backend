@@ -873,33 +873,33 @@ class UrlSettingController extends Controller
     {
         $format = $setting->format_type;
         $custom = $setting->custom_format;
-        $categorySlug = $category->slug ?? Str::slug($category->name ?? '');
+        $categoryName = Str::slug($category->name ?? '');
 
-        $parentSlug = '';
+        $parentName = '';
         if ($category->parent_id) {
             $parent = Category::find($category->parent_id);
             if ($parent) {
-                $parentSlug = $parent->slug ?? Str::slug($parent->name ?? '');
+                $parentName = Str::slug($parent->name ?? '');
             }
         }
 
         switch ($format) {
             case 'seo_optimized_short':
-                return '/' . $categorySlug . '/';
+                return '/' . $categoryName . '/';
             case 'seo_optimized_long':
-                return '/categories/' . $categorySlug . '.html';
+                return '/categories/' . $categoryName . '.html';
             case 'custom':
-                if (empty($custom)) return '/' . $categorySlug . '/';
+                if (empty($custom)) return '/' . $categoryName . '/';
                 $url = str_replace(
                     ['%categoryname%', '%parent%', '%id%'],
-                    [$categorySlug, $parentSlug, $category->id],
+                    [$categoryName, $parentName, $category->id],
                     $custom
                 );
                 if (!str_starts_with($url, '/')) $url = '/' . $url;
                 if (!str_ends_with($url, '/') && !str_contains($url, '.')) $url .= '/';
                 return $url;
             default:
-                return '/' . $categorySlug . '/';
+                return '/' . $categoryName . '/';
         }
     }
 
@@ -907,25 +907,33 @@ class UrlSettingController extends Controller
     {
         $format = $setting->format_type;
         $custom = $setting->custom_format;
-        $pageSlug = Str::slug($page->page_name ?? '');
+        $pageName = Str::slug($page->page_name ?? '');
+
+        $parentName = '';
+        if ($page->parent_page) {
+            $parent = WebPage::find($page->parent_page);
+            if ($parent) {
+                $parentName = Str::slug($parent->page_name ?? '');
+            }
+        }
 
         switch ($format) {
             case 'seo_optimized_short':
-                return '/' . $pageSlug . '/';
+                return '/' . $pageName . '/';
             case 'seo_optimized_long':
-                return '/pages/' . $pageSlug . '.html';
+                return '/pages/' . $pageName . '.html';
             case 'custom':
-                if (empty($custom)) return '/' . $pageSlug . '/';
+                if (empty($custom)) return '/' . $pageName . '/';
                 $url = str_replace(
-                    ['%title%', '%id%'],
-                    [$pageSlug, $page->id],
+                    ['%pagename%', '%title%', '%parent%', '%id%'],
+                    [$pageName, $pageName, $parentName, $page->id],
                     $custom
                 );
                 if (!str_starts_with($url, '/')) $url = '/' . $url;
                 if (!str_ends_with($url, '/') && !str_contains($url, '.')) $url .= '/';
                 return $url;
             default:
-                return '/' . $pageSlug . '/';
+                return '/' . $pageName . '/';
         }
     }
 

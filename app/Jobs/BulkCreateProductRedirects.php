@@ -176,7 +176,7 @@ class BulkCreateProductRedirects implements ShouldQueue
         $productName = Str::slug($product->name ?? '');
         $sku = $product->sku ?? '';
 
-        // First category lo (category_product table se)
+        // First category lo
         $categorySlug = '';
 
         $categoryProduct = DB::connection('tenant')
@@ -188,12 +188,13 @@ class BulkCreateProductRedirects implements ShouldQueue
         if ($categoryProduct && $categoryProduct->category_id) {
             $category = Category::on('tenant')->find($categoryProduct->category_id);
             if ($category) {
-                $categorySlug = $category->slug ?? Str::slug($category->name ?? '');
+                // Category name se slug banao (slug nahi, kyunki slug full path ho sakta hai)
+                $categorySlug = Str::slug($category->name ?? '');
             }
         } elseif ($product->category_id) {
             $category = Category::on('tenant')->find($product->category_id);
             if ($category) {
-                $categorySlug = $category->slug ?? Str::slug($category->name);
+                $categorySlug = Str::slug($category->name ?? '');
             }
         }
 

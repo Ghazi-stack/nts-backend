@@ -163,25 +163,39 @@ class BulkCreateWebpageRedirects implements ShouldQueue
     {
         $format = $format ?? $this->setting->format_type;
         $custom = $this->setting->custom_format;
-        $pageSlug = Str::slug($page->page_name ?? '');
+        $pageName = Str::slug($page->page_name ?? '');
+
+        // Parent page
+        $parentName = '';
+        if ($page->parent_page) {
+            $parent = WebPage::on('tenant')->find($page->parent_page);
+            if ($parent) {
+                $parentName = Str::slug($parent->page_name ?? '');
+            }
+        }
 
         switch ($format) {
             case 'seo_optimized_short':
-                return '/' . $pageSlug . '/';
+                return '/' . $pageName . '/';
+
             case 'seo_optimized_long':
-                return '/pages/' . $pageSlug . '.html';
+                return '/pages/' . $pageName . '.html';
+
             case 'custom':
-                if (empty($custom)) return '/' . $pageSlug . '/';
+                if (empty($custom)) return '/' . $pageName . '/';
+
                 $url = str_replace(
-                    ['%title%', '%id%'],
-                    [$pageSlug, $page->id],
+                    ['%pagename%', '%title%', '%parent%', '%id%'],
+                    [$pageName, $pageName, $parentName, $page->id],
                     $custom
                 );
+
                 if (!str_starts_with($url, '/')) $url = '/' . $url;
                 if (!str_ends_with($url, '/') && !str_contains($url, '.')) $url .= '/';
                 return $url;
+
             default:
-                return '/' . $pageSlug . '/';
+                return '/' . $pageName . '/';
         }
     }
 }

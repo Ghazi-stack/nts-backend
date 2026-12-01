@@ -162,33 +162,41 @@ class BulkCreateCategoryRedirects implements ShouldQueue
     {
         $format = $format ?? $this->setting->format_type;
         $custom = $this->setting->custom_format;
-        $categorySlug = $category->slug ?? Str::slug($category->name ?? '');
 
-        $parentSlug = '';
+        // Category name se slug (slug nahi, kyunki full path ho sakta hai)
+        $categoryName = Str::slug($category->name ?? '');
+
+        // Parent category
+        $parentName = '';
         if ($category->parent_id) {
             $parent = Category::on('tenant')->find($category->parent_id);
             if ($parent) {
-                $parentSlug = $parent->slug ?? Str::slug($parent->name ?? '');
+                $parentName = Str::slug($parent->name ?? '');
             }
         }
 
         switch ($format) {
             case 'seo_optimized_short':
-                return '/' . $categorySlug . '/';
+                return '/' . $categoryName . '/';
+
             case 'seo_optimized_long':
-                return '/categories/' . $categorySlug . '.html';
+                return '/categories/' . $categoryName . '.html';
+
             case 'custom':
-                if (empty($custom)) return '/' . $categorySlug . '/';
+                if (empty($custom)) return '/' . $categoryName . '/';
+
                 $url = str_replace(
                     ['%categoryname%', '%parent%', '%id%'],
-                    [$categorySlug, $parentSlug, $category->id],
+                    [$categoryName, $parentName, $category->id],
                     $custom
                 );
+
                 if (!str_starts_with($url, '/')) $url = '/' . $url;
                 if (!str_ends_with($url, '/') && !str_contains($url, '.')) $url .= '/';
                 return $url;
+
             default:
-                return '/' . $categorySlug . '/';
+                return '/' . $categoryName . '/';
         }
     }
 }
