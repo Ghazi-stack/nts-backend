@@ -3917,16 +3917,23 @@ class OrderController extends Controller
             // Resolve the connected account before creating/updating any
             // customer or order records. A platform-owned PaymentMethod cannot
             // be silently reused for a direct charge on a connected account.
+            // When Stripe Connect is disabled this returns platform options
+            // (no Stripe-Account header) and no currency connection is used.
+            $stripeConnectEnabled = \App\Services\StripeConnectAccountResolver::connectEnabled();
             $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
                 ->optionsForRequest($request, true, $currencyCode);
-            $stripeCurrencyConnection = app(\App\Services\StripeCurrencyConnectionResolver::class)
-                ->resolveForRequest($request, $currencyCode);
+            $stripeCurrencyConnection = $stripeConnectEnabled
+                ? app(\App\Services\StripeCurrencyConnectionResolver::class)
+                    ->resolveForRequest($request, $currencyCode)
+                : null;
 
             $connectedStripe = app(\App\Services\StripeConnectedPaymentService::class);
             if (!$connectedStripe->isPaymentMethodAvailable($validated['paymentMethodId'], $stripeOptions)) {
                 return response()->json([
                     'status' => false,
-                    'message' => 'The selected payment method is not available on this currency’s connected Stripe account. Recreate it using Stripe.js initialized with this store’s connected account for the selected currency.',
+                    'message' => $stripeConnectEnabled
+                        ? 'The selected payment method is not available on this currency’s connected Stripe account. Recreate it using Stripe.js initialized with this store’s connected account for the selected currency.'
+                        : 'The selected payment method is not available on the platform Stripe account. Recreate it using Stripe.js initialized with the platform publishable key without a connected account.',
                 ], 422);
             }
 
@@ -4640,7 +4647,7 @@ class OrderController extends Controller
                 'discountAmount'    => $convertedDiscount,
                 'payment_status'    => $localPaymentStatus,
                 'stripe_account_id' => $stripeOptions['stripe_account'] ?? null,
-                'stripe_livemode' => (bool) ($stripeCurrencyConnection['livemode'] ?? false),
+                'stripe_livemode' => (bool) ($stripeCurrencyConnection['livemode'] ?? ($intent->livemode ?? false)),
                 'stripe_currency' => strtoupper($currencyCode),
             ], $riskData));
 
@@ -7271,8 +7278,10 @@ class OrderController extends Controller
             if (!$isDraft && $paymentMethodId) {
                 $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
                     ->optionsForRequest($request, true, $currencyCode);
-                $stripeCurrencyConnection = app(\App\Services\StripeCurrencyConnectionResolver::class)
-                    ->resolveForRequest($request, $currencyCode);
+                $stripeCurrencyConnection = \App\Services\StripeConnectAccountResolver::connectEnabled()
+                    ? app(\App\Services\StripeCurrencyConnectionResolver::class)
+                        ->resolveForRequest($request, $currencyCode)
+                    : null;
                 $intent = \Stripe\PaymentIntent::create([
                     'amount'               => (int) round($totalAmount * 100),
                     'currency'             => strtolower($currencyCode),
@@ -7573,7 +7582,7 @@ class OrderController extends Controller
                     'discountAmount'    => $convertedDiscount,
                     'payment_status'    => 'authorized',
                     'stripe_account_id' => $stripeOptions['stripe_account'] ?? null,
-                    'stripe_livemode' => (bool) ($stripeCurrencyConnection['livemode'] ?? false),
+                    'stripe_livemode' => (bool) ($stripeCurrencyConnection['livemode'] ?? ($intent->livemode ?? false)),
                     'stripe_currency' => strtoupper($currencyCode),
                 ], $riskData));
             }
@@ -10302,8 +10311,10 @@ class OrderController extends Controller
                 if (!$isDraft && $paymentMethodId) {
                     $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
                         ->optionsForRequest($request, true, $currencyCode);
-                    $stripeCurrencyConnection = app(\App\Services\StripeCurrencyConnectionResolver::class)
-                        ->resolveForRequest($request, $currencyCode);
+                    $stripeCurrencyConnection = \App\Services\StripeConnectAccountResolver::connectEnabled()
+                        ? app(\App\Services\StripeCurrencyConnectionResolver::class)
+                            ->resolveForRequest($request, $currencyCode)
+                        : null;
 
                     $intent = \Stripe\PaymentIntent::create([
                         'amount'               => (int) round($totalAmount * 100),
@@ -10707,7 +10718,7 @@ class OrderController extends Controller
                         'discountAmount'    => $convertedDiscount,
                         'payment_status'    => 'authorized',
                         'stripe_account_id' => $stripeOptions['stripe_account'] ?? null,
-                        'stripe_livemode' => (bool) ($stripeCurrencyConnection['livemode'] ?? false),
+                        'stripe_livemode' => (bool) ($stripeCurrencyConnection['livemode'] ?? ($intent->livemode ?? false)),
                         'stripe_currency' => strtoupper($currencyCode),
                         'risk_score'        => $riskData['risk_score'],
                         'risk_level'        => $riskData['risk_level'],
@@ -11745,7 +11756,16 @@ class OrderController extends Controller
             }
 
             $payment = $order->payment()->whereNotNull('stripe_session_id')->first();
-            if ($payment) {
+            if ($payment && empty($payment->stripe_account_id) && !\App\Services\StripeConnectAccountResolver::connectEnabled()) {
+                // Legacy platform-level payment: refund on the platform
+                // account without a connected-account context.
+                app(\App\Services\StripeConnectAccountResolver::class)->platformOptions();
+                \Stripe\Refund::create(
+                    ['payment_intent' => $payment->stripe_session_id],
+                    ['idempotency_key' => 'order_refund_' . $order->id]
+                );
+                $payment->update(['payment_status' => 'refunded']);
+            } elseif ($payment) {
                 $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolveForPayment($payment);
                 if (!$connection) {
                     return response()->json(['status' => false, 'message' => 'Original Stripe account could not be resolved.'], 422);

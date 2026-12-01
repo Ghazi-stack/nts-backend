@@ -2,7 +2,9 @@
 
 namespace Tests\Unit;
 
+use App\Services\StripeConnectAccountResolver;
 use App\Services\StripeConnectedPaymentService;
+use Illuminate\Http\Request;
 use Stripe\ApiRequestor;
 use Stripe\HttpClient\ClientInterface;
 use Stripe\Stripe;
@@ -11,6 +13,12 @@ use Tests\TestCase;
 
 class StripeConnectedPaymentServiceTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['services.stripe.connect.connect_enabled' => true]);
+    }
+
     protected function tearDown(): void
     {
         ApiRequestor::setHttpClient(null);
@@ -76,6 +84,57 @@ class StripeConnectedPaymentServiceTest extends TestCase
         $this->expectException(\RuntimeException::class);
         app(StripeConnectedPaymentService::class)
             ->isPaymentMethodAvailable('pm_platform_owned', []);
+    }
+
+    public function test_platform_mode_validates_and_charges_on_platform_account_without_stripe_account_header(): void
+    {
+        config([
+            'services.stripe.connect.connect_enabled' => false,
+            'services.stripe.secret' => 'sk_test_legacy_platform',
+        ]);
+        $client = new FakeStripeClient([
+            [json_encode(['id' => 'pm_platform', 'object' => 'payment_method', 'type' => 'card']), 200, ['content-type' => 'application/json', 'request-id' => 'req_pm']],
+            [json_encode(['id' => 'pi_platform', 'object' => 'payment_intent', 'status' => 'requires_capture', 'livemode' => false]), 200, ['content-type' => 'application/json', 'request-id' => 'req_pi']],
+        ]);
+        ApiRequestor::setHttpClient($client);
+
+        // The resolver must not touch store/Connect state in platform mode.
+        $options = app(StripeConnectAccountResolver::class)
+            ->optionsForRequest(Request::create('/api/web/orders/place-order', 'POST'), true, 'USD');
+        $this->assertSame([], $options);
+        $this->assertSame('sk_test_legacy_platform', Stripe::getApiKey());
+
+        $payments = app(StripeConnectedPaymentService::class);
+        $this->assertTrue($payments->isPaymentMethodAvailable('pm_platform', $options));
+        $intent = $payments->createPaymentIntent([
+            'amount' => 2500,
+            'currency' => 'usd',
+            'payment_method' => 'pm_platform',
+            'confirm' => true,
+        ], array_merge($options, ['idempotency_key' => 'test_key']));
+
+        $this->assertSame('pi_platform', $intent->id);
+        $this->assertSame(2, $client->requestCount);
+        foreach ($client->requestHeaders as $headers) {
+            $this->assertStringNotContainsStringIgnoringCase('Stripe-Account', implode("\n", $headers));
+            $this->assertStringContainsString('sk_test_legacy_platform', implode("\n", $headers));
+        }
+    }
+
+    public function test_platform_mode_rejects_a_connected_account_context(): void
+    {
+        config(['services.stripe.connect.connect_enabled' => false]);
+        $this->expectException(\RuntimeException::class);
+        app(StripeConnectedPaymentService::class)
+            ->isPaymentMethodAvailable('pm_connected', ['stripe_account' => 'acct_usd']);
+    }
+
+    public function test_connect_flag_string_false_disables_connect(): void
+    {
+        config(['services.stripe.connect.connect_enabled' => 'false']);
+        $this->assertFalse(StripeConnectAccountResolver::connectEnabled());
+        config(['services.stripe.connect.connect_enabled' => 'true']);
+        $this->assertTrue(StripeConnectAccountResolver::connectEnabled());
     }
 }
 

@@ -121,22 +121,35 @@ class StorefrontPaymentMethodController extends Controller
         if ($methodCode === 'stripe') {
             $stripeCurrency = $currency ?? app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
             try {
-                // Match the account and environment against the central store
-                // registry, as the existing Stripe payment flow does.
-                $this->stripeConnect->optionsForRequest($request, true, $stripeCurrency);
-                $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)
-                    ->resolveForRequest($request, $stripeCurrency);
-                $publishableKey = $connection
-                    ? config("services.stripe.connect.{$connection['environment']}.key")
-                    : null;
-                if (!$connection || !is_string($publishableKey) || $publishableKey === '') {
-                    return null;
-                }
+                if (!\App\Services\StripeConnectAccountResolver::connectEnabled()) {
+                    // Legacy platform mode: Stripe.js must use the platform
+                    // publishable key with no connected-account context.
+                    $publishableKey = config('services.stripe.key');
+                    if (!is_string($publishableKey) || $publishableKey === '') {
+                        return null;
+                    }
+                    $stripePublicContext = [
+                        'stripeAccountId' => null,
+                        'publishableKey' => $publishableKey,
+                    ];
+                } else {
+                    // Match the account and environment against the central store
+                    // registry, as the existing Stripe payment flow does.
+                    $this->stripeConnect->optionsForRequest($request, true, $stripeCurrency);
+                    $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)
+                        ->resolveForRequest($request, $stripeCurrency);
+                    $publishableKey = $connection
+                        ? config("services.stripe.connect.{$connection['environment']}.key")
+                        : null;
+                    if (!$connection || !is_string($publishableKey) || $publishableKey === '') {
+                        return null;
+                    }
 
-                $stripePublicContext = [
-                    'stripeAccountId' => $connection['stripeAccountId'],
-                    'publishableKey' => $publishableKey,
-                ];
+                    $stripePublicContext = [
+                        'stripeAccountId' => $connection['stripeAccountId'],
+                        'publishableKey' => $publishableKey,
+                    ];
+                }
             } catch (Throwable) {
                 return null;
             }

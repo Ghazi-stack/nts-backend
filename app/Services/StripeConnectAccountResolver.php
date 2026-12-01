@@ -9,11 +9,44 @@ use RuntimeException;
 
 class StripeConnectAccountResolver
 {
+    /**
+     * Whether per-store Stripe Connect accounts are active
+     * (STRIPE_CONNECT_ENABLED). When disabled, every Stripe call uses the
+     * legacy platform-level account and must not send a Stripe-Account header.
+     */
+    public static function connectEnabled(): bool
+    {
+        return filter_var(
+            config('services.stripe.connect.connect_enabled', false),
+            FILTER_VALIDATE_BOOLEAN
+        );
+    }
+
+    /**
+     * Configure the legacy platform-level Stripe account (STRIPE_SECRET)
+     * and return request options without a connected-account context.
+     */
+    public function platformOptions(): array
+    {
+        $platformSecret = config('services.stripe.secret');
+        if (!is_string($platformSecret) || $platformSecret === '') {
+            throw new RuntimeException('Stripe platform API secret is not configured.');
+        }
+
+        \Stripe\Stripe::setApiKey($platformSecret);
+
+        return [];
+    }
+
     public function optionsForRequest(
         Request $request,
         bool $requireEnabled = true,
         ?string $currency = null
     ): array {
+        if (!self::connectEnabled()) {
+            return $this->platformOptions();
+        }
+
         $store = $request->attributes->get('resolved_store')
             ?? $request->attributes->get('tenant_store');
 

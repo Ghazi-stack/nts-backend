@@ -27,6 +27,8 @@ class StorefrontPaymentMethodsTest extends TestCase
         parent::setUp();
 
         config([
+            // This suite exercises the store-specific Stripe Connect flow.
+            'services.stripe.connect.connect_enabled' => true,
             'database.connections.central' => [
                 'driver' => 'sqlite',
                 'database' => ':memory:',
@@ -241,6 +243,40 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->assertJsonPath('data.paymentMethods.0.publishableKey', 'pk_test_platform')
             ->assertDontSee('STRIPE-ACCESS-SECRET')
             ->assertDontSee('sk_test_platform');
+    }
+
+    public function test_stripe_uses_platform_publishable_key_without_connected_account_when_connect_disabled(): void
+    {
+        config([
+            'services.stripe.connect.connect_enabled' => false,
+            'services.stripe.key' => 'pk_legacy_platform',
+            'services.stripe.secret' => 'sk_legacy_platform',
+            'services.stripe.connect.sandbox.key' => 'pk_test_connect',
+        ]);
+        DB::connection('central')->table('stores')
+            ->where('store_hash', self::STORE_HASH)
+            ->update(['stripe_account_id' => 'acct_public_id', 'stripe_livemode' => false]);
+        $this->method('stripe', true, true, [], [
+            'stripe_user_id' => 'acct_public_id',
+            'access_token' => 'STRIPE-ACCESS-SECRET',
+            'livemode' => false,
+        ]);
+
+        $stripeResolver = Mockery::mock(StripePaymentSettingsResolver::class);
+        $stripeResolver->shouldReceive('resolve')->andReturn([
+            'active' => true,
+            'settings' => ['paymentMethods' => ['card' => true]],
+        ]);
+        $this->app->instance(StripePaymentSettingsResolver::class, $stripeResolver);
+
+        $this->getJson('/api/web/payment-methods', [
+            'X-Store-Hash' => self::STORE_HASH,
+        ])->assertOk()
+            ->assertJsonPath('data.paymentMethods.0.methodCode', 'stripe')
+            ->assertJsonPath('data.paymentMethods.0.stripeAccountId', null)
+            ->assertJsonPath('data.paymentMethods.0.publishableKey', 'pk_legacy_platform')
+            ->assertDontSee('acct_public_id')
+            ->assertDontSee('sk_legacy_platform');
     }
 
     public function test_stripe_storefront_context_matches_each_currency_and_environment(): void

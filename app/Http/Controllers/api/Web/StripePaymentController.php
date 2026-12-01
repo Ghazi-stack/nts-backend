@@ -38,6 +38,12 @@ class StripePaymentController extends Controller
     
     private function connectedStripeOptions(Request $request, ?string $currency = null, ?Payment $payment = null): array
     {
+        // Legacy platform mode. Payments already snapshotted to a connected
+        // account keep using that account so they can still be captured.
+        if (!StripeConnectAccountResolver::connectEnabled() && (!$payment || empty($payment->stripe_account_id))) {
+            return app(StripeConnectAccountResolver::class)->platformOptions();
+        }
+
         if ($payment) {
             $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolveForPayment($payment);
             if (!$connection) throw new \RuntimeException('Stripe account snapshot is unavailable for payment.');

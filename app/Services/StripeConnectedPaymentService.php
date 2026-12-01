@@ -36,6 +36,17 @@ class StripeConnectedPaymentService
 
     private function requireConnectedAccount(array $stripeOptions): void
     {
+        // Legacy platform mode: the PaymentMethod and PaymentIntent must both
+        // belong to the platform account, so a connected-account context is
+        // never mixed in.
+        if (!StripeConnectAccountResolver::connectEnabled()) {
+            if (!empty($stripeOptions['stripe_account'])) {
+                throw new RuntimeException('A connected Stripe account cannot be used while Stripe Connect is disabled.');
+            }
+
+            return;
+        }
+
         if (empty($stripeOptions['stripe_account'])) {
             throw new RuntimeException('A connected Stripe account is required for this payment operation.');
         }
