@@ -74,6 +74,20 @@ class Order extends Model
         'billing_address' => 'array',
         'exchange_rate' => 'decimal:6',
     ];
+
+    /**
+     * An unassigned order number must be stored as NULL. The tenant index
+     * orders_store_order_number_unique permits many NULLs per store but only
+     * one empty string, so a blank value would block later orders.
+     */
+    public function setOrderNumberAttribute($value): void
+    {
+        $value = is_string($value) ? trim($value) : $value;
+
+        $this->attributes['order_number'] = ($value === null || $value === '')
+            ? null
+            : (string) $value;
+    }
     public function items()
     {
         return $this->hasMany(OrderItem::class)->with('product');

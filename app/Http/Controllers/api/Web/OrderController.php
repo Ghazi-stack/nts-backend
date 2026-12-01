@@ -7397,7 +7397,9 @@ class OrderController extends Controller
                 'customer_id'                  => $customer->id,
                 'user_id'                      => $customerUser?->id,
                 'billing_information_id'       => $billing->id,
-                'order_number'                 => '',
+                // NULL until OrderNumberGenerator assigns it; an empty string
+                // collides with orders_store_order_number_unique.
+                'order_number'                 => null,
                 'status'                       => 'Awaiting Payment',
                 'is_draft'                     => $isDraft,
                 'isdrafturl'                   => null,
