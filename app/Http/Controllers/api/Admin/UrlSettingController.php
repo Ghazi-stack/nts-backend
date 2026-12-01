@@ -815,9 +815,18 @@ class UrlSettingController extends Controller
         $productName = Str::slug($product->name ?? '');
         $sku = $product->sku ?? '';
 
-        // First category lo
+        // First category lo (many-to-many)
         $categorySlug = '';
-        if ($product->category_id) {
+
+        // Categories relationship se first category
+        if (method_exists($product, 'categories')) {
+            $firstCategory = $product->categories()->first();
+            if ($firstCategory) {
+                $categorySlug = $firstCategory->slug ?? Str::slug($firstCategory->name ?? '');
+            }
+        }
+        // Fallback: category_id
+        elseif ($product->category_id) {
             $category = Category::find($product->category_id);
             if ($category) {
                 $categorySlug = $category->slug ?? Str::slug($category->name);
