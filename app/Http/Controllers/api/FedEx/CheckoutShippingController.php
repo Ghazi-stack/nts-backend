@@ -793,6 +793,12 @@ class CheckoutShippingController extends Controller
             $destination = $validated['destination'];
             $currency = strtoupper($validated['currency'] ?? 'USD');
 
+            // Display-only currency (BigCommerce): rates are quoted in the
+            // store default (charge) currency, then shown in the selected
+            // currency with the store's saved rate. This keeps the checkout
+            // shipping equal to what order-calculate charges.
+            [$rateCurrency, $displayCurrency, $chargeCurrency] = $this->resolveShippingCurrencies($storeId, $currency);
+
             /*
             |--------------------------------------------------------------------------
             | Determine package source
@@ -1243,8 +1249,12 @@ class CheckoutShippingController extends Controller
                 $packageInfo,
                 $storeId,
                 null,
-                $currency
+                $rateCurrency
             );
+
+            if ($displayCurrency && $chargeCurrency) {
+                $rates = $this->convertRatesForDisplay($rates, $displayCurrency, $chargeCurrency);
+            }
 
             /*
             |--------------------------------------------------------------------------
@@ -1337,5 +1347,80 @@ class CheckoutShippingController extends Controller
                 'error'   => $e->getMessage(),
             ], 500);
         }
+    }
+
+    /**
+     * BigCommerce display-only currencies are charged in the store default.
+     * Returns [currency to quote rates in, display Currency|null, charge Currency|null].
+     * Display/charge are only set when the requested currency is display-only.
+     */
+    private function resolveShippingCurrencies($storeId, string $currency): array
+    {
+        try {
+            return $this->findShippingCurrencies($storeId, $currency);
+        } catch (\Throwable $e) {
+            // Currency lookup must never block shipping rates: keep the old behaviour.
+            Log::warning('Shipping currency lookup failed', ['store_id' => $storeId, 'currency' => $currency, 'error' => $e->getMessage()]);
+            return [$currency, null, null];
+        }
+    }
+
+    private function findShippingCurrencies($storeId, string $currency): array
+    {
+        $selected = \App\Models\Currency::where('store_id', $storeId)
+            ->where('code', $currency)
+            ->where('enabled', true)
+            ->first();
+
+        if (!$selected || !$selected->isDisplayOnly()) {
+            return [$currency, null, null];
+        }
+
+        $default = \App\Models\Currency::where('store_id', $storeId)
+            ->where('is_default', true)
+            ->where('enabled', true)
+            ->first();
+
+        if (!$default) {
+            return [$currency, null, null];
+        }
+
+        return [$default->code, $selected, $default];
+    }
+
+    /**
+     * Convert charge-currency rates to the display currency with the store's
+     * saved rate (same rate the order and order-detail use). The charged
+     * amount stays available in chargeTotal / chargeCurrency.
+     */
+    private function convertRatesForDisplay($rates, \App\Models\Currency $display, \App\Models\Currency $charge)
+    {
+        if (!is_array($rates) || empty($rates['rates']) || !is_array($rates['rates'])) {
+            return $rates;
+        }
+
+        $chargeRate = (float) $charge->exchange_rate > 0 ? (float) $charge->exchange_rate : 1.0;
+        $ratio = (float) $display->exchange_rate / $chargeRate;
+        $decimals = (int) ($display->decimal_places ?? 2);
+
+        $rates['rates'] = array_map(function ($rate) use ($display, $charge, $ratio, $decimals) {
+            if (!is_array($rate) || !isset($rate['total_charge'])) {
+                return $rate;
+            }
+
+            $chargeTotal = (float) $rate['total_charge'];
+
+            $rate['chargeTotal'] = $chargeTotal;
+            $rate['chargeCurrency'] = $charge->code;
+            $rate['total_charge'] = round($chargeTotal * $ratio, $decimals);
+            $rate['currency'] = $display->code;
+
+            return $rate;
+        }, $rates['rates']);
+
+        $rates['isDisplayOnlyCurrency'] = true;
+        $rates['chargeCurrency'] = $charge->code;
+
+        return $rates;
     }
 }

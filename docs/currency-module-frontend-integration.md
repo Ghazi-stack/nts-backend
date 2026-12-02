@@ -446,6 +446,12 @@ The response includes:
 - `currency` is the **charge** currency, and `amount` (minor units ×100) is in it.
 - For a transactional selection, `currency` and `displayCurrency` are the same and `isDisplayOnlyCurrency` is `false`.
 - Multi-address `destinations[].shippingCost` must be sent in the charge currency.
+- New keys `displayAmountDecimal` and `displayShippingCost` hold the total and the shipping converted to `displayCurrency` with the saved rate. They use the same calculation as order-detail, so checkout, the thank-you page and order-detail show the same numbers. Show these values instead of converting shipping yourself.
+
+**Shipping rates** (`GET|POST /api/web/checkout/get-shipping-rates`, `currency` = selected code): for a display-only currency, rates are now quoted in the charge currency and converted with the store's saved rate. Before this change, they used the FedEx or live market rate, so checkout shipping did not match the charged amount. Each rate's `total_charge` and `currency` are in the display currency. New keys:
+- `chargeTotal`: the amount that is actually charged.
+- `chargeCurrency`: the currency of `chargeTotal`.
+- `isDisplayOnlyCurrency: true`: set on the response.
 
 ### C.7 Checkout: `POST /api/web/orders/place-order`
 

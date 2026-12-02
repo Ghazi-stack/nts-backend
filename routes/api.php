@@ -143,7 +143,7 @@ Route::prefix('web')->middleware([
 ])->group(function () {
     Route::post('/customer/logout', [AuthController::class, 'customerLogout']);
 });
-
+ 
 
 
 Route::post('/auth/login', [AuthController::class, 'login']);

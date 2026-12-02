@@ -493,7 +493,42 @@ class CurrencyModuleTest extends TestCase
             ->assertJsonPath('data.currency.code', 'GBP')          // charged
             ->assertJsonPath('data.displayCurrency.code', 'EUR')   // shown
             ->assertJsonPath('data.isDisplayOnlyCurrency', true)
-            ->assertJsonPath('data.amount', 20000);                // £200.00
+            ->assertJsonPath('data.amount', 20000)                 // £200.00
+            ->assertJsonPath('data.displayAmountDecimal', 240.44)  // €, same as order-detail
+            ->assertJsonPath('data.displayShippingCost', 0);
+    }
+
+    public function test_shipping_rates_for_display_only_currency_use_saved_store_rate(): void
+    {
+        $gbp = $this->gbpDefault();
+        $eur = $this->currency('EUR', ['exchange_rate' => 1.2022, 'symbol' => '€']);
+        $pkr = $this->currency('PKR', ['exchange_rate' => 364.874523, 'is_transactional' => true]);
+
+        $controller = app(\App\Http\Controllers\api\FedEx\CheckoutShippingController::class);
+        $resolve = new \ReflectionMethod($controller, 'resolveShippingCurrencies');
+        $convert = new \ReflectionMethod($controller, 'convertRatesForDisplay');
+
+        // Display-only EUR → quote in GBP (charge currency).
+        [$rateCurrency, $display, $charge] = $resolve->invoke($controller, self::STORE_ID, 'EUR');
+        $this->assertSame('GBP', $rateCurrency);
+        $this->assertSame($eur->id, $display->id);
+        $this->assertSame($gbp->id, $charge->id);
+
+        // Transactional / default / unknown → unchanged.
+        $this->assertSame(['PKR', null, null], $resolve->invoke($controller, self::STORE_ID, 'PKR'));
+        $this->assertSame(['GBP', null, null], $resolve->invoke($controller, self::STORE_ID, 'GBP'));
+        $this->assertSame(['JPY', null, null], $resolve->invoke($controller, self::STORE_ID, 'JPY'));
+
+        $rates = $convert->invoke($controller, [
+            'success' => true,
+            'rates'   => [['method_id' => 1, 'total_charge' => 10, 'currency' => 'GBP']],
+        ], $display, $charge);
+
+        $this->assertSame(12.02, $rates['rates'][0]['total_charge']);   // 10 × 1.2022
+        $this->assertSame('EUR', $rates['rates'][0]['currency']);
+        $this->assertSame(10.0, $rates['rates'][0]['chargeTotal']);
+        $this->assertSame('GBP', $rates['rates'][0]['chargeCurrency']);
+        $this->assertTrue($rates['isDisplayOnlyCurrency']);
     }
 
     public function test_checkout_calculation_charges_transactional_currency_with_saved_rate(): void

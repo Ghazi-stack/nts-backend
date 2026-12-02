@@ -5514,6 +5514,12 @@ class OrderController extends Controller
             }
             // ==============================================================
 
+            // Same conversion as order-detail: charged amount × (display rate ÷ charge rate).
+            $displayRatio = ($isDisplayOnlyCurrency && $exchangeRate > 0)
+                ? (float) $displayCurrency->exchange_rate / $exchangeRate
+                : 1.0;
+            $displayDecimals = (int) ($displayCurrency->decimal_places ?? 2);
+
             return response()->json([
                 'status' => true,
                 'data'   => [
@@ -5522,6 +5528,8 @@ class OrderController extends Controller
                     'currency'                => $currencyData,
                     'displayCurrency'         => $displayCurrencyData,
                     'isDisplayOnlyCurrency'   => $isDisplayOnlyCurrency,
+                    'displayAmountDecimal'    => round(round($calculatedTotal, $decimalPlaces) * $displayRatio, $displayDecimals),
+                    'displayShippingCost'     => round(round($shippingCost, $decimalPlaces) * $displayRatio, $displayDecimals),
                     'coupon'                  => $couponData,
                     'manualDiscount'          => $manualDiscount,
                     'convertedCouponDiscount' => $convertedCouponDiscount ?? 0,
