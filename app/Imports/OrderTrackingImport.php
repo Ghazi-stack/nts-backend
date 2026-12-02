@@ -76,16 +76,17 @@ class OrderTrackingImport implements ToCollection, WithHeadingRow, WithCustomCsv
             // Normalize headers → camelCase
             $data = $this->normalizeToCamelCase($assoc);
 
-            // Store ID: prefer column if present, else use constructor value
-            $data['storeId'] = $this->toIntOrNull($data['storeId'] ?? $assoc['Store Id'] ?? $this->storeId);
+            // Always the importing (current) store. A Store Id column in the
+            // file is ignored: it must never select another store's orders.
+            $data['storeId'] = $this->toIntOrNull($this->storeId);
 
-            // Prefer orderNumber over orderId if present
-            if (!empty($data['orderNumber'])) {
-                $data['orderId'] = null;
+            // Orders are identified by order number. The orderId column is the
+            // public order id, which is also the order number; orderNumber
+            // wins when both are present. orders.id is never used.
+            if (empty($data['orderNumber']) && !empty($data['orderId'])) {
+                $data['orderNumber'] = (string) $data['orderId'];
             }
-
-            // Force integer or null for orderId
-            $data['orderId'] = $this->toIntOrNull($data['orderId']);
+            $data['orderId'] = null;
 
             // Normalize order number (strip a leading "#", trim)
             if (!empty($data['orderNumber'])) {
@@ -165,37 +166,34 @@ class OrderTrackingImport implements ToCollection, WithHeadingRow, WithCustomCsv
 
     private function findOrder(array $data): ?Order
     {
-        // Always scope by store
-        $base = Order::query()->where('store_id', (int) $data['storeId']);
+        // Always scoped by the current store; placed orders only.
+        $base = Order::query()->where('store_id', (int) $data['storeId'])->where('is_draft', false);
 
-        // Try by ID first if present
-        if (!empty($data['orderId'])) {
-            $byId = (clone $base)->where('id', (int) $data['orderId'])->first();
-            if ($byId) {
-                return $byId;
-            }
+        if (empty($data['orderNumber'])) {
+            return null;
+        }
+        $orderNumber = $data['orderNumber'];
+
+        // 1) exact match
+        $exact = (clone $base)->whereOrderNumber($orderNumber)->first();
+        if ($exact) {
+            return $exact;
         }
 
-        // Then by order number (with small helpers)
-        if (!empty($data['orderNumber'])) {
-            $orderNumber = $data['orderNumber'];
-
-            // 1) exact match
-            $q = (clone $base)->where('order_number', $orderNumber);
-
-            // 2) if numeric-like, also try matching to DB values with leading zeros (MySQL & Postgres variants)
-            if (ctype_digit($orderNumber)) {
-                $driver = DB::getDriverName();
-                if ($driver === 'mysql') {
-                    $q->orWhereRaw("TRIM(LEADING '0' FROM order_number) = ?", [$orderNumber]);
-                } elseif (in_array($driver, ['pgsql', 'postgres', 'postgresql'], true)) {
-                    $q->orWhereRaw("ltrim(order_number, '0') = ?", [$orderNumber]);
+        // 2) a spreadsheet may drop leading zeros ("0123" -> "123"): accept a
+        // zero-padded match only when it is the store's only such order.
+        if (ctype_digit($orderNumber)) {
+            $driver = Order::query()->getConnection()->getDriverName();
+            $expression = match (true) {
+                $driver === 'mysql' || $driver === 'mariadb' => "TRIM(LEADING '0' FROM order_number) = ?",
+                in_array($driver, ['pgsql', 'postgres', 'postgresql', 'sqlite'], true) => "ltrim(order_number, '0') = ?",
+                default => null,
+            };
+            if ($expression !== null) {
+                $matches = (clone $base)->whereRaw($expression, [ltrim($orderNumber, '0')])->limit(2)->get();
+                if ($matches->count() === 1) {
+                    return $matches->first();
                 }
-            }
-
-            $byNumber = $q->first();
-            if ($byNumber) {
-                return $byNumber;
             }
         }
 

@@ -67,7 +67,7 @@ class RealtimeController extends Controller
                     $image = $item->product?->images?->first();
 
                     return [
-                        'orderId'   => $order->id,
+                        'orderId'   => $order->public_id, // order number (placed orders)
                         'productId' => $item->product_id,
                         'name'      => $item->product->name ?? null,
                         'image' => $this->productImageUrl($image),
@@ -228,12 +228,8 @@ class RealtimeController extends Controller
             ->where('store_id', $storeId)
             ->where('is_draft', 0)
             ->where(function ($q) use ($keyword) {
-                $q->where('id', 'like', "%{$keyword}%")
-                    ->orWhere('order_number', 'like', "%{$keyword}%");
-
-                if (is_numeric($keyword)) {
-                    $q->orWhere('id', (int) $keyword);
-                }
+                // Orders are matched by order number, never orders.id.
+                $q->where('order_number', 'like', "%{$keyword}%");
 
                 $q->orWhereHas('customer', function ($c) use ($keyword) {
                     $c->where('email', 'like', "%{$keyword}%")
@@ -258,12 +254,12 @@ class RealtimeController extends Controller
             })
             ->orderByDesc('id')
             ->limit(50)
-            ->get(['id', 'order_number'])
+            ->get(['id', 'is_draft', 'order_number'])
             ->unique('id')
             ->take(15)
             ->map(fn($row) => [
-                'id'          => $row->id,
-                'orderNumber' => $row->order_number ?: (string) $row->id,
+                'id'          => $row->public_id,
+                'orderNumber' => $row->order_number,
             ])
             ->values();
     }
@@ -361,8 +357,8 @@ class RealtimeController extends Controller
                     $discount = round((float) $order->discountAmount + (float) $order->manual_discount, 2);
 
                     return [
-                        'id'          => $order->id,
-                        'orderNumber' => $order->order_number ?: (string) $order->id,
+                        'id'          => $order->public_id,
+                        'orderNumber' => $order->order_number,
                         'ordered'     => optional($order->created_at)->toDateString(),
                         'channel'     => $order->channel ?: 'Direct',
                         'totalAmount' => round((float) $order->total_amount, 2),
@@ -380,8 +376,8 @@ class RealtimeController extends Controller
                             : 0;
 
                         return [
-                            'orderId'     => $order->id,
-                            'orderNumber' => $order->order_number ?: (string) $order->id,
+                            'orderId'     => $order->public_id,
+                            'orderNumber' => $order->order_number,
                             'ordered'     => optional($order->created_at)->toDateString(),
                             'channel'     => $order->channel ?: 'Direct',
                             'productId'   => $item->product_id,
@@ -416,8 +412,8 @@ class RealtimeController extends Controller
                 'customer:id,first_name,last_name,name,email',
             ])
             ->where('store_id', $storeId)
-            ->where('is_draft', 0)
-            ->find($id);
+            ->whereOrderNumber($id) // {id} is the order number
+            ->first();
 
         if (!$order) {
             return response()->json([
@@ -460,8 +456,8 @@ class RealtimeController extends Controller
             'message' => 'Order details retrieved successfully',
             'data'    => [
                 'info' => [
-                    'id'           => $order->id,
-                    'orderNumber'  => $order->order_number ?: (string) $order->id,
+                    'id'           => $order->public_id,
+                    'orderNumber'  => $order->order_number,
                     'placedBy'     => $placedBy !== '' ? $placedBy : 'Anonymous',
                     'email'        => optional($order->customer)->email ?: $order->email,
                     'placedOn'     => optional($order->created_at)->format('F d, Y \a\t h:i A'),
@@ -684,8 +680,8 @@ class RealtimeController extends Controller
                 'type'            => $before > 0 ? 'returning' : 'new',
                 'cohort'          => $from->toDateString() . ' to ' . $to->toDateString(),
                 'firstChannel'    => $first->channel ?: 'Direct',
-                'lastOrderId'     => $last->id ?? null,
-                'lastOrderNumber' => $last ? ($last->order_number ?: (string) $last->id) : null,
+                'lastOrderId'     => $last?->public_id,
+                'lastOrderNumber' => $last?->order_number,
                 'lastOrderDate'   => optional($last?->created_at)->toDateString(),
                 'lastOrderAmount' => $last ? round((float) $last->total_amount, 2) : 0,
                 'totalSpent'      => round((float) $inRange->sum('total_amount'), 2),
@@ -884,8 +880,8 @@ class RealtimeController extends Controller
                 }), 2);
 
                 return [
-                    'id'                => $order->id,
-                    'orderId'           => $order->order_number ?: (string) $order->id,
+                    'id'                => $order->public_id,
+                    'orderId'           => $order->order_number,
                     'date'              => optional($order->created_at)->toDateString(),
                     'source'            => $order->channel ?: 'Direct',
                     'subtotal'          => $subtotal,

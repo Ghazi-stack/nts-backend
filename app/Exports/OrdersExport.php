@@ -166,7 +166,8 @@ class OrdersExport
             ?: $this->str($order->payment_method ?? '');
 
         return [
-            $order->id ?? 0,
+            // "Order ID" is the public order id (the order number).
+            $order->public_id ?? 0,
             $order->customer_id ?? 0,
             $fullName,
             $this->attr($customer, 'email') ?: $this->str($order->email ?? '') ?: $this->attr($billing, 'email'),

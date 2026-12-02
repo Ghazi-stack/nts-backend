@@ -32,13 +32,14 @@ class CustomerMessageController extends Controller
                 ], 400);
             }
 
+            // order_id is the order number of a placed order.
             $validated = $request->validate([
-                'order_id' => 'required|integer',
+                'order_id' => 'required',
                 'subject'  => 'required|string|max:255',
                 'message'  => 'required|string',
             ]);
 
-            $order = Order::where('id', $validated['order_id'])
+            $order = Order::whereOrderNumber($validated['order_id'])
                 ->where('store_id', $storeId)
                 ->first();
 
@@ -160,13 +161,14 @@ class CustomerMessageController extends Controller
                 ], 400);
             }
 
+            // order_id is the order number of a placed order.
             $validated = $request->validate([
-                'order_id' => 'required|integer',
+                'order_id' => 'required',
                 'subject'  => 'required|string|max:255',
                 'message'  => 'required|string',
             ]);
 
-            $order = Order::where('id', $validated['order_id'])
+            $order = Order::whereOrderNumber($validated['order_id'])
                 ->where('store_id', $storeId)
                 ->first();
 
@@ -273,7 +275,14 @@ class CustomerMessageController extends Controller
                 ], 400);
             }
 
-            $orderId = $request->query('order_id');
+            // ?order_id= is the order number; messages reference orders.id.
+            $orderNumberFilter = $request->query('order_id');
+            $orderId = null;
+            if ($orderNumberFilter !== null && $orderNumberFilter !== '') {
+                $orderId = Order::whereOrderNumber($orderNumberFilter)
+                    ->where('store_id', $storeId)
+                    ->value('id') ?? -1; // unknown number: no messages
+            }
             $perPage = $request->query('perPage', 20);
             $keyword = $request->query('keyword');
 
@@ -465,11 +474,11 @@ class CustomerMessageController extends Controller
                 'message'     => 'nullable|string',
                 'is_read'     => 'nullable|boolean',
                 'sender_type' => 'nullable|string|in:customer,admin',
-                'order_id'    => 'nullable|integer',
+                'order_id'    => 'nullable', // order number of a placed order
             ]);
 
             if (isset($validated['order_id'])) {
-                $order = Order::where('id', $validated['order_id'])
+                $order = Order::whereOrderNumber($validated['order_id'])
                     ->where('store_id', $storeId)
                     ->first();
 
@@ -576,7 +585,8 @@ class CustomerMessageController extends Controller
     {
         return [
             'id'          => $msg->id,
-            'orderId'     => $msg->order_id,
+            // Public order id (order number); customer_messages.order_id stays internal.
+            'orderId'     => $msg->order?->public_id,
             'orderNumber' => $msg->order_number,
             'senderType'  => $msg->sender_type,
             'subject'     => $msg->subject,
@@ -606,7 +616,7 @@ class CustomerMessageController extends Controller
 
         return [
             'id'             => $msg->id,
-            'orderId'        => $msg->order_id,
+            'orderId'        => $msg->order?->public_id,
             'orderNumber'    => $msg->order?->order_number ?? $msg->order_number, // order table se prefer
             'senderType'     => $msg->sender_type,
             'senderLabel'    => $senderLabel,

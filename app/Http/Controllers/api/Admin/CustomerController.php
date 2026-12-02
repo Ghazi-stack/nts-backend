@@ -126,12 +126,13 @@ class CustomerController extends Controller
                 $query->whereHas('orders', function ($q) use ($request) {
                     $q->where('is_draft', 0);
 
+                    // An order-number range (numeric), not orders.id.
                     if ($request->filled('ordersFrom')) {
-                        $q->where('id', '>=', $request->input('ordersFrom'));
+                        $q->whereRaw('CAST(order_number AS DECIMAL(30,0)) >= ?', [(string) $request->input('ordersFrom')]);
                     }
 
                     if ($request->filled('ordersTo')) {
-                        $q->where('id', '<=', $request->input('ordersTo'));
+                        $q->whereRaw('CAST(order_number AS DECIMAL(30,0)) <= ?', [(string) $request->input('ordersTo')]);
                     }
                 });
             }
@@ -1039,6 +1040,7 @@ class CustomerController extends Controller
                 'items.product.images',
                 'returnRequest',
             ])
+                ->where('store_id', current_store_id())
                 ->where('user_id', $user->id);
 
             if ($request->has('isDraft')) {
