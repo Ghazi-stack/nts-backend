@@ -38,6 +38,45 @@ class StripeConnectAccountResolver
         return [];
     }
 
+    /**
+     * A connection saved without a capability snapshot (Stripe could not be
+     * read at OAuth time, or it predates capability tracking) is treated as
+     * unverified and never offered. Read it from Stripe once, the same
+     * read-only call stripe:refresh-account-status and the account.updated
+     * webhook make, and record it so later requests use the stored snapshot.
+     * Attempts are throttled per account; on failure it stays unverified.
+     */
+    private function verifyUnrecordedStatus(array $connection): ?array
+    {
+        $accountId = (string) ($connection['stripeAccountId'] ?? '');
+        $storeId = (int) ($connection['storeId'] ?? 0);
+        $environment = (string) ($connection['environment'] ?? '');
+        if ($accountId === '' || $storeId < 1 || !in_array($environment, ['sandbox', 'live'], true)) {
+            return null;
+        }
+
+        $throttleKey = 'stripe_account_status_check:' . $storeId . ':' . hash('sha256', $accountId);
+        if (!\Illuminate\Support\Facades\Cache::add($throttleKey, true, now()->addMinutes(5))) {
+            return null;
+        }
+
+        try {
+            $status = app(StripeAccountStatusService::class)->fetch($accountId, $environment);
+            app(StripeCurrencyConnectionService::class)->recordAccountStatus($storeId, $accountId, $status);
+
+            return $status;
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning('Stripe account status could not be verified.', [
+                'store_id' => $storeId,
+                'currency' => $connection['currency'] ?? null,
+                'environment' => $environment,
+                'exception_type' => get_class($e),
+            ]);
+
+            return null;
+        }
+    }
+
     public function optionsForRequest(
         Request $request,
         bool $requireEnabled = true,
@@ -69,8 +108,12 @@ class StripeConnectAccountResolver
                 'not_connected'
             );
         }
+        $accountStatus = $connection['accountStatus'] ?? null;
+        if (!$accountStatus) {
+            $accountStatus = $this->verifyUnrecordedStatus($connection);
+        }
         $evaluation = app(StripeAccountStatusService::class)
-            ->evaluate($connection['accountStatus'] ?? null, strtoupper($currency));
+            ->evaluate($accountStatus, strtoupper($currency));
         if (!$evaluation['available']) {
             throw new \App\Exceptions\StripeAccountUnavailableException(
                 StripeAccountStatusService::reasonMessage($evaluation['reason'], strtoupper($currency)),

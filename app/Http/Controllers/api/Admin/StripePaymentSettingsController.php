@@ -102,6 +102,8 @@ class StripePaymentSettingsController extends Controller
                 'resolvedSettings' => app(
                     \App\Services\PaymentSettingsService::class
                 )->getResolvedStripeSettings($storeId, $currency),
+                'storefrontAvailability' => app(\App\Http\Controllers\api\Web\StorefrontPaymentMethodController::class)
+                    ->stripeStorefrontStatus($request, $storeId, $currency),
                 'connection' => [
                     'connected' => !empty($credentials['stripe_user_id']),
                     'accountId' => $connection['stripeAccountId'] ?? ($credentials['stripe_user_id'] ?? null),

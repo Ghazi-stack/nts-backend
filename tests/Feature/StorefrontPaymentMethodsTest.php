@@ -2154,6 +2154,136 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertSame('stripe_currency_connection_missing', $reason());
     }
 
+    public static function storefrontUsdStripeScenarios(): array
+    {
+        return [
+            'connect, no country' => [true, null],
+            'connect, US' => [true, 'US'],
+            'platform, no country' => [false, null],
+            'platform, US' => [false, 'US'],
+        ];
+    }
+
+    /**
+     * Production scenario: the dashboard shows USD Stripe enabled, configured
+     * and connected (test mode, card on); the storefront must offer it next
+     * to bank deposit and cash on delivery.
+     *
+     * @dataProvider storefrontUsdStripeScenarios
+     */
+    public function test_storefront_offers_usd_stripe_when_the_dashboard_shows_it_enabled(bool $connect, ?string $country): void
+    {
+        $this->productionUsdStripeState($connect, true);
+        $this->offlineUsdMethods();
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+
+        $dashboard = collect($this->dashboard()->getJson('/api/dashboard/payment-settings?currency=USD', $headers)
+            ->assertOk()->json('data.online'))->firstWhere('methodCode', 'stripe');
+        $this->assertTrue($dashboard['isEnabled']);
+        $this->assertTrue($dashboard['isConfigured']);
+        $this->assertTrue($dashboard['storefrontAvailability']['isAvailable']);
+        $this->assertNull($dashboard['storefrontAvailability']['unavailableReason']);
+        if ($connect) {
+            $this->assertTrue($dashboard['hasCredentials']);
+            $this->assertSame(['currency' => 'USD', 'connected' => true, 'livemode' => false], array_intersect_key(
+                $dashboard['connection'], array_flip(['currency', 'connected', 'livemode'])
+            ));
+        }
+
+        $methods = collect($this->storefrontStripe('USD', $country)->json('data.paymentMethods'));
+        $this->assertSame(['stripe', 'bank_deposit', 'cash_on_delivery'], $methods->pluck('methodCode')->all());
+        $stripe = $methods->firstWhere('methodCode', 'stripe');
+        $this->assertSame([true, true, true], [$stripe['isEnabled'], $stripe['isConfigured'], $stripe['isAvailable']]);
+        $this->assertTrue($stripe['paymentOptions']['card']);
+        $this->assertSame('USD', $stripe['stripeCurrency']);
+        $this->assertSame('sandbox', $stripe['stripeEnvironment']);
+        if ($connect) {
+            $this->assertSame(['pk_test_platform', 'acct_usd_prod', 'connect'],
+                [$stripe['publishableKey'], $stripe['stripeAccountId'], $stripe['stripeAccountMode']]);
+        } else {
+            $this->assertSame(['pk_test_legacy_platform', null, 'platform'],
+                [$stripe['publishableKey'], $stripe['stripeAccountId'], $stripe['stripeAccountMode']]);
+        }
+    }
+
+    public function test_unverified_usd_connection_is_verified_with_stripe_once_and_then_offered(): void
+    {
+        $this->productionUsdStripeState(true, true);
+        $this->offlineUsdMethods();
+        // Connected while Stripe could not be read: no capability snapshot.
+        \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->update(['account_status' => null]);
+        $this->stripeApi
+            ->on('GET', '/v1/accounts/acct_usd_prod', [
+                'id' => 'acct_usd_prod', 'object' => 'account', 'country' => 'US', 'default_currency' => 'usd',
+                'charges_enabled' => true, 'details_submitted' => true, 'capabilities' => ['card_payments' => 'active'],
+            ])
+            ->on('GET', '/v1/country_specs/US', ['id' => 'US', 'object' => 'country_spec', 'supported_payment_currencies' => ['usd']]);
+
+        foreach ([null, 'US'] as $country) {
+            $this->assertContains('stripe', array_column($this->storefrontStripe('USD', $country)->json('data.paymentMethods'), 'methodCode'));
+        }
+
+        $status = \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first()->account_status;
+        $this->assertTrue($status['chargesEnabled']);
+        $this->assertSame(['USD'], $status['supportedCurrencies']);
+        // Read once (account + country spec); later requests use the snapshot.
+        $this->assertCount(2, $this->stripeApi->requests);
+        $this->assertSame(['GET'], array_values(array_unique(array_column($this->stripeApi->requests, 'method'))));
+    }
+
+    public function test_unverifiable_usd_connection_stays_hidden_and_the_dashboard_says_why(): void
+    {
+        $this->productionUsdStripeState(true, true);
+        $this->offlineUsdMethods();
+        \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->update(['account_status' => null]);
+        // Stripe cannot be read (no stubbed response).
+
+        $this->assertSame(['bank_deposit', 'cash_on_delivery'],
+            array_column($this->storefrontStripe('USD')->json('data.paymentMethods'), 'methodCode'));
+        $dashboard = collect($this->dashboard()->getJson('/api/dashboard/payment-settings?currency=USD', ['X-Store-Hash' => self::STORE_HASH])
+            ->json('data.online'))->firstWhere('methodCode', 'stripe');
+        $this->assertTrue($dashboard['isEnabled']);
+        $this->assertSame(
+            ['isAvailable' => false, 'unavailableReason' => 'account_unverified', 'chargeCurrency' => 'USD'],
+            $dashboard['storefrontAvailability']
+        );
+        $this->assertNull(\App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first()->account_status);
+        // Throttled: one attempt for both requests.
+        $this->assertCount(1, $this->stripeApi->requests);
+    }
+
+    public function test_dashboard_reports_the_storefront_reason_for_each_stripe_exclusion(): void
+    {
+        $this->productionUsdStripeState(true, true);
+        $controller = app(\App\Http\Controllers\api\Web\StorefrontPaymentMethodController::class);
+        $reason = fn (?string $country = null) => $controller->stripeStorefrontStatus($this->storefrontRequest(), self::STORE_ID, 'USD', $country)['unavailableReason'];
+        $this->assertNull($reason());
+
+        // Country restriction on the USD connection: allowed without a country, not for US.
+        \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')
+            ->update(['available_countries' => json_encode(['all_countries' => false, 'countries' => ['GB']])]);
+        $this->assertNull($reason());
+        $this->assertSame('not_available_in_country', $reason('US'));
+        $this->assertNull($reason('GB'));
+
+        StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->update(['available_currencies' => json_encode(['GBP'])]);
+        $this->assertSame('currency_not_in_available_currencies', $reason());
+        StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->update(['available_currencies' => json_encode(['*'])]);
+
+        config(['services.stripe.connect.sandbox.key' => null]);
+        $this->assertSame('platform_publishable_key_missing', $reason());
+    }
+
+    private function offlineUsdMethods(): void
+    {
+        foreach (['bank_deposit', 'cash_on_delivery'] as $code) {
+            $this->method($code, true, true, ['currencySettings' => ['USD' => [
+                'isEnabled' => true, 'isConfigured' => true,
+                'available_countries' => ['all_countries' => true, 'countries' => []],
+            ]]], [], null, ['*']);
+        }
+    }
+
     public function test_platform_mode_settings_do_not_require_a_connected_account_record(): void
     {
         $this->productionUsdStripeState(false, true);

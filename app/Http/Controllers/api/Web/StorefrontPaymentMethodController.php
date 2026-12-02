@@ -9,6 +9,7 @@ use App\Services\PaymentSettingsService;
 use App\Services\StripeConnectAccountResolver;
 use App\Services\StripePaymentSettingsResolver;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Throwable;
 
@@ -211,104 +212,20 @@ class StorefrontPaymentMethodController extends Controller
         $paymentOptions = null;
         $stripePublicContext = null;
         if ($methodCode === 'stripe') {
-            $stripeCurrency = $currency ?? app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
-            try {
-                if (!\App\Services\StripeConnectAccountResolver::connectEnabled()) {
-                    // Legacy platform mode: Stripe.js must use the platform
-                    // publishable key with no connected-account context.
-                    $publishableKey = config('services.stripe.key');
-                    if (!is_string($publishableKey) || $publishableKey === '') {
-                        return null;
-                    }
-                    $stripePublicContext = [
-                        'stripeAccountId' => null,
-                        'publishableKey' => $publishableKey,
-                        'stripeAccountMode' => 'platform',
-                        'stripeEnvironment' => str_starts_with($publishableKey, 'pk_live_') ? 'live' : 'sandbox',
-                        'stripeCurrency' => $stripeCurrency,
-                    ];
-                } else {
-                    // Match the account and environment against the central store
-                    // registry, as the existing Stripe payment flow does. This
-                    // also hides Stripe when the connected account cannot
-                    // charge in this currency.
-                    $this->stripeConnect->optionsForRequest($request, true, $stripeCurrency);
-                    $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)
-                        ->resolveForRequest($request, $stripeCurrency);
-                    $publishableKey = $connection
-                        ? config("services.stripe.connect.{$connection['environment']}.key")
-                        : null;
-                    if (!$connection || !is_string($publishableKey) || $publishableKey === '') {
-                        return null;
-                    }
+            $availability = $this->stripeAvailability($request, $storeId, $currency, $stripeResolved);
+            if (!$availability['available']) {
+                // Never silent: the same reason is reported by the dashboard.
+                Log::info('Stripe omitted from storefront payment methods.', [
+                    'store_id' => $storeId,
+                    'currency' => $availability['currency'],
+                    'reason' => $availability['reason'],
+                ]);
 
-                    $stripePublicContext = [
-                        'stripeAccountId' => $connection['stripeAccountId'],
-                        'publishableKey' => $publishableKey,
-                        'stripeAccountMode' => 'connect',
-                        'stripeEnvironment' => $connection['environment'],
-                        'stripeCurrency' => $stripeCurrency,
-                    ];
-                }
-            } catch (Throwable) {
                 return null;
             }
-
-            $stripeResolved ??= $this->stripeSettings->resolve(
-                $storeId,
-                $stripeCurrency
-            );
-
-            if ($stripeResolved['active'] ?? false) {
-                $settings = $stripeResolved['settings'] ?? [];
-            } elseif (($stripeResolved['reason'] ?? null) === 'dynamic_settings_disabled') {
-                // The dynamic-settings flag is off: checkout still charges with
-                // the default Stripe settings (OrderController), so Stripe stays
-                // available. Enablement, configuration and the account/key
-                // checks above have already been applied.
-                $settings = $this->defaultStripeSettings();
-            } else {
-                return null;
-            }
-            $configuredOptions = $settings['paymentMethods'] ?? [];
-            $wallets = collect([
-                'apple_pay' => 'applePay',
-                'google_pay' => 'googlePay',
-            ]);
-
-            $walletAvailable = [];
-            foreach ($wallets as $walletCode => $optionName) {
-                $providers = $this->paymentSettings->getWalletProviders(
-                    $storeId,
-                    $walletCode
-                );
-                $stripeProvider = collect($providers)->firstWhere(
-                    'providerCode',
-                    'stripe'
-                );
-                $walletAvailable[$optionName] = (bool) (
-                    ($configuredOptions[$optionName] ?? false)
-                    && ($stripeProvider['isEnabled'] ?? false)
-                    && ($stripeProvider['isAvailable'] ?? false)
-                    && ($stripeProvider['isConnected'] ?? false)
-                );
-            }
-
-            $paymentOptions = [
-                'card' => (bool) ($configuredOptions['card'] ?? false),
-                'applePay' => $walletAvailable['applePay'],
-                'googlePay' => $walletAvailable['googlePay'],
-                'link' => (bool) (
-                    ($settings['stripeLinkEnabled'] ?? false)
-                    && ($configuredOptions['link'] ?? false)
-                ),
-            ];
-
-            if (!in_array(true, $paymentOptions, true)) {
-                return null;
-            }
+            $paymentOptions = $availability['paymentOptions'];
+            $stripePublicContext = $availability['context'];
         }
-
         $result = [
             'methodCode' => $methodCode,
             'category' => $method->category,
@@ -351,6 +268,176 @@ class StorefrontPaymentMethodController extends Controller
         }
 
         return $result;
+    }
+
+    /**
+     * Stripe-specific storefront checks for a currency that already passed
+     * the shared method filters (enabled/configured, currency, country).
+     * The single source for whether Stripe can be offered, used by the
+     * storefront list and the dashboard. Returns the public Stripe.js
+     * context and payment options, or the reason Stripe is unavailable.
+     *
+     * @return array{available: bool, reason: ?string, currency: ?string, context: ?array, paymentOptions: ?array}
+     */
+    public function stripeAvailability(
+        Request $request,
+        int $storeId,
+        ?string $currency,
+        ?array &$stripeResolved = null
+    ): array {
+        $stripeCurrency = $currency ?? app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
+        $unavailable = fn (string $reason) => [
+            'available' => false, 'reason' => $reason, 'currency' => $stripeCurrency,
+            'context' => null, 'paymentOptions' => null,
+        ];
+
+        if (!StripeConnectAccountResolver::connectEnabled()) {
+            // Legacy platform mode: Stripe.js must use the platform
+            // publishable key with no connected-account context.
+            $publishableKey = config('services.stripe.key');
+            if (!is_string($publishableKey) || $publishableKey === '') {
+                return $unavailable('platform_publishable_key_missing');
+            }
+            $context = [
+                'stripeAccountId' => null,
+                'publishableKey' => $publishableKey,
+                'stripeAccountMode' => 'platform',
+                'stripeEnvironment' => str_starts_with($publishableKey, 'pk_live_') ? 'live' : 'sandbox',
+                'stripeCurrency' => $stripeCurrency,
+            ];
+        } else {
+            if (!$stripeCurrency) {
+                return $unavailable('currency_unresolved');
+            }
+            // Match the account and environment against the central store
+            // registry, as the Stripe payment flow does. This also hides
+            // Stripe when the connected account cannot charge in this currency.
+            try {
+                $this->stripeConnect->optionsForRequest($request, true, $stripeCurrency);
+                $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)
+                    ->resolveForRequest($request, $stripeCurrency);
+            } catch (\App\Exceptions\StripeAccountUnavailableException $e) {
+                return $unavailable($e->reason ?? 'account_unavailable');
+            } catch (Throwable $e) {
+                return $unavailable(str_contains($e->getMessage(), 'API secret is not configured')
+                    ? 'platform_secret_missing'
+                    : 'connection_error');
+            }
+            if (!$connection) {
+                return $unavailable('not_connected');
+            }
+            $publishableKey = config("services.stripe.connect.{$connection['environment']}.key");
+            if (!is_string($publishableKey) || $publishableKey === '') {
+                return $unavailable('platform_publishable_key_missing');
+            }
+
+            $context = [
+                'stripeAccountId' => $connection['stripeAccountId'],
+                'publishableKey' => $publishableKey,
+                'stripeAccountMode' => 'connect',
+                'stripeEnvironment' => $connection['environment'],
+                'stripeCurrency' => $stripeCurrency,
+            ];
+        }
+
+        $stripeResolved ??= $this->stripeSettings->resolve($storeId, $stripeCurrency);
+
+        if ($stripeResolved['active'] ?? false) {
+            $settings = $stripeResolved['settings'] ?? [];
+        } elseif (($stripeResolved['reason'] ?? null) === 'dynamic_settings_disabled') {
+            // The dynamic-settings flag is off: checkout still charges with
+            // the default Stripe settings (OrderController), so Stripe stays
+            // available. Enablement, configuration and the account/key
+            // checks above have already been applied.
+            $settings = $this->defaultStripeSettings();
+        } else {
+            return $unavailable((string) ($stripeResolved['reason'] ?? 'stripe_settings_inactive'));
+        }
+
+        $configuredOptions = $settings['paymentMethods'] ?? [];
+        $walletAvailable = [];
+        foreach (['apple_pay' => 'applePay', 'google_pay' => 'googlePay'] as $walletCode => $optionName) {
+            $stripeProvider = collect($this->paymentSettings->getWalletProviders($storeId, $walletCode))
+                ->firstWhere('providerCode', 'stripe');
+            $walletAvailable[$optionName] = (bool) (
+                ($configuredOptions[$optionName] ?? false)
+                && ($stripeProvider['isEnabled'] ?? false)
+                && ($stripeProvider['isAvailable'] ?? false)
+                && ($stripeProvider['isConnected'] ?? false)
+            );
+        }
+
+        $paymentOptions = [
+            'card' => (bool) ($configuredOptions['card'] ?? false),
+            'applePay' => $walletAvailable['applePay'],
+            'googlePay' => $walletAvailable['googlePay'],
+            'link' => (bool) (
+                ($settings['stripeLinkEnabled'] ?? false)
+                && ($configuredOptions['link'] ?? false)
+            ),
+        ];
+
+        if (!in_array(true, $paymentOptions, true)) {
+            return $unavailable('no_payment_options_enabled');
+        }
+
+        return [
+            'available' => true, 'reason' => null, 'currency' => $stripeCurrency,
+            'context' => $context, 'paymentOptions' => $paymentOptions,
+        ];
+    }
+
+    /**
+     * Whether the storefront offers Stripe for this currency (and country),
+     * computed by the storefront's own resolution, with the reason when it
+     * does not. Shown by the dashboard so both always agree.
+     *
+     * @return array{isAvailable: bool, unavailableReason: ?string, chargeCurrency: ?string}
+     */
+    public function stripeStorefrontStatus(
+        Request $request,
+        int $storeId,
+        ?string $currency,
+        ?string $country = null
+    ): array {
+        $checkout = $this->checkoutPaymentMethods($request, $storeId, $currency, $country);
+        $chargeCurrency = $checkout['chargeCurrency'];
+        $status = fn (?string $reason) => [
+            'isAvailable' => $reason === null,
+            'unavailableReason' => $reason,
+            'chargeCurrency' => $chargeCurrency,
+        ];
+
+        foreach ($checkout['methods'] as $entry) {
+            if ($entry['method']->method_code === 'stripe') {
+                return $status(null);
+            }
+        }
+
+        // Explain the first check that removed Stripe, in storefront order.
+        if ($chargeCurrency === null && $currency !== null) {
+            // Display-only currency without an enabled default to charge in.
+            return $status('no_default_currency');
+        }
+        $method = StorePaymentMethod::forStore($storeId)->where('method_code', 'stripe')->first();
+        if (!$method) {
+            return $status('stripe_method_not_found');
+        }
+        $effective = $this->paymentSettings->getEffectiveSettings($method, $chargeCurrency);
+        if (!$effective['isEnabled'] || !$effective['isConfigured']) {
+            return $status('not_enabled_or_configured_for_currency');
+        }
+        if ($chargeCurrency !== null && !$this->paymentSettings->acceptsCurrency($method, $chargeCurrency)) {
+            return $status('currency_not_in_available_currencies');
+        }
+        $availability = $this->stripeAvailability($request, $storeId, $chargeCurrency);
+        if (!$availability['available']) {
+            return $status($availability['reason']);
+        }
+
+        // Remaining storefront filters: country, or not configured
+        // specifically for an additional transactional currency.
+        return $status($country !== null ? 'not_available_in_country' : 'not_configured_for_currency');
     }
 
     /** config/stripe_payment.php defaults, in the resolver's settings shape. */

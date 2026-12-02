@@ -237,6 +237,13 @@ class PaymentSettingsController extends Controller
                 'livemode' => $connection['livemode'] ?? null,
             ];
         }
+        if ($method->method_code === 'stripe') {
+            // What the storefront actually does for this currency, computed by
+            // the storefront's own resolution, with the reason when Stripe is
+            // not offered (e.g. account_unverified).
+            $result['storefrontAvailability'] = app(\App\Http\Controllers\api\Web\StorefrontPaymentMethodController::class)
+                ->stripeStorefrontStatus(request(), (int) $method->store_id, $currency !== null ? strtoupper($currency) : null);
+        }
         return $result;
     }
 
