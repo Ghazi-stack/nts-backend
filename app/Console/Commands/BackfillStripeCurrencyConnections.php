@@ -75,7 +75,7 @@ class BackfillStripeCurrencyConnections extends Command
                         $enabled = (bool) ($entry['isEnabled'] ?? $method->is_enabled);
                         $configured = (bool) ($entry['isConfigured'] ?? $method->is_configured);
                         $countries = $entry['available_countries'] ?? $method->available_countries;
-                        unset($entry['currencySettings'], $entry['isEnabled'], $entry['isConfigured'], $entry['available_countries']);
+                        unset($entry['currencySettings'], $entry['stripeLifecycle'], $entry['isEnabled'], $entry['isConfigured'], $entry['available_countries']);
 
                         if ($tenantConnection && (!hash_equals((string) $tenantConnection->stripe_account_id, (string) $accountId)
                             || (bool) $tenantConnection->livemode !== $livemode)) {

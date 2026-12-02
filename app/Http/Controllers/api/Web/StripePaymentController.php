@@ -44,6 +44,11 @@ class StripePaymentController extends Controller
             return app(StripeConnectAccountResolver::class)->platformOptions();
         }
 
+        if ($payment && StripeConnectAccountResolver::isSandboxPlatformPayment($payment)) {
+            // Created by the sandbox platform fallback: same account for capture.
+            return app(StripeConnectAccountResolver::class)->sandboxPlatformOptions();
+        }
+
         if ($payment) {
             $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolveForPayment($payment);
             if (!$connection) throw new \RuntimeException('Stripe account snapshot is unavailable for payment.');

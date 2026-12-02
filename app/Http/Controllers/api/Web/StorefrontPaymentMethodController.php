@@ -313,7 +313,7 @@ class StorefrontPaymentMethodController extends Controller
             // registry, as the Stripe payment flow does. This also hides
             // Stripe when the connected account cannot charge in this currency.
             try {
-                $this->stripeConnect->optionsForRequest($request, true, $stripeCurrency);
+                $options = $this->stripeConnect->optionsForRequest($request, true, $stripeCurrency);
                 $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)
                     ->resolveForRequest($request, $stripeCurrency);
             } catch (\App\Exceptions\StripeAccountUnavailableException $e) {
@@ -331,12 +331,17 @@ class StorefrontPaymentMethodController extends Controller
                 return $unavailable('platform_publishable_key_missing');
             }
 
+            // No connected-account context: the sandbox platform fallback
+            // (a test account Stripe has not enabled yet). Payments go to the
+            // platform's TEST account, so Stripe.js is initialised without it.
+            $platformFallback = !array_key_exists('stripe_account', $options);
             $context = [
-                'stripeAccountId' => $connection['stripeAccountId'],
+                'stripeAccountId' => $platformFallback ? null : $connection['stripeAccountId'],
                 'publishableKey' => $publishableKey,
-                'stripeAccountMode' => 'connect',
+                'stripeAccountMode' => $platformFallback ? 'platform' : 'connect',
                 'stripeEnvironment' => $connection['environment'],
                 'stripeCurrency' => $stripeCurrency,
+                'sandboxPlatformFallback' => $platformFallback,
             ];
         }
 

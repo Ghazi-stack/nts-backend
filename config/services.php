@@ -46,6 +46,12 @@ return [
             'connect_enabled' => env('STRIPE_CONNECT_ENABLED', false),
             'dynamic_settings_enabled' => env('STRIPE_DYNAMIC_SETTINGS_ENABLED', false),
 
+            // Test mode only: when a connected TEST account cannot charge yet
+            // (e.g. Stripe's "blank test account" with onboarding skipped),
+            // sandbox checkout charges the platform's test account instead,
+            // labelled stripeAccountMode "platform". Never applies to live.
+            'sandbox_platform_fallback' => env('STRIPE_SANDBOX_PLATFORM_FALLBACK', true),
+
             // Environment-specific credentials.
             // Sandbox falls back to the legacy STRIPE_* values (unchanged
             // behaviour). Set STRIPE_SANDBOX_* when STRIPE_SECRET/STRIPE_KEY

@@ -173,6 +173,8 @@ class StripeDynamicIntegrationTest extends TestCase
 
     public function test_connected_account_that_cannot_charge_is_blocked_for_payments_and_hidden_on_storefront(): void
     {
+        // Strict account checks (sandbox platform fallback off).
+        config(['services.stripe.connect.sandbox_platform_fallback' => false]);
         $this->connect('GBP', 'acct_gb', status: ['chargesEnabled' => false, 'supportedCurrencies' => ['GBP']]);
         $this->connect('EUR', 'acct_eu', status: ['chargesEnabled' => true, 'cardPayments' => 'active', 'supportedCurrencies' => ['EUR']]);
         $this->stripeSettingsActive();
@@ -889,8 +891,229 @@ class StripeDynamicIntegrationTest extends TestCase
     }
 
     // ------------------------------------------------------------------
+    // Connection-to-configuration lifecycle
+    // ------------------------------------------------------------------
+
+    public function test_first_connection_of_a_chargeable_account_activates_only_that_currency(): void
+    {
+        $this->stripeMethod();
+        $this->perCurrencySettings(['EUR' => ['isEnabled' => false, 'isConfigured' => false, 'statement_descriptor' => 'EUR SHOP']]);
+
+        app(\App\Services\StripeCurrencyConnectionService::class)
+            ->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd', livemode: true), $this->chargeable('USD'));
+
+        $usd = StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first();
+        $this->assertTrue($usd->is_enabled);
+        $this->assertTrue($usd->is_configured);
+        $this->assertSame(['card' => true], $usd->configuration['payment_methods']);
+        $settings = $this->stripeSettings();
+        $this->assertTrue($settings['currencySettings']['USD']['isEnabled']);
+        $this->assertTrue($settings['currencySettings']['USD']['isConfigured']);
+        // EUR is untouched.
+        $this->assertSame(['isEnabled' => false, 'isConfigured' => false, 'statement_descriptor' => 'EUR SHOP'], $settings['currencySettings']['EUR']);
+        $method = \App\Models\StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->first();
+        $this->assertSame(['isEnabled' => true, 'isConfigured' => true], array_intersect_key(
+            app(\App\Services\PaymentSettingsService::class)->getEffectiveSettings($method, 'USD'), array_flip(['isEnabled', 'isConfigured'])
+        ));
+    }
+
+    public function test_reconnecting_keeps_saved_settings_and_updates_the_existing_records(): void
+    {
+        $this->stripeMethod();
+        $this->perCurrencySettings(['USD' => [
+            'isEnabled' => false, 'isConfigured' => false, 'transaction_type' => 'authorize_capture',
+            'statement_descriptor' => 'MY SHOP', 'payment_methods' => ['card' => true, 'link' => true],
+        ]]);
+        $service = app(\App\Services\StripeCurrencyConnectionService::class);
+
+        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_old', livemode: true), $this->chargeable('USD'));
+        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_new', livemode: true), $this->chargeable('USD'));
+
+        $this->assertSame(1, StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->count());
+        $this->assertSame(1, DB::connection('central')->table('stripe_currency_accounts')->where('currency', 'USD')->count());
+        $usd = StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first();
+        $this->assertSame('acct_new', $usd->stripe_account_id);
+        $this->assertTrue($usd->is_enabled);
+        $entry = $this->stripeSettings()['currencySettings']['USD'];
+        $this->assertSame(['authorize_capture', 'MY SHOP', ['card' => true, 'link' => true], true, true], [
+            $entry['transaction_type'], $entry['statement_descriptor'], $entry['payment_methods'], $entry['isEnabled'], $entry['isConfigured'],
+        ]);
+    }
+
+    public function test_live_account_that_cannot_charge_waits_and_activates_when_stripe_enables_it(): void
+    {
+        $this->stripeMethod();
+        $service = app(\App\Services\StripeCurrencyConnectionService::class);
+
+        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd', livemode: true), ['chargesEnabled' => false, 'cardPayments' => 'inactive']);
+        $usd = StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first();
+        $this->assertFalse($usd->is_enabled);
+        $this->assertFalse($usd->is_configured);
+        // Credentials are stored, but they are not proof of a configured method.
+        $this->assertSame('sk_acct_usd', $usd->credentials['access_token']);
+
+        $service->recordAccountStatus(self::STORE_ID, 'acct_usd', $this->chargeable('USD'));
+        $usd->refresh();
+        $this->assertTrue($usd->is_enabled);
+        $this->assertTrue($usd->is_configured);
+    }
+
+    public function test_a_deliberately_disabled_currency_stays_disabled_on_reconnect_until_enabled(): void
+    {
+        $this->stripeMethod();
+        $this->perCurrencySettings([]);
+        Http::fake(['connect.stripe.com/oauth/deauthorize' => Http::response(['stripe_user_id' => 'acct_usd'])]);
+        $service = app(\App\Services\StripeCurrencyConnectionService::class);
+        $settings = app(\App\Services\PaymentSettingsService::class);
+        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd', livemode: true), $this->chargeable('USD'));
+        $service->connect(self::STORE_ID, 'GBP', $this->oauth('acct_gb', livemode: true), $this->chargeable('GBP'));
+
+        $settings->disableCurrency(self::STORE_ID, 'stripe', 'USD');
+        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd', livemode: true), $this->chargeable('USD'));
+
+        $this->assertFalse(StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first()->is_enabled);
+        $this->assertTrue(StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first()->is_enabled);
+        // A status refresh does not lift it either.
+        $service->recordAccountStatus(self::STORE_ID, 'acct_usd', $this->chargeable('USD'));
+        $this->assertFalse(StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first()->is_enabled);
+
+        // Only an explicit enable does.
+        $settings->enableCurrency(self::STORE_ID, 'stripe', 'USD');
+        $this->assertTrue(StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first()->is_enabled);
+        $this->assertArrayNotHasKey('USD', $this->stripeSettings()['stripeLifecycle'] ?? []);
+    }
+
+    // ------------------------------------------------------------------
+    // Sandbox: completed onboarding vs blank test account
+    // ------------------------------------------------------------------
+
+    public function test_sandbox_with_completed_onboarding_charges_the_connected_test_account(): void
+    {
+        $this->connect('GBP', 'acct_gb', status: $this->chargeable('GBP'));
+
+        $this->assertSame(['stripe_account' => 'acct_gb'], app(StripeConnectAccountResolver::class)->optionsForRequest($this->storeRequest(), true, 'GBP'));
+        $this->assertSame('sk_test_connect_platform', Stripe::getApiKey());
+        $availability = $this->storefrontAvailability('GBP');
+        $this->assertTrue($availability['available']);
+        $this->assertSame([
+            'stripeAccountId' => 'acct_gb', 'publishableKey' => 'pk_test_connect_platform', 'stripeAccountMode' => 'connect',
+            'stripeEnvironment' => 'sandbox', 'stripeCurrency' => 'GBP', 'sandboxPlatformFallback' => false,
+        ], $availability['context']);
+    }
+
+    public function test_sandbox_blank_test_account_charges_the_platform_test_account_and_says_so(): void
+    {
+        // Stripe's "blank test account": connected, charges not enabled yet.
+        $this->connect('GBP', 'acct_blank', status: ['chargesEnabled' => false, 'cardPayments' => 'inactive', 'detailsSubmitted' => false]);
+
+        $options = app(StripeConnectAccountResolver::class)->optionsForRequest($this->storeRequest(), true, 'GBP');
+        $this->assertSame([], $options);
+        $this->assertSame('sk_test_connect_platform', Stripe::getApiKey());
+
+        $availability = $this->storefrontAvailability('GBP');
+        $this->assertTrue($availability['available']);
+        $this->assertSame([
+            'stripeAccountId' => null, 'publishableKey' => 'pk_test_connect_platform', 'stripeAccountMode' => 'platform',
+            'stripeEnvironment' => 'sandbox', 'stripeCurrency' => 'GBP', 'sandboxPlatformFallback' => true,
+        ], $availability['context']);
+        $this->assertTrue($availability['paymentOptions']['card']);
+
+        // The test PaymentIntent is created on the platform test account (no Stripe-Account header).
+        $this->stripeApi->on('POST', '/v1/payment_intents', $this->intentPayload('pi_sandbox', 'requires_capture'));
+        $intent = app(StripeConnectedPaymentService::class)->createPaymentIntent(
+            ['amount' => 2500, 'currency' => 'gbp', 'payment_method' => 'pm_card_visa', 'confirm' => true],
+            $options
+        );
+        $this->assertSame('pi_sandbox', $intent->id);
+        $this->assertNull($this->stripeApi->stripeAccountHeaderFor(0));
+        $this->assertSame('Bearer sk_test_connect_platform', $this->stripeApi->authorizationFor(0));
+
+        // Recorded as a platform test payment; capture uses the same account.
+        $payment = $this->payment('pi_sandbox', null, 'GBP');
+        $this->assertTrue(StripeConnectAccountResolver::isSandboxPlatformPayment($payment));
+        Stripe::setApiKey('sk_live_other');
+        $this->assertSame([], $this->connectedStripeOptions($payment));
+        $this->assertSame('sk_test_connect_platform', Stripe::getApiKey());
+        // A connected-account payment keeps its own account.
+        $this->assertSame(['stripe_account' => 'acct_blank'], $this->connectedStripeOptions($this->payment('pi_connected', 'acct_blank', 'GBP')));
+    }
+
+    public function test_live_mode_never_falls_back_and_rejects_an_account_with_charges_disabled(): void
+    {
+        $this->connect('GBP', 'acct_live', livemode: true, status: ['chargesEnabled' => false, 'cardPayments' => 'inactive']);
+
+        try {
+            app(StripeConnectAccountResolver::class)->optionsForRequest($this->storeRequest(), true, 'GBP');
+            $this->fail('A live account with charges disabled must not take payments.');
+        } catch (StripeAccountUnavailableException $e) {
+            $this->assertSame('charges_disabled', $e->reason);
+        }
+        $this->assertSame('charges_disabled', $this->storefrontAvailability('GBP')['reason']);
+
+        // No platform payment can be created with a live key either.
+        Stripe::setApiKey('sk_live_connect_platform');
+        $this->expectException(\RuntimeException::class);
+        app(StripeConnectedPaymentService::class)->createPaymentIntent(['amount' => 2500, 'currency' => 'gbp'], []);
+    }
+
+    public function test_switching_a_blank_account_between_test_and_live_changes_the_payment_context(): void
+    {
+        $this->stripeMethod();
+        $blank = ['chargesEnabled' => false, 'cardPayments' => 'inactive'];
+        $service = app(\App\Services\StripeCurrencyConnectionService::class);
+
+        $service->connect(self::STORE_ID, 'GBP', $this->oauth('acct_switch'), $blank);
+        $this->assertSame('platform', $this->storefrontAvailability('GBP')['context']['stripeAccountMode']);
+
+        $service->connect(self::STORE_ID, 'GBP', $this->oauth('acct_switch', livemode: true), $blank);
+        $this->assertFalse($this->storefrontAvailability('GBP')['available']);
+        $this->assertSame(1, StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->count());
+
+        $service->connect(self::STORE_ID, 'GBP', $this->oauth('acct_switch'), $blank);
+        $this->assertSame('platform', $this->storefrontAvailability('GBP')['context']['stripeAccountMode']);
+    }
+
+    public function test_currencies_keep_independent_sandbox_contexts_and_the_fallback_can_be_turned_off(): void
+    {
+        $this->connect('GBP', 'acct_gb_blank', status: ['chargesEnabled' => false]);
+        $this->connect('EUR', 'acct_eu_ready', status: $this->chargeable('EUR'));
+
+        $this->assertSame('platform', $this->storefrontAvailability('GBP')['context']['stripeAccountMode']);
+        $this->assertSame(['connect', 'acct_eu_ready'], [
+            $this->storefrontAvailability('EUR')['context']['stripeAccountMode'],
+            $this->storefrontAvailability('EUR')['context']['stripeAccountId'],
+        ]);
+
+        config(['services.stripe.connect.sandbox_platform_fallback' => false]);
+        $this->assertSame('charges_disabled', $this->storefrontAvailability('GBP')['reason']);
+        $this->assertTrue($this->storefrontAvailability('EUR')['available']);
+    }
+
+    // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    private function chargeable(string $currency): array
+    {
+        return ['chargesEnabled' => true, 'cardPayments' => 'active', 'supportedCurrencies' => [$currency]];
+    }
+
+    private function perCurrencySettings(array $currencySettings): void
+    {
+        DB::connection('tenant')->table('store_payment_methods')->where('store_id', self::STORE_ID)->where('method_code', 'stripe')
+            ->update(['configuration' => json_encode(['currencySettings' => $currencySettings])]);
+    }
+
+    private function stripeSettings(): array
+    {
+        return \App\Models\StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->first()->configuration ?? [];
+    }
+
+    private function storefrontAvailability(string $currency): array
+    {
+        return app(\App\Http\Controllers\api\Web\StorefrontPaymentMethodController::class)
+            ->stripeAvailability($this->storeRequest(), self::STORE_ID, $currency);
+    }
 
     /**
      * Adds stores whose primary keys collide with other stores' store IDs:

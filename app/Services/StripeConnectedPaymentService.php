@@ -155,6 +155,13 @@ class StripeConnectedPaymentService
         }
 
         if (empty($stripeOptions['stripe_account'])) {
+            // Only the sandbox platform fallback may run without a connected
+            // account, and only on the platform's TEST secret.
+            if (StripeConnectAccountResolver::sandboxPlatformFallbackEnabled()
+                && \Stripe\Stripe::getApiKey() === config('services.stripe.connect.sandbox.secret')) {
+                return;
+            }
+
             throw new RuntimeException('A connected Stripe account is required for this payment operation.');
         }
     }

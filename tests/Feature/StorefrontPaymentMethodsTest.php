@@ -1516,6 +1516,8 @@ class StorefrontPaymentMethodsTest extends TestCase
 
     public function test_disabled_providers_disappear_from_the_matching_currency_responses(): void
     {
+        // Strict account checks (sandbox platform fallback off).
+        config(['services.stripe.connect.sandbox_platform_fallback' => false]);
         $this->currencyProvidersScenario();
         $headers = ['X-Store-Hash' => self::STORE_HASH];
         $codes = fn ($response, string $currency) => array_column($this->providersFor($response, $currency), 'methodCode');
@@ -1810,6 +1812,8 @@ class StorefrontPaymentMethodsTest extends TestCase
     /** Connect mode charges the connected account, so it must be verified. */
     public function test_dynamic_mode_keeps_stripe_excluded_without_a_verified_store_account(): void
     {
+        // Strict account checks (sandbox platform fallback off).
+        config(['services.stripe.connect.sandbox_platform_fallback' => false]);
         config([
             'services.stripe.connect.connect_enabled' => true,
             'services.stripe.connect.dynamic_settings_enabled' => true,
@@ -2233,6 +2237,8 @@ class StorefrontPaymentMethodsTest extends TestCase
 
     public function test_unverifiable_usd_connection_stays_hidden_and_the_dashboard_says_why(): void
     {
+        // Strict account checks (sandbox platform fallback off).
+        config(['services.stripe.connect.sandbox_platform_fallback' => false]);
         $this->productionUsdStripeState(true, true);
         $this->offlineUsdMethods();
         \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->update(['account_status' => null]);
@@ -2282,6 +2288,8 @@ class StorefrontPaymentMethodsTest extends TestCase
      */
     public function test_blank_test_account_reports_stripe_requirements_until_stripe_enables_charges(): void
     {
+        // Strict account checks (sandbox platform fallback off).
+        config(['services.stripe.connect.sandbox_platform_fallback' => false]);
         $this->productionUsdStripeState(true, true);
         $this->offlineUsdMethods();
         $headers = ['X-Store-Hash' => self::STORE_HASH];
@@ -2429,6 +2437,96 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertFalse($stripe['connection']['connected']);
         $this->assertNull($stripe['connection']['error']);
         $this->assertFalse($stripe['storefrontAvailability']['isAvailable']);
+    }
+
+    public static function offlineMethodConfigurations(): array
+    {
+        return [
+            'bank deposit' => ['bank_deposit', 'accountInformation'],
+            'cash on delivery' => ['cash_on_delivery', 'deliveryInformation'],
+            'check' => ['check', 'paymentInformation'],
+            'money order' => ['money_order', 'paymentInformation'],
+            'pay in store' => ['pay_in_store', 'paymentInformation'],
+        ];
+    }
+
+    /**
+     * Central activation rule: saving a valid configuration enables the
+     * method; an empty one does not; a manual disable sticks.
+     *
+     * @dataProvider offlineMethodConfigurations
+     */
+    public function test_saving_valid_offline_configuration_enables_the_method_and_invalid_does_not(string $code, string $field): void
+    {
+        $this->method($code, false, false, [], [], null, ['*']);
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+        $url = "/api/dashboard/payment-settings/{$code}";
+
+        // Empty configuration: saved, not enabled.
+        $this->dashboard()->postJson($url, ['configuration' => [$field => '   ']], $headers)->assertOk()
+            ->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isConfigured', false);
+
+        // Valid store-wide configuration: enabled, and persisted.
+        $this->dashboard()->postJson($url, ['configuration' => [$field => 'Pay us here']], $headers)->assertOk()
+            ->assertJsonPath('data.isEnabled', true)->assertJsonPath('data.isConfigured', true);
+        $this->dashboard()->getJson($url, $headers)->assertOk()
+            ->assertJsonPath('data.isEnabled', true)->assertJsonPath('data.isConfigured', true);
+
+        // Per currency: a first incomplete save, then a valid one, enables it.
+        $this->dashboard()->postJson($url, ['currency' => 'USD', 'configuration' => [$field => '']], $headers)->assertOk()
+            ->assertJsonPath('data.isEnabled', false);
+        $this->dashboard()->postJson($url, ['currency' => 'USD', 'configuration' => [$field => 'USD details']], $headers)->assertOk()
+            ->assertJsonPath('data.isEnabled', true)->assertJsonPath('data.isConfigured', true);
+        $this->dashboard()->getJson("{$url}?currency=USD", $headers)->assertOk()
+            ->assertJsonPath('data.isEnabled', true)->assertJsonPath('data.isConfigured', true);
+
+        // A manual disable remains in effect.
+        $this->dashboard()->patchJson("{$url}/disable", ['currency' => 'USD'], $headers)->assertOk();
+        $this->dashboard()->getJson("{$url}?currency=USD", $headers)->assertOk()->assertJsonPath('data.isEnabled', false);
+        $this->dashboard()->patchJson("{$url}/disable", [], $headers)->assertOk();
+        $this->dashboard()->getJson($url, $headers)->assertOk()->assertJsonPath('data.isEnabled', false);
+    }
+
+    public function test_paypal_is_enabled_only_once_its_credentials_are_complete(): void
+    {
+        $this->method('paypal', false, false, [], [], null, ['*']);
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+
+        $this->dashboard()->postJson('/api/dashboard/payment-settings/paypal', ['credentials' => ['clientId' => 'client-id']], $headers)
+            ->assertOk()->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isConfigured', false);
+        $this->dashboard()->postJson('/api/dashboard/payment-settings/paypal', ['credentials' => ['clientSecret' => 'client-secret']], $headers)
+            ->assertOk()->assertJsonPath('data.isEnabled', true)->assertJsonPath('data.isConfigured', true);
+        $this->dashboard()->getJson('/api/dashboard/payment-settings/paypal', $headers)
+            ->assertOk()->assertJsonPath('data.isEnabled', true)->assertJsonPath('data.hasCredentials', true)
+            ->assertDontSee('client-secret');
+    }
+
+    public function test_stripe_settings_save_activates_only_when_the_account_can_charge_in_that_currency(): void
+    {
+        $this->configureStripeConnectPlatform();
+        config(['services.stripe.connect.sandbox_platform_fallback' => false]);
+        $this->method('stripe', false, false, ['currencySettings' => []], [], null, ['*']);
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+        $save = fn () => $this->dashboard()->postJson('/api/dashboard/payment-settings/stripe', [
+            'currency' => 'USD',
+            'configuration' => ['transactionType' => 'authorize_capture', 'paymentMethods' => ['card' => true]],
+        ], $headers)->assertOk();
+
+        // No connected account: saved, not configured (credentials are not enough either).
+        $save()->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isConfigured', false);
+
+        // Connected but Stripe has not enabled charges.
+        $this->currencyConnection('USD', 'acct_usd_save', false, false, []);
+        \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')
+            ->update(['account_status' => json_encode(['chargesEnabled' => false, 'cardPayments' => 'inactive'])]);
+        $save()->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isConfigured', false);
+
+        // Stripe confirms the account can charge USD: configured and enabled.
+        \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')
+            ->update(['account_status' => json_encode($this->verifiedStatus('USD'))]);
+        $save()->assertJsonPath('data.isEnabled', true)->assertJsonPath('data.isConfigured', true);
+        $this->dashboard()->getJson('/api/dashboard/payment-settings/stripe?currency=USD', $headers)
+            ->assertOk()->assertJsonPath('data.isEnabled', true)->assertJsonPath('data.isConfigured', true);
     }
 
     private function offlineUsdMethods(): void
@@ -2602,6 +2700,8 @@ class StorefrontPaymentMethodsTest extends TestCase
     /** Stripe Connect on, dynamic settings off: per-currency accounts, default settings. */
     public function test_currency_providers_include_connected_stripe_when_dynamic_settings_are_off(): void
     {
+        // Strict account checks (sandbox platform fallback off).
+        config(['services.stripe.connect.sandbox_platform_fallback' => false]);
         config([
             'services.stripe.connect.connect_enabled' => true,
             'services.stripe.connect.dynamic_settings_enabled' => false,
@@ -2614,22 +2714,14 @@ class StorefrontPaymentMethodsTest extends TestCase
         $service = app(\App\Services\StripeCurrencyConnectionService::class);
         $headers = ['X-Store-Hash' => self::STORE_HASH];
 
-        // Connected but not yet enabled: excluded everywhere.
+        // Connecting an account Stripe has verified for USD activates USD only.
         $service->connect(self::STORE_ID, 'USD', [
             'stripe_user_id' => 'acct_usd_connect', 'access_token' => 'usd-token', 'livemode' => false,
         ], $this->verifiedStatus('USD'));
+        // GBP's account cannot charge yet: connected but not activated.
         $service->connect(self::STORE_ID, 'GBP', [
             'stripe_user_id' => 'acct_gbp_connect', 'access_token' => 'gbp-token', 'livemode' => false,
-        ], $this->verifiedStatus('GBP'));
-        $response = $this->dashboardCurrencies();
-        foreach (['USD', 'PKR', 'EUR', 'GBP', 'ZAR'] as $currency) {
-            $this->assertSame([], $this->providersFor($response, $currency), $currency);
-        }
-
-        // Enabling USD makes it appear for USD and the display-only currencies.
-        $this->dashboard()
-            ->patchJson('/api/dashboard/payment-settings/stripe/enable', ['currency' => 'USD'], $headers)
-            ->assertOk();
+        ], ['chargesEnabled' => false, 'cardPayments' => 'inactive', 'supportedCurrencies' => ['GBP']]);
         $response = $this->dashboardCurrencies();
         foreach (['USD', 'PKR', 'EUR'] as $currency) {
             $this->assertSame(['stripe'], array_column($this->providersFor($response, $currency), 'methodCode'), $currency);
@@ -2637,11 +2729,11 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertSame([], $this->providersFor($response, 'GBP'));
         $this->assertSame([], $this->providersFor($response, 'ZAR'));
 
-        // GBP is listed only once enabled for GBP itself.
-        $this->dashboard()
-            ->patchJson('/api/dashboard/payment-settings/stripe/enable', ['currency' => 'GBP'], $headers)
-            ->assertOk();
+        // GBP is listed once Stripe verifies its account (status refresh).
+        app(\App\Services\StripeCurrencyConnectionService::class)
+            ->recordAccountStatus(self::STORE_ID, 'acct_gbp_connect', $this->verifiedStatus('GBP'));
         $this->assertSame(['stripe'], array_column($this->providersFor($this->dashboardCurrencies(), 'GBP'), 'methodCode'));
+        $this->assertNotNull($headers);
 
         // An account that cannot charge stays excluded.
         \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')

@@ -889,6 +889,10 @@ class StripeConnectController extends Controller
                 ->where('stripe_account_id', $connection['stripeAccountId'])
                 ->first()
                 ?->update(['account_status' => $status]);
+            // Activates a currency that was waiting for the account to become
+            // chargeable (never one the user disabled).
+            $activation = app(\App\Services\StripeCurrencyConnectionService::class)
+                ->syncActivation((int) $storeId, $currency, $status, false);
 
             $evaluation = app(\App\Services\StripeAccountStatusService::class)->evaluate($status, $currency);
 
@@ -901,6 +905,7 @@ class StripeConnectController extends Controller
                     'chargesEnabled' => $status['chargesEnabled'],
                     'cardPayments' => $status['cardPayments'],
                     'detailsSubmitted' => $status['detailsSubmitted'],
+                    'activation' => $activation,
                     'accountType' => $status['type'],
                     'requirements' => $status['requirements'],
                     'country' => $status['country'],

@@ -71,6 +71,12 @@ class RefreshStripeAccountStatus extends Command
                         if ($apply) {
                             $connection->account_status = $status;
                             $connection->save();
+                            // Activates a currency waiting for this account.
+                            $activation = app(\App\Services\StripeCurrencyConnectionService::class)
+                                ->syncActivation($tenantStoreId, (string) $connection->currency, $status, false);
+                            if ($activation === 'activated') {
+                                $this->line("  {$connection->currency}: Stripe activated.");
+                            }
                         }
                         $refreshed++;
                     } catch (Throwable $e) {

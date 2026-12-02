@@ -221,7 +221,11 @@ class StripeCurrencyConnectionService
             throw $exception;
         }
 
-        return $connection;
+        // Activate this currency's settings only if Stripe confirms the
+        // account can charge in it (and the user has not disabled it).
+        $this->syncActivation($storeId, $currency, $accountStatus, true);
+
+        return $connection->fresh();
     }
 
     public function disconnect(int $storeId, string $currency): void
@@ -271,6 +275,107 @@ class StripeCurrencyConnectionService
     }
 
     /**
+     * Connection-to-configuration lifecycle for one store currency.
+     *
+     * - Connecting (or reconnecting) activates the currency's Stripe settings
+     *   only when Stripe confirms the account can charge in it (charges
+     *   enabled, card payments active, currency supported). Credentials alone
+     *   never make it configured.
+     * - Saved settings (transaction type, statement descriptor, payment
+     *   options, countries) are kept; card is enabled when no payment option
+     *   was ever chosen.
+     * - Not chargeable yet (e.g. a new test account): the currency stays
+     *   disabled and is marked pending; a later status refresh that confirms
+     *   the account activates it.
+     * - A deliberate user disable is respected: neither reconnecting nor a
+     *   refresh re-enables it; only an explicit enable does.
+     *
+     * Only this currency's records change.
+     *
+     * @return string activated|awaiting_account|disabled_by_user|unchanged|not_connected
+     */
+    public function syncActivation(int $storeId, string $currency, ?array $accountStatus, bool $connecting): string
+    {
+        $currency = strtoupper(trim($currency));
+
+        return DB::connection('tenant')->transaction(function () use ($storeId, $currency, $accountStatus, $connecting) {
+            $connection = StoreStripeCurrencyConnection::forStore($storeId)->forCurrency($currency)->lockForUpdate()->first();
+            $method = StorePaymentMethod::forStore($storeId)->where('method_code', 'stripe')->lockForUpdate()->first();
+            if (!$connection || !$connection->is_connected || !$method) {
+                return 'not_connected';
+            }
+
+            $stored = $method->configuration ?? [];
+            $lifecycle = is_array($stored['stripeLifecycle'][$currency] ?? null) ? $stored['stripeLifecycle'][$currency] : [];
+            if (!$connecting && empty($lifecycle['activationPending'])) {
+                return 'unchanged';
+            }
+
+            $currencySettings = is_array($stored['currencySettings'] ?? null) ? $stored['currencySettings'] : [];
+            $entry = is_array($currencySettings[$currency] ?? null) ? $currencySettings[$currency] : [];
+            $outcome = 'activated';
+
+            if (!empty($lifecycle['disabledByUser'])) {
+                $outcome = 'disabled_by_user';
+                $connection->is_enabled = false;
+            } elseif (!StripeConnectAccountResolver::chargeability(
+                $accountStatus,
+                $connection->livemode === null ? null : (bool) $connection->livemode,
+                $currency
+            )['available']) {
+                $outcome = 'awaiting_account';
+                // The connection's own flags keep it unavailable; the stored
+                // currencySettings are left as they are.
+                $stored['stripeLifecycle'][$currency] = ['activationPending' => true];
+                $connection->is_enabled = false;
+                $connection->is_configured = false;
+            } else {
+                // Keep the merchant's saved settings for this currency; fall
+                // back to the connection's settings, then to card only.
+                $settings = $this->settingsFromLegacy($entry, null, $storeId, $currency)
+                    ?: array_diff_key($connection->configuration ?? [], array_flip(['isEnabled', 'isConfigured', 'available_countries']));
+                $options = is_array($settings['payment_methods'] ?? null) ? $settings['payment_methods'] : [];
+                if (!in_array(true, array_map('boolval', $options), true)) {
+                    $settings['payment_methods'] = array_merge($options, ['card' => true]);
+                }
+                $countries = $entry['available_countries'] ?? $connection->available_countries ?? $method->available_countries;
+
+                $currencySettings[$currency] = array_merge(
+                    $settings,
+                    $countries !== null ? ['available_countries' => $countries] : [],
+                    ['isEnabled' => true, 'isConfigured' => true]
+                );
+                unset($stored['stripeLifecycle'][$currency]);
+                $connection->configuration = $settings;
+                $connection->available_countries = $countries;
+                $connection->is_enabled = true;
+                $connection->is_configured = true;
+            }
+
+            if ($outcome !== 'disabled_by_user') {
+                // Only a record already using per-currency settings gets an
+                // entry; a legacy store-wide record is not converted (that
+                // would change how its other currencies resolve).
+                if ($outcome === 'activated' && array_key_exists('currencySettings', $stored)) {
+                    $stored['currencySettings'] = $currencySettings;
+                }
+                $method->configuration = $stored;
+                $method->save();
+            }
+            $connection->save();
+
+            Log::info('Stripe currency activation evaluated.', [
+                'store_id' => $storeId,
+                'currency' => $currency,
+                'outcome' => $outcome,
+                'trigger' => $connecting ? 'connect' : 'status_refresh',
+            ]);
+
+            return $outcome;
+        });
+    }
+
+    /**
      * Delete a store currency's Stripe connection: the tenant
      * store_stripe_currency_connections row (credentials, settings, status)
      * and the central stripe_currency_accounts record, and mark the
@@ -293,6 +398,10 @@ class StripeCurrencyConnectionService
                 $settings = is_array($settings) ? $settings : [];
                 $settings[$currency] = ['isEnabled' => false, 'isConfigured' => false];
                 $configuration['currencySettings'] = $settings;
+                // No connection left to activate; a user disable mark stays.
+                if (empty($configuration['stripeLifecycle'][$currency]['disabledByUser'])) {
+                    unset($configuration['stripeLifecycle'][$currency]);
+                }
                 $method->configuration = $configuration;
                 $method->save();
             }
@@ -332,7 +441,7 @@ class StripeCurrencyConnectionService
             ->where('stripe_account_id', $accountId)
             ->where('is_connected', true)
             ->get()
-            ->each(function (StoreStripeCurrencyConnection $connection) use ($status, &$updated) {
+            ->each(function (StoreStripeCurrencyConnection $connection) use ($status, &$updated, $storeId) {
                 $previous = $connection->account_status ?? [];
                 // CountrySpec currencies are only re-read on reconnect; keep
                 // them while the account's country is unchanged.
@@ -343,6 +452,8 @@ class StripeCurrencyConnectionService
                 $connection->account_status = $status;
                 $connection->save();
                 $updated++;
+                // A currency waiting for the account to become chargeable.
+                $this->syncActivation($storeId, (string) $connection->currency, $status, false);
             });
 
         return $updated;
@@ -437,7 +548,8 @@ class StripeCurrencyConnectionService
             $settings['connection_type'],
             $settings['account_id'],
             $settings['livemode'],
-            $settings['currencySettings']
+            $settings['currencySettings'],
+            $settings['stripeLifecycle']
         );
 
         return $settings;

@@ -12245,6 +12245,15 @@ class OrderController extends Controller
                     ['idempotency_key' => 'order_refund_' . $order->id]
                 );
                 $payment->update(['payment_status' => 'refunded']);
+            } elseif ($payment && \App\Services\StripeConnectAccountResolver::isSandboxPlatformPayment($payment)) {
+                // Created by the sandbox platform fallback: refund on the same
+                // platform TEST account, without a connected-account context.
+                app(\App\Services\StripeConnectAccountResolver::class)->sandboxPlatformOptions();
+                \Stripe\Refund::create(
+                    ['payment_intent' => $payment->stripe_session_id],
+                    ['idempotency_key' => 'order_refund_' . $order->id]
+                );
+                $payment->update(['payment_status' => 'refunded']);
             } elseif ($payment) {
                 $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolveForPayment($payment);
                 if (!$connection) {
