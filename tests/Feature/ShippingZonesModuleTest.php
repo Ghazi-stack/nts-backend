@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\ShippingMethod;
 use App\Models\ShippingZone;
 use App\Services\Shipping\ShippingZoneMatcher;
+use Database\Seeders\ShippingSeeder;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -79,6 +80,13 @@ class ShippingZonesModuleTest extends TestCase
             $table->text('client_secret');
             $table->string('account_number');
             $table->string('api_base_url')->default('https://apis-sandbox.fedex.com');
+            $table->string('display_name')->default('FedEx');
+            $table->string('dropoff_type')->default('DROPOFF_AT_FEDEX_LOCATION');
+            $table->string('packaging_type')->default('YOUR_PACKAGING');
+            $table->string('packing_method')->default('ALL_IN_ONE');
+            $table->string('rate_type')->default('LIST');
+            $table->boolean('include_package_value')->default(true);
+            $table->string('destination_type')->default('COMMERCIAL');
             $table->boolean('is_connected')->default(true);
             $table->longText('enabled_services')->nullable();
             $table->timestamps();
@@ -572,5 +580,82 @@ class ShippingZonesModuleTest extends TestCase
             ->assertJsonCount(2, 'data.rates.rates');
         $this->rates(['country_code' => 'US', 'state' => 'NY', 'postal_code' => '10001'])->assertOk()
             ->assertJsonCount(1, 'data.rates.rates');
+    }
+
+    // ---------------------------------------------------------- default seeder
+
+    public function test_shipping_seeder_creates_store_scoped_defaults_that_checkout_uses(): void
+    {
+        config(['services.fedex' => ['client_id' => null, 'client_secret' => null, 'account_number' => null]]);
+
+        $result = app(ShippingSeeder::class)->run(self::STORE_ID);
+
+        $this->assertArrayNotHasKey('address', $result);
+        $this->assertTrue($result['zones']);
+        $this->assertFalse($result['fedex']);
+        $this->assertSame(2, ShippingZone::where('store_id', self::STORE_ID)->count());
+        $this->assertSame(0, ShippingZone::whereNull('store_id')->count());
+        $this->assertSame(0, ShippingMethod::whereNull('store_id')->count());
+        // The origin address is left for the merchant to add.
+        $this->assertSame(0, DB::connection('tenant')->table('store_shipping_address')->count());
+
+        // No FedEx credentials: method exists but is off and unconnected.
+        $fedex = ShippingMethod::where('method_type', 'fedex_realtime')->firstOrFail();
+        $this->assertFalse($fedex->is_active);
+        $this->assertSame(0, DB::connection('tenant')->table('fedex_configurations')->count());
+
+        // The seeded zones are visible to the dashboard and matched at checkout.
+        $this->dashboard()->getJson('/api/dashboard/shipping-zones/get-zones', $this->headers())->assertOk()
+            ->assertJsonCount(2, 'data');
+        $this->assertSame('rest_of_world', $this->matcher()->match(self::STORE_ID, 'JP')->matchType());
+        $this->rates(['country_code' => 'US', 'state' => 'NY', 'postal_code' => '10001'])->assertOk()
+            ->assertJsonPath('data.rates.zone.name', 'United States')
+            ->assertJsonPath('data.rates.zone.type', 'country');
+        $this->rates(['country_code' => 'JP', 'postal_code' => '100-0001'])->assertOk()
+            ->assertJsonPath('data.rates.zone.name', 'Rest of the World')
+            ->assertJsonPath('data.rates.zone.type', 'rest_of_world');
+
+        // Other stores in the same database are not affected.
+        $this->assertNull($this->matcher()->match(self::OTHER_STORE_ID, 'US'));
+    }
+
+    public function test_shipping_seeder_is_idempotent_and_keeps_existing_store_configuration(): void
+    {
+        $seeder = app(ShippingSeeder::class);
+        $seeder->run(self::STORE_ID);
+        $zones = ShippingZone::count();
+        $methods = ShippingMethod::count();
+
+        $again = $seeder->run(self::STORE_ID);
+        $this->assertFalse($again['zones']);
+        $this->assertSame($zones, ShippingZone::count());
+        $this->assertSame($methods, ShippingMethod::count());
+
+        // A store with its own zones (e.g. imported legacy data) is left alone.
+        $own = $this->zone(['name' => 'Own', 'zone_type' => 'country', 'countries' => ['CA']], self::OTHER_STORE_ID);
+        $result = $seeder->run(self::OTHER_STORE_ID);
+        $this->assertFalse($result['zones']);
+        $this->assertSame(['Own'], ShippingZone::where('store_id', self::OTHER_STORE_ID)->pluck('name')->all());
+        $this->assertSame($own->id, ShippingZone::where('store_id', self::OTHER_STORE_ID)->value('id'));
+    }
+
+    public function test_shipping_seeder_uses_fedex_credentials_from_config_and_requires_store_id(): void
+    {
+        config(['services.fedex' => [
+            'client_id' => 'cfg-client', 'client_secret' => 'cfg-secret',
+            'account_number' => '123456789', 'api_base_url' => 'https://apis-sandbox.fedex.com',
+        ]]);
+
+        $result = app(ShippingSeeder::class)->run(self::STORE_ID);
+        $this->assertTrue($result['fedex']);
+
+        $fedex = ShippingMethod::where('method_type', 'fedex_realtime')->firstOrFail();
+        $this->assertTrue($fedex->is_active);
+        $config = DB::connection('tenant')->table('fedex_configurations')->where('shipping_method_id', $fedex->id)->first();
+        $this->assertSame('cfg-client', $config->client_id);
+        $this->assertSame('123456789', $config->account_number);
+
+        $this->expectException(\RuntimeException::class);
+        app(ShippingSeeder::class)->run(null);
     }
 }

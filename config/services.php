@@ -80,4 +80,14 @@ return [
         ],
     ],
 
+    // Default FedEx account used only by ShippingSeeder (tenants:seed-shipping)
+    // when creating a store's default FedEx method. Leave empty to create the
+    // method disabled so each store connects its own account.
+    'fedex' => [
+        'client_id' => env('FEDEX_CLIENT_ID'),
+        'client_secret' => env('FEDEX_CLIENT_SECRET'),
+        'account_number' => env('FEDEX_ACCOUNT_NUMBER'),
+        'api_base_url' => env('FEDEX_API_BASE_URL', 'https://apis-sandbox.fedex.com'),
+    ],
+
 ];

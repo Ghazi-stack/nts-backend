@@ -9,6 +9,7 @@ use Throwable;
 use Database\Seeders\TenantRoleSeeder;
 use Database\Seeders\PaymentMethodsSeeder;
 use Database\Seeders\PaymentMethodsCurrencyBackfillSeeder;
+use Database\Seeders\ShippingSeeder;
 
 class TenantProvisioningService
 {
@@ -18,7 +19,8 @@ class TenantProvisioningService
         private TenantDataMigrator $dataMigrator,
         private TenantRoleSeeder $tenantRoleSeeder,
         private PaymentMethodsSeeder $paymentMethodsSeeder,
-        private PaymentMethodsCurrencyBackfillSeeder $paymentMethodsCurrencyBackfillSeeder
+        private PaymentMethodsCurrencyBackfillSeeder $paymentMethodsCurrencyBackfillSeeder,
+        private ShippingSeeder $shippingSeeder
     ) {}
 
     public function provisionDatabase(int $registryStoreId): object
@@ -193,6 +195,17 @@ class TenantProvisioningService
                 'tables' => $result['tables'],
                 'rows' => $result['rows'],
             ]);
+
+            // Default shipping runs after the import: the importer refuses
+            // tables that already contain data, and a store whose legacy data
+            // includes shipping zones keeps them (the seeder skips it).
+            // Not fatal: the store can be seeded later with
+            // `php artisan tenants:seed-shipping --store-hash=...`.
+            try {
+                $this->shippingSeeder->run($tenantStoreId);
+            } catch (Throwable $shippingException) {
+                report($shippingException);
+            }
 
             // 3. Activate only after schema installation and import succeed.
             $activated = $central->table('stores')
