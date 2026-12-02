@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\StorePaymentMethod;
+use App\Models\StoreStripeCurrencyConnection;
 
 class StripePaymentSettingsResolver
 {
@@ -42,39 +43,59 @@ class StripePaymentSettingsResolver
             ];
         }
 
-        $connection = $currency !== null
-            ? app(StripeCurrencyConnectionResolver::class)->resolve($storeId, $currency)
-            : null;
-        $credentials = $connection['credentials'] ?? ($method->credentials ?? []);
-        if ($currency !== null && (!$connection || empty($connection['isConnected']) || empty($connection['isEnabled']) || empty($connection['isConfigured']))) {
-            return ['active' => false, 'reason' => 'stripe_currency_connection_missing', 'storeId' => $storeId, 'settings' => null];
+        $currency = $currency !== null ? strtoupper(trim($currency)) : null;
+        $inactive = fn (string $reason) => [
+            'active' => false, 'reason' => $reason, 'storeId' => $storeId, 'settings' => null,
+        ];
+        // Legacy platform mode charges the platform account: no connected
+        // account, connection record or OAuth credentials are involved.
+        $platformMode = !StripeConnectAccountResolver::connectEnabled();
+
+        $connection = null;
+        if ($currency !== null && !$platformMode) {
+            try {
+                $connection = app(StripeCurrencyConnectionResolver::class)->resolve($storeId, $currency);
+            } catch (\RuntimeException) {
+                // Tenant and central records disagree (store, account or environment).
+                return $inactive('stripe_currency_connection_inconsistent');
+            }
+
+            if (!$connection || empty($connection['isConnected'])) {
+                // A record that exists but fails validation is not "missing".
+                return $inactive(
+                    StoreStripeCurrencyConnection::forStore($storeId)->forCurrency($currency)->exists()
+                        ? 'stripe_currency_connection_invalid'
+                        : 'stripe_currency_connection_missing'
+                );
+            }
         }
 
         // Same per-currency enablement as the storefront/dashboard listings:
-        // for a currency connection this is its configuration, enabled only
-        // while both the connection and currencySettings[currency] allow it.
+        // currencySettings[currency] together with the currency's connection
+        // (connect mode). The parent store_payment_methods.is_enabled /
+        // is_configured flags are the legacy store-wide switch and do not
+        // decide a currency that has its own settings.
         $effective = app(PaymentSettingsService::class)->getEffectiveSettings($method, $currency);
 
         if (!$effective['isEnabled'] || !$effective['isConfigured']) {
-            return [
-                'active' => false,
-                'reason' => 'stripe_not_enabled_or_configured',
-                'storeId' => $storeId,
-                'settings' => null,
-            ];
+            return $inactive('stripe_not_enabled_or_configured');
         }
 
-        if (
-            empty($credentials['stripe_user_id']) ||
-            empty($credentials['access_token']) ||
-            !array_key_exists('livemode', $credentials)
-        ) {
-            return [
-                'active' => false,
-                'reason' => 'stripe_connection_credentials_incomplete',
-                'storeId' => $storeId,
-                'settings' => null,
-            ];
+        if ($platformMode) {
+            $platformKey = config('services.stripe.key');
+            if (!is_string($platformKey) || $platformKey === '') {
+                return $inactive('stripe_platform_not_configured');
+            }
+            $credentials = ['livemode' => str_starts_with($platformKey, 'pk_live_')];
+        } else {
+            $credentials = $connection['credentials'] ?? ($method->credentials ?? []);
+            if (
+                empty($credentials['stripe_user_id']) ||
+                empty($credentials['access_token']) ||
+                !array_key_exists('livemode', $credentials)
+            ) {
+                return $inactive('stripe_connection_credentials_incomplete');
+            }
         }
 
         $configuration = $effective['configuration'];

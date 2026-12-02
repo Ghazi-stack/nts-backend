@@ -2062,6 +2062,166 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertContains('cash_on_delivery', $codes['storefront']['USD/US']);
     }
 
+    public static function productionStripeModes(): array
+    {
+        return [
+            'platform, dynamic settings off' => [false, false, false, 'dynamic_settings_disabled'],
+            'platform, dynamic settings on' => [false, true, true, null],
+            'connect, dynamic settings on' => [true, true, true, null],
+        ];
+    }
+
+    /**
+     * Production state for store 4 / USD: parent stripe flags 0, while
+     * currencySettings.USD, the tenant USD connection and the central USD
+     * account (store_id = legacy store ID) are all enabled and configured.
+     *
+     * @dataProvider productionStripeModes
+     */
+    public function test_usd_stripe_is_active_from_its_currency_records_while_parent_flags_are_zero(
+        bool $connect,
+        bool $dynamic,
+        bool $expectActive,
+        ?string $expectReason
+    ): void {
+        $this->productionUsdStripeState($connect, $dynamic);
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+
+        $settings = $this->dashboard()
+            ->getJson('/api/dashboard/payment-settings/stripe/configuration?currency=USD', $headers)
+            ->assertOk()
+            ->assertJsonPath('data.isEnabled', true)
+            ->assertJsonPath('data.isConfigured', true)
+            ->assertJsonPath('data.resolvedSettings.active', $expectActive)
+            ->assertJsonPath('data.resolvedSettings.reason', $expectReason)
+            ->assertJsonPath('data.connection.accountId', 'acct_usd_prod');
+        if ($expectActive) {
+            $settings->assertJsonPath('data.resolvedSettings.settings.transactionType', 'authorize_capture')
+                ->assertJsonPath('data.resolvedSettings.settings.paymentMethods.card', true);
+        }
+
+        // Dashboard currency list and storefront use the same resolution.
+        $this->assertContains('stripe', array_column($this->storefrontStripe('USD', 'US')->json('data.paymentMethods'), 'methodCode'));
+        $this->assertSame('stripe', $this->dashboardCurrencies()->json('data.default.paymentProviders.0.methodCode'));
+        // The records themselves were not changed by reading them.
+        $this->assertFalse((bool) StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->value('is_enabled'));
+
+        // Disabling USD still removes its connection and Stripe for USD.
+        Http::fake(['https://connect.stripe.com/oauth/deauthorize' => Http::response([], 200)]);
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'USD'], $headers)->assertOk();
+        $this->assertNull(\App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first());
+        $this->assertFalse(DB::connection('central')->table('stripe_currency_accounts')->where('store_id', self::STORE_ID)->where('currency', 'USD')->exists());
+        $this->dashboard()->getJson('/api/dashboard/payment-settings/stripe/configuration?currency=USD', $headers)
+            ->assertJsonPath('data.isEnabled', false)
+            ->assertJsonPath('data.resolvedSettings.active', false);
+        $this->assertNotContains('stripe', array_column($this->storefrontStripe('USD', 'US')->json('data.paymentMethods'), 'methodCode'));
+    }
+
+    public function test_resolver_reason_names_the_actual_failure_instead_of_reporting_every_case_as_missing(): void
+    {
+        $this->productionUsdStripeState(true, true);
+        $resolver = app(StripePaymentSettingsResolver::class);
+        $reason = fn () => $resolver->resolve(self::STORE_ID, 'USD')['reason'];
+        $tenantRow = fn () => \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD');
+        $this->assertNull($reason());
+
+        // The currency's own setting is off (connection still enabled).
+        $method = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->first();
+        $configuration = $method->configuration;
+        $configuration['currencySettings']['USD']['isEnabled'] = false;
+        $method->update(['configuration' => $configuration]);
+        $this->assertSame('stripe_not_enabled_or_configured', $reason());
+        $configuration['currencySettings']['USD']['isEnabled'] = true;
+        $method->update(['configuration' => $configuration]);
+
+        // The connection is disabled.
+        $tenantRow()->update(['is_enabled' => false]);
+        $this->assertSame('stripe_not_enabled_or_configured', $reason());
+        $tenantRow()->update(['is_enabled' => true]);
+
+        // The record exists but its credentials belong to another account.
+        $tenantRow()->first()->update(['credentials' => ['stripe_user_id' => 'acct_other', 'access_token' => 'x', 'livemode' => false]]);
+        $this->assertSame('stripe_currency_connection_invalid', $reason());
+        $tenantRow()->first()->update(['credentials' => ['stripe_user_id' => 'acct_usd_prod', 'access_token' => 'x', 'livemode' => false]]);
+        $this->assertNull($reason());
+
+        // Central account missing while the tenant record exists.
+        DB::connection('central')->table('stripe_currency_accounts')->where('currency', 'USD')->delete();
+        $this->assertSame('stripe_currency_connection_inconsistent', $reason());
+
+        // No records at all.
+        $tenantRow()->delete();
+        $this->assertSame('stripe_currency_connection_missing', $reason());
+    }
+
+    public function test_platform_mode_settings_do_not_require_a_connected_account_record(): void
+    {
+        $this->productionUsdStripeState(false, true);
+        // Platform mode charges the platform account: no connection records.
+        \App\Models\StoreStripeCurrencyConnection::query()->delete();
+        DB::connection('central')->table('stripe_currency_accounts')->delete();
+
+        $resolved = app(StripePaymentSettingsResolver::class)->resolve(self::STORE_ID, 'USD');
+        $this->assertTrue($resolved['active']);
+        $this->assertSame('sandbox', $resolved['environment']);
+        $this->assertSame('authorize_capture', $resolved['settings']['transactionType']);
+        $this->storefrontStripe('USD', 'US')
+            ->assertJsonPath('data.paymentMethods.0.methodCode', 'stripe')
+            ->assertJsonPath('data.paymentMethods.0.stripeAccountMode', 'platform')
+            ->assertJsonPath('data.paymentMethods.0.stripeAccountId', null);
+
+        // Without a platform key there is nothing to charge with.
+        config(['services.stripe.key' => null]);
+        $this->assertSame('stripe_platform_not_configured', app(StripePaymentSettingsResolver::class)->resolve(self::STORE_ID, 'USD')['reason']);
+    }
+
+    public function test_diagnose_command_reports_each_check_without_account_ids(): void
+    {
+        $this->productionUsdStripeState(true, true);
+
+        $exitCode = Artisan::call('stripe:diagnose-currency', ['--store-hash' => self::STORE_HASH, '--currency' => 'USD']);
+        $output = Artisan::output();
+
+        $this->assertSame(0, $exitCode);
+        foreach ([
+            '"parentIsEnabled": false',
+            '"currencyEntryIsEnabled": true',
+            '"credentialsAccountMatchesRow": true',
+            '"activeMatchesTenantAccount": true',
+            '"resolvedActive": true',
+        ] as $expected) {
+            $this->assertStringContainsString($expected, $output);
+        }
+        $this->assertStringNotContainsString('acct_', $output);
+        $this->assertStringNotContainsString('test-token', $output);
+        // Read-only: nothing was written.
+        $this->assertFalse((bool) StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->value('is_enabled'));
+    }
+
+    private function productionUsdStripeState(bool $connect, bool $dynamic): void
+    {
+        config([
+            'services.stripe.connect.connect_enabled' => $connect,
+            'services.stripe.connect.dynamic_settings_enabled' => $dynamic,
+            'services.stripe.key' => 'pk_test_legacy_platform',
+            'services.stripe.connect.sandbox.key' => 'pk_test_platform',
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform',
+            'services.stripe.connect.sandbox.client_id' => 'ca_sandbox',
+        ]);
+        // Parent flags 0; USD currency settings enabled and configured.
+        $this->method('stripe', false, false, ['currencySettings' => ['USD' => [
+            'isEnabled' => true, 'isConfigured' => true,
+            'transaction_type' => 'authorize_capture', 'stripe_link_enabled' => true,
+            'payment_methods' => ['card' => true, 'link' => true, 'apple_pay' => true, 'google_pay' => true],
+            'available_countries' => ['all_countries' => true, 'countries' => []],
+        ]]], [], null, ['*']);
+        // Tenant connection + central account (store_id = legacy store ID).
+        $this->currencyConnection('USD', 'acct_usd_prod', true, true, [
+            'transaction_type' => 'authorize_capture',
+            'payment_methods' => ['card' => true],
+        ]);
+    }
+
     public static function stripeModes(): array
     {
         return [
