@@ -817,13 +817,16 @@ class StripeDynamicIntegrationTest extends TestCase
         );
         $this->assertSame(1, DB::connection('tenant')->table('stripe_webhook_events')->where('event_id', 'evt_hist')->count());
 
-        // Reconnect: exactly one record, starting unconfigured and disabled.
+        // Reconnect (a user action): exactly one record, active again with
+        // fresh settings (card only; the old settings were removed). This
+        // sandbox account has no verified status, so the platform fallback
+        // makes it chargeable.
         $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd'));
         $this->assertSame([1, 1], $this->recordCounts('USD'));
         $usd = StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first();
         $this->assertTrue($usd->is_connected);
-        $this->assertFalse($usd->is_enabled);
-        $this->assertSame([], $usd->configuration);
+        $this->assertTrue($usd->is_enabled);
+        $this->assertSame(['payment_methods' => ['card' => true]], $usd->configuration);
     }
 
     public function test_an_account_cannot_be_shared_between_stores_or_currencies(): void
@@ -960,28 +963,35 @@ class StripeDynamicIntegrationTest extends TestCase
         $this->assertTrue($usd->is_configured);
     }
 
-    public function test_a_deliberately_disabled_currency_stays_disabled_on_reconnect_until_enabled(): void
+    public function test_a_user_disable_survives_background_refreshes_and_only_a_user_action_lifts_it(): void
     {
         $this->stripeMethod();
         $this->perCurrencySettings([]);
-        Http::fake(['connect.stripe.com/oauth/deauthorize' => Http::response(['stripe_user_id' => 'acct_usd'])]);
+        // Stripe is unreachable for the revocation: USD is disabled but keeps its connection.
+        Http::fake(['connect.stripe.com/oauth/deauthorize' => Http::response(['error' => 'unavailable'], 503)]);
         $service = app(\App\Services\StripeCurrencyConnectionService::class);
         $settings = app(\App\Services\PaymentSettingsService::class);
         $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd', livemode: true), $this->chargeable('USD'));
         $service->connect(self::STORE_ID, 'GBP', $this->oauth('acct_gb', livemode: true), $this->chargeable('GBP'));
 
-        $settings->disableCurrency(self::STORE_ID, 'stripe', 'USD');
-        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd', livemode: true), $this->chargeable('USD'));
+        try {
+            $settings->disableCurrency(self::STORE_ID, 'stripe', 'USD');
+            $this->fail('The revocation failure must be reported.');
+        } catch (\RuntimeException) {
+        }
+        $usd = fn () => StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first();
+        $this->assertTrue($usd()->is_connected);
+        $this->assertFalse($usd()->is_enabled);
 
-        $this->assertFalse(StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first()->is_enabled);
-        $this->assertTrue(StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first()->is_enabled);
-        // A status refresh does not lift it either.
+        // Background refreshes (webhook / refresh command) never re-enable it.
         $service->recordAccountStatus(self::STORE_ID, 'acct_usd', $this->chargeable('USD'));
-        $this->assertFalse(StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first()->is_enabled);
+        $this->assertSame('unchanged', $service->syncActivation(self::STORE_ID, 'USD', $this->chargeable('USD'), false));
+        $this->assertFalse($usd()->is_enabled);
+        $this->assertTrue(StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first()->is_enabled);
 
-        // Only an explicit enable does.
-        $settings->enableCurrency(self::STORE_ID, 'stripe', 'USD');
-        $this->assertTrue(StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first()->is_enabled);
+        // Completing OAuth again is a user action: it re-enables USD.
+        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd', livemode: true), $this->chargeable('USD'));
+        $this->assertTrue($usd()->is_enabled);
         $this->assertArrayNotHasKey('USD', $this->stripeSettings()['stripeLifecycle'] ?? []);
     }
 

@@ -357,8 +357,13 @@ class StripeCurrencyConnectionService
      * - Not chargeable yet (e.g. a new test account): the currency stays
      *   disabled and is marked pending; a later status refresh that confirms
      *   the account activates it.
-     * - A deliberate user disable is respected: neither reconnecting nor a
-     *   refresh re-enables it; only an explicit enable does.
+     * - A deliberate user disable is respected by every background refresh
+     *   (webhook, refresh command, storefront status check). Only a user
+     *   action lifts it: an explicit enable, or completing OAuth again for
+     *   this currency (connecting = true).
+     * - TEST accounts that cannot charge yet activate through the sandbox
+     *   platform fallback when it is available (see chargeability()); LIVE
+     *   accounts never do.
      *
      * Only this currency's records change.
      *
@@ -384,6 +389,14 @@ class StripeCurrencyConnectionService
             $currencySettings = is_array($stored['currencySettings'] ?? null) ? $stored['currencySettings'] : [];
             $entry = is_array($currencySettings[$currency] ?? null) ? $currencySettings[$currency] : [];
             $outcome = 'activated';
+
+            if (!empty($lifecycle['disabledByUser']) && $connecting) {
+                // Completing OAuth for this currency is itself a deliberate
+                // user action (like Enable): it lifts a previous disable.
+                // Background refreshes never get here (connecting = false).
+                unset($stored['stripeLifecycle'][$currency]);
+                $lifecycle = [];
+            }
 
             if (!empty($lifecycle['disabledByUser'])) {
                 $outcome = 'disabled_by_user';
