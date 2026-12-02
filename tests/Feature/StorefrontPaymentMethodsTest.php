@@ -1587,6 +1587,159 @@ class StorefrontPaymentMethodsTest extends TestCase
     }
 
     /**
+     * Default deployment flags (STRIPE_CONNECT_ENABLED=false,
+     * STRIPE_DYNAMIC_SETTINGS_ENABLED=false): checkout charges USD through
+     * the platform account with default Stripe settings, so an enabled,
+     * OAuth-connected Stripe record must be listed for USD.
+     */
+    public function test_currency_providers_include_enabled_stripe_in_legacy_platform_mode(): void
+    {
+        config([
+            'services.stripe.connect.connect_enabled' => false,
+            'services.stripe.connect.dynamic_settings_enabled' => false,
+            'services.stripe.key' => 'pk_legacy_platform',
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform',
+            'services.stripe.connect.sandbox.client_id' => 'ca_sandbox',
+        ]);
+        $this->additionalCurrencies();
+        $this->gbpBankDeposit();
+        $this->method('stripe', false, false, [], [], null, ['*']);
+        $this->legacyStripeOauth('acct_legacy_usd');
+
+        $response = $this->dashboardCurrencies();
+        $stripe = [['methodCode' => 'stripe', 'displayName' => 'Stripe', 'category' => 'online']];
+        foreach (['USD', 'PKR', 'EUR'] as $currency) {
+            $this->assertSame($stripe, $this->providersFor($response, $currency), $currency);
+        }
+        $this->assertSame(['bank_deposit'], array_column($this->providersFor($response, 'GBP'), 'methodCode'));
+        $this->assertSame([], $this->providersFor($response, 'ZAR'));
+        $response->assertDontSee('acct_legacy_usd')->assertDontSee('pk_legacy_platform');
+
+        // The same eligibility drives the storefront checkout list.
+        $this->storefrontStripe('USD')
+            ->assertJsonPath('data.paymentMethods.0.methodCode', 'stripe')
+            ->assertJsonPath('data.paymentMethods.0.stripeAccountMode', 'platform')
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions', [
+                'card' => true, 'applePay' => false, 'googlePay' => false, 'link' => false,
+            ]);
+
+        // Disabling Stripe removes it from USD and the display-only currencies.
+        Http::fake(['https://connect.stripe.com/oauth/deauthorize' => Http::response([], 200)]);
+        $this->withoutMiddleware()
+            ->patchJson('/api/dashboard/payment-settings/stripe/disable', [], ['storeId' => (string) self::STORE_ID])
+            ->assertOk();
+        $response = $this->dashboardCurrencies();
+        foreach (['USD', 'PKR', 'EUR', 'ZAR'] as $currency) {
+            $this->assertSame([], $this->providersFor($response, $currency), $currency);
+        }
+        $this->assertSame(['bank_deposit'], array_column($this->providersFor($response, 'GBP'), 'methodCode'));
+
+        // Reconnecting and enabling brings it back.
+        $this->legacyStripeOauth('acct_legacy_usd_again');
+        $response = $this->dashboardCurrencies();
+        foreach (['USD', 'PKR', 'EUR'] as $currency) {
+            $this->assertSame($stripe, $this->providersFor($response, $currency), $currency);
+        }
+
+        // A record that is connected but switched off is excluded.
+        app(\App\Services\PaymentSettingsService::class)->disableCurrency(self::STORE_ID, 'stripe', 'USD');
+        $response = $this->dashboardCurrencies();
+        foreach (['USD', 'PKR', 'EUR'] as $currency) {
+            $this->assertSame([], $this->providersFor($response, $currency), $currency);
+        }
+    }
+
+    /** Stripe Connect on, dynamic settings off: per-currency accounts, default settings. */
+    public function test_currency_providers_include_connected_stripe_when_dynamic_settings_are_off(): void
+    {
+        config([
+            'services.stripe.connect.connect_enabled' => true,
+            'services.stripe.connect.dynamic_settings_enabled' => false,
+            'services.stripe.connect.sandbox.key' => 'pk_test_platform',
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform',
+            'services.stripe.connect.sandbox.client_id' => 'ca_sandbox',
+        ]);
+        $this->additionalCurrencies();
+        $this->method('stripe', false, false, [], [], null, ['*']);
+        $service = app(\App\Services\StripeCurrencyConnectionService::class);
+        $headers = ['storeId' => (string) self::STORE_ID];
+
+        // Connected but not yet enabled: excluded everywhere.
+        $service->connect(self::STORE_ID, 'USD', [
+            'stripe_user_id' => 'acct_usd_connect', 'access_token' => 'usd-token', 'livemode' => false,
+        ], $this->verifiedStatus('USD'));
+        $service->connect(self::STORE_ID, 'GBP', [
+            'stripe_user_id' => 'acct_gbp_connect', 'access_token' => 'gbp-token', 'livemode' => false,
+        ], $this->verifiedStatus('GBP'));
+        $response = $this->dashboardCurrencies();
+        foreach (['USD', 'PKR', 'EUR', 'GBP', 'ZAR'] as $currency) {
+            $this->assertSame([], $this->providersFor($response, $currency), $currency);
+        }
+
+        // Enabling USD makes it appear for USD and the display-only currencies.
+        $this->withoutMiddleware()
+            ->patchJson('/api/dashboard/payment-settings/stripe/enable', ['currency' => 'USD'], $headers)
+            ->assertOk();
+        $response = $this->dashboardCurrencies();
+        foreach (['USD', 'PKR', 'EUR'] as $currency) {
+            $this->assertSame(['stripe'], array_column($this->providersFor($response, $currency), 'methodCode'), $currency);
+        }
+        $this->assertSame([], $this->providersFor($response, 'GBP'));
+        $this->assertSame([], $this->providersFor($response, 'ZAR'));
+
+        // GBP is listed only once enabled for GBP itself.
+        $this->withoutMiddleware()
+            ->patchJson('/api/dashboard/payment-settings/stripe/enable', ['currency' => 'GBP'], $headers)
+            ->assertOk();
+        $this->assertSame(['stripe'], array_column($this->providersFor($this->dashboardCurrencies(), 'GBP'), 'methodCode'));
+
+        // An account that cannot charge stays excluded.
+        \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')
+            ->update(['account_status' => json_encode(['chargesEnabled' => false])]);
+        $this->assertSame([], $this->providersFor($this->dashboardCurrencies(), 'GBP'));
+
+        // Disabling USD removes it from USD and the display-only currencies.
+        Http::fake(['https://connect.stripe.com/oauth/deauthorize' => Http::response([], 200)]);
+        $this->withoutMiddleware()
+            ->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'USD'], $headers)
+            ->assertOk();
+        $response = $this->dashboardCurrencies();
+        foreach (['USD', 'PKR', 'EUR', 'ZAR'] as $currency) {
+            $this->assertSame([], $this->providersFor($response, $currency), $currency);
+        }
+    }
+
+    private function additionalCurrencies(): void
+    {
+        foreach ([['PKR', false], ['EUR', false], ['GBP', true], ['ZAR', true]] as [$code, $transactional]) {
+            DB::connection('tenant')->table('currencies')->insert([
+                'store_id' => self::STORE_ID, 'code' => $code, 'enabled' => true,
+                'is_default' => false, 'is_transactional' => $transactional,
+            ]);
+        }
+    }
+
+    private function gbpBankDeposit(): void
+    {
+        $this->method('bank_deposit', false, false, [
+            'currencySettings' => [
+                'GBP' => ['isEnabled' => true, 'isConfigured' => true, 'account_information' => 'GBP bank'],
+            ],
+        ], [], null, ['*']);
+    }
+
+    /** What the legacy store-wide OAuth callback persisted (tenant + central). */
+    private function legacyStripeOauth(string $accountId): void
+    {
+        app(\App\Services\PaymentSettingsService::class)->connectStripeAccount(self::STORE_ID, [
+            'stripe_user_id' => $accountId, 'access_token' => 'tok-' . $accountId, 'livemode' => false,
+        ]);
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update([
+            'stripe_account_id' => $accountId, 'stripe_livemode' => false,
+        ]);
+    }
+
+    /**
      * USD default; PKR and EUR display-only; GBP transactional with its own
      * Stripe account and bank deposit; ZAR transactional with nothing set up.
      */

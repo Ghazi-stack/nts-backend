@@ -188,11 +188,17 @@ class StorefrontPaymentMethodController extends Controller
                 $stripeCurrency
             );
 
-            if (!($stripeResolved['active'] ?? false)) {
+            if ($stripeResolved['active'] ?? false) {
+                $settings = $stripeResolved['settings'] ?? [];
+            } elseif (($stripeResolved['reason'] ?? null) === 'dynamic_settings_disabled') {
+                // The dynamic-settings flag is off: checkout still charges with
+                // the default Stripe settings (OrderController), so Stripe stays
+                // available. Enablement, configuration and the account/key
+                // checks above have already been applied.
+                $settings = $this->defaultStripeSettings();
+            } else {
                 return null;
             }
-
-            $settings = $stripeResolved['settings'] ?? [];
             $configuredOptions = $settings['paymentMethods'] ?? [];
             $wallets = collect([
                 'apple_pay' => 'applePay',
@@ -274,6 +280,23 @@ class StorefrontPaymentMethodController extends Controller
         }
 
         return $result;
+    }
+
+    /** config/stripe_payment.php defaults, in the resolver's settings shape. */
+    private function defaultStripeSettings(): array
+    {
+        $defaults = config('stripe_payment.defaults', []);
+        $paymentMethods = $defaults['payment_methods'] ?? [];
+
+        return [
+            'stripeLinkEnabled' => (bool) ($defaults['stripe_link_enabled'] ?? false),
+            'paymentMethods' => [
+                'card' => (bool) ($paymentMethods['card'] ?? true),
+                'applePay' => (bool) ($paymentMethods['apple_pay'] ?? false),
+                'googlePay' => (bool) ($paymentMethods['google_pay'] ?? false),
+                'link' => (bool) ($paymentMethods['link'] ?? false),
+            ],
+        ];
     }
 
     private function formatCountries(?array $availability): ?array
