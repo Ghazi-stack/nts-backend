@@ -55,15 +55,12 @@ class SeedTenantPaymentMethods extends Command
                         $store->store_hash
                     );
 
-                    // Use the legacy store ID where available.
-                    $tenantStoreId = (int) (
-                        $tenantStore->legacy_store_id
-                        ?? $tenantStore->id
-                    );
+                    // Store ID = stores.legacy_store_id; stores.id is never used.
+                    $tenantStoreId = (int) ($tenantStore->legacy_store_id ?? 0);
 
                     if ($tenantStoreId <= 0) {
                         throw new \RuntimeException(
-                            'Invalid tenant store ID.'
+                            'The store has no store ID (legacy_store_id).'
                         );
                     }
 

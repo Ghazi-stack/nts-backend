@@ -55,9 +55,10 @@ class StripeConnectAccountResolver
         }
 
         if (!$currency) {
-            $centralStore = DB::connection('central')->table('stores')->where('store_hash', $store->store_hash)->first();
-            $tenantStoreId = (int) ($centralStore->legacy_store_id ?? $centralStore->id ?? 0);
-            $currency = app(StripeCurrencyConnectionResolver::class)->defaultCurrency($tenantStoreId);
+            $tenantStoreId = app(StoreIdentity::class)->storeIdForRequest($request);
+            $currency = $tenantStoreId !== null
+                ? app(StripeCurrencyConnectionResolver::class)->defaultCurrency($tenantStoreId)
+                : null;
         }
         if (!$currency) throw new RuntimeException('Transaction currency is required to resolve Stripe Connect.');
         $connection = app(StripeCurrencyConnectionResolver::class)

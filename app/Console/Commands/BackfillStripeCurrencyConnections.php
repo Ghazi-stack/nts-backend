@@ -32,7 +32,11 @@ class BackfillStripeCurrencyConnections extends Command
 
             try {
                 $tenantStore = $tenantResolver->connectByStoreHash($centralStore->store_hash);
-                $storeId = (int) ($tenantStore->legacy_store_id ?? $centralStore->legacy_store_id ?? $centralStore->id);
+                // Store ID = stores.legacy_store_id; stores.id is never a store ID.
+                $storeId = app(\App\Services\StoreIdentity::class)->storeId($centralStore);
+                if ($storeId === null) {
+                    throw new \RuntimeException('The store has no store ID (legacy_store_id).');
+                }
                 $currency = $resolver->defaultCurrency($storeId);
                 $method = StorePaymentMethod::forStore($storeId)->where('method_code', 'stripe')->first();
                 $credentials = $method?->credentials ?? [];
@@ -78,18 +82,18 @@ class BackfillStripeCurrencyConnections extends Command
                             $action = 'fail';
                             $reason = 'Existing tenant currency connection has a different account ID or livemode.';
                         } else {
-                            if ($centralMapping && ((int) $centralMapping->store_id !== (int) $centralStore->id
+                            if ($centralMapping && ((int) $centralMapping->store_id !== $storeId
                                 || strtoupper((string) $centralMapping->currency) !== $currency
                                 || (bool) $centralMapping->livemode !== $livemode)) {
                                 $action = 'fail';
                                 $reason = 'Central account ID is already associated with a different store, currency, or livemode.';
                             } else {
                                 $activeOtherMapping = DB::connection('central')->table('stripe_currency_accounts')
-                                    ->where('store_id', $centralStore->id)->where('currency', $currency)
-                                    ->where('is_active', true)->where('stripe_account_id', '!=', $accountId)->exists();
+                                    ->where('store_id', $storeId)->where('currency', $currency)
+                                    ->where('stripe_account_id', '!=', $accountId)->exists();
                                 if ($activeOtherMapping) {
                                     $action = 'fail';
-                                    $reason = 'A different active central account already owns this store currency.';
+                                    $reason = 'A different central account already owns this store currency (one record per store currency).';
                                 } else {
                                     $action = $centralMapping && !(bool) $centralMapping->is_active
                                         ? 'update'
@@ -98,7 +102,7 @@ class BackfillStripeCurrencyConnections extends Command
                                         ? 'Reactivate matching inactive central mapping and reconcile the tenant connection.'
                                         : ($action === 'skip' ? 'Matching tenant and active central records already exist.' : 'Create missing records or complete a partial prior run.');
 
-                                    $this->snapshotStripePayments($storeId, $accountId, $livemode, $currency, $centralStore->id);
+                                    $this->snapshotStripePayments($storeId, $accountId, $livemode, $currency);
 
                                     if (!$this->option('dry-run')) {
                                         if (!$tenantConnection) {
@@ -118,7 +122,7 @@ class BackfillStripeCurrencyConnections extends Command
                                             }
                                         } else {
                                             DB::connection('central')->table('stripe_currency_accounts')->insert([
-                                                'store_id' => $centralStore->id, 'currency' => $currency, 'stripe_account_id' => $accountId,
+                                                'store_id' => $storeId, 'currency' => $currency, 'stripe_account_id' => $accountId,
                                                 'connection_type' => $credentials['connection_type'] ?? 'standard', 'livemode' => $livemode,
                                                 'is_active' => true, 'connected_at' => $centralStore->stripe_connected_at ?? now(),
                                                 'created_at' => now(), 'updated_at' => now(),
@@ -132,14 +136,14 @@ class BackfillStripeCurrencyConnections extends Command
                 }
             } catch (Throwable $exception) {
                 Log::error('Stripe currency backfill store operation failed.', [
-                    'central_store_id' => (int) $centralStore->id,
+                    'store_hash' => $centralStore->store_hash,
                     'exception_class' => get_class($exception),
                 ]);
                 $reason = 'Operation failed. Check application logs for the store-scoped diagnostic.';
                 $action = 'fail';
             } finally {
                 $this->line(json_encode([
-                    'centralStoreId' => (int) $centralStore->id,
+                    'storeId' => $centralStore->legacy_store_id ?? null,
                     'storeHash' => $centralStore->store_hash,
                     'currency' => $currency,
                     'existingStripeAccountId' => $accountId,
@@ -159,7 +163,7 @@ class BackfillStripeCurrencyConnections extends Command
         return $failures ? self::FAILURE : self::SUCCESS;
     }
 
-    private function snapshotStripePayments(int $storeId, string $accountId, bool $livemode, string $currency, int $centralStoreId): void
+    private function snapshotStripePayments(int $storeId, string $accountId, bool $livemode, string $currency): void
     {
         $payments = DB::connection('tenant')->table('payments')
             ->join('orders', 'payments.order_id', '=', 'orders.id')

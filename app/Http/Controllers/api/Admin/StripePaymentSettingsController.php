@@ -29,7 +29,8 @@ class StripePaymentSettingsController extends Controller
     }
     private function storeId(): int
     {
-        $storeId = (int) current_store_id();
+        // Store ID = stores.legacy_store_id of the X-Store-Hash store.
+        $storeId = (int) app(\App\Services\StoreIdentity::class)->storeIdForRequest(request());
 
         if (!$storeId) {
             abort(response()->json([

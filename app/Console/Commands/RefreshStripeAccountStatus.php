@@ -20,7 +20,7 @@ use Throwable;
 class RefreshStripeAccountStatus extends Command
 {
     protected $signature = 'stripe:refresh-account-status
-                            {--store= : Only this central registry store ID}
+                            {--store-hash= : Only this store (store_hash)}
                             {--only-missing : Only connections with no recorded status}
                             {--apply : Save the refreshed status (default is a dry run)}';
 
@@ -31,7 +31,7 @@ class RefreshStripeAccountStatus extends Command
         $apply = (bool) $this->option('apply');
         $stores = DB::connection('central')->table('stores')
             ->where('provisioning_status', 'active')
-            ->when($this->option('store'), fn ($query, $id) => $query->where('id', $id))
+            ->when($this->option('store-hash'), fn ($query, $hash) => $query->where('store_hash', $hash))
             ->orderBy('id')
             ->get();
 
@@ -42,7 +42,11 @@ class RefreshStripeAccountStatus extends Command
         foreach ($stores as $store) {
             try {
                 $tenantResolver->connectByStoreHash($store->store_hash);
-                $tenantStoreId = (int) ($store->legacy_store_id ?? $store->id);
+                // Store ID = stores.legacy_store_id; stores.id is never a store ID.
+                $tenantStoreId = app(\App\Services\StoreIdentity::class)->storeId($store);
+                if ($tenantStoreId === null) {
+                    throw new \RuntimeException('The store has no store ID (legacy_store_id).');
+                }
 
                 $connections = StoreStripeCurrencyConnection::forStore($tenantStoreId)
                     ->where('is_connected', true)
@@ -56,8 +60,8 @@ class RefreshStripeAccountStatus extends Command
                         $status = $statusService->fetch($connection->stripe_account_id, $environment);
                         $evaluation = $statusService->evaluate($status, $connection->currency);
                         $this->line(sprintf(
-                            'Store %d %s %s (%s): %s',
-                            $store->id,
+                            'Store %s %s %s (%s): %s',
+                            $store->store_hash,
                             $connection->currency,
                             $connection->stripe_account_id,
                             $environment,
@@ -72,14 +76,14 @@ class RefreshStripeAccountStatus extends Command
                     } catch (Throwable $e) {
                         $failed++;
                         $this->error(sprintf(
-                            'Store %d %s %s: %s',
-                            $store->id,
+                            'Store %s %s %s: %s',
+                            $store->store_hash,
                             $connection->currency,
                             $connection->stripe_account_id,
                             get_class($e)
                         ));
                         Log::warning('Stripe account status refresh failed', [
-                            'store_id' => $store->id,
+                            'store_hash' => $store->store_hash,
                             'currency' => $connection->currency,
                             'stripe_account_id' => $connection->stripe_account_id,
                             'exception_type' => get_class($e),
@@ -88,7 +92,7 @@ class RefreshStripeAccountStatus extends Command
                 }
             } catch (Throwable $e) {
                 $failed++;
-                $this->error("Store {$store->id}: " . get_class($e));
+                $this->error("Store {$store->store_hash}: " . get_class($e));
             } finally {
                 try {
                     $tenantResolver->disconnect();

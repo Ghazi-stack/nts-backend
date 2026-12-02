@@ -46,9 +46,11 @@ class BackfillPaymentMethodCurrencies extends Command
                     $store->store_hash
                 );
 
-                $tenantStoreId = (int) (
-                    $tenantStore->legacy_store_id ?? $store->id
-                );
+                // Store ID = stores.legacy_store_id; stores.id is never used.
+                $tenantStoreId = (int) ($tenantStore->legacy_store_id ?? 0);
+                if ($tenantStoreId < 1) {
+                    throw new \RuntimeException('The store has no store ID (legacy_store_id).');
+                }
 
                 $backfillSeeder->run($tenantStoreId);
 

@@ -830,11 +830,11 @@ class PaymentSettingsService
             ->forCurrency($currency)
             ->first();
 
-        if (!$connection || !$connection->is_connected) {
-            return;
-        }
-
-        $accountId = (string) ($connection->stripe_account_id ?? '');
+        // Always run: a connected record is revoked at Stripe, and any record
+        // for this currency (connected or stale) is deleted.
+        $accountId = $connection && $connection->is_connected
+            ? (string) ($connection->stripe_account_id ?? '')
+            : '';
 
         try {
             app(StripeCurrencyConnectionService::class)->disconnect($storeId, $currency);
@@ -851,22 +851,11 @@ class PaymentSettingsService
             );
         }
 
-        DB::connection('tenant')->transaction(function () use ($storeId, $currency, $accountId) {
-            $connection = \App\Models\StoreStripeCurrencyConnection::forStore($storeId)
-                ->forCurrency($currency)
-                ->lockForUpdate()
-                ->first();
+        if ($accountId === '') {
+            return;
+        }
 
-            if ($connection) {
-                $connection->configuration = [];
-                $connection->available_countries = null;
-                $connection->account_status = null;
-                $connection->save();
-            }
-
-            if ($accountId === '') {
-                return;
-            }
+        DB::connection('tenant')->transaction(function () use ($storeId, $accountId) {
 
             // A backfilled default-currency account is also referenced by the
             // legacy store-level record. Its tokens were just revoked, so they

@@ -37,6 +37,8 @@ class StripeDynamicIntegrationTest extends TestCase
     private const OTHER_STORE_HASH = 'store-zyxwvutsrqpo';
     private const STORE_ID = 10;
     private const OTHER_STORE_ID = 20;
+    private const OVERLAP_HASH = 'store-overlapstore';
+    private const NO_LEGACY_HASH = 'store-nolegacystor';
     private const WEBHOOK_SECRET = 'whsec_test_integration';
 
     private FakeStripeHttpClient $stripeApi;
@@ -77,6 +79,7 @@ class StripeDynamicIntegrationTest extends TestCase
         ] as $migration) {
             (require database_path('migrations/tenant/' . $migration))->up();
         }
+        $this->storeCurrencyUniqueMigration()->up();
 
         $stores = [
             self::STORE_HASH => DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->first(),
@@ -297,16 +300,9 @@ class StripeDynamicIntegrationTest extends TestCase
         $this->assertSame(['stripe_account' => 'acct_original_gbp'], $options);
 
         // Reconnecting GBP to a new account must not move the old payment.
-        DB::connection('central')->table('stripe_currency_accounts')->where('stripe_account_id', 'acct_original_gbp')->update(['is_active' => false]);
-        StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->update([
-            'stripe_account_id' => 'acct_new_gbp',
-            'credentials' => encrypt(json_encode(['stripe_user_id' => 'acct_new_gbp', 'access_token' => 'x', 'livemode' => false]), false),
-        ]);
-        DB::connection('central')->table('stripe_currency_accounts')->insert([
-            'store_id' => 1, 'currency' => 'GBP', 'stripe_account_id' => 'acct_new_gbp',
-            'connection_type' => 'standard', 'livemode' => false, 'is_active' => true,
-            'created_at' => now(), 'updated_at' => now(),
-        ]);
+        // The reconnect replaces the currency's single record in both tables.
+        app(\App\Services\StripeCurrencyConnectionService::class)->connect(self::STORE_ID, 'GBP', $this->oauth('acct_new_gbp'));
+        $this->assertSame('acct_new_gbp', DB::connection('central')->table('stripe_currency_accounts')->where('currency', 'GBP')->value('stripe_account_id'));
         $this->assertSame(['stripe_account' => 'acct_original_gbp'], $this->connectedStripeOptions($payment->fresh()));
         $this->assertSame('sk_test_connect_platform', Stripe::getApiKey());
     }
@@ -391,13 +387,13 @@ class StripeDynamicIntegrationTest extends TestCase
             ->on('GET', '/v1/accounts/acct_gb', $this->accountPayload('acct_gb', 'GB', true))
             ->on('GET', '/v1/country_specs/GB', ['id' => 'GB', 'object' => 'country_spec', 'supported_payment_currencies' => ['gbp']]);
 
-        $this->artisan('stripe:refresh-account-status', ['--store' => 1, '--only-missing' => true])
+        $this->artisan('stripe:refresh-account-status', ['--store-hash' => self::STORE_HASH, '--only-missing' => true])
             ->expectsOutputToContain('Dry run')
             ->expectsOutputToContain('GBP acct_gb (sandbox): available')
             ->assertSuccessful();
         $this->assertNull(StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first()->account_status);
 
-        $this->artisan('stripe:refresh-account-status', ['--store' => 1, '--apply' => true])->assertSuccessful();
+        $this->artisan('stripe:refresh-account-status', ['--store-hash' => self::STORE_HASH, '--apply' => true])->assertSuccessful();
         $status = StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first()->account_status;
         $this->assertTrue($status['chargesEnabled']);
         $this->assertSame(['GBP'], $status['supportedCurrencies']);
@@ -434,12 +430,10 @@ class StripeDynamicIntegrationTest extends TestCase
             'id' => 'ca_test_platform', 'object' => 'application',
         ], 'acct_gb'))->assertOk();
 
-        $gbp = StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first();
         $eur = StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('EUR')->first();
-        $this->assertFalse($gbp->is_connected);
-        $this->assertNull($gbp->credentials);
+        $this->assertNull(StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first());
         $this->assertTrue($eur->is_connected);
-        $this->assertFalse((bool) DB::connection('central')->table('stripe_currency_accounts')->where('stripe_account_id', 'acct_gb')->value('is_active'));
+        $this->assertFalse(DB::connection('central')->table('stripe_currency_accounts')->where('stripe_account_id', 'acct_gb')->exists());
         $this->assertTrue((bool) DB::connection('central')->table('stripe_currency_accounts')->where('stripe_account_id', 'acct_eu')->value('is_active'));
         // Historical payment keeps its account snapshot for refunds/audit.
         $this->assertSame('acct_gb', $payment->fresh()->stripe_account_id);
@@ -479,7 +473,7 @@ class StripeDynamicIntegrationTest extends TestCase
     {
         $this->connect('GBP', 'acct_gb');
         DB::connection('central')->table('stripe_currency_accounts')->insert([
-            'store_id' => 2, 'currency' => 'GBP', 'stripe_account_id' => 'acct_other_store',
+            'store_id' => self::OTHER_STORE_ID, 'currency' => 'GBP', 'stripe_account_id' => 'acct_other_store',
             'connection_type' => 'standard', 'livemode' => false, 'is_active' => true,
             'created_at' => now(), 'updated_at' => now(),
         ]);
@@ -548,15 +542,407 @@ class StripeDynamicIntegrationTest extends TestCase
     }
 
     // ------------------------------------------------------------------
+    // Store identifier mapping (central stores.id vs legacy_store_id)
+    // ------------------------------------------------------------------
+
+    public function test_each_store_resolves_its_own_account_by_tenant_store_id_and_central_mapping(): void
+    {
+        $this->connect('GBP', 'acct_gb');
+        StoreStripeCurrencyConnection::create([
+            'store_id' => self::OTHER_STORE_ID, 'currency' => 'GBP', 'stripe_account_id' => 'acct_other_store',
+            'connection_type' => 'standard', 'livemode' => false, 'is_connected' => true,
+            'is_enabled' => true, 'is_configured' => true, 'configuration' => [],
+            'credentials' => ['stripe_user_id' => 'acct_other_store', 'access_token' => 'sk_other', 'livemode' => false],
+        ]);
+        DB::connection('central')->table('stripe_currency_accounts')->insert([
+            'store_id' => self::OTHER_STORE_ID, 'currency' => 'GBP', 'stripe_account_id' => 'acct_other_store',
+            'connection_type' => 'standard', 'livemode' => false, 'is_active' => true,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $resolver = app(\App\Services\StripeCurrencyConnectionResolver::class);
+
+        $mine = $resolver->resolve(self::STORE_ID, 'GBP');
+        $other = $resolver->resolve(self::OTHER_STORE_ID, 'GBP');
+
+        // Tenant rows use legacy_store_id; central rows use stores.id.
+        $this->assertSame(['acct_gb', self::STORE_ID], [$mine['stripeAccountId'], $mine['storeId']]);
+        $this->assertSame(['acct_other_store', self::OTHER_STORE_ID], [$other['stripeAccountId'], $other['storeId']]);
+        // Central IDs are never tenant store IDs: no account for "store 1" or "store 2".
+        $this->assertNull($resolver->resolve(1, 'GBP'));
+        $this->assertNull($resolver->resolve(2, 'GBP'));
+    }
+
+    public function test_store_id_is_legacy_store_id_only_so_overlapping_primary_keys_never_select_another_store(): void
+    {
+        $this->overlappingStores();
+        $identity = app(\App\Services\StoreIdentity::class);
+        $resolver = app(\App\Services\StripeCurrencyConnectionResolver::class);
+        $this->connect('GBP', 'acct_gb');
+
+        // Store IDs resolve by legacy_store_id only.
+        $this->assertSame(self::STORE_HASH, $identity->storeForStoreId(self::STORE_ID)->store_hash);
+        $this->assertSame(self::OTHER_STORE_HASH, $identity->storeForStoreId(self::OTHER_STORE_ID)->store_hash);
+        $this->assertSame(self::OVERLAP_HASH, $identity->storeForStoreId(30)->store_hash);
+        // Primary keys are never store IDs: 1 and 2 are not stores, and the
+        // stores whose primary keys are 10 and 20 are not stores 10 and 20.
+        $this->assertNull($identity->storeForStoreId(1));
+        $this->assertNull($identity->storeForStoreId(2));
+        $this->assertNull($identity->storeId(DB::connection('central')->table('stores')->where('store_hash', self::NO_LEGACY_HASH)->first()));
+        $this->assertSame(30, $identity->storeId(DB::connection('central')->table('stores')->where('store_hash', self::OVERLAP_HASH)->first()));
+
+        // Stripe accounts: only the store that owns the account resolves it.
+        $this->assertSame('acct_gb', $resolver->resolveForRequest($this->storeRequest(), 'GBP')['stripeAccountId']);
+        $this->assertNull($resolver->resolveForRequest($this->requestFor(self::OVERLAP_HASH), 'GBP'));
+        $this->assertNull($resolver->resolve(1, 'GBP'));
+        $this->assertThrows(
+            fn () => $resolver->resolveForRequest($this->requestFor(self::NO_LEGACY_HASH), 'GBP'),
+            \RuntimeException::class,
+            'legacy_store_id'
+        );
+
+        // A connected tenant database must belong to the store ID's store.
+        $original = config('database.connections.tenant.database');
+        try {
+            config(['database.connections.tenant.database' => 'tenant_store_one']);
+            $this->assertSame(self::STORE_HASH, $identity->storeForStoreId(self::STORE_ID)->store_hash);
+            $this->assertNull($identity->storeForStoreId(self::OTHER_STORE_ID));
+            $this->assertNull($identity->storeForStoreId(30));
+        } finally {
+            config(['database.connections.tenant.database' => $original]);
+        }
+    }
+
+    public function test_dashboard_connect_uses_the_x_store_hash_stores_legacy_id_and_refuses_a_store_without_one(): void
+    {
+        $this->overlappingStores();
+        DB::connection('tenant')->table('currencies')->insert([
+            'store_id' => 30, 'code' => 'USD', 'name' => 'USD', 'enabled' => true, 'is_default' => true, 'is_transactional' => true,
+        ]);
+
+        $request = $this->requestFor(self::OVERLAP_HASH, ['environment' => 'sandbox', 'currency' => 'USD']);
+        $response = app(StripeConnectController::class)->connect($request);
+        parse_str((string) parse_url($response->getData(true)['authorization_url'], PHP_URL_QUERY), $query);
+        $state = Cache::get('stripe_connect_state:' . hash('sha256', $query['state']));
+        $this->assertSame(self::OVERLAP_HASH, $state['store_hash']);
+
+        // Its primary key (10) equals store 1's store ID, but it has no store ID.
+        $refused = app(StripeConnectController::class)->connect(
+            $this->requestFor(self::NO_LEGACY_HASH, ['environment' => 'sandbox', 'currency' => 'USD'])
+        );
+        $this->assertSame(400, $refused->getStatusCode());
+    }
+
+    public function test_connect_webhook_routes_an_account_by_store_id_not_by_an_overlapping_primary_key(): void
+    {
+        $this->overlappingStores();
+        StoreStripeCurrencyConnection::create([
+            'store_id' => self::OTHER_STORE_ID, 'currency' => 'GBP', 'stripe_account_id' => 'acct_other_store',
+            'connection_type' => 'standard', 'livemode' => false, 'is_connected' => true,
+            'is_enabled' => true, 'is_configured' => true, 'configuration' => [],
+            'credentials' => ['stripe_user_id' => 'acct_other_store', 'access_token' => 'sk_other', 'livemode' => false],
+        ]);
+        // Registered to store ID 20 (store 2). The store whose primary key is 20 must not receive it.
+        DB::connection('central')->table('stripe_currency_accounts')->insert([
+            'store_id' => self::OTHER_STORE_ID, 'currency' => 'GBP', 'stripe_account_id' => 'acct_other_store',
+            'connection_type' => 'standard', 'livemode' => false, 'is_active' => true,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        $this->connectWebhook($this->event('evt_route', 'account.updated',
+            $this->accountPayload('acct_other_store', 'GB', true), 'acct_other_store'))->assertOk();
+
+        $this->assertTrue(StoreStripeCurrencyConnection::forStore(self::OTHER_STORE_ID)->forCurrency('GBP')->first()->account_status['chargesEnabled']);
+        $this->assertSame(1, DB::connection('tenant')->table('stripe_webhook_events')->where('store_id', self::OTHER_STORE_ID)->count());
+        $this->assertSame(0, DB::connection('tenant')->table('stripe_webhook_events')->where('store_id', 30)->count());
+    }
+
+    public function test_rekey_migration_moves_central_accounts_to_store_ids_safely_and_reversibly(): void
+    {
+        $this->overlappingStores();
+        $central = DB::connection('central')->table('stripe_currency_accounts');
+        // Pre-migration data: keyed by stores.id (1, 2 and the overlapping store's 20).
+        $central->clone()->insert([
+            ['store_id' => 1, 'currency' => 'USD', 'stripe_account_id' => 'acct_one', 'livemode' => false, 'is_active' => true],
+            ['store_id' => 2, 'currency' => 'USD', 'stripe_account_id' => 'acct_two', 'livemode' => false, 'is_active' => true],
+            ['store_id' => 20, 'currency' => 'USD', 'stripe_account_id' => 'acct_overlap', 'livemode' => false, 'is_active' => true],
+        ]);
+        $keys = fn () => $central->clone()->orderBy('stripe_account_id')->pluck('store_id', 'stripe_account_id')->map(fn ($id) => (int) $id)->all();
+        $migration = require database_path('migrations/central/2026_12_02_000001_rekey_stripe_currency_accounts_to_legacy_store_id.php');
+
+        $migration->up();
+        $expected = ['acct_one' => self::STORE_ID, 'acct_overlap' => 30, 'acct_two' => self::OTHER_STORE_ID];
+        $this->assertSame($expected, $keys());
+
+        // Repeating it (e.g. after an interruption) maps from the saved keys.
+        $migration->up();
+        $this->assertSame($expected, $keys());
+
+        $migration->down();
+        $this->assertSame(['acct_one' => 1, 'acct_overlap' => 20, 'acct_two' => 2], $keys());
+        $this->assertFalse(Schema::connection('central')->hasTable('stripe_currency_accounts_store_key_backup'));
+
+        // A record for a store without a legacy_store_id stops the migration unchanged.
+        $central->clone()->insert(['store_id' => self::STORE_ID, 'currency' => 'EUR', 'stripe_account_id' => 'acct_no_legacy', 'livemode' => false, 'is_active' => true]);
+        $this->assertThrows(fn () => $migration->up(), \RuntimeException::class, 'legacy_store_id');
+        $this->assertSame(['acct_no_legacy' => self::STORE_ID, 'acct_one' => 1, 'acct_overlap' => 20, 'acct_two' => 2], $keys());
+    }
+
+    public function test_repair_command_reports_then_rekeys_only_rows_saved_with_the_central_store_id(): void
+    {
+        $this->stripeMethod();
+        // Saved with central stores.id 1 instead of tenant store ID 10.
+        StoreStripeCurrencyConnection::create([
+            'store_id' => 1, 'currency' => 'EUR', 'stripe_account_id' => 'acct_eu',
+            'connection_type' => 'standard', 'livemode' => false, 'is_connected' => true,
+            'is_enabled' => true, 'is_configured' => true, 'configuration' => ['payment_methods' => ['card' => true]],
+            'credentials' => ['stripe_user_id' => 'acct_eu', 'access_token' => 'sk_eu', 'livemode' => false],
+        ]);
+        DB::connection('central')->table('stripe_currency_accounts')->insert([
+            'store_id' => self::STORE_ID, 'currency' => 'EUR', 'stripe_account_id' => 'acct_eu',
+            'connection_type' => 'standard', 'livemode' => false, 'is_active' => true,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $tenant = DB::connection('tenant');
+        $tenant->table('store_payment_methods')->insert([
+            ['store_id' => 1, 'method_code' => 'cash_on_delivery', 'category' => 'offline', 'display_name' => 'COD'],
+            // Conflicts with the existing stripe row for store 10: manual review.
+            ['store_id' => 1, 'method_code' => 'stripe', 'category' => 'online', 'display_name' => 'Stripe (stale)'],
+            // Not this store's central ID either: report only.
+            ['store_id' => 99, 'method_code' => 'check', 'category' => 'offline', 'display_name' => 'Check'],
+        ]);
+        $resolver = app(\App\Services\StripeCurrencyConnectionResolver::class);
+
+        // The misattributed row is invisible to the store (and inconsistent with central).
+        $this->assertThrows(fn () => $resolver->resolve(self::STORE_ID, 'EUR'), \RuntimeException::class);
+
+        $this->artisan('stripe:repair-store-ids', ['--store-hash' => self::STORE_HASH])
+            ->expectsOutputToContain('"table":"store_stripe_currency_connections","foundStoreId":1,"rows":1,"classification":"central_store_id_used","wouldRekey":1')
+            ->expectsOutputToContain('"table":"store_payment_methods","foundStoreId":1,"rows":2,"classification":"central_store_id_used","wouldRekey":1,"manualReview":1')
+            ->expectsOutputToContain('"foundStoreId":99,"rows":1,"classification":"unknown_store_id"')
+            ->expectsOutputToContain('"classification":"active_central_mapping_without_tenant_connection"')
+            ->doesntExpectOutputToContain('acct_')
+            ->assertSuccessful();
+        $this->assertSame(1, (int) $tenant->table('store_stripe_currency_connections')->where('currency', 'EUR')->value('store_id'));
+
+        $this->artisan('stripe:repair-store-ids', ['--store-hash' => self::STORE_HASH, '--apply' => true])->assertSuccessful();
+
+        $this->assertSame(self::STORE_ID, (int) $tenant->table('store_stripe_currency_connections')->where('currency', 'EUR')->value('store_id'));
+        $this->assertSame(self::STORE_ID, (int) $tenant->table('store_payment_methods')->where('method_code', 'cash_on_delivery')->value('store_id'));
+        $this->assertSame(1, $tenant->table('store_payment_methods')->where('store_id', 1)->where('method_code', 'stripe')->count());
+        $this->assertSame(1, $tenant->table('store_payment_methods')->where('store_id', self::STORE_ID)->where('method_code', 'stripe')->count());
+        $this->assertSame(99, (int) $tenant->table('store_payment_methods')->where('method_code', 'check')->value('store_id'));
+        $this->assertSame('acct_eu', $resolver->resolve(self::STORE_ID, 'EUR')['stripeAccountId']);
+        // Encrypted credentials survive the re-key.
+        $this->assertSame('sk_eu', StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('EUR')->first()->credentials['access_token']);
+    }
+
+    // ------------------------------------------------------------------
+    // One connection record per store currency
+    // ------------------------------------------------------------------
+
+    public function test_connecting_and_reconnecting_keeps_one_record_per_currency_in_both_tables(): void
+    {
+        $this->stripeMethod();
+        $service = app(\App\Services\StripeCurrencyConnectionService::class);
+
+        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd_a'));
+        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd_a'));
+        $this->assertSame([1, 1], $this->recordCounts('USD'));
+        $tenantId = StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->value('id');
+        $centralId = DB::connection('central')->table('stripe_currency_accounts')->where('currency', 'USD')->value('id');
+
+        $service->connect(self::STORE_ID, 'GBP', $this->oauth('acct_gbp'));
+        $this->assertSame([1, 1], $this->recordCounts('GBP'));
+
+        // Reconnect with another account, then switch that account to live.
+        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd_b'));
+        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd_b', livemode: true));
+
+        $this->assertSame([1, 1], $this->recordCounts('USD'));
+        $usd = StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first();
+        $central = DB::connection('central')->table('stripe_currency_accounts')->where('currency', 'USD')->first();
+        $this->assertSame([$tenantId, $centralId], [$usd->id, $central->id]);
+        $this->assertSame(['acct_usd_b', true], [$usd->stripe_account_id, $usd->livemode]);
+        $this->assertSame(['acct_usd_b', true, true], [$central->stripe_account_id, (bool) $central->livemode, (bool) $central->is_active]);
+        $this->assertSame('acct_gbp', StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->value('stripe_account_id'));
+    }
+
+    public function test_disabling_usd_deletes_its_records_only_and_reconnect_creates_one_clean_record(): void
+    {
+        $this->stripeMethod();
+        $service = app(\App\Services\StripeCurrencyConnectionService::class);
+        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd'));
+        $service->connect(self::STORE_ID, 'GBP', $this->oauth('acct_gbp'));
+        $service->connect(self::OTHER_STORE_ID, 'USD', $this->oauth('acct_other_usd'));
+        StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')
+            ->update(['is_enabled' => true, 'configuration' => json_encode(['statement_descriptor' => 'OLD USD'])]);
+        $payment = $this->payment('pi_usd_hist', 'acct_usd', 'USD', status: 'completed');
+        $ledger = app(StripeWebhookEventLedger::class);
+        $ledger->claim(self::STORE_ID, (object) ['id' => 'evt_hist', 'type' => 'charge.refunded', 'livemode' => false], 'connect');
+        $ledger->markProcessed(self::STORE_ID, 'evt_hist');
+        Http::fake(['connect.stripe.com/oauth/deauthorize' => Http::response(['stripe_user_id' => 'acct_usd'])]);
+
+        app(\App\Services\PaymentSettingsService::class)->disableCurrency(self::STORE_ID, 'stripe', 'USD');
+
+        Http::assertSent(fn ($request) => ($request['stripe_user_id'] ?? null) === 'acct_usd');
+        $this->assertSame([0, 0], $this->recordCounts('USD'));
+        $this->assertSame(
+            ['isEnabled' => false, 'isConfigured' => false],
+            \App\Models\StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->first()
+                ->configuration['currencySettings']['USD']
+        );
+        // GBP and the other store are untouched.
+        $this->assertSame([1, 1], $this->recordCounts('GBP'));
+        $this->assertSame('acct_other_usd', StoreStripeCurrencyConnection::forStore(self::OTHER_STORE_ID)->forCurrency('USD')->value('stripe_account_id'));
+        $this->assertTrue(DB::connection('central')->table('stripe_currency_accounts')->where('store_id', self::OTHER_STORE_ID)->where('currency', 'USD')->exists());
+        // Checkout and storefront stop offering USD Stripe.
+        $this->assertNull(app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve(self::STORE_ID, 'USD'));
+        try {
+            app(StripeConnectAccountResolver::class)->optionsForRequest($this->storeRequest(), true, 'USD');
+            $this->fail('A removed USD connection must not produce checkout options.');
+        } catch (StripeAccountUnavailableException) {
+        }
+        // History is intact and the old payment still resolves its own account.
+        $this->assertSame('acct_usd', $payment->fresh()->stripe_account_id);
+        $this->assertSame(
+            ['acct_usd', 'sandbox'],
+            array_values(array_intersect_key(
+                app(\App\Services\StripeCurrencyConnectionResolver::class)->resolveForPayment($payment->fresh()),
+                array_flip(['stripeAccountId', 'environment'])
+            ))
+        );
+        $this->assertSame(1, DB::connection('tenant')->table('stripe_webhook_events')->where('event_id', 'evt_hist')->count());
+
+        // Reconnect: exactly one record, starting unconfigured and disabled.
+        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd'));
+        $this->assertSame([1, 1], $this->recordCounts('USD'));
+        $usd = StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first();
+        $this->assertTrue($usd->is_connected);
+        $this->assertFalse($usd->is_enabled);
+        $this->assertSame([], $usd->configuration);
+    }
+
+    public function test_an_account_cannot_be_shared_between_stores_or_currencies(): void
+    {
+        $this->stripeMethod();
+        $service = app(\App\Services\StripeCurrencyConnectionService::class);
+        $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_shared'));
+
+        foreach ([[self::OTHER_STORE_ID, 'USD'], [self::STORE_ID, 'GBP']] as [$storeId, $currency]) {
+            try {
+                $service->connect($storeId, $currency, $this->oauth('acct_shared'));
+                $this->fail("acct_shared must not be connected to {$storeId}/{$currency}.");
+            } catch (\RuntimeException) {
+            }
+        }
+
+        $this->assertSame(1, DB::connection('central')->table('stripe_currency_accounts')->count());
+        $this->assertSame(1, StoreStripeCurrencyConnection::count());
+        $this->assertSame(self::STORE_ID, (int) StoreStripeCurrencyConnection::query()->value('store_id'));
+    }
+
+    public function test_repair_keeps_the_connected_accounts_record_not_the_newest_and_unblocks_the_unique_migration(): void
+    {
+        $this->storeCurrencyUniqueMigration()->down();
+        $central = DB::connection('central')->table('stripe_currency_accounts');
+        // USD: the tenant is connected to acct_usd_live, which is the OLDEST
+        // central row; a newer active row points at a superseded account.
+        $this->connect('USD', 'acct_usd_live');
+        $central->clone()->where('stripe_account_id', 'acct_usd_live')->update(['is_active' => false]);
+        $central->clone()->insert([
+            ['store_id' => self::STORE_ID, 'currency' => 'USD', 'stripe_account_id' => 'acct_usd_old', 'livemode' => false, 'is_active' => false, 'created_at' => now(), 'updated_at' => now()],
+            ['store_id' => self::STORE_ID, 'currency' => 'USD', 'stripe_account_id' => 'acct_usd_newest', 'livemode' => false, 'is_active' => true, 'created_at' => now()->addDay(), 'updated_at' => now()->addDay()],
+            // GBP: closed tenant row plus its old central row.
+            ['store_id' => self::STORE_ID, 'currency' => 'GBP', 'stripe_account_id' => 'acct_gbp_closed', 'livemode' => false, 'is_active' => false, 'created_at' => now(), 'updated_at' => now()],
+            // EUR: active central row but no tenant row for this store ID.
+            ['store_id' => self::STORE_ID, 'currency' => 'EUR', 'stripe_account_id' => 'acct_eur_orphan', 'livemode' => false, 'is_active' => true, 'created_at' => now(), 'updated_at' => now()],
+        ]);
+        StoreStripeCurrencyConnection::create([
+            'store_id' => self::STORE_ID, 'currency' => 'GBP', 'is_connected' => false,
+            'stripe_account_id' => null, 'credentials' => null,
+        ]);
+        $payment = $this->payment('pi_old', 'acct_usd_old', 'USD', status: 'completed');
+
+        $this->assertThrows(fn () => $this->storeCurrencyUniqueMigration()->up(), \RuntimeException::class, 'stripe:repair-currency-connections');
+
+        $this->artisan('stripe:repair-currency-connections', ['--store-hash' => self::STORE_HASH])
+            ->expectsOutputToContain('"currency":"USD","action":"keep_connected_account"')
+            ->expectsOutputToContain('"currency":"GBP","action":"remove_disconnected"')
+            ->expectsOutputToContain('"currency":"EUR","action":"manual_review"')
+            ->doesntExpectOutputToContain('acct_')
+            ->assertSuccessful();
+        $this->assertSame(5, $central->clone()->count());
+
+        $this->artisan('stripe:repair-currency-connections', ['--store-hash' => self::STORE_HASH, '--apply' => true])->assertSuccessful();
+
+        $usd = $central->clone()->where('currency', 'USD')->get();
+        $this->assertSame([['acct_usd_live', true]], $usd->map(fn ($row) => [$row->stripe_account_id, (bool) $row->is_active])->all());
+        $this->assertSame([0, 0], $this->recordCounts('GBP'));
+        $this->assertSame('acct_eur_orphan', $central->clone()->where('currency', 'EUR')->value('stripe_account_id'));
+        $this->assertSame('acct_usd_live', app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve(self::STORE_ID, 'USD')['stripeAccountId']);
+        // The superseded account's payment still resolves from its snapshot.
+        $this->assertSame('acct_usd_old', app(\App\Services\StripeCurrencyConnectionResolver::class)->resolveForPayment($payment)['stripeAccountId']);
+
+        $this->storeCurrencyUniqueMigration()->up();
+        $this->expectException(\Illuminate\Database\QueryException::class);
+        $central->clone()->insert(['store_id' => self::STORE_ID, 'currency' => 'USD', 'stripe_account_id' => 'acct_usd_dup', 'livemode' => false, 'is_active' => true]);
+    }
+
+    // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    /**
+     * Adds stores whose primary keys collide with other stores' store IDs:
+     * - primary key 20 (= store 2's store ID) with store ID 30;
+     * - primary key 10 (= store 1's store ID) with no store ID at all.
+     */
+    private function overlappingStores(): void
+    {
+        Schema::connection('central')->table('stores', fn (Blueprint $table) => $table->string('tenant_database')->nullable());
+        $stores = DB::connection('central')->table('stores');
+        $stores->clone()->where('id', 1)->update(['tenant_database' => 'tenant_store_one']);
+        $stores->clone()->where('id', 2)->update(['tenant_database' => 'tenant_store_two']);
+        $stores->clone()->insert([
+            ['id' => self::OTHER_STORE_ID, 'store_hash' => self::OVERLAP_HASH, 'legacy_store_id' => 30, 'tenant_database' => 'tenant_store_overlap'],
+            ['id' => self::STORE_ID, 'store_hash' => self::NO_LEGACY_HASH, 'legacy_store_id' => null, 'tenant_database' => 'tenant_store_nolegacy'],
+        ]);
+    }
+
+    private function requestFor(string $storeHash, array $input = []): Request
+    {
+        $request = Request::create('/api/dashboard/stripe/connect', 'POST', $input);
+        $request->attributes->set('resolved_store', DB::connection('central')->table('stores')->where('store_hash', $storeHash)->first());
+        $this->app->instance('request', $request);
+
+        return $request;
+    }
+
+    private function storeCurrencyUniqueMigration(): object
+    {
+        return require database_path('migrations/central/2026_12_02_000002_add_store_currency_unique_to_stripe_currency_accounts.php');
+    }
+
+    private function oauth(string $accountId, bool $livemode = false): array
+    {
+        return ['stripe_user_id' => $accountId, 'access_token' => 'sk_' . $accountId, 'livemode' => $livemode];
+    }
+
+    /** [tenant rows, central rows] for this store's currency. */
+    private function recordCounts(string $currency): array
+    {
+        return [
+            StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency($currency)->count(),
+            DB::connection('central')->table('stripe_currency_accounts')->where('store_id', self::STORE_ID)->where('currency', $currency)->count(),
+        ];
+    }
 
     private function buildSchema(): void
     {
         Schema::connection('central')->create('stores', function (Blueprint $table) {
             $table->id();
             $table->string('store_hash')->unique();
-            $table->unsignedBigInteger('legacy_store_id')->nullable();
+            $table->unsignedBigInteger('legacy_store_id')->nullable()->unique();
             $table->string('provisioning_status')->default('active');
             $table->string('name')->nullable();
             $table->string('base_url')->nullable();
@@ -663,7 +1049,7 @@ class StripeDynamicIntegrationTest extends TestCase
             'credentials' => ['stripe_user_id' => $accountId, 'access_token' => 'sk_access', 'livemode' => $livemode],
         ]);
         DB::connection('central')->table('stripe_currency_accounts')->insert([
-            'store_id' => 1, 'currency' => $currency, 'stripe_account_id' => $accountId,
+            'store_id' => self::STORE_ID, 'currency' => $currency, 'stripe_account_id' => $accountId,
             'connection_type' => 'standard', 'livemode' => $livemode, 'is_active' => true,
             'created_at' => now(), 'updated_at' => now(),
         ]);

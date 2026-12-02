@@ -478,9 +478,9 @@ class StorefrontPaymentMethodsTest extends TestCase
         ];
         $method->save();
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->getJson('/api/dashboard/payment-settings/cash_on_delivery?currency=USD', [
-                'storeId' => (string) self::STORE_ID,
+                'X-Store-Hash' => self::STORE_HASH,
             ])->assertOk()
             ->assertJsonPath('data.isEnabled', true)
             ->assertJsonPath('data.configuration.deliveryInformation', 'USD dashboard instructions')
@@ -514,9 +514,9 @@ class StorefrontPaymentMethodsTest extends TestCase
             'statement_descriptor' => 'USD STORE', 'payment_methods' => ['card' => true],
         ]);
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->getJson('/api/dashboard/payment-settings/stripe/configuration?currency=USD', [
-                'storeId' => (string) self::STORE_ID,
+                'X-Store-Hash' => self::STORE_HASH,
             ])->assertOk()
             ->assertJsonPath('data.configuration.statementDescriptor', 'USD STORE')
             ->assertJsonPath('data.configuration.paymentMethods.card', true)
@@ -534,9 +534,9 @@ class StorefrontPaymentMethodsTest extends TestCase
         ]);
         $this->currencyConnection('GBP', 'acct_gbp', true, true, []);
         $this->currencyConnection('USD', 'acct_usd', true, true, []);
-        $headers = ['storeId' => (string) self::STORE_ID];
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->putJson('/api/dashboard/payment-settings/stripe/configuration', [
                 'currency' => 'GBP',
                 'displayName' => 'Credit and debit card',
@@ -572,7 +572,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->assertDontSee('currencySettings')
             ->assertDontSee('SHARED-STRIPE-TOKEN');
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->putJson('/api/dashboard/payment-settings/stripe/configuration', [
                 'currency' => 'USD',
                 'configuration' => [
@@ -582,7 +582,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             ], $headers)->assertOk()
             ->assertJsonPath('data.configuration.transactionType', 'authorize_only');
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->getJson('/api/dashboard/payment-settings/stripe/configuration?currency=GBP', $headers)
             ->assertOk()
             ->assertJsonPath('data.configuration.transactionType', 'authorize_capture')
@@ -591,7 +591,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->assertDontSee('currencySettings')
             ->assertDontSee('SHARED-STRIPE-TOKEN');
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->getJson('/api/dashboard/payment-settings/stripe/configuration?currency=USD', $headers)
             ->assertOk()
             ->assertJsonPath('data.configuration.transactionType', 'authorize_only')
@@ -609,15 +609,15 @@ class StorefrontPaymentMethodsTest extends TestCase
         ]);
         $this->currencyConnection('GBP', 'acct_gbp', true, true, []);
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->putJson('/api/dashboard/payment-settings/stripe/configuration', [
                 'currency' => 'GBP',
                 'configuration' => [
                     'paymentMethods' => ['card' => true, 'ideal' => true],
                 ],
-            ], ['storeId' => (string) self::STORE_ID])->assertStatus(422);
+            ], ['X-Store-Hash' => self::STORE_HASH])->assertStatus(422);
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->putJson('/api/dashboard/payment-settings/stripe/configuration', [
                 'currency' => 'GBP',
                 'configuration' => [
@@ -629,13 +629,13 @@ class StorefrontPaymentMethodsTest extends TestCase
                         'link' => true,
                     ],
                 ],
-            ], ['storeId' => (string) self::STORE_ID])->assertStatus(422);
+            ], ['X-Store-Hash' => self::STORE_HASH])->assertStatus(422);
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->putJson('/api/dashboard/payment-settings/stripe/configuration', [
                 'currency' => 'GBP',
                 'configuration' => ['testMode' => false],
-            ], ['storeId' => (string) self::STORE_ID])->assertStatus(422);
+            ], ['X-Store-Hash' => self::STORE_HASH])->assertStatus(422);
     }
 
     public function test_stripe_resolver_never_reuses_default_currency_account_for_other_currency(): void
@@ -711,9 +711,9 @@ class StorefrontPaymentMethodsTest extends TestCase
             'transaction_type' => 'authorize_capture', 'payment_methods' => ['card' => true],
         ]);
 
-        $headers = ['storeId' => (string) self::STORE_ID];
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
         foreach (['USD' => true, 'GBP' => false, 'EUR' => false] as $currency => $enabled) {
-            $this->withoutMiddleware()
+            $this->dashboard()
                 ->getJson('/api/dashboard/payment-settings?currency=' . $currency, $headers)
                 ->assertOk()
                 ->assertJsonPath('data.online.0.methodCode', 'stripe')
@@ -748,7 +748,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         $method->configuration = $configuration;
         $method->save();
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/stripe/enable', [
                 'currency' => 'GBP',
             ], $headers)->assertOk()
@@ -777,7 +777,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         ]);
         Http::fake(['https://connect.stripe.com/oauth/deauthorize' => Http::response([], 200)]);
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/stripe/disable', [
                 'currency' => 'GBP',
             ], $headers)->assertOk()
@@ -838,14 +838,14 @@ class StorefrontPaymentMethodsTest extends TestCase
             'statement_descriptor' => 'USD descriptor', 'payment_methods' => ['card' => true],
         ]);
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->putJson('/api/dashboard/payment-settings/stripe/configuration?currency=USD', [
                 'configuration' => [
                     'statementDescriptor' => 'USD descriptor',
                     'paymentMethods' => ['card' => true],
                 ],
             ], [
-                'storeId' => (string) self::STORE_ID,
+                'X-Store-Hash' => self::STORE_HASH,
             ])->assertOk()
             ->assertJsonPath('data.configuration.statementDescriptor', 'USD descriptor')
             ->assertJsonPath('data.configuration.paymentMethods.card', true)
@@ -885,14 +885,14 @@ class StorefrontPaymentMethodsTest extends TestCase
             ],
         ], [], null, ['*']);
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
                 'currency' => 'USD',
                 'configuration' => [
                     'deliveryInformation' => 'USD instructions',
                 ],
             ], [
-                'storeId' => (string) self::STORE_ID,
+                'X-Store-Hash' => self::STORE_HASH,
             ])->assertOk()
             ->assertJsonPath('data.configuration.deliveryInformation', 'USD instructions')
             ->assertDontSee('EUR instructions')
@@ -936,8 +936,8 @@ class StorefrontPaymentMethodsTest extends TestCase
             );
         };
 
-        $dashboard = $this->withoutMiddleware();
-        $headers = ['storeId' => (string) self::STORE_ID];
+        $dashboard = $this->dashboard();
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
 
         $dashboard->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
             'currency' => 'USD',
@@ -1042,16 +1042,16 @@ class StorefrontPaymentMethodsTest extends TestCase
             ['US'],
             ['*']
         );
-        $headers = ['storeId' => (string) self::STORE_ID];
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
                 'currency' => 'GBP',
                 'availableCountries' => ['allCountries' => false],
                 'configuration' => ['deliveryInformation' => 'GBP COD instructions'],
             ], $headers)->assertStatus(422);
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
                 'currency' => 'GBP',
                 'availableCountries' => [
@@ -1068,14 +1068,14 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertSame(['AS', 'AD', 'AO'], $gbpSettings['available_countries']['countries']);
         $this->assertSame(['US'], $method->fresh()->available_countries['countries']);
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->getJson('/api/dashboard/payment-settings/cash_on_delivery?currency=GBP', $headers)
             ->assertOk()
             ->assertJsonPath('data.availableCountries.allCountries', false)
             ->assertJsonPath('data.availableCountries.countries', ['AS', 'AD', 'AO'])
             ->assertDontSee('currencySettings');
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
                 'currency' => 'USD',
                 'availableCountries' => [
@@ -1108,7 +1108,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             'X-Store-Hash' => self::STORE_HASH,
         ])->assertOk()->assertJsonCount(0, 'data.paymentMethods');
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
                 'currency' => 'EUR',
                 'availableCountries' => [
@@ -1151,11 +1151,11 @@ class StorefrontPaymentMethodsTest extends TestCase
         $disconnector->shouldNotReceive('disconnectForStoreId');
         $this->app->instance(StripeAccountDisconnector::class, $disconnector);
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/stripe/disable', [
                 'currency' => 'USD',
             ], [
-                'storeId' => (string) self::STORE_ID,
+                'X-Store-Hash' => self::STORE_HASH,
             ])->assertOk()
             ->assertJsonPath('data.isEnabled', false)
             ->assertJsonPath('data.isConfigured', false);
@@ -1183,9 +1183,9 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->with(self::STORE_ID);
         $this->app->instance(StripeAccountDisconnector::class, $disconnector);
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/stripe/disable', [], [
-                'storeId' => (string) self::STORE_ID,
+                'X-Store-Hash' => self::STORE_HASH,
             ])->assertOk()
             ->assertJsonPath('data.isEnabled', false)
             ->assertJsonPath('data.isConfigured', false);
@@ -1237,12 +1237,12 @@ class StorefrontPaymentMethodsTest extends TestCase
         $bankDeposit = $this->method('bank_deposit', true, true, [
             'account_information' => 'Unrelated bank details',
         ], [], null, ['*']);
-        $headers = ['storeId' => (string) self::STORE_ID];
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
         $storefront = fn (string $query) => $this->withMiddleware()
             ->getJson('/api/web/payment-methods' . $query, ['X-Store-Hash' => self::STORE_HASH]);
 
         // Currency-scoped disable (the dashboard's per-currency toggle).
-        $this->withoutMiddleware()->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
+        $this->dashboard()->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
             'currency' => 'USD',
             'availableCountries' => ['allCountries' => false, 'countries' => ['US']],
             'configuration' => ['deliveryInformation' => 'Old USD instructions'],
@@ -1250,7 +1250,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         $storefront('?currency=USD&country=US')->assertOk()
             ->assertSee('Old USD instructions');
 
-        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/disable', [
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/disable', [
             'currency' => 'USD',
         ], $headers)->assertOk()
             ->assertJsonPath('data.isEnabled', false)
@@ -1261,22 +1261,22 @@ class StorefrontPaymentMethodsTest extends TestCase
             ['isEnabled' => false, 'isConfigured' => false],
             $method->fresh()->configuration['currencySettings']['USD']
         );
-        $this->withoutMiddleware()->getJson('/api/dashboard/payment-settings/cash_on_delivery?currency=USD', $headers)
+        $this->dashboard()->getJson('/api/dashboard/payment-settings/cash_on_delivery?currency=USD', $headers)
             ->assertOk()->assertJsonPath('data.configuration', [])
             ->assertDontSee('Old USD instructions');
         $storefront('?currency=USD&country=US')->assertOk()
             ->assertJsonMissing(['methodCode' => 'cash_on_delivery'])
             ->assertDontSee('Old USD instructions');
-        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/enable', [
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/enable', [
             'currency' => 'USD',
         ], $headers)->assertStatus(422);
 
         // Re-enabling requires fresh configuration; no stale value returns.
-        $this->withoutMiddleware()->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
+        $this->dashboard()->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
             'currency' => 'USD',
             'configuration' => ['deliveryInformation' => 'New USD instructions'],
         ], $headers)->assertOk();
-        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/enable', [
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/enable', [
             'currency' => 'USD',
         ], $headers)->assertOk()->assertJsonPath('data.isEnabled', true);
         $storefront('?currency=USD&country=CA')->assertOk()
@@ -1284,7 +1284,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->assertDontSee('Old USD instructions');
 
         // Global disable (no currency) clears every saved setting.
-        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/disable', [], $headers)
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/disable', [], $headers)
             ->assertOk()->assertJsonPath('data.isEnabled', false);
         $stored = $method->fresh();
         $this->assertNull($stored->configuration);
@@ -1294,7 +1294,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         $storefront('')->assertOk()->assertJsonMissing(['methodCode' => 'cash_on_delivery']);
         $storefront('?currency=USD')->assertOk()->assertJsonMissing(['methodCode' => 'cash_on_delivery']);
 
-        $this->withoutMiddleware()->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
+        $this->dashboard()->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
             'configuration' => ['deliveryInformation' => 'Re-enabled instructions'],
         ], $headers)->assertOk()->assertJsonPath('data.isEnabled', true);
         $storefront('')->assertOk()->assertSee('Re-enabled instructions')
@@ -1333,8 +1333,8 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->storefrontStripe('GBP')->assertJsonPath('data.paymentMethods.0.stripeAccountId', 'acct_gbp_old');
 
         Http::fake(['https://connect.stripe.com/oauth/deauthorize' => Http::response([], 200)]);
-        $headers = ['storeId' => (string) self::STORE_ID];
-        $this->withoutMiddleware()
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'GBP'], $headers)
             ->assertOk()
             ->assertJsonPath('data.isEnabled', false)
@@ -1347,17 +1347,10 @@ class StorefrontPaymentMethodsTest extends TestCase
         Http::assertSentCount(1);
         Http::assertSent(fn ($request) => ($request['stripe_user_id'] ?? null) === 'acct_gbp_old');
 
-        $gbp = \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first();
-        $this->assertFalse($gbp->is_connected);
-        $this->assertFalse($gbp->is_enabled);
-        $this->assertFalse($gbp->is_configured);
-        $this->assertNull($gbp->stripe_account_id);
-        $this->assertNull($gbp->credentials);
-        $this->assertSame([], $gbp->configuration);
-        $this->assertNull($gbp->available_countries);
-        $this->assertNull($gbp->account_status);
-        $this->assertFalse((bool) DB::connection('central')->table('stripe_currency_accounts')
-            ->where('stripe_account_id', 'acct_gbp_old')->value('is_active'));
+        // The complete connection record is removed from both owning tables.
+        $this->assertNull(\App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first());
+        $this->assertFalse(DB::connection('central')->table('stripe_currency_accounts')
+            ->where('currency', 'GBP')->exists());
         $this->assertSame(
             ['isEnabled' => false, 'isConfigured' => false],
             $method->fresh()->configuration['currencySettings']['GBP']
@@ -1375,7 +1368,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             $this->fail('A disabled Stripe currency must not produce checkout options.');
         } catch (\App\Exceptions\StripeAccountUnavailableException) {
         }
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/stripe/enable', ['currency' => 'GBP'], $headers)
             ->assertStatus(422);
 
@@ -1391,11 +1384,11 @@ class StorefrontPaymentMethodsTest extends TestCase
         app(\App\Services\StripeCurrencyConnectionService::class)->connect(self::STORE_ID, 'GBP', [
             'stripe_user_id' => 'acct_gbp_new', 'access_token' => 'gbp-new-token', 'livemode' => false,
         ], $this->verifiedStatus('GBP'));
-        $this->withoutMiddleware()->postJson('/api/dashboard/payment-settings/stripe', [
+        $this->dashboard()->postJson('/api/dashboard/payment-settings/stripe', [
             'currency' => 'GBP',
             'configuration' => ['transactionType' => 'authorize_capture', 'paymentMethods' => ['card' => true]],
         ], $headers)->assertOk();
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/stripe/enable', ['currency' => 'GBP'], $headers)
             ->assertOk()->assertJsonPath('data.isEnabled', true)
             ->assertJsonPath('data.connection.accountId', 'acct_gbp_new')
@@ -1452,13 +1445,13 @@ class StorefrontPaymentMethodsTest extends TestCase
             ],
         ], [], null, ['*']);
         $this->currencyConnection('USD', 'acct_usd_flaky', true, true, ['payment_methods' => ['card' => true]]);
-        $headers = ['storeId' => (string) self::STORE_ID];
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
 
         Http::fakeSequence('https://connect.stripe.com/oauth/deauthorize')
             ->push(['error' => 'unavailable'], 503)
             ->push([], 200);
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'USD'], $headers)
             ->assertStatus(422)
             ->assertJsonPath('status', false);
@@ -1470,14 +1463,12 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertFalse(app(StripePaymentSettingsResolver::class)->isActive(self::STORE_ID, 'USD'));
         $this->storefrontStripe('USD')->assertJsonCount(0, 'data.paymentMethods');
 
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'USD'], $headers)
             ->assertOk()->assertJsonPath('data.connection.connected', false);
 
-        $connection = $connection->fresh();
-        $this->assertFalse($connection->is_connected);
-        $this->assertNull($connection->credentials);
-        $this->assertNull($connection->stripe_account_id);
+        $this->assertNull($connection->fresh());
+        $this->assertFalse(DB::connection('central')->table('stripe_currency_accounts')->where('currency', 'USD')->exists());
         Http::assertSentCount(2);
     }
 
@@ -1517,8 +1508,8 @@ class StorefrontPaymentMethodsTest extends TestCase
         }
 
         // ?status filtering still applies, with providers on what remains.
-        $this->withoutMiddleware()
-            ->getJson('/api/dashboard/currencies?status=disabled', ['storeId' => (string) self::STORE_ID])
+        $this->dashboard()
+            ->getJson('/api/dashboard/currencies?status=disabled', ['X-Store-Hash' => self::STORE_HASH])
             ->assertOk()->assertJsonCount(0, 'data.additional')
             ->assertJsonPath('data.default.paymentProviders.0.methodCode', 'stripe');
     }
@@ -1526,12 +1517,12 @@ class StorefrontPaymentMethodsTest extends TestCase
     public function test_disabled_providers_disappear_from_the_matching_currency_responses(): void
     {
         $this->currencyProvidersScenario();
-        $headers = ['storeId' => (string) self::STORE_ID];
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
         $codes = fn ($response, string $currency) => array_column($this->providersFor($response, $currency), 'methodCode');
 
         // Disabling Stripe for GBP affects GBP only.
         Http::fake(['https://connect.stripe.com/oauth/deauthorize' => Http::response([], 200)]);
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'GBP'], $headers)
             ->assertOk();
         $response = $this->dashboardCurrencies();
@@ -1541,7 +1532,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         }
 
         // Disabling bank deposit for GBP leaves GBP with no providers.
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/bank_deposit/disable', ['currency' => 'GBP'], $headers)
             ->assertOk();
         $response = $this->dashboardCurrencies();
@@ -1549,7 +1540,7 @@ class StorefrontPaymentMethodsTest extends TestCase
 
         // Disabling a default-currency provider removes it from USD and every
         // display-only currency.
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/cash_on_delivery/disable', [], $headers)
             ->assertOk();
         $response = $this->dashboardCurrencies();
@@ -1610,24 +1601,24 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->additionalCurrencies();
         (new \Database\Seeders\PaymentMethodsSeeder())->run(self::STORE_ID);
         $this->assertNull(StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->first()->available_currencies);
-        $headers = ['storeId' => (string) self::STORE_ID];
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
 
         // OAuth callback persistence, then the dashboard Stripe and offline saves.
         $this->stripeOauthCallback('USD', 'acct_usd_seeded');
         $this->stripeOauthCallback('GBP', 'acct_gbp_seeded');
         foreach (['USD', 'GBP'] as $currency) {
-            $this->withoutMiddleware()->putJson('/api/dashboard/payment-settings/stripe/configuration', [
+            $this->dashboard()->putJson('/api/dashboard/payment-settings/stripe/configuration', [
                 'currency' => $currency, 'configuration' => ['paymentMethods' => ['card' => true]],
             ], $headers)->assertOk();
         }
         foreach (['cash_on_delivery' => 'deliveryInformation', 'bank_deposit' => 'accountInformation'] as $code => $field) {
-            $this->withoutMiddleware()->postJson("/api/dashboard/payment-settings/{$code}", [
+            $this->dashboard()->postJson("/api/dashboard/payment-settings/{$code}", [
                 'currency' => 'USD',
                 'availableCountries' => ['allCountries' => false, 'countries' => ['US', 'CA']],
                 'configuration' => [$field => "USD {$code} instructions"],
             ], $headers)->assertOk()->assertJsonPath('data.isEnabled', true);
         }
-        $this->withoutMiddleware()->postJson('/api/dashboard/payment-settings/bank_deposit', [
+        $this->dashboard()->postJson('/api/dashboard/payment-settings/bank_deposit', [
             'currency' => 'GBP', 'configuration' => ['accountInformation' => 'GBP bank'],
         ], $headers)->assertOk();
 
@@ -1657,9 +1648,9 @@ class StorefrontPaymentMethodsTest extends TestCase
 
         // Disabling providers removes them from the matching currencies.
         Http::fake(['https://connect.stripe.com/oauth/deauthorize' => Http::response([], 200)]);
-        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'USD'], $headers)->assertOk();
-        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/disable', ['currency' => 'USD'], $headers)->assertOk();
-        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/bank_deposit/disable', ['currency' => 'GBP'], $headers)->assertOk();
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'USD'], $headers)->assertOk();
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/disable', ['currency' => 'USD'], $headers)->assertOk();
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/bank_deposit/disable', ['currency' => 'GBP'], $headers)->assertOk();
         $this->assertStorefrontMatchesDashboard([
             'USD' => ['bank_deposit'],
             'PKR' => ['bank_deposit'],
@@ -1676,10 +1667,10 @@ class StorefrontPaymentMethodsTest extends TestCase
         // Re-enabling Stripe for USD (reconnect + save) brings it back.
         StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->update(['available_currencies' => null]);
         $this->stripeOauthCallback('USD', 'acct_usd_reconnected');
-        $this->withoutMiddleware()->putJson('/api/dashboard/payment-settings/stripe/configuration', [
+        $this->dashboard()->putJson('/api/dashboard/payment-settings/stripe/configuration', [
             'currency' => 'USD', 'configuration' => ['paymentMethods' => ['card' => true]],
         ], $headers)->assertOk();
-        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/stripe/enable', ['currency' => 'USD'], $headers)->assertOk();
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/stripe/enable', ['currency' => 'USD'], $headers)->assertOk();
         $this->assertStorefrontMatchesDashboard(['USD' => ['stripe'], 'PKR' => ['stripe'], 'GBP' => ['stripe']]);
     }
 
@@ -1689,6 +1680,23 @@ class StorefrontPaymentMethodsTest extends TestCase
      * CopyStoresToCentralRegistry never copied stripe_account_id centrally
      * and no per-currency connection rows exist.
      */
+    /**
+     * Dashboard calls without auth/tenant/permission middleware. The store
+     * is still resolved from X-Store-Hash by ResolveStoreByHash, as in
+     * production; no client-supplied store ID is accepted.
+     */
+    private function dashboard(): self
+    {
+        return $this->withoutMiddleware([
+            \App\Http\Middleware\Authenticate::class,
+            \Illuminate\Auth\Middleware\Authenticate::class,
+            \App\Http\Middleware\CheckPermission::class,
+            \App\Http\Middleware\ConnectTenantDatabase::class,
+            \App\Http\Middleware\ResolveDashboardTenant::class,
+            \App\Http\Middleware\LogStaffSettingsChange::class,
+        ]);
+    }
+
     private function legacyRegistryStore(): void
     {
         $this->additionalCurrencies();
@@ -1734,7 +1742,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->assertDontSee('PRE-REGISTRY-TOKEN');
 
         // Per-currency Stripe settings are honoured in platform mode too.
-        $headers = ['storeId' => (string) self::STORE_ID];
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
         $method = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->first();
         $configuration = $method->configuration;
         $configuration['currencySettings'] = [
@@ -1751,12 +1759,12 @@ class StorefrontPaymentMethodsTest extends TestCase
         ]);
 
         // Disabling Stripe for a currency removes it from that currency only.
-        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'GBP'], $headers)->assertOk();
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'GBP'], $headers)->assertOk();
         $this->assertStorefrontMatchesDashboard([
             'USD' => ['stripe', 'cash_on_delivery'],
             'GBP' => ['bank_deposit'],
         ]);
-        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'USD'], $headers)->assertOk();
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'USD'], $headers)->assertOk();
         $this->assertStorefrontMatchesDashboard([
             'USD' => ['cash_on_delivery'],
             'PKR' => ['cash_on_delivery'],
@@ -1989,7 +1997,7 @@ class StorefrontPaymentMethodsTest extends TestCase
     {
         $dynamicMode = $connect && $dynamic;
         $this->suppliedRecordsStore($dynamicMode);
-        $headers = ['storeId' => (string) self::STORE_ID];
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
         $stripe = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->first();
         $setStripe = function (string $currency, array $entry) use ($stripe): void {
             $stripe->refresh();
@@ -2038,7 +2046,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         }
 
         // COD country restriction for USD: only US.
-        $this->withoutMiddleware()->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
+        $this->dashboard()->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
             'currency' => 'USD',
             'availableCountries' => ['allCountries' => false, 'countries' => ['US']],
             'configuration' => ['deliveryInformation' => 'USD courier'],
@@ -2047,7 +2055,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertNotContains('cash_on_delivery', $this->providerCodes(['USD/CA'])['storefront']['USD/CA']);
 
         // Disabling COD for EUR removes it from EUR only.
-        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/disable', ['currency' => 'EUR'], $headers)->assertOk();
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/disable', ['currency' => 'EUR'], $headers)->assertOk();
         $codes = $this->providerCodes(['EUR/DE', 'USD/US']);
         $this->assertNotContains('cash_on_delivery', $codes['storefront']['EUR/DE']);
         $this->assertNotContains('cash_on_delivery', $codes['dashboard']['EUR']);
@@ -2120,8 +2128,8 @@ class StorefrontPaymentMethodsTest extends TestCase
 
         // Disabling Stripe removes it from USD and the display-only currencies.
         Http::fake(['https://connect.stripe.com/oauth/deauthorize' => Http::response([], 200)]);
-        $this->withoutMiddleware()
-            ->patchJson('/api/dashboard/payment-settings/stripe/disable', [], ['storeId' => (string) self::STORE_ID])
+        $this->dashboard()
+            ->patchJson('/api/dashboard/payment-settings/stripe/disable', [], ['X-Store-Hash' => self::STORE_HASH])
             ->assertOk();
         $response = $this->dashboardCurrencies();
         foreach (['USD', 'PKR', 'EUR', 'ZAR'] as $currency) {
@@ -2157,7 +2165,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->additionalCurrencies();
         $this->method('stripe', false, false, [], [], null, ['*']);
         $service = app(\App\Services\StripeCurrencyConnectionService::class);
-        $headers = ['storeId' => (string) self::STORE_ID];
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
 
         // Connected but not yet enabled: excluded everywhere.
         $service->connect(self::STORE_ID, 'USD', [
@@ -2172,7 +2180,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         }
 
         // Enabling USD makes it appear for USD and the display-only currencies.
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/stripe/enable', ['currency' => 'USD'], $headers)
             ->assertOk();
         $response = $this->dashboardCurrencies();
@@ -2183,7 +2191,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertSame([], $this->providersFor($response, 'ZAR'));
 
         // GBP is listed only once enabled for GBP itself.
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/stripe/enable', ['currency' => 'GBP'], $headers)
             ->assertOk();
         $this->assertSame(['stripe'], array_column($this->providersFor($this->dashboardCurrencies(), 'GBP'), 'methodCode'));
@@ -2195,7 +2203,7 @@ class StorefrontPaymentMethodsTest extends TestCase
 
         // Disabling USD removes it from USD and the display-only currencies.
         Http::fake(['https://connect.stripe.com/oauth/deauthorize' => Http::response([], 200)]);
-        $this->withoutMiddleware()
+        $this->dashboard()
             ->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'USD'], $headers)
             ->assertOk();
         $response = $this->dashboardCurrencies();
@@ -2275,8 +2283,8 @@ class StorefrontPaymentMethodsTest extends TestCase
 
     private function dashboardCurrencies()
     {
-        return $this->withoutMiddleware()
-            ->getJson('/api/dashboard/currencies', ['storeId' => (string) self::STORE_ID])
+        return $this->dashboard()
+            ->getJson('/api/dashboard/currencies', ['X-Store-Hash' => self::STORE_HASH])
             ->assertOk()
             ->assertJsonPath('status', true);
     }
@@ -2819,7 +2827,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             'stripe_account_id' => 'acct_legacy', 'stripe_livemode' => false,
         ]);
         DB::connection('central')->table('stripe_currency_accounts')->insert([
-            'store_id' => 1, 'currency' => 'USD', 'stripe_account_id' => 'acct_registry',
+            'store_id' => self::STORE_ID, 'currency' => 'USD', 'stripe_account_id' => 'acct_registry',
             'connection_type' => 'standard', 'livemode' => true, 'is_active' => true,
             'created_at' => now(), 'updated_at' => now(),
         ]);
@@ -2835,7 +2843,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         $output = Artisan::output();
 
         $this->assertSame(0, $exitCode);
-        $this->assertStringContainsString('"centralStoreId":1', $output);
+        $this->assertStringContainsString('"storeId":' . self::STORE_ID, $output);
         $this->assertStringContainsString('"storeHash":"' . self::STORE_HASH . '"', $output);
         $this->assertStringContainsString('"currency":"USD"', $output);
         $this->assertStringContainsString('"existingStripeAccountId":"acct_usd"', $output);
@@ -2879,7 +2887,7 @@ class StorefrontPaymentMethodsTest extends TestCase
     {
         $this->prepareBackfill('acct_usd');
         DB::connection('central')->table('stripe_currency_accounts')->insert([
-            'store_id' => 1, 'currency' => 'USD', 'stripe_account_id' => 'acct_usd',
+            'store_id' => self::STORE_ID, 'currency' => 'USD', 'stripe_account_id' => 'acct_usd',
             'connection_type' => 'standard', 'livemode' => false, 'is_active' => false,
             'created_at' => now(), 'updated_at' => now(),
         ]);
@@ -3009,7 +3017,6 @@ class StorefrontPaymentMethodsTest extends TestCase
 
     private function currencyConnection(string $currency, string $accountId, bool $enabled, bool $configured, array $configuration, bool $livemode = false): void
     {
-        $centralStore = DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->first();
         \App\Models\StoreStripeCurrencyConnection::create([
             'store_id' => self::STORE_ID, 'currency' => $currency, 'stripe_account_id' => $accountId,
             'connection_type' => 'standard', 'livemode' => $livemode, 'is_connected' => true,
@@ -3018,7 +3025,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             'credentials' => ['stripe_user_id' => $accountId, 'access_token' => 'test-token-' . $accountId, 'livemode' => $livemode],
         ]);
         DB::connection('central')->table('stripe_currency_accounts')->insert([
-            'store_id' => $centralStore->id, 'currency' => $currency, 'stripe_account_id' => $accountId,
+            'store_id' => self::STORE_ID, 'currency' => $currency, 'stripe_account_id' => $accountId,
             'connection_type' => 'standard', 'livemode' => $livemode, 'is_active' => true,
             'created_at' => now(), 'updated_at' => now(),
         ]);

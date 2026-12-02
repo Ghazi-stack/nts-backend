@@ -43,6 +43,14 @@ class TenantProvisioningService
             );
         }
 
+        // Tenant records (including payment methods) are owned by the store
+        // ID, stores.legacy_store_id. stores.id is never substituted for it.
+        if ((int) ($store->legacy_store_id ?? 0) < 1) {
+            throw new RuntimeException(
+                'Store has no legacy_store_id; it cannot be provisioned.'
+            );
+        }
+
         $database = 'tenant_' . $registryStoreId . '_'
             . Str::lower(Str::random(12));
 
@@ -160,9 +168,7 @@ class TenantProvisioningService
             $this->schemaInstaller->install($registryStoreId);
 
             $this->tenantRoleSeeder->run();
-            $tenantStoreId = (int) (
-                $store->legacy_store_id ?? $registryStoreId
-            );
+            $tenantStoreId = (int) $store->legacy_store_id;
 
             $this->paymentMethodsSeeder->run($tenantStoreId);
             $this->paymentMethodsCurrencyBackfillSeeder->run($tenantStoreId);

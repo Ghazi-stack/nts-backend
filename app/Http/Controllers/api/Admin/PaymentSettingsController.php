@@ -70,7 +70,8 @@ class PaymentSettingsController extends Controller
 
     private function getStoreId(): int
     {
-        $storeId = current_store_id();
+        // Store ID = stores.legacy_store_id of the X-Store-Hash store.
+        $storeId = app(\App\Services\StoreIdentity::class)->storeIdForRequest(request());
 
         if (!$storeId) {
             abort(response()->json([

@@ -35,7 +35,8 @@ class StorefrontPaymentMethodController extends Controller
             ], 422);
         }
 
-        $storeId = (int) current_store_id();
+        // Store ID = stores.legacy_store_id of the X-Store-Hash store.
+        $storeId = (int) app(\App\Services\StoreIdentity::class)->storeIdForRequest($request);
         if ($storeId < 1) {
             return response()->json([
                 'status' => false,

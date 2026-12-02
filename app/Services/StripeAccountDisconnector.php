@@ -16,11 +16,8 @@ class StripeAccountDisconnector
 
     public function disconnectForStoreId(int $storeId): void
     {
-        $store = DB::connection('central')
-            ->table('stores')
-            ->where('legacy_store_id', $storeId)
-            ->where('provisioning_status', 'active')
-            ->first();
+        // Store ID (legacy_store_id) -> its active central row.
+        $store = app(StripeCurrencyConnectionResolver::class)->centralStoreForTenantId($storeId);
 
         if (!$store) {
             throw new RuntimeException('Active store not found.');
@@ -29,9 +26,7 @@ class StripeAccountDisconnector
         try {
             $this->tenantResolver->connectByStoreHash($store->store_hash);
 
-            $tenantStoreId = (int) (
-                $store->legacy_store_id ?? $store->id
-            );
+            $tenantStoreId = $storeId;
 
             $defaultCurrency = app(StripeCurrencyConnectionResolver::class)->defaultCurrency($tenantStoreId);
             $currencyConnection = $defaultCurrency
@@ -130,7 +125,7 @@ class StripeAccountDisconnector
             // Clear central Stripe connection details.
             DB::connection('central')
                 ->table('stores')
-                ->where('id', $store->id)
+                ->where('legacy_store_id', $storeId)
                 ->update([
                     'stripe_account_id' => null,
                     'stripe_livemode' => null,

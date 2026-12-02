@@ -38,16 +38,18 @@ class StripeCurrencyConnectionService
             throw new RuntimeException('Active store not found.');
         }
 
+        // One account belongs to one store currency. The same account may be
+        // reconnected to that currency, including in the other environment.
         $existingAccount = DB::connection('central')
             ->table('stripe_currency_accounts')
             ->where('stripe_account_id', $accountId)
-            ->where('is_active', true)
             ->first();
 
-        if ($existingAccount && ((int) $existingAccount->store_id !== (int) $centralStore->id
-            || strtoupper((string) $existingAccount->currency) !== $currency
-            || (bool) $existingAccount->livemode !== $livemode)) {
+        if ($existingAccount && (int) $existingAccount->store_id !== $storeId) {
             throw new RuntimeException('This Stripe account is already associated with another store.');
+        }
+        if ($existingAccount && strtoupper((string) $existingAccount->currency) !== $currency) {
+            throw new RuntimeException('This Stripe account is already connected to another currency of this store.');
         }
 
         $method = StorePaymentMethod::forStore($storeId)
@@ -128,36 +130,47 @@ class StripeCurrencyConnectionService
             $duplicate = DB::connection('central')
                 ->table('stripe_currency_accounts')
                 ->where('stripe_account_id', $accountId)
-                ->where('store_id', '!=', $centralStore->id)
+                ->where('store_id', '!=', $storeId)
                 ->exists();
 
             if ($duplicate) {
                 throw new RuntimeException('This Stripe account is already associated with another store.');
             }
 
-            DB::connection('central')
-                ->table('stripe_currency_accounts')
-                ->where('store_id', $centralStore->id)
-                ->where('currency', $currency)
-                ->where('is_active', true)
-                ->update(['is_active' => false, 'updated_at' => now()]);
-
-            $existing = DB::connection('central')
+            $sameAccountElsewhere = DB::connection('central')
                 ->table('stripe_currency_accounts')
                 ->where('stripe_account_id', $accountId)
-                ->first();
+                ->where(fn ($query) => $query->where('store_id', '!=', $storeId)
+                    ->orWhere('currency', '!=', $currency))
+                ->exists();
+
+            if ($sameAccountElsewhere) {
+                throw new RuntimeException('This Stripe account is already associated with a different store or currency.');
+            }
+
+            // Exactly one record per store currency: reconnecting (another
+            // account, or the other environment) updates it in place.
+            $rows = DB::connection('central')
+                ->table('stripe_currency_accounts')
+                ->where('store_id', $storeId)
+                ->where('currency', $currency)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+            $existing = $rows->firstWhere('stripe_account_id', $accountId) ?? $rows->first();
 
             if ($existing) {
-                if (strtoupper((string) $existing->currency) !== $currency
-                    || (bool) $existing->livemode !== $livemode) {
-                    throw new RuntimeException('This Stripe account is already associated with a different currency or environment.');
-                }
+                DB::connection('central')
+                    ->table('stripe_currency_accounts')
+                    ->where('store_id', $storeId)
+                    ->where('currency', $currency)
+                    ->where('id', '!=', $existing->id)
+                    ->delete();
                 DB::connection('central')
                     ->table('stripe_currency_accounts')
                     ->where('id', $existing->id)
                     ->update([
-                        'store_id' => $centralStore->id,
-                        'currency' => $currency,
+                        'stripe_account_id' => $accountId,
                         'connection_type' => $oauthData['connection_type'] ?? 'standard',
                         'livemode' => $livemode,
                         'is_active' => true,
@@ -166,7 +179,7 @@ class StripeCurrencyConnectionService
                     ]);
             } else {
                 DB::connection('central')->table('stripe_currency_accounts')->insert([
-                    'store_id' => $centralStore->id,
+                    'store_id' => $storeId,
                     'currency' => $currency,
                     'stripe_account_id' => $accountId,
                     'connection_type' => $oauthData['connection_type'] ?? 'standard',
@@ -183,7 +196,7 @@ class StripeCurrencyConnectionService
             // replace that legacy account reference.
             if ($this->resolver->defaultCurrency($storeId) === $currency) {
                 DB::connection('central')->table('stores')
-                    ->where('id', $centralStore->id)
+                    ->where('legacy_store_id', $storeId)
                     ->update([
                         'stripe_account_id' => $accountId,
                         'stripe_livemode' => $livemode,
@@ -218,60 +231,87 @@ class StripeCurrencyConnectionService
             ->forCurrency($currency)
             ->first();
 
-        if (!$connection || !$connection->is_connected) {
+        $accountId = null;
+        if ($connection && $connection->is_connected && !empty($connection->stripe_account_id)) {
+            // Revoke the account this store's own currency record holds.
+            $accountId = (string) $connection->stripe_account_id;
+            $credentials = $connection->credentials ?? [];
+            if (!hash_equals($accountId, (string) ($credentials['stripe_user_id'] ?? ''))) {
+                throw new RuntimeException('Connected Stripe currency account could not be resolved.');
+            }
+            $environment = $connection->livemode ? 'live' : 'sandbox';
+
+            $stripeConfig = config("services.stripe.connect.{$environment}", []);
+            $secret = $stripeConfig['secret'] ?? null;
+            $clientId = $stripeConfig['client_id'] ?? null;
+            if (!$secret || !$clientId) {
+                throw new RuntimeException('Stripe platform configuration is incomplete.');
+            }
+
+            $response = Http::withBasicAuth($secret, '')
+                ->asForm()
+                ->timeout(30)
+                ->post('https://connect.stripe.com/oauth/deauthorize', [
+                    'client_id' => $clientId,
+                    'stripe_user_id' => $accountId,
+                ]);
+
+            if (!$response->successful()) {
+                Log::error('Stripe currency deauthorization failed', [
+                    'store_id' => $storeId,
+                    'currency' => $currency,
+                    'environment' => $environment,
+                    'status' => $response->status(),
+                ]);
+                throw new RuntimeException('Stripe could not revoke this currency connection.');
+            }
+        }
+
+        $this->removeConnection($storeId, $currency, $accountId);
+    }
+
+    /**
+     * Delete a store currency's Stripe connection: the tenant
+     * store_stripe_currency_connections row (credentials, settings, status)
+     * and the central stripe_currency_accounts record, and mark the
+     * currency's Stripe settings disabled and unconfigured so no mode keeps
+     * offering Stripe for it. Idempotent: a retry finishes a partial removal.
+     * Payments keep their own account snapshot; webhook history is untouched.
+     */
+    private function removeConnection(int $storeId, string $currency, ?string $accountId): void
+    {
+        DB::connection('tenant')->transaction(function () use ($storeId, $currency) {
+            StoreStripeCurrencyConnection::forStore($storeId)->forCurrency($currency)->delete();
+
+            $method = StorePaymentMethod::forStore($storeId)
+                ->where('method_code', 'stripe')
+                ->lockForUpdate()
+                ->first();
+            if ($method) {
+                $configuration = $method->configuration ?? [];
+                $settings = $configuration['currencySettings'] ?? [];
+                $settings = is_array($settings) ? $settings : [];
+                $settings[$currency] = ['isEnabled' => false, 'isConfigured' => false];
+                $configuration['currencySettings'] = $settings;
+                $method->configuration = $configuration;
+                $method->save();
+            }
+        });
+
+        $centralStore = $this->resolver->centralStoreForTenantId($storeId);
+        if (!$centralStore) {
             return;
         }
 
-        $account = $this->resolver->resolve($storeId, $currency);
-        if (!$account) {
-            throw new RuntimeException('Connected Stripe currency account could not be resolved.');
-        }
-
-        $stripeConfig = config("services.stripe.connect.{$account['environment']}", []);
-        $secret = $stripeConfig['secret'] ?? null;
-        $clientId = $stripeConfig['client_id'] ?? null;
-        if (!$secret || !$clientId) {
-            throw new RuntimeException('Stripe platform configuration is incomplete.');
-        }
-
-        $response = Http::withBasicAuth($secret, '')
-            ->asForm()
-            ->timeout(30)
-            ->post('https://connect.stripe.com/oauth/deauthorize', [
-                'client_id' => $clientId,
-                'stripe_user_id' => $account['stripeAccountId'],
-            ]);
-
-        if (!$response->successful()) {
-            Log::error('Stripe currency deauthorization failed', [
-                'store_id' => $storeId,
-                'currency' => $currency,
-                'environment' => $account['environment'],
-                'status' => $response->status(),
-            ]);
-            throw new RuntimeException('Stripe could not revoke this currency connection.');
-        }
-
-        DB::connection('tenant')->transaction(function () use ($connection) {
-            $connection->credentials = null;
-            $connection->stripe_account_id = null;
-            $connection->is_connected = false;
-            $connection->is_enabled = false;
-            $connection->is_configured = false;
-            $connection->save();
-        });
-
         DB::connection('central')->table('stripe_currency_accounts')
-            ->where('store_id', $account['centralStoreId'] ?? 0)
+            ->where('store_id', $storeId)
             ->where('currency', $currency)
-            ->where('stripe_account_id', $account['stripeAccountId'])
-            ->update(['is_active' => false, 'updated_at' => now()]);
+            ->delete();
 
-        $centralStore = $this->resolver->centralStoreForTenantId($storeId);
-        if ($centralStore
-            && hash_equals((string) ($centralStore->stripe_account_id ?? ''), $account['stripeAccountId'])) {
+        if ($accountId !== null
+            && hash_equals((string) ($centralStore->stripe_account_id ?? ''), $accountId)) {
             DB::connection('central')->table('stores')
-                ->where('id', $centralStore->id)
+                ->where('legacy_store_id', $storeId)
                 ->update([
                     'stripe_account_id' => null,
                     'stripe_livemode' => null,
@@ -311,26 +351,18 @@ class StripeCurrencyConnectionService
     /**
      * The merchant revoked the platform's access in Stripe
      * (account.application.deauthorized). Access is already gone, so the
-     * local connection is closed without calling Stripe. Historical payment
+     * local connection is removed without calling Stripe. Historical payment
      * snapshots are not touched.
      */
     public function markRevoked(int $storeId, string $accountId): int
     {
-        $connections = StoreStripeCurrencyConnection::forStore($storeId)
+        $currencies = StoreStripeCurrencyConnection::forStore($storeId)
             ->where('stripe_account_id', $accountId)
-            ->get();
+            ->pluck('currency');
 
-        DB::connection('tenant')->transaction(function () use ($connections) {
-            foreach ($connections as $connection) {
-                $connection->credentials = null;
-                $connection->stripe_account_id = null;
-                $connection->is_connected = false;
-                $connection->is_enabled = false;
-                $connection->is_configured = false;
-                $connection->account_status = null;
-                $connection->save();
-            }
-        });
+        foreach ($currencies as $currency) {
+            $this->removeConnection($storeId, strtoupper((string) $currency), $accountId);
+        }
 
         // Pre-registry stores kept the account on the stripe payment method.
         $method = StorePaymentMethod::forStore($storeId)->where('method_code', 'stripe')->first();
@@ -341,13 +373,13 @@ class StripeCurrencyConnectionService
         $centralStore = $this->resolver->centralStoreForTenantId($storeId);
         if ($centralStore) {
             DB::connection('central')->table('stripe_currency_accounts')
-                ->where('store_id', $centralStore->id)
+                ->where('store_id', $storeId)
                 ->where('stripe_account_id', $accountId)
-                ->update(['is_active' => false, 'updated_at' => now()]);
+                ->delete();
 
             if (hash_equals((string) ($centralStore->stripe_account_id ?? ''), $accountId)) {
                 DB::connection('central')->table('stores')
-                    ->where('id', $centralStore->id)
+                    ->where('legacy_store_id', $storeId)
                     ->update([
                         'stripe_account_id' => null,
                         'stripe_livemode' => null,
@@ -357,7 +389,7 @@ class StripeCurrencyConnectionService
             }
         }
 
-        return $connections->count();
+        return $currencies->count();
     }
 
     private function legacyEntry(?StorePaymentMethod $method, string $currency, int $storeId): array

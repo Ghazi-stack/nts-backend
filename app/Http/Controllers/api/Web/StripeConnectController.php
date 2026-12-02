@@ -25,6 +25,24 @@ class StripeConnectController extends Controller
     ) {}
 
     /**
+     * Active central store row for the request's X-Store-Hash (resolved and
+     * authorized by the dashboard middleware).
+     */
+    private function requestStore(Request $request): ?object
+    {
+        return app(\App\Services\StoreIdentity::class)->storeForRequest($request);
+    }
+
+    /**
+     * Store ID (stores.legacy_store_id) for the request's X-Store-Hash.
+     * Central stores.id is never used as a store ID.
+     */
+    private function requestStoreId(Request $request): ?int
+    {
+        return app(\App\Services\StoreIdentity::class)->storeIdForRequest($request);
+    }
+
+    /**
      * Start Standard Stripe OAuth connection.
      */
     // public function connect(Request $request)
@@ -130,7 +148,7 @@ class StripeConnectController extends Controller
             ], 422);
         }
 
-        $storeId = current_store_id();
+        $storeId = $this->requestStoreId($request);
 
         if (!$storeId) {
             return response()->json([
@@ -152,11 +170,7 @@ class StripeConnectController extends Controller
             return response()->json(['status' => false, 'message' => 'The selected currency is not enabled for transactions in this store.'], 422);
         }
 
-        $store = DB::connection('central')
-            ->table('stores')
-            ->where('legacy_store_id', $storeId)
-            ->where('provisioning_status', 'active')
-            ->first();
+        $store = $this->requestStore($request);
 
         if (!$store) {
             return response()->json([
@@ -655,12 +669,13 @@ class StripeConnectController extends Controller
                 'stage' => 'store_resolved',
                 'store_hash' => $stateData['store_hash'],
                 'environment' => $environment,
-                'tenant_store_id' => (int) ($store->legacy_store_id ?? $store->id),
+                'store_id' => $store->legacy_store_id ?? null,
             ]);
 
-            $tenantStoreId = (int) (
-                $store->legacy_store_id ?? $store->id
-            );
+            $tenantStoreId = app(\App\Services\StoreIdentity::class)->storeId($store);
+            if ($tenantStoreId === null) {
+                throw new RuntimeException('The store has no store ID (legacy_store_id).');
+            }
 
             $stage = 'tenant_connection_persistence_attempted';
             app(\App\Services\StripeCurrencyConnectionService::class)->connect(
@@ -721,23 +736,19 @@ class StripeConnectController extends Controller
      */
     public function currencies(Request $request)
     {
-        $storeId = current_store_id();
+        $storeId = $this->requestStoreId($request);
         if (!$storeId) {
             return response()->json(['status' => false, 'message' => 'Store not selected.'], 400);
         }
 
-        $store = DB::connection('central')
-            ->table('stores')
-            ->where('legacy_store_id', $storeId)
-            ->where('provisioning_status', 'active')
-            ->first();
+        $store = $this->requestStore($request);
         if (!$store) {
             return response()->json(['status' => false, 'message' => 'Store not found.'], 404);
         }
 
         try {
             $this->tenantResolver->connectByStoreHash($store->store_hash);
-            $tenantStoreId = (int) ($store->legacy_store_id ?? $store->id);
+            $tenantStoreId = (int) $storeId;
             $resolver = app(\App\Services\StripeCurrencyConnectionResolver::class);
             $statusService = app(\App\Services\StripeAccountStatusService::class);
 
@@ -854,7 +865,7 @@ class StripeConnectController extends Controller
             return response()->json(['status' => false, 'message' => 'A valid currency is required.', 'errors' => $validator->errors()], 422);
         }
 
-        $storeId = current_store_id();
+        $storeId = $this->requestStoreId($request);
         if (!$storeId) {
             return response()->json(['status' => false, 'message' => 'Store not selected.'], 400);
         }
@@ -1051,7 +1062,7 @@ class StripeConnectController extends Controller
         if ($currencyValidation->fails()) {
             return response()->json(['status' => false, 'message' => 'Invalid currency.'], 422);
         }
-        $storeId = current_store_id();
+        $storeId = $this->requestStoreId($request);
 
         if (!$storeId) {
             return response()->json([
@@ -1060,11 +1071,7 @@ class StripeConnectController extends Controller
             ], 400);
         }
 
-        $store = DB::connection('central')
-            ->table('stores')
-            ->where('legacy_store_id', $storeId)
-            ->where('provisioning_status', 'active')
-            ->first();
+        $store = $this->requestStore($request);
 
         if (!$store) {
             return response()->json([
@@ -1076,7 +1083,7 @@ class StripeConnectController extends Controller
         try {
             $this->tenantResolver->connectByStoreHash($store->store_hash);
 
-            $tenantStoreId = (int) ($store->legacy_store_id ?? $store->id);
+            $tenantStoreId = (int) $storeId;
             $currency = $request->query('currency');
             $connection = $currency
                 ? $this->paymentSettings->getStripeCurrencyConnectionStatus($tenantStoreId, strtoupper($currency))
@@ -1356,7 +1363,7 @@ class StripeConnectController extends Controller
 
     public function disconnect(Request $request)
     {
-        $storeId = current_store_id();
+        $storeId = $this->requestStoreId($request);
 
         if (!$storeId) {
             return response()->json([

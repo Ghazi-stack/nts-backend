@@ -455,6 +455,7 @@ Response `200`:
   "data": {
     "storeId": 4,
     "currency": "GBP",
+    "chargeCurrency": "GBP",
     "country": "GB",
     "paymentMethods": [
       {
@@ -484,7 +485,14 @@ Response `200`:
 Rules:
 - **Stripe is omitted** when the currency has no usable account: not connected, disabled, unverified, charges disabled, or the currency is unsupported. Do not show a card form in that case.
 - In Connect mode, `stripeAccountMode: "connect"` and `stripeAccountId` is set: initialise Stripe.js with `{ stripeAccount }`.
-- In platform mode, `stripeAccountMode: "platform"` and `stripeAccountId: null`: initialise without `stripeAccount`. In full legacy mode (both flags off) this endpoint does **not** list Stripe at all (unchanged legacy behaviour); the legacy storefront uses its own configured platform publishable key.
+- In platform mode (`STRIPE_CONNECT_ENABLED=false`), `stripeAccountMode: "platform"`, `stripeAccountId: null` and `publishableKey` is the platform key: initialise without `stripeAccount`. This includes full legacy mode (both flags off); Stripe is listed when it is enabled and configured for the charge currency.
+- `storeId` is the tenant store ID (`stores.legacy_store_id`, or `stores.id` for a store without one), not the central registry ID. Do not send it back; the store is always identified by `X-Store-Hash`.
+- `chargeCurrency` is the currency the order will be charged in, and the list is the methods for that currency:
+  - Default currency: its eligible methods.
+  - Display-only currency: the default currency's methods (`chargeCurrency` is the default).
+  - Additional transactional currency: only methods configured for that currency (its own `currencySettings` entry or Stripe currency connection).
+  - `currency` omitted: the store default currency.
+- A method is listed only when it is enabled and configured for the charge currency, allowed for `country`, and (for Stripe) passes the account checks above. An empty `paymentMethods` array means no payment method is available.
 - Call this again **every time** the currency or country changes, and compare `publishableKey` + `stripeAccountId` with the current Stripe.js instance (see F.2).
 
 ### D.2 Transactional vs display-only currencies

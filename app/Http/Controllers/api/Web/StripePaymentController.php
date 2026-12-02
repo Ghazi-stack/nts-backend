@@ -522,7 +522,7 @@ class StripePaymentController extends Controller
 
             \App\Services\StoreLogService::paymentFailed(
                 $order,
-                current_store_id(),
+                app(\App\Services\StoreIdentity::class)->storeIdForRequest(request()),
                 'Payment capture failed: ' . $error,
                 array_merge(['transaction_id' => $intentId], \App\Services\StoreLogService::stripeErrorData($e), [
                     'payment_method' => 'card',
@@ -1131,7 +1131,10 @@ class StripePaymentController extends Controller
         try {
             // Resolve the tenant using the store hash.
             $store = $resolver->connectByStoreHash($storeHash);
-            $storeId = (int) ($store->legacy_store_id ?? $store->id);
+            $storeId = app(\App\Services\StoreIdentity::class)->storeId($store);
+            if ($storeId === null) {
+                throw new \RuntimeException('The store has no store ID (legacy_store_id).');
+            }
 
             // Find this store's webhook configuration.
             $endpoint = StoreStripeWebhookEndpoint::forStore($storeId)
@@ -1546,7 +1549,8 @@ class StripePaymentController extends Controller
 
         try {
 
-            $storeId = current_store_id();
+            // Store ID = stores.legacy_store_id of the X-Store-Hash store.
+            $storeId = app(\App\Services\StoreIdentity::class)->storeIdForRequest($request);
 
             if (!$storeId) {
                 return response()->json([
@@ -1835,7 +1839,8 @@ class StripePaymentController extends Controller
         ]);
 
         try {
-            $storeId = current_store_id();
+            // Store ID = stores.legacy_store_id of the X-Store-Hash store.
+            $storeId = app(\App\Services\StoreIdentity::class)->storeIdForRequest($request);
 
             if (!$storeId) {
                 return response()->json([

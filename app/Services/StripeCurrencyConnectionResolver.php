@@ -28,7 +28,7 @@ class StripeCurrencyConnectionResolver
 
         $centralConnection = DB::connection('central')
             ->table('stripe_currency_accounts')
-            ->where('store_id', $centralStore->id)
+            ->where('store_id', $storeId)
             ->where('currency', $currency)
             ->where('is_active', true)
             ->first();
@@ -61,24 +61,17 @@ class StripeCurrencyConnectionResolver
 
     public function resolveForRequest(Request $request, string $currency): ?array
     {
-        $resolvedStore = $request->attributes->get('resolved_store')
-            ?? $request->attributes->get('tenant_store');
-
-        if (!$resolvedStore || empty($resolvedStore->store_hash)) {
-            throw new RuntimeException('Store context is missing.');
-        }
-
-        $centralStore = DB::connection('central')
-            ->table('stores')
-            ->where('store_hash', $resolvedStore->store_hash)
-            ->where('provisioning_status', 'active')
-            ->first();
+        $identity = app(StoreIdentity::class);
+        $centralStore = $identity->storeForRequest($request);
 
         if (!$centralStore) {
             throw new RuntimeException('Active store not found.');
         }
 
-        $storeId = (int) ($centralStore->legacy_store_id ?? $centralStore->id);
+        $storeId = $identity->storeId($centralStore);
+        if ($storeId === null) {
+            throw new RuntimeException('The store has no store ID (legacy_store_id).');
+        }
 
         return $this->resolve($storeId, $currency);
     }
@@ -123,7 +116,7 @@ class StripeCurrencyConnectionResolver
 
         $centralAccount = DB::connection('central')
             ->table('stripe_currency_accounts')
-            ->where('store_id', $centralStore->id)
+            ->where('store_id', $storeId)
             ->where('stripe_account_id', $accountId)
             ->first();
 
@@ -136,7 +129,6 @@ class StripeCurrencyConnectionResolver
 
             return [
                 'storeId' => $storeId,
-                'centralStoreId' => (int) $centralStore->id,
                 'currency' => $currency,
                 'stripeAccountId' => $accountId,
                 'livemode' => (bool) $livemode,
@@ -157,7 +149,6 @@ class StripeCurrencyConnectionResolver
         ) {
             return [
                 'storeId' => $storeId,
-                'centralStoreId' => (int) $centralStore->id,
                 'currency' => $currency,
                 'stripeAccountId' => $accountId,
                 'livemode' => (bool) $livemode,
@@ -167,6 +158,32 @@ class StripeCurrencyConnectionResolver
                 'isEnabled' => true,
                 'isConfigured' => true,
                 'legacy' => true,
+            ];
+        }
+
+        // A disconnected or replaced connection's records are deleted, so the
+        // payment's own snapshot (written by this backend in this store's
+        // tenant database) identifies its account - unless that account is
+        // now registered to another store.
+        $registeredElsewhere = DB::connection('central')
+            ->table('stripe_currency_accounts')
+            ->where('stripe_account_id', $accountId)
+            ->where('store_id', '!=', $storeId)
+            ->exists();
+
+        if (!$registeredElsewhere && $livemode !== null && $currency !== ''
+            && str_starts_with((string) $accountId, 'acct_')) {
+            return [
+                'storeId' => $storeId,
+                'currency' => $currency,
+                'stripeAccountId' => $accountId,
+                'livemode' => (bool) $livemode,
+                'environment' => $livemode ? 'live' : 'sandbox',
+                'connectionType' => null,
+                'isConnected' => false,
+                'isEnabled' => false,
+                'isConfigured' => false,
+                'legacy' => false,
             ];
         }
 
@@ -200,18 +217,14 @@ class StripeCurrencyConnectionResolver
             : null;
     }
 
+    /**
+     * Active central store row for a store ID. The store ID is
+     * stores.legacy_store_id only (see StoreIdentity); central stores.id is
+     * never matched, so overlapping primary keys cannot select another store.
+     */
     public function centralStoreForTenantId(int $storeId): ?object
     {
-        return DB::connection('central')->table('stores')
-            ->where('provisioning_status', 'active')
-            ->where(function ($query) use ($storeId) {
-                $query->where('legacy_store_id', $storeId)
-                    ->orWhere(function ($fallback) use ($storeId) {
-                        $fallback->whereNull('legacy_store_id')
-                            ->where('id', $storeId);
-                    });
-            })
-            ->first();
+        return app(StoreIdentity::class)->storeForStoreId($storeId);
     }
 
     private function validatedConnection(
@@ -236,7 +249,7 @@ class StripeCurrencyConnectionResolver
         }
 
         if (
-            (int) $centralConnection->store_id !== (int) $centralStore->id ||
+            (int) $centralConnection->store_id !== $storeId ||
             strtoupper((string) $centralConnection->currency) !== $currency ||
             !hash_equals(
                 (string) $centralConnection->stripe_account_id,
@@ -252,7 +265,6 @@ class StripeCurrencyConnectionResolver
 
         return [
             'storeId' => $storeId,
-            'centralStoreId' => (int) $centralStore->id,
             'currency' => $currency,
             'stripeAccountId' => $tenantConnection->stripe_account_id,
             'livemode' => (bool) $tenantConnection->livemode,
@@ -304,7 +316,6 @@ class StripeCurrencyConnectionResolver
 
         return [
             'storeId' => $storeId,
-            'centralStoreId' => (int) $centralStore->id,
             'currency' => $currency,
             'stripeAccountId' => $accountId,
             'livemode' => (bool) $credentials['livemode'],

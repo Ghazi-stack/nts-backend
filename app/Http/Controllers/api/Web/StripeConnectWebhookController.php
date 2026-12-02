@@ -62,7 +62,7 @@ class StripeConnectWebhookController extends Controller
             ->where('stripe_account_id', $accountId)
             ->first();
         $store = $accountMapping
-            ? DB::connection('central')->table('stores')->where('id', $accountMapping->store_id)->where('provisioning_status', 'active')->first()
+            ? DB::connection('central')->table('stores')->where('legacy_store_id', $accountMapping->store_id)->where('provisioning_status', 'active')->first()
             : DB::connection('central')
             ->table('stores')
             ->where('stripe_account_id', $accountId)
@@ -86,7 +86,7 @@ class StripeConnectWebhookController extends Controller
             || (bool) ($event->livemode ?? false) !== (bool) $store->stripe_livemode)) {
             Log::warning('Legacy Stripe Connect webhook environment does not match store configuration.', [
                 'event_id' => $event->id,
-                'store_id' => $store->id,
+                'store_id' => $store->legacy_store_id ?? null,
                 'event_livemode' => (bool) ($event->livemode ?? false),
                 'configured_livemode' => $store->stripe_livemode === null ? null : (bool) $store->stripe_livemode,
             ]);
@@ -99,7 +99,10 @@ class StripeConnectWebhookController extends Controller
 
         try {
             $this->tenantResolver->connectByStoreHash($store->store_hash);
-            $storeId = (int) ($store->legacy_store_id ?? $store->id);
+            $storeId = app(\App\Services\StoreIdentity::class)->storeId($store);
+            if ($storeId === null) {
+                throw new \RuntimeException('The store has no store ID (legacy_store_id).');
+            }
             $object = $event->data->object ?? null;
 
             // Apply each Stripe event at most once (Stripe redelivers).

@@ -146,6 +146,22 @@ UI:
 - Show `additional` in "Additional Currencies".
 - "Transacting currency" column: `isTransactional ? "This currency (CODE)" : "Default currency (DEFAULT)"`.
 
+Each currency object in this list also has `paymentProviders`: the payment methods a shopper can use when this currency is selected.
+
+```json
+"paymentProviders": [
+  { "methodCode": "stripe", "displayName": "Credit card", "category": "online" },
+  { "methodCode": "cash_on_delivery", "displayName": "Cash on delivery", "category": "offline" }
+]
+```
+
+- Default currency: its enabled, configured methods.
+- Display-only currency: the default currency's methods (it is charged in the default currency).
+- Additional transactional currency: only methods configured for that currency.
+- No eligible method: `[]`.
+
+It uses the same rules as `GET /api/web/payment-methods`, so the two always agree for the same currency. Country restrictions are not applied here, because the list is not for one shopper's country.
+
 ### B.3 Get one currency (with payment availability)
 
 `GET /api/dashboard/currencies/{id}`
