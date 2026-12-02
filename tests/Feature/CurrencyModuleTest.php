@@ -509,6 +509,91 @@ class CurrencyModuleTest extends TestCase
             ->assertJsonPath('data.amount', 7297490);              // 2 × 36,487.45
     }
 
+    private function orderDetailTables(): void
+    {
+        Schema::connection('tenant')->create('orders', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('store_id');
+            $table->unsignedBigInteger('customer_id')->nullable();
+            $table->unsignedBigInteger('billing_information_id')->nullable();
+            $table->string('order_number');
+            $table->boolean('is_draft')->default(false);
+            $table->string('status')->nullable();
+            $table->decimal('shipping_cost', 15, 2)->nullable();
+            $table->text('staff_notes')->nullable();
+            $table->string('tracking_number')->nullable();
+            $table->timestamp('shipped_at')->nullable();
+            $table->decimal('discountAmount', 15, 2)->nullable();
+            $table->decimal('manual_discount', 15, 2)->nullable();
+            $table->string('coupon_code')->nullable();
+            $table->decimal('total_amount', 15, 2);
+            $table->string('currency_code', 3)->nullable();
+            $table->string('currency_symbol', 10)->nullable();
+            $table->decimal('exchange_rate', 15, 6)->nullable();
+            $table->string('display_currency_code', 3)->nullable();
+            $table->string('display_currency_symbol', 10)->nullable();
+            $table->decimal('display_exchange_rate', 15, 6)->nullable();
+            $table->json('billing_address')->nullable();
+            $table->softDeletes();
+            $table->timestamps();
+        });
+        foreach (['order_items', 'payments', 'customer_messages'] as $name) {
+            Schema::connection('tenant')->create($name, function (Blueprint $table) {
+                $table->id();
+                $table->unsignedBigInteger('order_id');
+                $table->unsignedBigInteger('product_id')->nullable();
+                $table->timestamps();
+            });
+        }
+        Schema::connection('tenant')->create('order_calculations', function (Blueprint $table) {
+            $table->id();
+            $table->string('order_id');
+            $table->unsignedBigInteger('store_id');
+            $table->decimal('amount_decimal', 15, 2)->nullable();
+            $table->timestamps();
+        });
+    }
+
+    private function insertOrder(string $number, array $attrs): void
+    {
+        DB::connection('tenant')->table('orders')->insert(array_merge([
+            'store_id' => self::STORE_ID, 'order_number' => $number, 'status' => 'pending',
+            'total_amount' => 200, 'shipping_cost' => 10,
+            'currency_code' => 'GBP', 'currency_symbol' => '£', 'exchange_rate' => 1,
+            'created_at' => now(), 'updated_at' => now(),
+        ], $attrs));
+    }
+
+    public function test_order_detail_returns_display_currency_like_checkout(): void
+    {
+        $this->orderDetailTables();
+        $this->gbpDefault();
+        $this->currency('EUR', ['exchange_rate' => 1.2022, 'symbol' => '€']);
+
+        // Display-only EUR order: charged £200 + £10 shipping in GBP.
+        $this->insertOrder('600059', [
+            'display_currency_code' => 'EUR', 'display_currency_symbol' => '€', 'display_exchange_rate' => 1.2022,
+        ]);
+        // Legacy order without display fields.
+        $this->insertOrder('600060', []);
+
+        $this->web('/api/web/orders/order-detail?orderId=600059')
+            ->assertOk()
+            ->assertJsonPath('data.currencyCode', 'GBP')
+            ->assertJsonPath('data.displayCurrencyCode', 'EUR')
+            ->assertJsonPath('data.displayCurrencySymbol', '€')
+            ->assertJsonPath('data.displayExchangeRate', '1.202200')
+            ->assertJsonPath('data.isDisplayOnlyCurrency', true)
+            ->assertJsonPath('data.displayTotalAmount', 240.44)
+            ->assertJsonPath('data.displayShippingCost', 12.02);
+
+        $this->web('/api/web/orders/order-detail?orderId=600060')
+            ->assertOk()
+            ->assertJsonPath('data.displayCurrencyCode', 'GBP')
+            ->assertJsonPath('data.isDisplayOnlyCurrency', false)
+            ->assertJsonPath('data.displayTotalAmount', 200);
+    }
+
     // ----------------------------------------------------------- storefront
 
     public function test_storefront_lists_only_enabled_currencies(): void
