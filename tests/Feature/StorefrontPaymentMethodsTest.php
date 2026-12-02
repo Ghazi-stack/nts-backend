@@ -1837,6 +1837,223 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertStorefrontMatchesDashboard(['USD' => ['cash_on_delivery'], 'PKR' => ['cash_on_delivery']]);
     }
 
+    /**
+     * The tenant's records as reported: COD and Stripe both keep
+     * per-currency state in configuration.currencySettings (USD and EUR).
+     * Both also carry legacy store-wide is_enabled/is_configured = true.
+     */
+    private function suppliedRecordsStore(bool $dynamic, bool $eurTransactional = true): void
+    {
+        config([
+            'services.stripe.connect.connect_enabled' => $dynamic,
+            'services.stripe.connect.dynamic_settings_enabled' => $dynamic,
+            'services.stripe.key' => 'pk_test_legacy_platform',
+            'services.stripe.connect.sandbox.key' => 'pk_test_platform',
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform',
+            'services.stripe.connect.sandbox.client_id' => 'ca_sandbox',
+        ]);
+        foreach ([['PKR', false], ['EUR', $eurTransactional], ['GBP', true], ['ZAR', true]] as [$code, $transactional]) {
+            DB::connection('tenant')->table('currencies')->insert([
+                'store_id' => self::STORE_ID, 'code' => $code, 'enabled' => true,
+                'is_default' => false, 'is_transactional' => $transactional,
+            ]);
+        }
+
+        $this->method('cash_on_delivery', true, true, ['currencySettings' => [
+            'USD' => [
+                'delivery_information' => 'USD courier', 'isEnabled' => true, 'isConfigured' => true,
+                'available_countries' => ['all_countries' => true, 'countries' => []],
+            ],
+            'EUR' => [
+                'delivery_information' => 'EUR courier', 'isEnabled' => true, 'isConfigured' => true,
+                'available_countries' => ['all_countries' => false, 'countries' => ['DE', 'FR']],
+            ],
+        ]], [], null, ['*']);
+
+        $usdStripe = [
+            'transaction_type' => 'authorize_capture',
+            'stripe_link_enabled' => true,
+            'payment_methods' => ['card' => true, 'link' => true, 'apple_pay' => true, 'google_pay' => true],
+        ];
+        $this->method('stripe', true, true, ['currencySettings' => [
+            'USD' => ['isEnabled' => true, 'isConfigured' => true] + $usdStripe,
+            'EUR' => ['isEnabled' => false, 'isConfigured' => false],
+        ]], [], null, ['*']);
+        if ($dynamic) {
+            $this->currencyConnection('USD', 'acct_usd_supplied', true, true, $usdStripe);
+        }
+        foreach (['apple_pay', 'google_pay'] as $wallet) {
+            StorePaymentMethodProvider::create([
+                'store_id' => self::STORE_ID, 'method_code' => $wallet, 'provider_code' => 'stripe',
+                'is_enabled' => true, 'is_available' => true,
+            ]);
+        }
+
+        // GBP's own, explicitly configured provider.
+        $this->gbpBankDeposit();
+    }
+
+    /** @return array{storefront: array<string, string[]>, dashboard: array<string, string[]>} */
+    private function providerCodes(array $requests): array
+    {
+        $dashboard = $this->dashboardCurrencies();
+        $result = ['storefront' => [], 'dashboard' => []];
+        foreach ($requests as $request) {
+            [$currency, $country] = array_pad(explode('/', $request), 2, null);
+            $result['storefront'][$request] = array_column(
+                $this->storefrontStripe($currency, $country)->json('data.paymentMethods'),
+                'methodCode'
+            );
+            $result['dashboard'][$currency] = array_column($this->providersFor($dashboard, $currency), 'methodCode');
+        }
+
+        return $result;
+    }
+
+    /** @dataProvider stripeModes */
+    public function test_supplied_records_resolve_each_currency_from_its_own_settings(bool $connect, bool $dynamic): void
+    {
+        $this->suppliedRecordsStore($connect && $dynamic);
+
+        $codes = $this->providerCodes(['USD/US', 'EUR/DE', 'EUR/US', 'GBP/US', 'PKR/US', 'ZAR/US']);
+        $this->assertSame([
+            'USD/US' => ['stripe', 'cash_on_delivery'],
+            // EUR: Stripe is disabled for EUR; COD only where EUR allows it.
+            'EUR/DE' => ['cash_on_delivery'],
+            'EUR/US' => [],
+            'GBP/US' => ['bank_deposit'],
+            // Display-only PKR is charged in USD.
+            'PKR/US' => ['stripe', 'cash_on_delivery'],
+            'ZAR/US' => [],
+        ], $codes['storefront']);
+        // The dashboard has no shopper country; otherwise identical.
+        $this->assertSame([
+            'USD' => ['stripe', 'cash_on_delivery'],
+            'EUR' => ['cash_on_delivery'],
+            'GBP' => ['bank_deposit'],
+            'PKR' => ['stripe', 'cash_on_delivery'],
+            'ZAR' => [],
+        ], $codes['dashboard']);
+
+        $usd = $this->storefrontStripe('USD', 'US')
+            ->assertJsonPath('data.paymentMethods.1.paymentInstructions', 'USD courier')
+            ->assertDontSee('EUR courier')
+            ->assertDontSee('currencySettings');
+        $this->storefrontStripe('EUR', 'DE')->assertJsonPath('data.paymentMethods.0.paymentInstructions', 'EUR courier');
+
+        if ($dynamic) {
+            // Dynamic mode: the USD configuration's payment methods.
+            $usd->assertJsonPath('data.paymentMethods.0.stripeAccountMode', 'connect')
+                ->assertJsonPath('data.paymentMethods.0.paymentOptions', [
+                    'card' => true, 'applePay' => true, 'googlePay' => true, 'link' => true,
+                ]);
+            $resolved = app(StripePaymentSettingsResolver::class)->resolve(self::STORE_ID, 'USD');
+            $this->assertTrue($resolved['active']);
+            $this->assertSame('authorize_capture', $resolved['settings']['transactionType']);
+            $this->assertFalse(app(StripePaymentSettingsResolver::class)->isActive(self::STORE_ID, 'EUR'));
+        } else {
+            // Legacy platform mode charges with the default Stripe settings.
+            $usd->assertJsonPath('data.paymentMethods.0.stripeAccountMode', 'platform')
+                ->assertJsonPath('data.paymentMethods.0.stripeAccountId', null)
+                ->assertJsonPath('data.paymentMethods.0.paymentOptions.card', true);
+        }
+
+        // No currency selected: checkout charges USD, so USD's settings apply
+        // (not the legacy store-wide flags that ignore currencySettings).
+        $this->withMiddleware()->getJson('/api/web/payment-methods', ['X-Store-Hash' => self::STORE_HASH])
+            ->assertOk()
+            ->assertJsonPath('data.currency', null)
+            ->assertJsonPath('data.chargeCurrency', 'USD')
+            ->assertJsonPath('data.paymentMethods.0.methodCode', 'stripe')
+            ->assertJsonPath('data.paymentMethods.1.paymentInstructions', 'USD courier')
+            ->assertJsonCount(2, 'data.paymentMethods');
+    }
+
+    public function test_supplied_records_display_only_eur_inherits_the_default_usd_providers(): void
+    {
+        $this->suppliedRecordsStore(false, eurTransactional: false);
+
+        // EUR is display-only: checkout charges USD, so EUR's own (disabled)
+        // Stripe and country-restricted COD settings do not apply.
+        $codes = $this->providerCodes(['EUR/US', 'EUR/DE', 'PKR/US']);
+        $this->assertSame(['stripe', 'cash_on_delivery'], $codes['storefront']['EUR/US']);
+        $this->assertSame(['stripe', 'cash_on_delivery'], $codes['storefront']['EUR/DE']);
+        $this->assertSame(['stripe', 'cash_on_delivery'], $codes['dashboard']['EUR']);
+        $this->storefrontStripe('EUR', 'US')
+            ->assertJsonPath('data.chargeCurrency', 'USD')
+            ->assertJsonPath('data.paymentMethods.1.paymentInstructions', 'USD courier');
+    }
+
+    /** @dataProvider stripeModes */
+    public function test_supplied_records_enable_disable_and_country_changes_follow_each_currency(bool $connect, bool $dynamic): void
+    {
+        $dynamicMode = $connect && $dynamic;
+        $this->suppliedRecordsStore($dynamicMode);
+        $headers = ['storeId' => (string) self::STORE_ID];
+        $stripe = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->first();
+        $setStripe = function (string $currency, array $entry) use ($stripe): void {
+            $stripe->refresh();
+            $configuration = $stripe->configuration;
+            $configuration['currencySettings'][$currency] = $entry;
+            $stripe->configuration = $configuration;
+            $stripe->save();
+        };
+
+        // currencySettings.USD disabled while the connection row still says
+        // enabled: Stripe is excluded from listings and checkout settings.
+        $setStripe('USD', ['isEnabled' => false, 'isConfigured' => true, 'payment_methods' => ['card' => true]]);
+        $codes = $this->providerCodes(['USD/US', 'PKR/US']);
+        $this->assertSame(['cash_on_delivery'], $codes['storefront']['USD/US']);
+        $this->assertSame(['cash_on_delivery'], $codes['dashboard']['PKR']);
+        if ($dynamicMode) {
+            $this->assertSame('stripe_not_enabled_or_configured', app(StripePaymentSettingsResolver::class)->resolve(self::STORE_ID, 'USD')['reason']);
+        }
+
+        // Incomplete for USD: still excluded.
+        $setStripe('USD', ['isEnabled' => true, 'isConfigured' => false, 'payment_methods' => ['card' => true]]);
+        $this->assertSame(['cash_on_delivery'], $this->providerCodes(['USD/US'])['storefront']['USD/US']);
+
+        // Re-enabled for USD: back for USD and display-only PKR, never for EUR.
+        $setStripe('USD', ['isEnabled' => true, 'isConfigured' => true, 'payment_methods' => ['card' => true]]);
+        $codes = $this->providerCodes(['USD/US', 'PKR/US', 'EUR/DE', 'GBP/US']);
+        $this->assertSame(['stripe', 'cash_on_delivery'], $codes['storefront']['USD/US']);
+        $this->assertSame(['stripe', 'cash_on_delivery'], $codes['storefront']['PKR/US']);
+        $this->assertSame(['cash_on_delivery'], $codes['storefront']['EUR/DE']);
+        $this->assertSame(['bank_deposit'], $codes['storefront']['GBP/US']);
+
+        if ($dynamicMode) {
+            // The USD connection is disconnected; currencySettings still says
+            // enabled (disconnect does not rewrite it). Excluded.
+            \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')
+                ->update(['is_connected' => false, 'is_enabled' => false, 'is_configured' => false, 'credentials' => null]);
+            $this->assertSame(['cash_on_delivery'], $this->providerCodes(['USD/US'])['storefront']['USD/US']);
+        } else {
+            // Platform mode: enabling Stripe in EUR's own settings makes it
+            // available for EUR only.
+            $setStripe('EUR', ['isEnabled' => true, 'isConfigured' => true, 'payment_methods' => ['card' => true]]);
+            $codes = $this->providerCodes(['EUR/DE', 'GBP/US', 'ZAR/US']);
+            $this->assertSame(['stripe', 'cash_on_delivery'], $codes['storefront']['EUR/DE']);
+            $this->assertSame(['bank_deposit'], $codes['storefront']['GBP/US']);
+            $this->assertSame([], $codes['storefront']['ZAR/US']);
+        }
+
+        // COD country restriction for USD: only US.
+        $this->withoutMiddleware()->postJson('/api/dashboard/payment-settings/cash_on_delivery', [
+            'currency' => 'USD',
+            'availableCountries' => ['allCountries' => false, 'countries' => ['US']],
+            'configuration' => ['deliveryInformation' => 'USD courier'],
+        ], $headers)->assertOk();
+        $this->assertContains('cash_on_delivery', $this->providerCodes(['USD/US'])['storefront']['USD/US']);
+        $this->assertNotContains('cash_on_delivery', $this->providerCodes(['USD/CA'])['storefront']['USD/CA']);
+
+        // Disabling COD for EUR removes it from EUR only.
+        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/disable', ['currency' => 'EUR'], $headers)->assertOk();
+        $codes = $this->providerCodes(['EUR/DE', 'USD/US']);
+        $this->assertNotContains('cash_on_delivery', $codes['storefront']['EUR/DE']);
+        $this->assertNotContains('cash_on_delivery', $codes['dashboard']['EUR']);
+        $this->assertContains('cash_on_delivery', $codes['storefront']['USD/US']);
+    }
+
     public static function stripeModes(): array
     {
         return [

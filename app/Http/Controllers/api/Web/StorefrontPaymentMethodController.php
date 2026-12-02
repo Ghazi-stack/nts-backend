@@ -93,6 +93,19 @@ class StorefrontPaymentMethodController extends Controller
         ?string $country = null
     ): array {
         $currency = $currency !== null ? strtoupper(trim($currency)) : null;
+
+        // No currency selected: checkout charges the store default currency,
+        // so resolve that currency's settings instead of store-wide flags
+        // that ignore currencySettings. Stores without a default keep the
+        // previous currency-less behavior.
+        if ($currency === null) {
+            $default = Currency::where('store_id', $storeId)
+                ->where('is_default', true)
+                ->where('enabled', true)
+                ->first();
+            $currency = $default ? strtoupper((string) $default->code) : null;
+        }
+
         $chargeCurrency = $currency;
         $currencySpecificOnly = false;
 

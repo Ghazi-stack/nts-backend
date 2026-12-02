@@ -58,9 +58,13 @@ class PaymentSettingsService
             $currency = strtoupper(trim($currency));
             $resolvedConnection = app(StripeCurrencyConnectionResolver::class)->resolve((int) $method->store_id, $currency);
             if ($resolvedConnection && !$resolvedConnection['legacy']) {
+                $entry = $this->stripeCurrencyEntry($method, $currency);
+
                 return [
-                    'isEnabled' => (bool) $resolvedConnection['isEnabled'],
-                    'isConfigured' => (bool) $resolvedConnection['isConfigured'],
+                    'isEnabled' => (bool) $resolvedConnection['isEnabled']
+                        && (bool) ($entry['isEnabled'] ?? true),
+                    'isConfigured' => (bool) $resolvedConnection['isConfigured']
+                        && (bool) ($entry['isConfigured'] ?? true),
                     'configuration' => $resolvedConnection['configuration'] ?? [],
                     'availableCountries' => $resolvedConnection['availableCountries'] ?? null,
                     'isCurrencySpecific' => true,
@@ -182,9 +186,11 @@ class PaymentSettingsService
             ->forCurrency($currency)
             ->first();
         if ($connection) {
+            $entry = $this->stripeCurrencyEntry($method, $currency);
+
             return [
-                'isEnabled' => (bool) $connection->is_enabled,
-                'isConfigured' => (bool) $connection->is_configured,
+                'isEnabled' => (bool) $connection->is_enabled && (bool) ($entry['isEnabled'] ?? true),
+                'isConfigured' => (bool) $connection->is_configured && (bool) ($entry['isConfigured'] ?? true),
                 'configuration' => $strip($connection->configuration ?? []),
                 'availableCountries' => $connection->available_countries,
                 'isCurrencySpecific' => true,
@@ -216,6 +222,23 @@ class PaymentSettingsService
             // The legacy store-wide record is the default currency's own setup.
             'isCurrencySpecific' => true,
         ];
+    }
+
+    /**
+     * The stripe record's currencySettings entry for one currency, if any.
+     *
+     * Stripe keeps currency state in two places: the stripe record's
+     * currencySettings (written by every dashboard save/enable/disable) and
+     * the currency's store_stripe_currency_connections row (connection state,
+     * also changed by disconnect and Stripe's revocation webhook, which do not
+     * touch currencySettings). Stripe is available for a currency only when
+     * neither says it is disabled or unconfigured.
+     */
+    private function stripeCurrencyEntry(StorePaymentMethod $method, string $currency): ?array
+    {
+        $entry = ($method->configuration ?? [])['currencySettings'][$currency] ?? null;
+
+        return is_array($entry) ? $entry : null;
     }
 
     /**

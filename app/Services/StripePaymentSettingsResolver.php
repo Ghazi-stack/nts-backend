@@ -50,9 +50,10 @@ class StripePaymentSettingsResolver
             return ['active' => false, 'reason' => 'stripe_currency_connection_missing', 'storeId' => $storeId, 'settings' => null];
         }
 
-        $effective = $connection && !$connection['legacy']
-            ? ['isEnabled' => (bool) $connection['isEnabled'], 'isConfigured' => (bool) $connection['isConfigured'], 'configuration' => $connection['configuration'] ?? []]
-            : app(PaymentSettingsService::class)->getEffectiveSettings($method, $currency);
+        // Same per-currency enablement as the storefront/dashboard listings:
+        // for a currency connection this is its configuration, enabled only
+        // while both the connection and currencySettings[currency] allow it.
+        $effective = app(PaymentSettingsService::class)->getEffectiveSettings($method, $currency);
 
         if (!$effective['isEnabled'] || !$effective['isConfigured']) {
             return [
