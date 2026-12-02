@@ -527,6 +527,26 @@ class OrderController extends Controller
                 ->first();
             // ===================================
 
+            // ===== DISPLAY CURRENCY (BigCommerce display-only) =====
+            // The order is charged/stored in currency_code. If the shopper
+            // browsed in a display-only currency, show the same values they
+            // saw at checkout. Legacy orders fall back to the charged currency.
+            $chargeRate = (float) ($order->exchange_rate ?: 1);
+            $displayCode = $order->display_currency_code ?: $order->currency_code;
+            $displaySymbol = $order->display_currency_symbol ?: $order->currency_symbol;
+            $displayRate = $order->display_exchange_rate !== null
+                ? (float) $order->display_exchange_rate
+                : $chargeRate;
+            $isDisplayOnlyCurrency = $displayCode !== $order->currency_code;
+            $displayRatio = ($isDisplayOnlyCurrency && $chargeRate > 0) ? $displayRate / $chargeRate : 1.0;
+            $displayDecimals = (int) (\App\Models\Currency::where('store_id', $storeId)
+                ->where('code', $displayCode)
+                ->value('decimal_places') ?? 2);
+            $toDisplay = fn($amount) => $amount === null
+                ? null
+                : round((float) $amount * $displayRatio, $displayDecimals);
+            // =======================================================
+
             return response()->json([
                 'status' => true,
                 'message' => 'Order retrieved successfully.',
@@ -547,6 +567,12 @@ class OrderController extends Controller
                     'currencyCode' => $order->currency_code,
                     'currencySymbol' => $order->currency_symbol,
                     'exchangeRate' => $order->exchange_rate,
+                    'displayCurrencyCode' => $displayCode,
+                    'displayCurrencySymbol' => $displaySymbol,
+                    'displayExchangeRate' => number_format($displayRate, 6, '.', ''),
+                    'isDisplayOnlyCurrency' => $isDisplayOnlyCurrency,
+                    'displayTotalAmount' => $toDisplay($order->total_amount),
+                    'displayShippingCost' => $toDisplay($order->shipping_cost),
                     'createdAt' => $order->created_at,
                     'updatedAt' => $order->updated_at,
 
@@ -576,7 +602,7 @@ class OrderController extends Controller
 
                     'products' => $order->items
                         ->filter(fn($item) => $item->product)
-                        ->map(function ($item) use ($order) {
+                        ->map(function ($item) use ($order, $toDisplay) {
 
                             $override = \App\Models\OrderCartItemProduct::query()
                                 ->where('order_id', $order->id)
@@ -591,6 +617,7 @@ class OrderController extends Controller
 
                             $product['quantity'] = $qty;
                             $product['price']    = $price;
+                            $product['displayPrice'] = $toDisplay($price);
 
                             return $product;
                         })->values(),
