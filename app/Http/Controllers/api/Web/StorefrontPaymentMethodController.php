@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\api\Web;
 
 use App\Http\Controllers\Controller;
+use App\Models\Currency;
 use App\Models\StorePaymentMethod;
 use App\Services\PaymentSettingsService;
 use App\Services\StripeConnectAccountResolver;
@@ -48,10 +49,7 @@ class StorefrontPaymentMethodController extends Controller
         $country = $country !== null ? strtoupper(trim($country)) : null;
 
         try {
-            $data = array_column(
-                $this->availablePaymentMethods($request, $storeId, $currency, $country),
-                'data'
-            );
+            $checkout = $this->checkoutPaymentMethods($request, $storeId, $currency, $country);
 
             return response()->json([
                 'status' => true,
@@ -59,8 +57,9 @@ class StorefrontPaymentMethodController extends Controller
                 'data' => [
                     'storeId' => $storeId,
                     'currency' => $currency,
+                    'chargeCurrency' => $checkout['chargeCurrency'],
                     'country' => $country,
-                    'paymentMethods' => $data,
+                    'paymentMethods' => array_column($checkout['methods'], 'data'),
                 ],
             ]);
         } catch (Throwable $e) {
@@ -74,9 +73,67 @@ class StorefrontPaymentMethodController extends Controller
     }
 
     /**
+     * Checkout payment methods for a selected store currency, applying the
+     * BigCommerce multi-currency rules. Shared by this endpoint and the
+     * dashboard currency list (GET /api/dashboard/currencies).
+     *
+     * - Default currency: its eligible methods, including store-wide settings.
+     * - Display-only currency: charged in the enabled default currency
+     *   (OrderController::resolveChargeCurrency), so the default's methods.
+     * - Additional transactional currency: only methods configured for it.
+     * - A code that is not one of the store's currencies keeps the previous
+     *   behavior (evaluated as given).
+     *
+     * @return array{chargeCurrency: ?string, methods: array<int, array{method: StorePaymentMethod, data: array}>}
+     */
+    public function checkoutPaymentMethods(
+        Request $request,
+        int $storeId,
+        ?string $currency,
+        ?string $country = null
+    ): array {
+        $currency = $currency !== null ? strtoupper(trim($currency)) : null;
+        $chargeCurrency = $currency;
+        $currencySpecificOnly = false;
+
+        $selected = $currency !== null
+            ? Currency::where('store_id', $storeId)->where('code', $currency)->first()
+            : null;
+
+        if ($selected && !$selected->is_default) {
+            if ($selected->isDisplayOnly()) {
+                $default = Currency::where('store_id', $storeId)
+                    ->where('is_default', true)
+                    ->where('enabled', true)
+                    ->first();
+
+                if (!$default) {
+                    return ['chargeCurrency' => null, 'methods' => []];
+                }
+
+                $chargeCurrency = strtoupper((string) $default->code);
+            } else {
+                $currencySpecificOnly = true;
+            }
+        }
+
+        $methods = $this->availablePaymentMethods($request, $storeId, $chargeCurrency, $country);
+
+        if ($currencySpecificOnly) {
+            $methods = array_values(array_filter(
+                $methods,
+                fn (array $entry) => $this->paymentSettings
+                    ->getEffectiveSettings($entry['method'], $chargeCurrency)['isCurrencySpecific']
+            ));
+        }
+
+        return ['chargeCurrency' => $chargeCurrency, 'methods' => $methods];
+    }
+
+    /**
      * Payment methods a shopper can actually use at checkout for this store,
      * currency and country: enabled, configured, catalogued and, for Stripe,
-     * connected and able to charge. Shared with the dashboard currency list.
+     * connected and able to charge.
      *
      * @return array<int, array{method: StorePaymentMethod, data: array}>
      */

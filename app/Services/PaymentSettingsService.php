@@ -171,22 +171,8 @@ class PaymentSettingsService
                     return false;
                 }
 
-                if ($currency !== null) {
-                    $currencies = $method->available_currencies;
-
-                    if (!is_array($currencies)) {
-                        return false;
-                    }
-
-                    $currencies = array_map(
-                        fn ($code) => strtoupper(trim((string) $code)),
-                        $currencies
-                    );
-
-                    if (!in_array('*', $currencies, true)
-                        && !in_array($currency, $currencies, true)) {
-                        return false;
-                    }
+                if ($currency !== null && !$this->acceptsCurrency($method, $currency)) {
+                    return false;
                 }
 
                 if ($country !== null) {
@@ -245,25 +231,9 @@ class PaymentSettingsService
         } else {
             $currency = strtoupper(trim($currency));
 
-            $methods = $methods->filter(function ($method) use ($currency) {
-                $availableCurrencies = $method->available_currencies;
-
-                if (!is_array($availableCurrencies)) {
-                    return false;
-                }
-
-                $availableCurrencies = array_map(
-                    fn ($code) => strtoupper(trim((string) $code)),
-                    $availableCurrencies
-                );
-
-                // Wildcard means available for every currency.
-                if (in_array('*', $availableCurrencies, true)) {
-                    return true;
-                }
-
-                return in_array($currency, $availableCurrencies, true);
-            })->values();
+            $methods = $methods
+                ->filter(fn ($method) => $this->acceptsCurrency($method, $currency))
+                ->values();
         }
 
         $grouped = [];
@@ -275,6 +245,36 @@ class PaymentSettingsService
         }
 
         return $grouped;
+    }
+
+    /**
+     * Whether a method's currency list accepts this currency.
+     *
+     * NULL means the record predates currency restrictions: rows created by
+     * PaymentMethodsSeeder (tenants:seed-payment-methods) or before the
+     * tenants:backfill-payment-currencies wildcard backfill. Those are
+     * unrestricted, exactly as the backfill's ['*'] makes them. An explicit
+     * list, including an empty one, is enforced as saved.
+     */
+    public function acceptsCurrency(StorePaymentMethod $method, string $currency): bool
+    {
+        $currencies = $method->available_currencies;
+
+        if ($currencies === null) {
+            return true;
+        }
+
+        if (!is_array($currencies)) {
+            return false;
+        }
+
+        $currencies = array_map(
+            fn ($code) => strtoupper(trim((string) $code)),
+            $currencies
+        );
+
+        return in_array('*', $currencies, true)
+            || in_array(strtoupper(trim($currency)), $currencies, true);
     }
 
     public function getCatalog(): array

@@ -1570,20 +1570,144 @@ class StorefrontPaymentMethodsTest extends TestCase
     public function test_currency_payment_providers_match_storefront_checkout_for_the_charge_currency(): void
     {
         $this->currencyProvidersScenario();
-        $response = $this->dashboardCurrencies();
+        $this->assertStorefrontMatchesDashboard([
+            'USD' => ['stripe', 'cash_on_delivery'],
+            'PKR' => ['stripe', 'cash_on_delivery'],
+            'EUR' => ['stripe', 'cash_on_delivery'],
+            // Only GBP's own providers; the store-wide COD is not GBP-specific.
+            'GBP' => ['stripe', 'bank_deposit'],
+            'ZAR' => [],
+        ]);
 
-        // Default and display-only currencies list exactly what USD checkout offers.
-        $usdCheckout = array_column($this->storefrontStripe('USD')->json('data.paymentMethods'), 'methodCode');
-        foreach (['USD', 'PKR', 'EUR'] as $currency) {
-            $this->assertSame($usdCheckout, array_column($this->providersFor($response, $currency), 'methodCode'), $currency);
+        // Display-only currencies are charged (and Stripe.js initialized) in USD.
+        $this->storefrontStripe('PKR')
+            ->assertJsonPath('data.currency', 'PKR')
+            ->assertJsonPath('data.chargeCurrency', 'USD')
+            ->assertJsonPath('data.paymentMethods.0.stripeCurrency', 'USD')
+            ->assertJsonPath('data.paymentMethods.0.stripeAccountId', 'acct_usd_default');
+        $this->storefrontStripe('GBP')
+            ->assertJsonPath('data.chargeCurrency', 'GBP')
+            ->assertJsonPath('data.paymentMethods.0.stripeAccountId', 'acct_gbp_own');
+    }
+
+    /**
+     * Rows created by PaymentMethodsSeeder without the wildcard currency
+     * backfill keep available_currencies NULL. Configured through the real
+     * dashboard and OAuth flows, they must still reach checkout.
+     *
+     * @dataProvider stripeModes
+     */
+    public function test_storefront_usd_us_lists_methods_seeded_without_currency_backfill(bool $connect, bool $dynamic): void
+    {
+        config([
+            'services.stripe.connect.connect_enabled' => $connect,
+            'services.stripe.connect.dynamic_settings_enabled' => $dynamic,
+            'services.stripe.key' => 'pk_legacy_platform',
+            'services.stripe.connect.sandbox.key' => 'pk_test_platform',
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform',
+            'services.stripe.connect.sandbox.client_id' => 'ca_sandbox',
+        ]);
+        $this->additionalCurrencies();
+        (new \Database\Seeders\PaymentMethodsSeeder())->run(self::STORE_ID);
+        $this->assertNull(StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->first()->available_currencies);
+        $headers = ['storeId' => (string) self::STORE_ID];
+
+        // OAuth callback persistence, then the dashboard Stripe and offline saves.
+        $this->stripeOauthCallback('USD', 'acct_usd_seeded');
+        $this->stripeOauthCallback('GBP', 'acct_gbp_seeded');
+        foreach (['USD', 'GBP'] as $currency) {
+            $this->withoutMiddleware()->putJson('/api/dashboard/payment-settings/stripe/configuration', [
+                'currency' => $currency, 'configuration' => ['paymentMethods' => ['card' => true]],
+            ], $headers)->assertOk();
         }
+        foreach (['cash_on_delivery' => 'deliveryInformation', 'bank_deposit' => 'accountInformation'] as $code => $field) {
+            $this->withoutMiddleware()->postJson("/api/dashboard/payment-settings/{$code}", [
+                'currency' => 'USD',
+                'availableCountries' => ['allCountries' => false, 'countries' => ['US', 'CA']],
+                'configuration' => [$field => "USD {$code} instructions"],
+            ], $headers)->assertOk()->assertJsonPath('data.isEnabled', true);
+        }
+        $this->withoutMiddleware()->postJson('/api/dashboard/payment-settings/bank_deposit', [
+            'currency' => 'GBP', 'configuration' => ['accountInformation' => 'GBP bank'],
+        ], $headers)->assertOk();
 
-        // A transactional currency lists only providers configured for it:
-        // a subset of its checkout, which also falls back to store-wide
-        // (legacy) offline settings that are not GBP-specific.
-        $gbpCheckout = array_column($this->storefrontStripe('GBP')->json('data.paymentMethods'), 'methodCode');
-        $this->assertSame(['stripe', 'cash_on_delivery', 'bank_deposit'], $gbpCheckout);
-        $this->assertSame(['stripe', 'bank_deposit'], array_column($this->providersFor($response, 'GBP'), 'methodCode'));
+        $response = $this->storefrontStripe('USD', 'US')
+            ->assertJsonPath('data.chargeCurrency', 'USD')
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.card', true)
+            ->assertJsonPath('data.paymentMethods.0.stripeAccountMode', $connect ? 'connect' : 'platform')
+            ->assertSee('USD cash_on_delivery instructions')
+            ->assertSee('USD bank_deposit instructions');
+        $this->assertSame(['stripe', 'bank_deposit', 'cash_on_delivery'], array_column($response->json('data.paymentMethods'), 'methodCode'));
+        foreach (['tok-acct', 'access_token', 'credentials', 'sk_test_platform', 'currencySettings'] as $secret) {
+            $response->assertDontSee($secret);
+        }
+        if (!$connect) {
+            $response->assertDontSee('acct_usd_seeded');
+        }
+        // Country restrictions still apply.
+        $this->assertSame(['stripe'], array_column($this->storefrontStripe('USD', 'DE')->json('data.paymentMethods'), 'methodCode'));
+
+        $this->assertStorefrontMatchesDashboard([
+            'USD' => ['stripe', 'bank_deposit', 'cash_on_delivery'],
+            'PKR' => ['stripe', 'bank_deposit', 'cash_on_delivery'],
+            'EUR' => ['stripe', 'bank_deposit', 'cash_on_delivery'],
+            'GBP' => ['stripe', 'bank_deposit'],
+            'ZAR' => [],
+        ]);
+
+        // Disabling providers removes them from the matching currencies.
+        Http::fake(['https://connect.stripe.com/oauth/deauthorize' => Http::response([], 200)]);
+        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'USD'], $headers)->assertOk();
+        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/disable', ['currency' => 'USD'], $headers)->assertOk();
+        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/bank_deposit/disable', ['currency' => 'GBP'], $headers)->assertOk();
+        $this->assertStorefrontMatchesDashboard([
+            'USD' => ['bank_deposit'],
+            'PKR' => ['bank_deposit'],
+            'EUR' => ['bank_deposit'],
+            'GBP' => ['stripe'],
+            'ZAR' => [],
+        ]);
+
+        // An explicit currency list is still enforced (NULL alone is unrestricted).
+        StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'bank_deposit')->update(['available_currencies' => json_encode(['EUR'])]);
+        StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->update(['available_currencies' => json_encode([])]);
+        $this->assertStorefrontMatchesDashboard(['USD' => [], 'PKR' => [], 'GBP' => [], 'ZAR' => []]);
+
+        // Re-enabling Stripe for USD (reconnect + save) brings it back.
+        StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->update(['available_currencies' => null]);
+        $this->stripeOauthCallback('USD', 'acct_usd_reconnected');
+        $this->withoutMiddleware()->putJson('/api/dashboard/payment-settings/stripe/configuration', [
+            'currency' => 'USD', 'configuration' => ['paymentMethods' => ['card' => true]],
+        ], $headers)->assertOk();
+        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/stripe/enable', ['currency' => 'USD'], $headers)->assertOk();
+        $this->assertStorefrontMatchesDashboard(['USD' => ['stripe'], 'PKR' => ['stripe'], 'GBP' => ['stripe']]);
+    }
+
+    public static function stripeModes(): array
+    {
+        return [
+            'legacy platform mode' => [false, false],
+            'dynamic connected-account mode' => [true, true],
+        ];
+    }
+
+    /** What the OAuth callback persists for a currency (verified account). */
+    private function stripeOauthCallback(string $currency, string $accountId): void
+    {
+        app(\App\Services\StripeCurrencyConnectionService::class)->connect(self::STORE_ID, $currency, [
+            'stripe_user_id' => $accountId, 'access_token' => 'tok-' . $accountId, 'livemode' => false,
+        ], $this->verifiedStatus($currency));
+    }
+
+    /** Storefront list for each currency equals the dashboard paymentProviders. */
+    private function assertStorefrontMatchesDashboard(array $expected): void
+    {
+        $dashboard = $this->dashboardCurrencies();
+        foreach ($expected as $currency => $codes) {
+            $storefront = array_column($this->storefrontStripe($currency, 'US')->json('data.paymentMethods'), 'methodCode');
+            $this->assertSame($codes, $storefront, "storefront {$currency}");
+            $this->assertSame($codes, array_column($this->providersFor($dashboard, $currency), 'methodCode'), "dashboard {$currency}");
+        }
     }
 
     /**
@@ -1809,10 +1933,12 @@ class StorefrontPaymentMethodsTest extends TestCase
         ]);
     }
 
-    private function storefrontStripe(string $currency)
+    private function storefrontStripe(string $currency, ?string $country = null)
     {
+        $query = 'currency=' . $currency . ($country !== null ? '&country=' . $country : '');
+
         return $this->withMiddleware()
-            ->getJson('/api/web/payment-methods?currency=' . $currency, ['X-Store-Hash' => self::STORE_HASH])
+            ->getJson('/api/web/payment-methods?' . $query, ['X-Store-Hash' => self::STORE_HASH])
             ->assertOk();
     }
 

@@ -186,7 +186,7 @@ class CurrencyController extends Controller
             $additional = $additional->where('enabled', false)->values();
         }
 
-        $providers = $this->paymentProviderResolver($request, (int) $storeId, $default);
+        $providers = $this->paymentProviderResolver($request, (int) $storeId);
 
         $withProviders = fn($currency) => $currency
             ? $this->formatCurrency($currency) + ['paymentProviders' => $providers($currency)]
@@ -202,13 +202,13 @@ class CurrencyController extends Controller
     }
 
     /**
-     * BigCommerce multi-currency: the default currency lists its enabled
-     * providers; a transactional currency lists only providers configured
-     * for that currency; a display-only currency is charged in the default
-     * currency and lists the default currency's providers. Eligibility is the
-     * storefront checkout's own (enabled, configured, connected, can charge).
+     * paymentProviders for each listed currency. Uses the storefront
+     * checkout's own resolution (StorefrontPaymentMethodController::
+     * checkoutPaymentMethods), so both APIs apply the same eligibility and
+     * currency rules: default = its eligible providers; display-only = the
+     * default currency's; transactional = only providers configured for it.
      */
-    private function paymentProviderResolver(Request $request, int $storeId, ?Currency $default): \Closure
+    private function paymentProviderResolver(Request $request, int $storeId): \Closure
     {
         // The dashboard middleware sets the trusted store. When it is absent,
         // resolve the same tenant's registry row so Stripe checks still apply.
@@ -221,46 +221,28 @@ class CurrencyController extends Controller
         }
 
         $cache = [];
-        $eligible = function (string $code, bool $currencySpecificOnly) use ($context, $storeId, &$cache): array {
-            $key = $code . ($currencySpecificOnly ? ':specific' : '');
-            if (array_key_exists($key, $cache)) {
-                return $cache[$key];
+
+        return function (Currency $currency) use ($context, $storeId, &$cache): array {
+            $code = strtoupper((string) $currency->code);
+            if (array_key_exists($code, $cache)) {
+                return $cache[$code];
             }
 
             try {
-                $settings = app(PaymentSettingsService::class);
-                $available = app(StorefrontPaymentMethodController::class)
-                    ->availablePaymentMethods($context, $storeId, $code);
+                $checkout = app(StorefrontPaymentMethodController::class)
+                    ->checkoutPaymentMethods($context, $storeId, $code);
 
-                $providers = [];
-                foreach ($available as $entry) {
-                    if ($currencySpecificOnly
-                        && !$settings->getEffectiveSettings($entry['method'], $code)['isCurrencySpecific']) {
-                        continue;
-                    }
-                    $providers[] = [
-                        'methodCode'  => $entry['data']['methodCode'],
-                        'displayName' => $entry['data']['displayName'],
-                        'category'    => $entry['data']['category'],
-                    ];
-                }
+                $providers = array_map(fn(array $entry) => [
+                    'methodCode'  => $entry['data']['methodCode'],
+                    'displayName' => $entry['data']['displayName'],
+                    'category'    => $entry['data']['category'],
+                ], $checkout['methods']);
             } catch (\Throwable $e) {
                 Log::warning('Currency payment provider lookup failed', ['code' => $code, 'error' => $e->getMessage()]);
                 $providers = [];
             }
 
-            return $cache[$key] = $providers;
-        };
-
-        return function (Currency $currency) use ($default, $eligible): array {
-            if ($currency->is_default) {
-                return $eligible(strtoupper($currency->code), false);
-            }
-            if ($currency->isDisplayOnly()) {
-                return $default ? $eligible(strtoupper($default->code), false) : [];
-            }
-
-            return $eligible(strtoupper($currency->code), true);
+            return $cache[$code] = $providers;
         };
     }
 
