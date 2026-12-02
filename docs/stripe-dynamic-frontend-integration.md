@@ -325,22 +325,59 @@ Reconnect = call this again for the same currency. The new account replaces the 
 
 ### C.3 OAuth callback — `GET /api/web/stripe/connect/callback`
 
-Called by Stripe in the merchant's browser, not by your code.
+Called by Stripe in the merchant's browser, not by your code. **Every outcome is a `302` redirect** to the dashboard Stripe page:
 
-- **Success:** `302` redirect to `{DASHBOARD_URL}/manage/settings/payment/stripeocs?currency=GBP`. The dashboard must have this route, read `currency` from the query string, and refresh the overview (C.1).
-- **Failure:** returns JSON **in the browser tab**. It does not redirect back to the dashboard (current backend limitation):
+`{DASHBOARD_URL}{STRIPE_CONNECT_DASHBOARD_PATH}?stripe_status=<status>&currency=<CODE>`
 
-| Status | `message` | Meaning |
+In production: `https://dashboard.advertsedge.com/manage/settings/payment/stripeocs?stripe_status=success&currency=USD`. `DASHBOARD_URL` is the existing backend setting (`app.dashboard_url`); `STRIPE_CONNECT_DASHBOARD_PATH` defaults to `/manage/settings/payment/stripeocs`. The target never comes from the request, so it cannot be used as an open redirect. The query carries only these two values: never the authorization code, state, a token or a Stripe error.
+
+| `stripe_status` | When | `currency` |
 |---|---|---|
-| 400 | `Stripe authorization state is missing or invalid.` / `Invalid or expired Stripe connection state.` | Reused, expired (>10 min) or forged state |
-| 400 | `Stripe authorization was canceled or denied.` | Merchant clicked cancel in Stripe |
-| 422 | `Stripe authorization code is missing or invalid.` | |
-| 422 | `Stripe could not complete this authorization. Start a fresh connection attempt.` | Code exchange failed |
-| 422 | `The connected Stripe account environment does not match the selected environment.` | Chose `live` but used a test account, or vice versa |
-| 422 | `This Stripe account cannot accept payments in GBP. Connect an account that supports GBP.` | Account's country cannot charge in that currency; authorization was released |
-| 500 | `Stripe connection could not be completed. Start a fresh connection attempt.` | e.g. account already linked to another store or currency |
+| `success` | Account connected and saved for the currency; its Stripe settings are activated when Stripe confirms it can charge | yes |
+| `cancelled` | The merchant cancelled or denied in Stripe (`access_denied`). Nothing changed; an existing connection is kept | yes |
+| `expired` | Missing, expired (>10 min), unknown, malformed or already-used state. Nothing changed | no |
+| `reconnect_required` | Stripe rejected the authorization code (`invalid_grant`: expired, used or revoked), or the platform cannot access the account it was given | yes |
+| `error` | Anything else: other Stripe errors, environment mismatch, an account that cannot charge in the currency, missing platform configuration, unexpected failure | yes |
 
-Frontend recommendation: open the authorization URL in the same tab and tell the merchant they will be returned to Payments settings. If they come back without the `currency` query (failure), they use the browser back button and retry.
+`currency` comes from the validated OAuth state, so it is absent when the state could not be validated. Technical details are logged on the backend only. If `DASHBOARD_URL` is not configured (API clients, local development), the callback keeps returning its previous JSON, now with `stripeStatus` and `currency`.
+
+**Dashboard handling on the `stripeocs` page:**
+
+1. On load, read `stripe_status` and `currency` from the query string; ignore any other value.
+2. Show one toast:
+   - `success`: "Stripe connected successfully for USD." Then refresh `GET /api/dashboard/stripe/connect/currencies` and `GET /api/dashboard/payment-settings/stripe/configuration?currency=USD`.
+   - `cancelled`: "Stripe connection was cancelled."
+   - `expired`: "Your Stripe connection session expired. Please try again."
+   - `error`: "Unable to connect Stripe. Please try again."
+   - `reconnect_required`: "Your Stripe connection requires authorization again."
+3. Remove both parameters with a router *replace* (not push), e.g. `router.replace(...)` or `history.replaceState`, so a refresh shows no second toast.
+4. Never display raw backend errors.
+
+```ts
+const MESSAGES: Record<string, (currency?: string) => string> = {
+  success: (c) => `Stripe connected successfully${c ? ` for ${c}` : ''}.`,
+  cancelled: () => 'Stripe connection was cancelled.',
+  expired: () => 'Your Stripe connection session expired. Please try again.',
+  error: () => 'Unable to connect Stripe. Please try again.',
+  reconnect_required: () => 'Your Stripe connection requires authorization again.',
+};
+
+/** Returns the connected currency on success so the page can refresh it. */
+export function consumeStripeCallback(
+  url: URL,
+  notify: (kind: 'success' | 'info' | 'error', text: string) => void,
+): string | null {
+  const status = url.searchParams.get('stripe_status');
+  if (!status || !(status in MESSAGES)) return null;
+  const raw = url.searchParams.get('currency');
+  const currency = raw && /^[A-Z]{3}$/.test(raw) ? raw : undefined;
+  notify(status === 'success' ? 'success' : status === 'cancelled' ? 'info' : 'error', MESSAGES[status](currency));
+  url.searchParams.delete('stripe_status');
+  url.searchParams.delete('currency');
+  window.history.replaceState(null, '', url.toString()); // no duplicate toast on refresh
+  return status === 'success' ? currency ?? null : null;
+}
+```
 
 ### C.4 Connection status (single currency) — `GET /api/dashboard/stripe/connect/status?currency=GBP`
 

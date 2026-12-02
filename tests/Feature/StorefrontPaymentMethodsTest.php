@@ -20,6 +20,8 @@ use Tests\TestCase;
 class StorefrontPaymentMethodsTest extends TestCase
 {
     private const STORE_HASH = 'store-abcdefghijkl';
+    private const DASHBOARD = 'https://dashboard.advertsedge.com';
+    private const STRIPE_PAGE = self::DASHBOARD . '/manage/settings/payment/stripeocs';
     private const STORE_ID = 10;
 
     protected function setUp(): void
@@ -3011,24 +3013,173 @@ class StorefrontPaymentMethodsTest extends TestCase
             'services.stripe.connect.live.redirect_uri' => 'https://live.example.test/api/web/stripe/connect/callback',
         ]);
 
-        $this->getJson('/api/web/stripe/connect/callback?code=fresh_mock_code')
-            ->assertStatus(400)
-            ->assertJsonPath('message', 'Stripe authorization state is missing or invalid.');
+        config(['app.dashboard_url' => self::DASHBOARD]);
+
+        $this->get('/api/web/stripe/connect/callback?code=fresh_mock_code')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=expired');
 
         $this->cacheStripeState('error-flow-state', self::STORE_HASH, 'sandbox');
-        $this->getJson('/api/web/stripe/connect/callback?error=access_denied&state=error-flow-state')
-            ->assertStatus(400)
-            ->assertJsonPath('message', 'Stripe authorization was canceled or denied.');
+        $this->get('/api/web/stripe/connect/callback?error=access_denied&state=error-flow-state')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=cancelled&currency=USD');
 
         $this->cacheStripeState('missing-code-state', self::STORE_HASH, 'sandbox');
-        $this->getJson('/api/web/stripe/connect/callback?state=missing-code-state')
-            ->assertStatus(422)
-            ->assertJsonPath('message', 'Stripe authorization code is missing or invalid.');
+        $this->get('/api/web/stripe/connect/callback?state=missing-code-state')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=error&currency=USD');
 
-        $this->getJson('/api/web/stripe/connect/callback?code=fresh_mock_code&state=expired-or-mismatched-state')
-            ->assertStatus(400)
-            ->assertJsonPath('message', 'Invalid or expired Stripe connection state.');
+        $this->get('/api/web/stripe/connect/callback?code=fresh_mock_code&state=expired-or-mismatched-state')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=expired');
         Http::assertNothingSent();
+
+        // Without a configured dashboard URL (API clients) the JSON response is kept.
+        config(['app.dashboard_url' => '']);
+        $this->getJson('/api/web/stripe/connect/callback?code=fresh_mock_code')
+            ->assertStatus(400)
+            ->assertJsonPath('message', 'Stripe authorization state is missing or invalid.')
+            ->assertJsonPath('stripeStatus', 'expired');
+    }
+
+    public static function oauthCurrencies(): array
+    {
+        return ['USD' => ['USD'], 'GBP' => ['GBP'], 'EUR' => ['EUR']];
+    }
+
+    /**
+     * @dataProvider oauthCurrencies
+     */
+    public function test_successful_oauth_redirects_to_the_dashboard_with_its_currency_and_activates_only_it(string $currency): void
+    {
+        $this->oauthCallbackSetup();
+        $this->method('stripe', false, false, ['currencySettings' => []], [], null, ['*']);
+        $account = 'acct_' . strtolower($currency) . '_oauth';
+        $this->stripeAccountReadable($account, $currency);
+        $this->cacheStripeState("state-{$currency}", self::STORE_HASH, 'sandbox', $currency);
+        Http::fake(['https://connect.stripe.com/oauth/token' => Http::response([
+            'stripe_user_id' => $account, 'access_token' => 'tok_oauth_secret', 'livemode' => false,
+        ], 200)]);
+
+        $response = $this->get("/api/web/stripe/connect/callback?code=code_{$currency}&state=state-{$currency}")
+            ->assertRedirect(self::STRIPE_PAGE . "?stripe_status=success&currency={$currency}");
+        $this->assertStringNotContainsString('tok_oauth_secret', $response->headers->get('Location') . $response->getContent());
+
+        $connection = \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency($currency)->first();
+        $this->assertSame($account, $connection->stripe_account_id);
+        $this->assertTrue($connection->is_enabled);
+        $this->assertTrue($connection->is_configured);
+        $this->assertSame(1, \App\Models\StoreStripeCurrencyConnection::count());
+    }
+
+    public function test_cancelled_authorization_redirects_and_keeps_the_existing_connection(): void
+    {
+        $this->oauthCallbackSetup();
+        $this->method('stripe', true, true, ['currencySettings' => ['USD' => ['isEnabled' => true, 'isConfigured' => true]]], [], null, ['*']);
+        $this->currencyConnection('USD', 'acct_existing_usd', true, true, ['payment_methods' => ['card' => true]]);
+        $before = DB::connection('tenant')->table('store_stripe_currency_connections')->first();
+        $this->cacheStripeState('cancel-state', self::STORE_HASH, 'sandbox', 'USD');
+
+        $this->get('/api/web/stripe/connect/callback?error=access_denied&error_description=The+user+denied&state=cancel-state')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=cancelled&currency=USD');
+
+        Http::assertNothingSent();
+        $this->assertEquals($before, DB::connection('tenant')->table('store_stripe_currency_connections')->first());
+        // The pending state was consumed: it cannot be used again.
+        $this->assertNull(Cache::get('stripe_connect_state:' . hash('sha256', 'cancel-state')));
+        $this->get('/api/web/stripe/connect/callback?code=late_code&state=cancel-state')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=expired');
+        Http::assertNothingSent();
+    }
+
+    public function test_expired_replayed_and_failed_callbacks_redirect_without_creating_or_changing_connections(): void
+    {
+        $this->oauthCallbackSetup();
+        $this->method('stripe', false, false, ['currencySettings' => []], [], null, ['*']);
+        $this->currencyConnection('GBP', 'acct_existing_gbp', true, true, ['payment_methods' => ['card' => true]]);
+        $before = DB::connection('tenant')->table('store_stripe_currency_connections')->get()->toArray();
+        $unchanged = fn () => $this->assertEquals($before, DB::connection('tenant')->table('store_stripe_currency_connections')->get()->toArray());
+
+        // Expired: the pending state is gone.
+        $this->cacheStripeState('expired-state', self::STORE_HASH, 'sandbox', 'USD');
+        Cache::forget('stripe_connect_state:' . hash('sha256', 'expired-state'));
+        $this->get('/api/web/stripe/connect/callback?code=any&state=expired-state')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=expired');
+
+        // Malformed state context (currency): rejected as expired.
+        $this->cacheStripeState('bad-currency-state', self::STORE_HASH, 'sandbox', 'US$');
+        $this->get('/api/web/stripe/connect/callback?code=any&state=bad-currency-state')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=expired');
+        Http::assertNothingSent();
+        $unchanged();
+
+        // One token endpoint, answering each exchange in turn.
+        Http::fake(['https://connect.stripe.com/oauth/token' => Http::sequence()
+            ->push(['error' => 'invalid_client'], 401)
+            ->push(['stripe_user_id' => 'acct_no_access', 'access_token' => 'tok_x', 'livemode' => false], 200)
+            ->push(['stripe_user_id' => 'acct_unknown_store', 'access_token' => 'tok_y', 'livemode' => false], 200)]);
+
+        // Token exchange failure (Stripe/platform problem).
+        $this->cacheStripeState('token-error-state', self::STORE_HASH, 'sandbox', 'GBP');
+        $this->get('/api/web/stripe/connect/callback?code=any&state=token-error-state')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=error&currency=GBP');
+        $unchanged();
+
+        // Replay of the same state after it was used.
+        $this->get('/api/web/stripe/connect/callback?code=any&state=token-error-state')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=expired');
+        Http::assertSentCount(1);
+
+        // The connected account cannot be read with the new access: authorize again.
+        $this->stripeApi->on('GET', '/v1/accounts/acct_no_access', ['error' => [
+            'type' => 'invalid_request_error', 'code' => 'account_invalid', 'message' => 'The provided key does not have access to account',
+        ]], 403);
+        $this->cacheStripeState('no-access-state', self::STORE_HASH, 'sandbox', 'GBP');
+        $this->get('/api/web/stripe/connect/callback?code=any&state=no-access-state')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=reconnect_required&currency=GBP');
+        $unchanged();
+
+        // Unexpected exception (unknown store in the state): never raw JSON.
+        $this->cacheStripeState('unknown-store-state', 'store-unknownstore', 'sandbox', 'GBP');
+        $response = $this->get('/api/web/stripe/connect/callback?code=any&state=unknown-store-state')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=error&currency=GBP');
+        $this->assertStringNotContainsString('{', $response->headers->get('Location'));
+        $unchanged();
+    }
+
+    public function test_callback_redirect_target_comes_only_from_configuration(): void
+    {
+        $this->oauthCallbackSetup();
+        config(['services.stripe.connect.dashboard_return_path' => '//evil.example/steal']);
+
+        $this->get('/api/web/stripe/connect/callback?state=x&redirect=https://evil.example&return_to=https://evil.example')
+            ->assertRedirect(self::DASHBOARD . '/evil.example/steal?stripe_status=expired');
+
+        // JSON API endpoints are unchanged.
+        $this->dashboard()->getJson('/api/dashboard/stripe/connect/currencies', ['X-Store-Hash' => self::STORE_HASH])
+            ->assertHeader('Content-Type', 'application/json');
+    }
+
+    private function oauthCallbackSetup(): void
+    {
+        config([
+            'app.dashboard_url' => self::DASHBOARD,
+            'services.stripe.connect.connect_enabled' => true,
+            'services.stripe.connect.dynamic_settings_enabled' => true,
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform_secret',
+            'services.stripe.connect.sandbox.key' => 'pk_test_platform',
+            'services.stripe.connect.sandbox.client_id' => 'ca_test_platform',
+        ]);
+        $this->additionalCurrencies();
+    }
+
+    private function stripeAccountReadable(string $account, string $currency): void
+    {
+        $country = ['USD' => 'US', 'GBP' => 'GB', 'EUR' => 'DE'][$currency];
+        $this->stripeApi
+            ->on('GET', "/v1/accounts/{$account}", [
+                'id' => $account, 'object' => 'account', 'country' => $country, 'charges_enabled' => true,
+                'details_submitted' => true, 'capabilities' => ['card_payments' => 'active'],
+            ])
+            ->on('GET', "/v1/country_specs/{$country}", [
+                'id' => $country, 'object' => 'country_spec', 'supported_payment_currencies' => [strtolower($currency)],
+            ]);
     }
 
     public function test_stripe_oauth_token_failure_logs_safe_diagnostics_only(): void
@@ -3055,12 +3206,14 @@ class StorefrontPaymentMethodsTest extends TestCase
         ]);
         Log::spy();
 
-        $this->getJson('/api/web/stripe/connect/callback?code=' . $authCode . '&state=' . $state)
-            ->assertStatus(422)
-            ->assertJsonPath('message', 'Stripe could not complete this authorization. Start a fresh connection attempt.')
-            ->assertDontSee($authCode)
-            ->assertDontSee('sk_test_platform_secret')
-            ->assertDontSee('Sensitive provider detail');
+        config(['app.dashboard_url' => self::DASHBOARD]);
+        $response = $this->get('/api/web/stripe/connect/callback?code=' . $authCode . '&state=' . $state)
+            // invalid_grant: the code was expired, used or revoked.
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=reconnect_required&currency=USD');
+        $this->assertStringNotContainsString($authCode, $response->headers->get('Location'));
+        $this->assertStringNotContainsString($state, $response->headers->get('Location'));
+        $this->assertStringNotContainsString('Sensitive provider detail', $response->getContent());
+        $this->assertStringNotContainsString('sk_test_platform_secret', $response->getContent());
 
         Log::shouldHaveReceived('info')->with(
             'Stripe Connect runtime configuration diagnostic',

@@ -43,6 +43,11 @@ return [
             // secrets; the Connect webhook accepts either when both are set.
             'live_webhook_secret' => env('STRIPE_LIVE_CONNECT_WEBHOOK_SECRET'),
 
+            // Dashboard page the OAuth callback returns the merchant to, on
+            // app.dashboard_url (DASHBOARD_URL). Every callback outcome
+            // redirects here with ?stripe_status=...&currency=...
+            'dashboard_return_path' => env('STRIPE_CONNECT_DASHBOARD_PATH', '/manage/settings/payment/stripeocs'),
+
             'connect_enabled' => env('STRIPE_CONNECT_ENABLED', false),
             'dynamic_settings_enabled' => env('STRIPE_DYNAMIC_SETTINGS_ENABLED', false),
 

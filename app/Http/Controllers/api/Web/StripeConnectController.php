@@ -401,10 +401,7 @@ class StripeConnectController extends Controller
                 'missing' => ['state'],
             ]);
 
-            return response()->json([
-                'status' => false,
-                'message' => 'Stripe authorization state is missing or invalid.',
-            ], 400);
+            return $this->callbackOutcome('expired', null, 'Stripe authorization state is missing or invalid.', 400);
         }
 
         $stateKey = 'stripe_connect_state:'
@@ -417,15 +414,13 @@ class StripeConnectController extends Controller
             . hash('sha256', $request->input('state'));
 
         if (!Cache::add($callbackClaimKey, true, now()->addMinutes(10))) {
+            // Already used (replayed) callback: never processed twice.
             Log::warning('Stripe Connect callback stage failed', [
                 'correlation_id' => $correlationId,
                 'stage' => 'state_validation_failed',
             ]);
 
-            return response()->json([
-                'status' => false,
-                'message' => 'Invalid or expired Stripe connection state.',
-            ], 400);
+            return $this->callbackOutcome('expired', null, 'Invalid or expired Stripe connection state.', 400);
         }
 
         $stateData = Cache::pull($stateKey);
@@ -435,17 +430,17 @@ class StripeConnectController extends Controller
             empty($stateData['store_hash']) ||
             empty($stateData['environment']) ||
             empty($stateData['currency']) ||
-            !in_array($stateData['environment'], ['sandbox', 'live'], true)
+            !in_array($stateData['environment'], ['sandbox', 'live'], true) ||
+            !is_string($stateData['currency']) ||
+            !preg_match('/^[A-Za-z]{3}$/', $stateData['currency'])
         ) {
+            // Expired, unknown or malformed state (store/currency context).
             Log::warning('Stripe Connect callback stage failed', [
                 'correlation_id' => $correlationId,
                 'stage' => 'state_validation_failed',
             ]);
 
-            return response()->json([
-                'status' => false,
-                'message' => 'Invalid or expired Stripe connection state.',
-            ], 400);
+            return $this->callbackOutcome('expired', null, 'Invalid or expired Stripe connection state.', 400);
         }
 
         $environment = $stateData['environment'];
@@ -469,10 +464,13 @@ class StripeConnectController extends Controller
                 ),
             ]);
 
-            return response()->json([
-                'status' => false,
-                'message' => 'Stripe authorization was canceled or denied.',
-            ], 400);
+            // The state was consumed above; nothing is exchanged or saved.
+            return $this->callbackOutcome(
+                $request->input('error') === 'access_denied' ? 'cancelled' : 'error',
+                $currency,
+                'Stripe authorization was canceled or denied.',
+                400
+            );
         }
 
         if (!$request->filled('code') || !is_string($request->input('code'))) {
@@ -484,10 +482,7 @@ class StripeConnectController extends Controller
                 'missing' => ['code'],
             ]);
 
-            return response()->json([
-                'status' => false,
-                'message' => 'Stripe authorization code is missing or invalid.',
-            ], 422);
+            return $this->callbackOutcome('error', $currency, 'Stripe authorization code is missing or invalid.', 422);
         }
 
         Log::info('Stripe Connect callback stage', [
@@ -517,10 +512,7 @@ class StripeConnectController extends Controller
                 'environment' => $environment,
             ]);
 
-            return response()->json([
-                'status' => false,
-                'message' => 'Stripe Connect configuration is incomplete.',
-            ], 500);
+            return $this->callbackOutcome('error', $currency, 'Stripe Connect configuration is incomplete.', 500);
         }
 
         try {
@@ -557,10 +549,16 @@ class StripeConnectController extends Controller
                         : $this->safeStripeErrorValue($stripeError),
                 ]);
 
-                return response()->json([
-                    'status' => false,
-                    'message' => 'Stripe could not complete this authorization. Start a fresh connection attempt.',
-                ], 422);
+                // invalid_grant: the authorization code was expired, already
+                // used or revoked - the merchant has to authorize again.
+                $errorCode = is_array($stripeError) ? ($stripeError['code'] ?? null) : $stripeError;
+
+                return $this->callbackOutcome(
+                    $errorCode === 'invalid_grant' ? 'reconnect_required' : 'error',
+                    $currency,
+                    'Stripe could not complete this authorization. Start a fresh connection attempt.',
+                    422
+                );
             }
 
             $oauthData = $response->json();
@@ -580,10 +578,7 @@ class StripeConnectController extends Controller
                     'environment' => $environment,
                 ]);
 
-                return response()->json([
-                    'status' => false,
-                    'message' => 'Stripe returned incomplete account details.',
-                ], 422);
+                return $this->callbackOutcome('error', $currency, 'Stripe returned incomplete account details.', 422);
             }
 
             Log::info('Stripe Connect callback stage', [
@@ -606,10 +601,7 @@ class StripeConnectController extends Controller
                     'livemode' => $actualLivemode,
                 ]);
 
-                return response()->json([
-                    'status' => false,
-                    'message' => 'The connected Stripe account environment does not match the selected environment.',
-                ], 422);
+                return $this->callbackOutcome('error', $currency, 'The connected Stripe account environment does not match the selected environment.', 422);
             }
 
             $stage = 'account_details_validated';
@@ -629,6 +621,17 @@ class StripeConnectController extends Controller
             $accountStatus = null;
             try {
                 $accountStatus = $statusService->fetch($oauthData['stripe_user_id'], $environment);
+            } catch (\Stripe\Exception\PermissionException $permissionException) {
+                // The platform cannot read the account it was just given
+                // (access revoked or not granted): authorize again.
+                Log::warning('Stripe Connect callback stage failed', [
+                    'correlation_id' => $correlationId,
+                    'stage' => 'account_access_denied',
+                    'store_hash' => $stateData['store_hash'],
+                    'environment' => $environment,
+                ]);
+
+                return $this->callbackOutcome('reconnect_required', $currency, 'Stripe account access was not granted. Connect the account again.', 422);
             } catch (\Throwable $statusException) {
                 Log::warning('Stripe Connect callback stage failed', [
                     'correlation_id' => $correlationId,
@@ -649,10 +652,7 @@ class StripeConnectController extends Controller
                 ]);
                 $this->deauthorizeQuietly($oauthData['stripe_user_id'], $environment);
 
-                return response()->json([
-                    'status' => false,
-                    'message' => "This Stripe account cannot accept payments in {$currency}. Connect an account that supports {$currency}.",
-                ], 422);
+                return $this->callbackOutcome('error', $currency, "This Stripe account cannot accept payments in {$currency}. Connect an account that supports {$currency}.", 422);
             }
 
             $stage = 'store_resolution_attempted';
@@ -696,18 +696,8 @@ class StripeConnectController extends Controller
                 'livemode' => $actualLivemode,
             ]);
 
-            // Return merchant to the store admin payment settings page.
-            $frontendUrl = rtrim(config('app.dashboard_url'), '/');
-
-            if ($frontendUrl) {
-                return redirect(
-                    $frontendUrl . '/manage/settings/payment/stripeocs?currency=' . urlencode($currency)
-                );
-            }
-
-            return response()->json([
-                'status' => true,
-                'message' => 'Stripe connected successfully.',
+            // Return the merchant to the dashboard Stripe settings page.
+            return $this->callbackOutcome('success', $currency, 'Stripe connected successfully.', 200, [
                 'environment' => $environment,
             ]);
         } catch (\Throwable $e) {
@@ -721,11 +711,44 @@ class StripeConnectController extends Controller
                 'exception_type' => get_class($e),
             ]);
 
-            return response()->json([
-                'status' => false,
-                'message' => 'Stripe connection could not be completed. Start a fresh connection attempt.',
-            ], 500);
+            return $this->callbackOutcome('error', $currency ?? null, 'Stripe connection could not be completed. Start a fresh connection attempt.', 500);
         }
+    }
+
+    /**
+     * Where the browser-based OAuth callback sends the merchant, for every
+     * outcome: the dashboard Stripe settings page on app.dashboard_url
+     * (DASHBOARD_URL) + services.stripe.connect.dashboard_return_path, with
+     * only ?stripe_status=success|cancelled|expired|error|reconnect_required
+     * and the currency from the validated OAuth state. The target comes from
+     * configuration only (never from the request), so it is not an open
+     * redirect, and no code, state, token or Stripe error is ever included.
+     *
+     * Without a configured dashboard URL (API clients, local development)
+     * the previous JSON response is returned, with the same stripeStatus.
+     */
+    private function callbackOutcome(string $status, ?string $currency, string $message, int $httpStatus, array $extra = [])
+    {
+        $currency = is_string($currency) && preg_match('/^[A-Za-z]{3}$/', $currency) ? strtoupper($currency) : null;
+        $dashboard = rtrim((string) config('app.dashboard_url'), '/');
+
+        if ($dashboard !== '' && preg_match('~^https?://[^/?#\s]+~i', $dashboard)) {
+            $path = '/' . ltrim((string) config('services.stripe.connect.dashboard_return_path', '/manage/settings/payment/stripeocs'), '/');
+
+            return redirect()->away(
+                $dashboard . $path . '?' . http_build_query(array_filter(
+                    ['stripe_status' => $status, 'currency' => $currency],
+                    fn ($value) => $value !== null
+                ))
+            );
+        }
+
+        return response()->json(array_merge([
+            'status' => $status === 'success',
+            'message' => $message,
+            'stripeStatus' => $status,
+            'currency' => $currency,
+        ], $extra), $httpStatus);
     }
 
     /**
