@@ -900,6 +900,9 @@ class StripeConnectController extends Controller
                     'unavailableReason' => $evaluation['reason'],
                     'chargesEnabled' => $status['chargesEnabled'],
                     'cardPayments' => $status['cardPayments'],
+                    'detailsSubmitted' => $status['detailsSubmitted'],
+                    'accountType' => $status['type'],
+                    'requirements' => $status['requirements'],
                     'country' => $status['country'],
                     'currencySupported' => is_array($status['supportedCurrencies'])
                         ? in_array($currency, $status['supportedCurrencies'], true)

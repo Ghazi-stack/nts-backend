@@ -22,7 +22,8 @@ class DiagnoseStripeCurrency extends Command
 {
     protected $signature = 'stripe:diagnose-currency
                             {--store-hash= : The store (store_hash)}
-                            {--currency=USD : Currency code}';
+                            {--currency=USD : Currency code}
+                            {--live : Also read the account from Stripe (read-only) and compare it with the stored snapshot}';
 
     protected $description = 'Read-only diagnosis of Stripe availability for one store currency';
 
@@ -89,6 +90,25 @@ class DiagnoseStripeCurrency extends Command
                 'accountStatusRecorded' => $row ? !empty($row->account_status) : null,
             ];
 
+            $statusService = app(\App\Services\StripeAccountStatusService::class);
+            $stored = $row && !empty($row->account_status) ? json_decode($row->account_status, true) : null;
+            $report['storedAccountStatus'] = is_array($stored) ? $this->statusSummary($stored, $statusService, $currency) : null;
+
+            if ($this->option('live') && $row && !empty($row->stripe_account_id) && $row->livemode !== null) {
+                // Same call as stripe:refresh-account-status; nothing is saved.
+                $environment = $row->livemode ? 'live' : 'sandbox';
+                try {
+                    $live = $statusService->fetch((string) $row->stripe_account_id, $environment);
+                    $report['liveAccountStatus'] = ['environmentQueried' => $environment]
+                        + $this->statusSummary($live, $statusService, $currency);
+                    $report['storedSnapshotStale'] = is_array($stored)
+                        && (($stored['chargesEnabled'] ?? null) !== $live['chargesEnabled']
+                            || ($stored['cardPayments'] ?? null) !== $live['cardPayments']);
+                } catch (Throwable $e) {
+                    $report['liveAccountStatus'] = ['environmentQueried' => $environment, 'error' => get_class($e), 'message' => $e->getMessage()];
+                }
+            }
+
             $central = DB::connection('central')->table('stripe_currency_accounts')
                 ->where('store_id', $storeId)->where('currency', $currency)->get();
             $active = $central->firstWhere('is_active', true);
@@ -147,5 +167,26 @@ class DiagnoseStripeCurrency extends Command
         $this->line(json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
 
         return isset($report['error']) ? self::FAILURE : self::SUCCESS;
+    }
+
+    /** Capability fields of a status snapshot plus how the resolver judges it (no account ID). */
+    private function statusSummary(array $status, \App\Services\StripeAccountStatusService $service, string $currency): array
+    {
+        $evaluation = $service->evaluate($status, $currency);
+
+        return [
+            'accountType' => $status['type'] ?? null,
+            'country' => $status['country'] ?? null,
+            'chargesEnabled' => $status['chargesEnabled'] ?? null,
+            'payoutsEnabled' => $status['payoutsEnabled'] ?? null,
+            'detailsSubmitted' => $status['detailsSubmitted'] ?? null,
+            'cardPayments' => $status['cardPayments'] ?? null,
+            'currencySupported' => is_array($status['supportedCurrencies'] ?? null)
+                ? in_array($currency, $status['supportedCurrencies'], true)
+                : null,
+            'requirements' => $status['requirements'] ?? 'not recorded (snapshot predates requirement tracking)',
+            'verifiedAt' => $status['verifiedAt'] ?? null,
+            'evaluation' => $evaluation['available'] ? 'available' : $evaluation['reason'],
+        ];
     }
 }

@@ -2274,6 +2274,163 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertSame('platform_publishable_key_missing', $reason());
     }
 
+    /**
+     * Issue 1: a blank Stripe test account (OAuth "skip setup") is connected
+     * but Stripe reports charges_enabled=false until its requirements are
+     * completed. The refresh shows why; once Stripe enables charges, the
+     * refreshed snapshot makes it available. Nothing is forced.
+     */
+    public function test_blank_test_account_reports_stripe_requirements_until_stripe_enables_charges(): void
+    {
+        $this->productionUsdStripeState(true, true);
+        $this->offlineUsdMethods();
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+        $account = fn (bool $enabled) => [
+            'id' => 'acct_usd_prod', 'object' => 'account', 'type' => 'standard', 'country' => 'US',
+            'default_currency' => 'usd', 'charges_enabled' => $enabled, 'payouts_enabled' => $enabled,
+            'details_submitted' => $enabled,
+            'capabilities' => ['card_payments' => $enabled ? 'active' : 'inactive', 'transfers' => $enabled ? 'active' : 'inactive'],
+            'requirements' => [
+                'disabled_reason' => $enabled ? null : 'requirements.past_due',
+                'currently_due' => $enabled ? [] : ['business_type', 'external_account', 'tos_acceptance.date'],
+                'past_due' => $enabled ? [] : ['business_type', 'external_account', 'tos_acceptance.date'],
+                'eventually_due' => $enabled ? [] : ['business_type', 'external_account', 'tos_acceptance.date'],
+                'pending_verification' => [],
+            ],
+        ];
+        $this->stripeApi
+            ->on('GET', '/v1/accounts/acct_usd_prod', $account(false))
+            ->on('GET', '/v1/country_specs/US', ['id' => 'US', 'object' => 'country_spec', 'supported_payment_currencies' => ['usd']]);
+
+        $this->dashboard()->postJson('/api/dashboard/stripe/connect/refresh-status', ['currency' => 'USD'], $headers)
+            ->assertOk()
+            ->assertJsonPath('data.available', false)
+            ->assertJsonPath('data.unavailableReason', 'charges_disabled')
+            ->assertJsonPath('data.chargesEnabled', false)
+            ->assertJsonPath('data.detailsSubmitted', false)
+            ->assertJsonPath('data.cardPayments', 'inactive')
+            ->assertJsonPath('data.accountType', 'standard')
+            ->assertJsonPath('data.requirements.disabledReason', 'requirements.past_due')
+            ->assertJsonPath('data.requirements.currentlyDue', ['business_type', 'external_account', 'tos_acceptance.date'])
+            ->assertJsonMissingPath('data.accountId');
+        $this->assertNotContains('stripe', array_column($this->storefrontStripe('USD')->json('data.paymentMethods'), 'methodCode'));
+
+        // The merchant completes the test account in Stripe; Stripe enables charges.
+        $this->stripeApi->on('GET', '/v1/accounts/acct_usd_prod', $account(true));
+        $this->dashboard()->postJson('/api/dashboard/stripe/connect/refresh-status', ['currency' => 'USD'], $headers)
+            ->assertOk()
+            ->assertJsonPath('data.available', true)
+            ->assertJsonPath('data.requirements.disabledReason', null);
+        $this->assertContains('stripe', array_column($this->storefrontStripe('USD', 'US')->json('data.paymentMethods'), 'methodCode'));
+    }
+
+    public function test_diagnose_live_compares_the_stored_snapshot_with_stripe_without_saving(): void
+    {
+        $this->productionUsdStripeState(true, true);
+        \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->update(['account_status' => json_encode([
+            'chargesEnabled' => false, 'cardPayments' => 'inactive', 'supportedCurrencies' => ['USD'], 'country' => 'US',
+        ])]);
+        $this->stripeApi
+            ->on('GET', '/v1/accounts/acct_usd_prod', [
+                'id' => 'acct_usd_prod', 'object' => 'account', 'type' => 'standard', 'country' => 'US',
+                'charges_enabled' => true, 'details_submitted' => true, 'capabilities' => ['card_payments' => 'active'],
+                'requirements' => ['disabled_reason' => null, 'currently_due' => [], 'past_due' => [], 'eventually_due' => [], 'pending_verification' => []],
+            ])
+            ->on('GET', '/v1/country_specs/US', ['id' => 'US', 'object' => 'country_spec', 'supported_payment_currencies' => ['usd']]);
+
+        $this->assertSame(0, Artisan::call('stripe:diagnose-currency', ['--store-hash' => self::STORE_HASH, '--currency' => 'USD', '--live' => true]));
+        $report = json_decode(Artisan::output(), true);
+
+        $this->assertSame('charges_disabled', $report['storedAccountStatus']['evaluation']);
+        $this->assertSame('sandbox', $report['liveAccountStatus']['environmentQueried']);
+        $this->assertSame('available', $report['liveAccountStatus']['evaluation']);
+        $this->assertTrue($report['storedSnapshotStale']);
+        $this->assertStringNotContainsString('acct_', Artisan::output());
+        // Read-only: the stored snapshot is unchanged.
+        $this->assertFalse(\App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first()->account_status['chargesEnabled']);
+    }
+
+    public static function inconsistentGbpRecords(): array
+    {
+        return [
+            // Central GBP account, but the tenant GBP row was saved under another store ID.
+            'tenant row under another store ID' => ['tenant_under_other_store'],
+            // Tenant row still connected, central GBP account deactivated.
+            'central account inactive' => ['central_inactive'],
+            // Both exist but are in different environments.
+            'environment mismatch' => ['livemode_mismatch'],
+        ];
+    }
+
+    /**
+     * Issue 2: GET /api/dashboard/payment-settings?currency=GBP failed with
+     * "Unable to retrieve payment methods." because inconsistent GBP Stripe
+     * records made the resolver throw. GBP Stripe is now reported unavailable
+     * with the reason; the listing, USD and the storefront are unaffected.
+     *
+     * @dataProvider inconsistentGbpRecords
+     */
+    public function test_inconsistent_gbp_stripe_records_do_not_break_the_gbp_listing_or_usd(string $state): void
+    {
+        $this->productionUsdStripeState(true, true);
+        $this->offlineUsdMethods();
+        DB::connection('tenant')->table('currencies')->insert([
+            'store_id' => self::STORE_ID, 'code' => 'GBP', 'enabled' => true, 'is_default' => false, 'is_transactional' => true,
+        ]);
+        $this->gbpBankDeposit();
+        $this->currencyConnection('GBP', 'acct_gbp_prod', true, true, ['payment_methods' => ['card' => true]]);
+        match ($state) {
+            'tenant_under_other_store' => \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->update(['store_id' => 2]),
+            'central_inactive' => DB::connection('central')->table('stripe_currency_accounts')->where('currency', 'GBP')->update(['is_active' => false]),
+            'livemode_mismatch' => DB::connection('central')->table('stripe_currency_accounts')->where('currency', 'GBP')->update(['livemode' => true]),
+        };
+        \Illuminate\Support\Facades\Log::spy();
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+
+        $gbp = $this->dashboard()->getJson('/api/dashboard/payment-settings?currency=GBP', $headers)
+            ->assertOk()->assertJsonPath('status', true);
+        $stripe = collect($gbp->json('data.online'))->firstWhere('methodCode', 'stripe');
+        $this->assertFalse($stripe['isEnabled']);
+        $this->assertFalse($stripe['connection']['connected']);
+        $this->assertSame('connection_inconsistent', $stripe['connection']['error']);
+        $this->assertSame('connection_inconsistent', $stripe['storefrontAvailability']['unavailableReason']);
+        $this->assertContains('bank_deposit', array_column($gbp->json('data.offline'), 'methodCode'));
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('warning')
+            ->withArgs(fn ($message, $context = []) => str_contains($message, 'inconsistent')
+                && ($context['currency'] ?? null) === 'GBP'
+                && !str_contains(json_encode($context), 'acct_'));
+
+        // The storefront and Stripe settings endpoint for GBP also answer.
+        $this->assertSame(['bank_deposit'], array_column($this->storefrontStripe('GBP')->json('data.paymentMethods'), 'methodCode'));
+        $this->dashboard()->getJson('/api/dashboard/payment-settings/stripe/configuration?currency=GBP', $headers)
+            ->assertOk()->assertJsonPath('data.isEnabled', false);
+
+        // USD is unaffected.
+        $usd = collect($this->dashboard()->getJson('/api/dashboard/payment-settings?currency=USD', $headers)
+            ->assertOk()->json('data.online'))->firstWhere('methodCode', 'stripe');
+        $this->assertTrue($usd['isEnabled']);
+        $this->assertTrue($usd['storefrontAvailability']['isAvailable']);
+        $this->assertContains('stripe', array_column($this->storefrontStripe('USD', 'US')->json('data.paymentMethods'), 'methodCode'));
+    }
+
+    public function test_gbp_listing_without_any_gbp_stripe_setup_reports_not_configured(): void
+    {
+        $this->productionUsdStripeState(true, true);
+        DB::connection('tenant')->table('currencies')->insert([
+            'store_id' => self::STORE_ID, 'code' => 'GBP', 'enabled' => true, 'is_default' => false, 'is_transactional' => true,
+        ]);
+
+        $stripe = collect($this->dashboard()->getJson('/api/dashboard/payment-settings?currency=GBP', ['X-Store-Hash' => self::STORE_HASH])
+            ->assertOk()->json('data.online'))->firstWhere('methodCode', 'stripe');
+
+        // A missing configuration is never reported as a connection.
+        $this->assertFalse($stripe['isEnabled']);
+        $this->assertFalse($stripe['isConfigured']);
+        $this->assertFalse($stripe['connection']['connected']);
+        $this->assertNull($stripe['connection']['error']);
+        $this->assertFalse($stripe['storefrontAvailability']['isAvailable']);
+    }
+
     private function offlineUsdMethods(): void
     {
         foreach (['bank_deposit', 'cash_on_delivery'] as $code) {

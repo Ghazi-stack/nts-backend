@@ -227,7 +227,14 @@ class PaymentSettingsController extends Controller
             'updatedAt' => $method->updated_at,
         ];
         if ($method->method_code === 'stripe' && $currency !== null) {
-            $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve($method->store_id, $currency);
+            $connectionError = null;
+            try {
+                $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve($method->store_id, $currency);
+            } catch (\RuntimeException) {
+                // Logged by getEffectiveSettings; shown as not connected.
+                $connection = null;
+                $connectionError = 'connection_inconsistent';
+            }
             $result['hasCredentials'] = !empty($connection['credentials']['access_token'] ?? null);
             $result['connection'] = [
                 'currency' => strtoupper($currency),
@@ -235,6 +242,7 @@ class PaymentSettingsController extends Controller
                 'accountId' => $connection['stripeAccountId'] ?? null,
                 'connectionType' => $connection['connectionType'] ?? null,
                 'livemode' => $connection['livemode'] ?? null,
+                'error' => $connectionError,
             ];
         }
         if ($method->method_code === 'stripe') {
@@ -379,6 +387,13 @@ class PaymentSettingsController extends Controller
 
         } catch (Throwable $e) {
             report($e);
+            \Illuminate\Support\Facades\Log::error('Payment methods listing failed.', [
+                'store_id' => $storeId ?? null,
+                'currency' => $currency ?? null,
+                'exception_type' => get_class($e),
+                'message' => $e->getMessage(),
+                'at' => basename($e->getFile()) . ':' . $e->getLine(),
+            ]);
 
             return response()->json([
                 'status' => false,

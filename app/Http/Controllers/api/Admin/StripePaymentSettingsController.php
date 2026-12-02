@@ -78,9 +78,15 @@ class StripePaymentSettingsController extends Controller
             $this->defaultConfiguration(),
             $effective['configuration']
         );
-        $connection = $currency !== null
-            ? app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve($storeId, $currency)
-            : null;
+        try {
+            $connection = $currency !== null
+                ? app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve($storeId, $currency)
+                : null;
+        } catch (\RuntimeException) {
+            // Inconsistent tenant/central records (logged by
+            // getEffectiveSettings): reported as not connected.
+            $connection = null;
+        }
         $credentials = $connection['credentials'] ?? ($method->credentials ?? []);
         if (array_key_exists('livemode', $credentials)) {
             // Stripe's shared OAuth connection is authoritative for mode.

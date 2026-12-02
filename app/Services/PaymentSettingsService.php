@@ -56,7 +56,24 @@ class PaymentSettingsService
 
         if ($method->method_code === 'stripe' && $currency !== null) {
             $currency = strtoupper(trim($currency));
-            $resolvedConnection = app(StripeCurrencyConnectionResolver::class)->resolve((int) $method->store_id, $currency);
+            try {
+                $resolvedConnection = app(StripeCurrencyConnectionResolver::class)->resolve((int) $method->store_id, $currency);
+            } catch (RuntimeException $e) {
+                // Tenant and central records for this currency disagree (one is
+                // missing, or account/environment differ). Stripe is
+                // unavailable for this currency only; nothing else fails.
+                \Illuminate\Support\Facades\Log::warning('Stripe currency connection is inconsistent; Stripe is unavailable for this currency.', [
+                    'store_id' => (int) $method->store_id,
+                    'currency' => $currency,
+                    'reason' => $e->getMessage(),
+                ]);
+
+                return [
+                    'isEnabled' => false, 'isConfigured' => false, 'configuration' => [],
+                    'availableCountries' => null, 'isCurrencySpecific' => true,
+                    'connectionError' => 'connection_inconsistent',
+                ];
+            }
             if ($resolvedConnection && !$resolvedConnection['legacy']) {
                 $entry = $this->stripeCurrencyEntry($method, $currency);
 

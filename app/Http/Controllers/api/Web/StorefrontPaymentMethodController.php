@@ -424,6 +424,9 @@ class StorefrontPaymentMethodController extends Controller
             return $status('stripe_method_not_found');
         }
         $effective = $this->paymentSettings->getEffectiveSettings($method, $chargeCurrency);
+        if (!empty($effective['connectionError'])) {
+            return $status($effective['connectionError']);
+        }
         if (!$effective['isEnabled'] || !$effective['isConfigured']) {
             return $status('not_enabled_or_configured_for_currency');
         }

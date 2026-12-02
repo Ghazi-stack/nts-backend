@@ -34,17 +34,37 @@ class StripeAccountStatusService
     public function fromAccountObject(object $account, ?array $supportedCurrencies): array
     {
         $cardPayments = $account->capabilities->card_payments ?? null;
+        $requirements = $account->requirements ?? null;
 
         return [
             'accountId' => $account->id ?? null,
+            'type' => isset($account->type) ? (string) $account->type : null,
             'chargesEnabled' => (bool) ($account->charges_enabled ?? false),
+            'payoutsEnabled' => (bool) ($account->payouts_enabled ?? false),
             'detailsSubmitted' => (bool) ($account->details_submitted ?? false),
             'cardPayments' => is_string($cardPayments) ? $cardPayments : null,
             'country' => isset($account->country) ? strtoupper((string) $account->country) : null,
             'defaultCurrency' => isset($account->default_currency) ? strtoupper((string) $account->default_currency) : null,
             'supportedCurrencies' => $supportedCurrencies,
+            // Why Stripe has charges disabled: requirement field names only.
+            'requirements' => [
+                'disabledReason' => isset($requirements->disabled_reason) ? (string) $requirements->disabled_reason : null,
+                'currentlyDue' => $this->fieldList($requirements->currently_due ?? null),
+                'pastDue' => $this->fieldList($requirements->past_due ?? null),
+                'pendingVerification' => $this->fieldList($requirements->pending_verification ?? null),
+                'eventuallyDue' => $this->fieldList($requirements->eventually_due ?? null),
+            ],
             'verifiedAt' => now()->toIso8601String(),
         ];
+    }
+
+    private function fieldList(mixed $fields): array
+    {
+        if (is_object($fields) && method_exists($fields, 'toArray')) {
+            $fields = $fields->toArray();
+        }
+
+        return is_array($fields) ? array_values(array_map('strval', $fields)) : [];
     }
 
     public function supportedCurrencies(StripeClient $client, ?string $country): ?array
