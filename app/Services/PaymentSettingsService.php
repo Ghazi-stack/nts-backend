@@ -702,7 +702,14 @@ class PaymentSettingsService
         });
     }
 
-    /** Disable one currency without clearing shared provider credentials. */
+    /**
+     * Disable one currency without clearing shared provider credentials.
+     *
+     * Legacy store-level Stripe credentials are shared and are retained. A
+     * dedicated Stripe currency connection belongs to this currency only, so
+     * its connected account is revoked and its local credentials, account
+     * references and settings are cleared, matching the global disable.
+     */
     public function disableCurrency(
         int $storeId,
         string $methodCode,
@@ -710,6 +717,97 @@ class PaymentSettingsService
     ): StorePaymentMethod {
         $currency = strtoupper(trim($currency));
 
+        // Disable locally first so checkout fails closed even if the
+        // subsequent Stripe revocation cannot be completed.
+        $method = $this->disableCurrencySettings($storeId, $methodCode, $currency);
+
+        if ($methodCode === 'stripe') {
+            $this->revokeStripeCurrencyConnection($storeId, $currency);
+            $method = $method->fresh();
+        }
+
+        return $method;
+    }
+
+    private function revokeStripeCurrencyConnection(int $storeId, string $currency): void
+    {
+        $connection = \App\Models\StoreStripeCurrencyConnection::forStore($storeId)
+            ->forCurrency($currency)
+            ->first();
+
+        if (!$connection || !$connection->is_connected) {
+            return;
+        }
+
+        $accountId = (string) ($connection->stripe_account_id ?? '');
+
+        try {
+            app(StripeCurrencyConnectionService::class)->disconnect($storeId, $currency);
+        } catch (\Throwable $e) {
+            if (!$e instanceof RuntimeException) {
+                report($e);
+            }
+
+            throw new RuntimeException(
+                "Stripe was disabled for {$currency}, but its connected account could not be disconnected. "
+                . 'Disable it again to retry.',
+                0,
+                $e
+            );
+        }
+
+        DB::connection('tenant')->transaction(function () use ($storeId, $currency, $accountId) {
+            $connection = \App\Models\StoreStripeCurrencyConnection::forStore($storeId)
+                ->forCurrency($currency)
+                ->lockForUpdate()
+                ->first();
+
+            if ($connection) {
+                $connection->configuration = [];
+                $connection->available_countries = null;
+                $connection->account_status = null;
+                $connection->save();
+            }
+
+            if ($accountId === '') {
+                return;
+            }
+
+            // A backfilled default-currency account is also referenced by the
+            // legacy store-level record. Its tokens were just revoked, so they
+            // must not remain stored. Other currency settings are preserved.
+            $method = StorePaymentMethod::forStore($storeId)
+                ->where('method_code', 'stripe')
+                ->lockForUpdate()
+                ->first();
+
+            if (!$method || !hash_equals(
+                (string) (($method->credentials ?? [])['stripe_user_id'] ?? ''),
+                $accountId
+            )) {
+                return;
+            }
+
+            $configuration = $method->configuration ?? [];
+            if (hash_equals((string) ($configuration['account_id'] ?? ''), $accountId)) {
+                unset(
+                    $configuration['connection_type'],
+                    $configuration['account_id'],
+                    $configuration['livemode']
+                );
+            }
+
+            $method->credentials = null;
+            $method->configuration = $configuration;
+            $method->save();
+        });
+    }
+
+    private function disableCurrencySettings(
+        int $storeId,
+        string $methodCode,
+        string $currency
+    ): StorePaymentMethod {
         return DB::connection('tenant')->transaction(function () use (
             $storeId,
             $methodCode,
@@ -735,6 +833,7 @@ class PaymentSettingsService
                 $connection = \App\Models\StoreStripeCurrencyConnection::forStore($storeId)->forCurrency($currency)->first();
                 if ($connection) {
                     $connection->configuration = [];
+                    $connection->available_countries = null;
                     $connection->is_enabled = false;
                     $connection->is_configured = false;
                     $connection->save();

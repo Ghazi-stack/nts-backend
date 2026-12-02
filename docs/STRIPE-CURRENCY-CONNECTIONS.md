@@ -19,6 +19,8 @@ Stripe authorization initiation accepts `currency` and `environment`. The server
 
 The currency-aware disconnect accepts `currency` and revokes only that account using the matching sandbox/live platform credentials. The legacy no-currency disconnect applies to the default currency account and clears the legacy global settings; secondary currency connections remain independent.
 
+`PATCH /payment-settings/stripe/disable` with `currency` first disables that currency and clears its settings and country availability, so checkout fails closed. It then revokes that currency's dedicated connection through the same currency-aware disconnect, which clears the encrypted credentials, the account reference, the account status and the active central mapping. If the revoked account is also the legacy store-level account, those stored legacy credentials are cleared too. Other currencies' settings stay as they are. Shared legacy credentials are kept when the currency has no dedicated connection. If Stripe revocation fails, the request returns 422 while the currency stays disabled, and repeating the disable retries the revocation. Re-enabling requires a new OAuth connection for that currency, then configuration and enable. Historical payment snapshots are never changed.
+
 ## Storefront and transaction resolution
 
 `StripeCurrencyConnectionResolver` is the shared account selector. Storefront discovery, Stripe settings resolution, PaymentIntent creation, capture, refund, and webhook validation use the resolved store plus transaction currency. Missing, disabled, unconfigured, disconnected, or central/tenant-mismatched currency connections fail closed; an account from another currency is not selected.
