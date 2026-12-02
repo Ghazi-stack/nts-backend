@@ -474,8 +474,200 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
     }
 
     // ================================================================
+    // Storefront place-order: offline payment methods
+    // ================================================================
+
+    /** paymentMethodId as the storefront sends it for offline methods. */
+    public static function absentPaymentMethodIds(): array
+    {
+        return [
+            'omitted' => [false, null],
+            'null' => [true, null],
+            'empty string' => [true, ''],
+        ];
+    }
+
+    /** @dataProvider absentPaymentMethodIds */
+    public function test_cash_on_delivery_order_succeeds_without_a_payment_method_id(bool $send, ?string $paymentMethodId): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+
+        $payload = $this->offlinePayload('cash_on_delivery', 'Cash on delivery');
+        if ($send) {
+            $payload['paymentMethodId'] = $paymentMethodId;
+        }
+        $response = $this->postJson('/api/web/orders/place-order', $payload, ['X-Store-Hash' => self::STORE_HASH]);
+
+        $response->assertOk()
+            ->assertJsonPath('status', true)
+            ->assertJsonPath('order_number', '1001')
+            ->assertJsonPath('payment_intent_id', null)
+            ->assertJsonPath('payment_status', null)
+            ->assertJsonPath('capture_method', null);
+        $this->assertOfflineOrderRecorded('Cash on delivery');
+    }
+
+    public function test_bank_deposit_succeeds_without_a_payment_method_id_even_when_stripe_is_not_set_up(): void
+    {
+        // Connect mode with no Stripe method or connection at all: a card
+        // order would be refused, an offline order must not care.
+        config([
+            'services.stripe.connect.connect_enabled' => true,
+            'services.stripe.connect.dynamic_settings_enabled' => true,
+        ]);
+        $this->offlineMethod('bank_deposit', 'Bank deposit', ['account_information' => 'IBAN XX00 TEST']);
+
+        $this->placeOrder($this->offlinePayload('bank_deposit', 'Bank deposit', ['paymentMethodId' => '']))
+            ->assertOk()
+            ->assertJsonPath('status', true)
+            ->assertJsonPath('order_number', '1001');
+        $this->assertOfflineOrderRecorded('Bank deposit');
+    }
+
+    public function test_offline_order_never_calls_stripe_even_with_a_payment_method_id(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery', ['paymentMethodId' => 'pm_card']))
+            ->assertOk()
+            ->assertJsonPath('status', true);
+        $this->assertOfflineOrderRecorded('Cash on delivery');
+    }
+
+    public function test_offline_method_the_store_does_not_offer_is_rejected_before_any_write(): void
+    {
+        // Disabled for the store.
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.'], enabled: false);
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))
+            ->assertStatus(422)
+            ->assertJsonPath('status', false)
+            ->assertJsonPath('message', 'The selected payment method is not available for this store or currency.');
+
+        // Store-wide only: an additional transactional currency (GBP) offers
+        // only methods configured for it, as the storefront list does.
+        DB::table('store_payment_methods')->update(['is_enabled' => true]);
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery', [
+            'selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1],
+        ]))->assertStatus(422)->assertJsonPath('status', false);
+
+        // Never set up at all.
+        $this->placeOrder($this->offlinePayload('bank_deposit', 'Bank deposit'))->assertStatus(422);
+
+        $this->assertSame(0, DB::table('orders')->count());
+        $this->assertSame(0, DB::table('customers')->count());
+        $this->assertSame(10, (int) DB::table('products')->value('current_stock'));
+        $this->assertSame([], $this->stripeApi->requests);
+    }
+
+    /** Payloads that are not offline keep requiring paymentMethodId. */
+    public static function gatewayPaymentsWithoutAnId(): array
+    {
+        return [
+            'no code (existing payload)' => [['paymentMethod' => 'card']],
+            'stripe' => [['paymentMethod' => 'Stripe', 'paymentMethodCode' => 'stripe']],
+            'paypal' => [['paymentMethod' => 'PayPal', 'paymentMethodCode' => 'paypal']],
+            'apple pay' => [['paymentMethod' => 'Apple Pay', 'paymentMethodCode' => 'apple_pay']],
+            'google pay' => [['paymentMethod' => 'Google Pay', 'paymentMethodCode' => 'google_pay']],
+            'unknown code' => [['paymentMethod' => 'Something', 'paymentMethodCode' => 'not_a_method']],
+            // Offline is decided by the code, never by the display label.
+            'offline label without code' => [['paymentMethod' => 'Cash on delivery']],
+            'offline label, stripe code' => [['paymentMethod' => 'Cash on delivery', 'paymentMethodCode' => 'stripe']],
+        ];
+    }
+
+    /** @dataProvider gatewayPaymentsWithoutAnId */
+    public function test_gateway_payments_without_a_payment_method_id_fail_validation(array $method): void
+    {
+        config(['app.debug' => true]); // expose the validation message
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+
+        $payload = array_replace($this->offlinePayload('cash_on_delivery', 'Cash on delivery'), $method);
+        if (!array_key_exists('paymentMethodCode', $method)) {
+            unset($payload['paymentMethodCode']);
+        }
+        $payload['paymentMethodId'] = '';
+
+        // Existing behaviour: validation errors from this endpoint are
+        // reported through its generic failure response.
+        $response = $this->placeOrder($payload);
+        $response->assertJsonPath('status', false)
+            ->assertJsonPath('error', 'The payment method id field is required.');
+        $this->assertSame(0, DB::table('orders')->count());
+        $this->assertSame(0, DB::table('payments')->count());
+        $this->assertSame([], $this->stripeApi->requests);
+    }
+
+    public function test_stripe_with_a_valid_payment_method_id_and_code_still_charges_through_stripe(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_ok', 'requires_capture'));
+
+        $this->placeOrder(['paymentMethod' => 'Stripe', 'paymentMethodCode' => 'stripe'])
+            ->assertOk()
+            ->assertJsonPath('status', true)
+            ->assertJsonPath('payment_intent_id', 'pi_ok')
+            ->assertJsonPath('payment_status', 'requires_capture')
+            ->assertJsonPath('capture_method', 'manual');
+
+        $this->assertSame('pi_ok', DB::table('payments')->value('stripe_session_id'));
+        $this->assertSame('authorized', DB::table('payments')->value('payment_status'));
+        $intentRequest = collect($this->stripeApi->requests)->firstWhere('path', '/v1/payment_intents');
+        $this->assertNotNull($intentRequest, 'The PaymentIntent must still be created.');
+    }
+
+    // ================================================================
     // Helpers
     // ================================================================
+
+    private function offlinePayload(string $code, string $label, array $overrides = []): array
+    {
+        $payload = array_replace([
+            'paymentMethod' => $label,
+            'paymentMethodCode' => $code,
+            'firstName' => 'Ada',
+            'lastName' => 'Lovelace',
+            'email' => 'ada@example.test',
+            'addressLine1' => '1 Test Street',
+            'city' => 'London',
+            'state' => 'LDN',
+            'zip' => 'N1',
+            'country' => 'GB',
+            'isMultiAddress' => false,
+            'amount' => 2500,
+            'shippingCost' => 0,
+            'selectedCurrency' => ['id' => $this->usdId, 'exchangeRate' => 1],
+            'products' => [['product_id' => $this->productId, 'quantity' => 1]],
+        ], $overrides);
+
+        return $payload;
+    }
+
+    private function offlineMethod(string $code, string $label, array $configuration, bool $enabled = true): void
+    {
+        DB::table('store_payment_methods')->insert([
+            'store_id' => self::STORE_ID, 'method_code' => $code, 'category' => 'offline',
+            'display_name' => $label, 'is_enabled' => $enabled, 'is_configured' => true,
+            'available_currencies' => json_encode(['*']), 'configuration' => json_encode($configuration),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+    }
+
+    private function assertOfflineOrderRecorded(string $label): void
+    {
+        $order = DB::table('orders')->first();
+        $this->assertNotNull($order, 'The offline order was not saved.');
+        $this->assertSame('1001', (string) $order->order_number);
+        $this->assertSame('Awaiting Payment', $order->status);
+        $this->assertSame(0, (int) $order->is_draft);
+        $this->assertSame(1, DB::table('order_items')->where('order_id', $order->id)->count());
+        $this->assertSame(9, (int) DB::table('products')->value('current_stock'));
+        $this->assertSame($label, DB::table('billing_information')->where('id', $order->billing_information_id)->value('payment_method'));
+        // No gateway transaction: nothing for Stripe capture/refund/webhooks.
+        $this->assertSame(0, DB::table('payments')->count());
+        $this->assertSame([], $this->stripeApi->requests, 'An offline order must not call Stripe.');
+    }
 
     private function placeOrder(array $overrides = [])
     {
@@ -599,7 +791,8 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             'credentials' => ['stripe_user_id' => $accountId, 'access_token' => 'tok_connected', 'livemode' => false],
         ]);
         DB::connection('central')->table('stripe_currency_accounts')->insert([
-            'store_id' => 1, 'currency' => $currency, 'stripe_account_id' => $accountId,
+            // Central rows are keyed by stores.legacy_store_id, not stores.id.
+            'store_id' => self::STORE_ID, 'currency' => $currency, 'stripe_account_id' => $accountId,
             'connection_type' => 'standard', 'livemode' => false, 'is_active' => true,
             'created_at' => now(), 'updated_at' => now(),
         ]);

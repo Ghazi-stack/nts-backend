@@ -3842,8 +3842,17 @@ class OrderController extends Controller
    public function store(Request $request)
     {
         try {
+            // Offline methods (cash on delivery, bank deposit, check, ...) have
+            // no gateway payment method. Detected only from paymentMethodCode
+            // against the payment catalog, never from the display label; a
+            // missing or any other code keeps the Stripe flow and its
+            // required paymentMethodId.
+            $offlineMethodCode = $this->offlineCheckoutMethodCode($request->input('paymentMethodCode'));
+            $isOfflinePayment = $offlineMethodCode !== null;
+
             $validated = $request->validate([
-                'paymentMethodId' => 'required|string',
+                'paymentMethodId' => $isOfflinePayment ? 'nullable|string' : 'required|string',
+                'paymentMethodCode' => 'nullable|string|max:100',
                 // Set when resubmitting after Stripe.js completed 3D Secure
                 // (requires_action) for an intent created by this endpoint.
                 'paymentIntentId' => 'nullable|string|starts_with:pi_|max:255',
@@ -3949,6 +3958,27 @@ class OrderController extends Controller
                 'display_exchange_rate'   => (float) $displayCurrency->exchange_rate,
             ];
 
+            // Set by the Stripe flow only; offline orders never touch Stripe.
+            $intent = null;
+            $paymentIntentId = null;
+            $captureMethod = null;
+            $riskScore = null;
+            $riskLevel = null;
+
+            if ($isOfflinePayment) {
+                // The merchant must offer this method for the charge currency,
+                // under the same rules as the storefront payment list.
+                if (!$this->offlineMethodAvailable((int) $storeId, $offlineMethodCode, $currency)) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'The selected payment method is not available for this store or currency.',
+                    ], 422);
+                }
+
+                // Paid outside the store: the order waits for the merchant to
+                // record the payment (as dashboard orders without a card do).
+                $localOrderStatus = 'Awaiting Payment';
+            } else {
             $stripeSettings = app(\App\Services\StripePaymentSettingsResolver::class)
                 ->resolve((int) $storeId, $currencyCode);
 
@@ -4039,6 +4069,7 @@ class OrderController extends Controller
                     ], 422);
                 }
             }
+            } // end Stripe-only checks
 
             // ===== COUPON FETCH =====
             $discount = 0;
@@ -4551,6 +4582,8 @@ class OrderController extends Controller
             $generatedOrderNumber = $orders[0]->order_number ?? null;
 
             // ===== CREATE PAYMENT INTENT (after order, with order_number) =====
+            // Offline orders skip the whole gateway step (no Stripe call).
+            if (!$isOfflinePayment) {
             if (!empty($validated['paymentIntentId'])) {
                 // Resubmission after 3D Secure: continue the same intent on
                 // the same account instead of creating a second charge.
@@ -4665,8 +4698,9 @@ class OrderController extends Controller
             }
 
             $paymentIntentId = $intent->id;
+            } // end Stripe payment verification
 
-            // Payment verified: number the orders now. The numbering lock is
+            // Payment verified (or offline): number the orders now. The numbering lock is
             // taken here and held only until the commit below, not during the
             // Stripe call. Numbers are still unique (row lock + unique index)
             // and are rolled back with the orders if anything later fails.
@@ -4676,6 +4710,9 @@ class OrderController extends Controller
             }
             $generatedOrderNumber = $orders[0]->order_number ?? null;
 
+            // Stripe risk data and billing details (none for offline orders).
+            $stripeBillingDetails = null;
+            if (!$isOfflinePayment) {
             // Risk data
             $riskScore = null;
             $riskLevel = null;
@@ -4713,6 +4750,7 @@ class OrderController extends Controller
             } catch (\Exception $stripeEx) {
                 Log::warning('Could not fetch Stripe billing details: ' . $stripeEx->getMessage());
             }
+            } // end Stripe risk data and billing details
 
             if ($stripeBillingDetails) {
                 foreach ($orders as $ord) {
@@ -4767,6 +4805,10 @@ class OrderController extends Controller
                 'risk_level' => $riskLevel ?: 'normal',
             ];
 
+            // The payments table records gateway transactions (Stripe intent,
+            // capture, refund). Offline orders have none until the merchant
+            // records the payment, as with dashboard orders without a card.
+            if (!$isOfflinePayment) {
             Payment::create(array_merge([
                 'order_id'          => $orders[0]->id,
                 'stripe_session_id' => $paymentIntentId,
@@ -4777,6 +4819,7 @@ class OrderController extends Controller
                 'stripe_livemode' => (bool) ($stripeCurrencyConnection['livemode'] ?? ($intent->livemode ?? false)),
                 'stripe_currency' => strtoupper($currencyCode),
             ], $riskData));
+            }
 
             foreach ($orders as $ord) {
                 $ord->load('billingInformation');
@@ -4787,6 +4830,10 @@ class OrderController extends Controller
                     'shipping_method' => $ord->billingInformation->shipping_method ?? null,
                 ], 'dot');
                 \App\Models\OrderTimeline::addEvent($ord->id, $storeId, 'order_confirmed', 'Order confirmed', [], 'dot');
+
+                if ($isOfflinePayment) {
+                    continue; // No payment has been taken yet.
+                }
 
                 $paymentEvent = $captureMethod === 'automatic' ? 'payment_completed' : 'payment_authorized';
                 $paymentTitle = $captureMethod === 'automatic' ? 'Payment completed' : 'Payment authorized';
@@ -4804,6 +4851,7 @@ class OrderController extends Controller
 
             // The intent was created before the number existed; record it on
             // the intent for reconciliation in Stripe. Best effort.
+            if (!$isOfflinePayment) {
             try {
                 \Stripe\PaymentIntent::update($paymentIntentId, [
                     'metadata' => ['order_number' => (string) $generatedOrderNumber],
@@ -4813,6 +4861,7 @@ class OrderController extends Controller
                     'payment_intent_id' => $paymentIntentId,
                     'exception_type' => get_class($metadataException),
                 ]);
+            }
             }
 
             if ($sendGuestAccountEmail) {
@@ -4907,6 +4956,7 @@ class OrderController extends Controller
                     ]);
                 }
 
+                if (!$isOfflinePayment) {
                 $commonPayment = [
                     'store_id'      => $storeId,
                     'order_id'      => $orderIdForLog,
@@ -4953,6 +5003,7 @@ class OrderController extends Controller
                         ],
                     ]));
                 }
+                } // end Stripe payment logs
             } catch (\Throwable $logEx) {
                 \Log::warning('System log failed', ['error' => $logEx->getMessage()]);
             }
@@ -5096,8 +5147,9 @@ class OrderController extends Controller
             return response()->json([
                 'status'            => true,
                 'message'           => 'Order placed successfully.',
+                // Same keys for every order; null for offline payments.
                 'payment_intent_id' => $paymentIntentId,
-                'payment_status'    => $intent->status,
+                'payment_status'    => $intent?->status,
                 'capture_method'    => $captureMethod,
                 'risk_score'        => $riskScore,
                 'risk_level'        => $riskLevel,
@@ -5161,6 +5213,45 @@ class OrderController extends Controller
                 DB::connection('tenant')->rollBack();
             }
         }
+    }
+
+    /**
+     * The paymentMethodCode when it names an offline method in the payment
+     * catalog (config/payment_methods.php), otherwise null. Online methods,
+     * wallets, unknown codes and a missing code are not offline.
+     */
+    private function offlineCheckoutMethodCode(mixed $paymentMethodCode): ?string
+    {
+        if (!is_string($paymentMethodCode)) {
+            return null;
+        }
+
+        $code = strtolower(trim($paymentMethodCode));
+        if ($code === '') {
+            return null;
+        }
+
+        $catalog = app(\App\Services\PaymentSettingsService::class)->getCatalogMethod($code);
+
+        return ($catalog['category'] ?? null) === 'offline' ? $code : null;
+    }
+
+    /**
+     * Whether the store offers this offline method when charging in this
+     * currency, under the storefront payment-list rules
+     * (StorefrontPaymentMethodController::checkoutPaymentMethods): enabled,
+     * configured and accepting the currency; for an additional transactional
+     * currency, configured specifically for it. No Stripe check is involved.
+     */
+    private function offlineMethodAvailable(int $storeId, string $methodCode, \App\Models\Currency $chargeCurrency): bool
+    {
+        $paymentSettings = app(\App\Services\PaymentSettingsService::class);
+        $currencyCode = strtoupper((string) $chargeCurrency->code);
+
+        return $paymentSettings->getStorefrontMethods($storeId, $currencyCode)
+            ->contains(fn (\App\Models\StorePaymentMethod $method) => $method->method_code === $methodCode
+                && ($chargeCurrency->is_default
+                    || $paymentSettings->getEffectiveSettings($method, $currencyCode)['isCurrencySpecific']));
     }
 
 
