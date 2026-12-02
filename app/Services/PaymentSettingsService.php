@@ -49,6 +49,11 @@ class PaymentSettingsService
         StorePaymentMethod $method,
         ?string $currency = null
     ): array {
+        if ($method->method_code === 'stripe' && $currency !== null
+            && !StripeConnectAccountResolver::connectEnabled()) {
+            return $this->platformStripeSettings($method, strtoupper(trim($currency)));
+        }
+
         if ($method->method_code === 'stripe' && $currency !== null) {
             $currency = strtoupper(trim($currency));
             $resolvedConnection = app(StripeCurrencyConnectionResolver::class)->resolve((int) $method->store_id, $currency);
@@ -143,6 +148,73 @@ class PaymentSettingsService
             'configuration' => $storedConfiguration,
             'availableCountries' => $method->available_countries,
             'isCurrencySpecific' => false,
+        ];
+    }
+
+    /**
+     * Stripe settings for one currency in legacy platform mode
+     * (STRIPE_CONNECT_ENABLED=false). Payments are charged on the platform
+     * account and never use a connected account, so availability follows the
+     * store's own Stripe payment settings rather than a connected-account
+     * association, which stores registered before the central registry
+     * (CopyStoresToCentralRegistry) do not have. Same stored sources and
+     * precedence as connect mode:
+     *
+     * 1. this currency's store_stripe_currency_connections row (also carries
+     *    disable/revoke state);
+     * 2. this currency's currencySettings entry on the stripe record;
+     * 3. the store-wide (legacy) flags, for the store default currency only
+     *    (as StripeCurrencyConnectionResolver::resolveLegacyDefaultConnection
+     *    does in connect mode).
+     */
+    private function platformStripeSettings(StorePaymentMethod $method, string $currency): array
+    {
+        $unavailable = [
+            'isEnabled' => false, 'isConfigured' => false, 'configuration' => [],
+            'availableCountries' => null, 'isCurrencySpecific' => true,
+        ];
+        $strip = fn (array $configuration) => array_diff_key($configuration, array_flip([
+            'isEnabled', 'isConfigured', 'available_countries', 'currencySettings',
+            'connection_type', 'account_id', 'livemode',
+        ]));
+
+        $connection = \App\Models\StoreStripeCurrencyConnection::forStore((int) $method->store_id)
+            ->forCurrency($currency)
+            ->first();
+        if ($connection) {
+            return [
+                'isEnabled' => (bool) $connection->is_enabled,
+                'isConfigured' => (bool) $connection->is_configured,
+                'configuration' => $strip($connection->configuration ?? []),
+                'availableCountries' => $connection->available_countries,
+                'isCurrencySpecific' => true,
+            ];
+        }
+
+        $stored = $method->configuration ?? [];
+        $currencySettings = $stored['currencySettings'] ?? null;
+        $entry = is_array($currencySettings) ? ($currencySettings[$currency] ?? null) : null;
+        if (is_array($entry)) {
+            return [
+                'isEnabled' => (bool) ($entry['isEnabled'] ?? false),
+                'isConfigured' => (bool) ($entry['isConfigured'] ?? false),
+                'configuration' => $strip($entry),
+                'availableCountries' => $entry['available_countries'] ?? $method->available_countries,
+                'isCurrencySpecific' => true,
+            ];
+        }
+
+        if (app(StripeCurrencyConnectionResolver::class)->defaultCurrency((int) $method->store_id) !== $currency) {
+            return $unavailable;
+        }
+
+        return [
+            'isEnabled' => (bool) $method->is_enabled,
+            'isConfigured' => (bool) $method->is_configured,
+            'configuration' => $strip($stored),
+            'availableCountries' => $method->available_countries,
+            // The legacy store-wide record is the default currency's own setup.
+            'isCurrencySpecific' => true,
         ];
     }
 

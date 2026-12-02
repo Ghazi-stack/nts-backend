@@ -1683,6 +1683,160 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertStorefrontMatchesDashboard(['USD' => ['stripe'], 'PKR' => ['stripe'], 'GBP' => ['stripe']]);
     }
 
+    /**
+     * A store whose Stripe was set up before the central registry: the tenant
+     * stripe record holds the OAuth credentials and store-wide settings, but
+     * CopyStoresToCentralRegistry never copied stripe_account_id centrally
+     * and no per-currency connection rows exist.
+     */
+    private function legacyRegistryStore(): void
+    {
+        $this->additionalCurrencies();
+        $this->assertNull(DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->value('stripe_account_id'));
+        $this->method('stripe', true, true, [
+            'connection_type' => 'standard',
+            'account_id' => 'acct_pre_registry',
+            'livemode' => false,
+            'transaction_type' => 'authorize_capture',
+            'payment_methods' => ['card' => true],
+        ], [
+            'connection_type' => 'standard',
+            'stripe_user_id' => 'acct_pre_registry',
+            'access_token' => 'PRE-REGISTRY-TOKEN',
+            'livemode' => false,
+        ], null, ['*']);
+        $this->method('cash_on_delivery', true, true, ['delivery_information' => 'Pay the courier'], [], null, ['*']);
+        $this->gbpBankDeposit();
+    }
+
+    public function test_legacy_platform_mode_lists_stripe_from_its_payment_settings_without_a_connected_account(): void
+    {
+        config([
+            'services.stripe.connect.connect_enabled' => false,
+            'services.stripe.connect.dynamic_settings_enabled' => false,
+            'services.stripe.key' => 'pk_test_legacy_platform',
+        ]);
+        $this->legacyRegistryStore();
+
+        $this->assertStorefrontMatchesDashboard([
+            'USD' => ['stripe', 'cash_on_delivery'],
+            'PKR' => ['stripe', 'cash_on_delivery'],
+            'EUR' => ['stripe', 'cash_on_delivery'],
+            // Store-wide (legacy) settings belong to the default currency only.
+            'GBP' => ['bank_deposit'],
+            'ZAR' => [],
+        ]);
+        $this->storefrontStripe('USD', 'US')
+            ->assertJsonPath('data.paymentMethods.0.stripeAccountMode', 'platform')
+            ->assertJsonPath('data.paymentMethods.0.stripeAccountId', null)
+            ->assertJsonPath('data.paymentMethods.0.publishableKey', 'pk_test_legacy_platform')
+            ->assertDontSee('acct_pre_registry')
+            ->assertDontSee('PRE-REGISTRY-TOKEN');
+
+        // Per-currency Stripe settings are honoured in platform mode too.
+        $headers = ['storeId' => (string) self::STORE_ID];
+        $method = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->first();
+        $configuration = $method->configuration;
+        $configuration['currencySettings'] = [
+            'USD' => ['isEnabled' => true, 'isConfigured' => true, 'payment_methods' => ['card' => true]],
+            'GBP' => ['isEnabled' => true, 'isConfigured' => true, 'payment_methods' => ['card' => true]],
+        ];
+        $method->configuration = $configuration;
+        $method->save();
+        $this->assertStorefrontMatchesDashboard([
+            'USD' => ['stripe', 'cash_on_delivery'],
+            'PKR' => ['stripe', 'cash_on_delivery'],
+            'GBP' => ['stripe', 'bank_deposit'],
+            'ZAR' => [],
+        ]);
+
+        // Disabling Stripe for a currency removes it from that currency only.
+        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'GBP'], $headers)->assertOk();
+        $this->assertStorefrontMatchesDashboard([
+            'USD' => ['stripe', 'cash_on_delivery'],
+            'GBP' => ['bank_deposit'],
+        ]);
+        $this->withoutMiddleware()->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'USD'], $headers)->assertOk();
+        $this->assertStorefrontMatchesDashboard([
+            'USD' => ['cash_on_delivery'],
+            'PKR' => ['cash_on_delivery'],
+            'EUR' => ['cash_on_delivery'],
+        ]);
+
+        // Missing platform key: Stripe cannot be offered.
+        $method->refresh();
+        $configuration = $method->configuration;
+        $configuration['currencySettings']['USD'] = ['isEnabled' => true, 'isConfigured' => true];
+        $method->configuration = $configuration;
+        $method->save();
+        $this->assertStorefrontMatchesDashboard(['USD' => ['stripe', 'cash_on_delivery']]);
+        config(['services.stripe.key' => '']);
+        $this->assertStorefrontMatchesDashboard(['USD' => ['cash_on_delivery']]);
+    }
+
+    public function test_legacy_platform_mode_respects_disabled_and_incomplete_stripe_records(): void
+    {
+        config([
+            'services.stripe.connect.connect_enabled' => false,
+            'services.stripe.connect.dynamic_settings_enabled' => false,
+            'services.stripe.key' => 'pk_test_legacy_platform',
+        ]);
+        $this->legacyRegistryStore();
+        $stripe = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe');
+
+        $stripe->update(['is_enabled' => false]);
+        $this->assertStorefrontMatchesDashboard(['USD' => ['cash_on_delivery'], 'PKR' => ['cash_on_delivery']]);
+
+        $stripe->update(['is_enabled' => true, 'is_configured' => false]);
+        $this->assertStorefrontMatchesDashboard(['USD' => ['cash_on_delivery'], 'PKR' => ['cash_on_delivery']]);
+
+        // A revoked/disabled per-currency connection row wins over legacy flags.
+        $stripe->update(['is_configured' => true]);
+        \App\Models\StoreStripeCurrencyConnection::create([
+            'store_id' => self::STORE_ID, 'currency' => 'USD', 'stripe_account_id' => null,
+            'is_connected' => false, 'is_enabled' => false, 'is_configured' => false, 'configuration' => [],
+        ]);
+        $this->assertStorefrontMatchesDashboard(['USD' => ['cash_on_delivery']]);
+    }
+
+    /** Connect mode charges the connected account, so it must be verified. */
+    public function test_dynamic_mode_keeps_stripe_excluded_without_a_verified_store_account(): void
+    {
+        config([
+            'services.stripe.connect.connect_enabled' => true,
+            'services.stripe.connect.dynamic_settings_enabled' => true,
+            'services.stripe.connect.sandbox.key' => 'pk_test_platform',
+            'services.stripe.connect.sandbox.secret' => 'sk_test_platform',
+        ]);
+        $this->legacyRegistryStore();
+
+        // No central association for the account: it cannot be charged.
+        $this->assertStorefrontMatchesDashboard([
+            'USD' => ['cash_on_delivery'],
+            'PKR' => ['cash_on_delivery'],
+            'GBP' => ['bank_deposit'],
+        ]);
+
+        // Associated through the registry but never verified: still excluded.
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)
+            ->update(['stripe_account_id' => 'acct_pre_registry', 'stripe_livemode' => false]);
+        $this->assertStorefrontMatchesDashboard(['USD' => ['cash_on_delivery']]);
+
+        // A verified connection that can charge USD is listed.
+        $this->stripeOauthCallback('USD', 'acct_verified_usd');
+        $this->assertStorefrontMatchesDashboard([
+            'USD' => ['stripe', 'cash_on_delivery'],
+            'PKR' => ['stripe', 'cash_on_delivery'],
+            'GBP' => ['bank_deposit'],
+        ]);
+        $this->storefrontStripe('USD')->assertJsonPath('data.paymentMethods.0.stripeAccountId', 'acct_verified_usd');
+
+        // Charges disabled: excluded again.
+        \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')
+            ->update(['account_status' => json_encode(['chargesEnabled' => false])]);
+        $this->assertStorefrontMatchesDashboard(['USD' => ['cash_on_delivery'], 'PKR' => ['cash_on_delivery']]);
+    }
+
     public static function stripeModes(): array
     {
         return [
