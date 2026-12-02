@@ -13,6 +13,8 @@ use App\Services\CurrencyCatalog;
 use App\Services\CurrencyConverter;
 use App\Services\CurrencyRateService;
 use App\Services\PaymentSettingsService;
+use App\Services\StripeCurrencyConnectionResolver;
+use App\Http\Controllers\api\Web\StorefrontPaymentMethodController;
 
 class CurrencyController extends Controller
 {
@@ -184,13 +186,82 @@ class CurrencyController extends Controller
             $additional = $additional->where('enabled', false)->values();
         }
 
+        $providers = $this->paymentProviderResolver($request, (int) $storeId, $default);
+
+        $withProviders = fn($currency) => $currency
+            ? $this->formatCurrency($currency) + ['paymentProviders' => $providers($currency)]
+            : null;
+
         return response()->json([
             'status' => true,
             'data'   => [
-                'default'    => $this->formatCurrency($default),
-                'additional' => $additional->map(fn($c) => $this->formatCurrency($c))->values(),
+                'default'    => $withProviders($default),
+                'additional' => $additional->map($withProviders)->values(),
             ],
         ]);
+    }
+
+    /**
+     * BigCommerce multi-currency: the default currency lists its enabled
+     * providers; a transactional currency lists only providers configured
+     * for that currency; a display-only currency is charged in the default
+     * currency and lists the default currency's providers. Eligibility is the
+     * storefront checkout's own (enabled, configured, connected, can charge).
+     */
+    private function paymentProviderResolver(Request $request, int $storeId, ?Currency $default): \Closure
+    {
+        // The dashboard middleware sets the trusted store. When it is absent,
+        // resolve the same tenant's registry row so Stripe checks still apply.
+        $context = $request->duplicate();
+        if (!$context->attributes->get('resolved_store') && !$context->attributes->get('tenant_store')) {
+            $centralStore = app(StripeCurrencyConnectionResolver::class)->centralStoreForTenantId($storeId);
+            if ($centralStore) {
+                $context->attributes->set('resolved_store', $centralStore);
+            }
+        }
+
+        $cache = [];
+        $eligible = function (string $code, bool $currencySpecificOnly) use ($context, $storeId, &$cache): array {
+            $key = $code . ($currencySpecificOnly ? ':specific' : '');
+            if (array_key_exists($key, $cache)) {
+                return $cache[$key];
+            }
+
+            try {
+                $settings = app(PaymentSettingsService::class);
+                $available = app(StorefrontPaymentMethodController::class)
+                    ->availablePaymentMethods($context, $storeId, $code);
+
+                $providers = [];
+                foreach ($available as $entry) {
+                    if ($currencySpecificOnly
+                        && !$settings->getEffectiveSettings($entry['method'], $code)['isCurrencySpecific']) {
+                        continue;
+                    }
+                    $providers[] = [
+                        'methodCode'  => $entry['data']['methodCode'],
+                        'displayName' => $entry['data']['displayName'],
+                        'category'    => $entry['data']['category'],
+                    ];
+                }
+            } catch (\Throwable $e) {
+                Log::warning('Currency payment provider lookup failed', ['code' => $code, 'error' => $e->getMessage()]);
+                $providers = [];
+            }
+
+            return $cache[$key] = $providers;
+        };
+
+        return function (Currency $currency) use ($default, $eligible): array {
+            if ($currency->is_default) {
+                return $eligible(strtoupper($currency->code), false);
+            }
+            if ($currency->isDisplayOnly()) {
+                return $default ? $eligible(strtoupper($default->code), false) : [];
+            }
+
+            return $eligible(strtoupper($currency->code), true);
+        };
     }
 
     /**

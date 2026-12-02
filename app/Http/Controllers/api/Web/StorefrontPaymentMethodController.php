@@ -48,28 +48,10 @@ class StorefrontPaymentMethodController extends Controller
         $country = $country !== null ? strtoupper(trim($country)) : null;
 
         try {
-            $methods = $this->paymentSettings->getStorefrontMethods(
-                $storeId,
-                $currency,
-                $country
+            $data = array_column(
+                $this->availablePaymentMethods($request, $storeId, $currency, $country),
+                'data'
             );
-
-            $data = [];
-            $stripeResolved = null;
-
-            foreach ($methods as $method) {
-                $methodData = $this->formatMethod(
-                    $method,
-                    $request,
-                    $storeId,
-                    $currency,
-                    $stripeResolved
-                );
-
-                if ($methodData !== null) {
-                    $data[] = $methodData;
-                }
-            }
 
             return response()->json([
                 'status' => true,
@@ -89,6 +71,45 @@ class StorefrontPaymentMethodController extends Controller
                 'message' => 'Unable to retrieve storefront payment methods.',
             ], 500);
         }
+    }
+
+    /**
+     * Payment methods a shopper can actually use at checkout for this store,
+     * currency and country: enabled, configured, catalogued and, for Stripe,
+     * connected and able to charge. Shared with the dashboard currency list.
+     *
+     * @return array<int, array{method: StorePaymentMethod, data: array}>
+     */
+    public function availablePaymentMethods(
+        Request $request,
+        int $storeId,
+        ?string $currency,
+        ?string $country = null
+    ): array {
+        $methods = $this->paymentSettings->getStorefrontMethods(
+            $storeId,
+            $currency,
+            $country
+        );
+
+        $available = [];
+        $stripeResolved = null;
+
+        foreach ($methods as $method) {
+            $methodData = $this->formatMethod(
+                $method,
+                $request,
+                $storeId,
+                $currency,
+                $stripeResolved
+            );
+
+            if ($methodData !== null) {
+                $available[] = ['method' => $method, 'data' => $methodData];
+            }
+        }
+
+        return $available;
     }
 
     private function formatMethod(

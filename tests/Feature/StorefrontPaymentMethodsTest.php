@@ -1481,6 +1481,171 @@ class StorefrontPaymentMethodsTest extends TestCase
         Http::assertSentCount(2);
     }
 
+    public function test_dashboard_currency_list_returns_payment_providers_per_currency_type(): void
+    {
+        $this->currencyProvidersScenario();
+
+        $response = $this->dashboardCurrencies();
+        $response->assertJsonPath('data.default.code', 'USD')
+            ->assertJsonPath('data.default.isDefault', true)
+            // Existing currency fields are preserved.
+            ->assertJsonPath('data.default.isDisplayOnly', false)
+            ->assertJsonPath('data.additional.1.isTransactional', true)
+            ->assertJsonPath('data.additional.1.rateMode', 'static');
+
+        $usdProviders = [
+            ['methodCode' => 'stripe', 'displayName' => 'Stripe', 'category' => 'online'],
+            ['methodCode' => 'cash_on_delivery', 'displayName' => 'Cash on delivery', 'category' => 'offline'],
+        ];
+        $this->assertSame($usdProviders, $this->providersFor($response, 'USD'));
+        // Display-only currencies are charged in USD.
+        $this->assertSame($usdProviders, $this->providersFor($response, 'PKR'));
+        $this->assertSame($usdProviders, $this->providersFor($response, 'EUR'));
+        // Transactional GBP: only its own providers, not the legacy USD-wide COD.
+        $this->assertSame([
+            ['methodCode' => 'stripe', 'displayName' => 'Stripe', 'category' => 'online'],
+            ['methodCode' => 'bank_deposit', 'displayName' => 'Bank deposit', 'category' => 'offline'],
+        ], $this->providersFor($response, 'GBP'));
+        // Transactional ZAR has nothing configured for it.
+        $this->assertSame([], $this->providersFor($response, 'ZAR'));
+        $response->assertJsonPath('data.additional.3.code', 'ZAR')
+            ->assertJsonPath('data.additional.3.paymentProviders', []);
+
+        // Disabled, incomplete, unverifiable or other-store providers never appear.
+        foreach (['check', 'money_order', 'paypal', 'acct_', 'access_token', 'credentials'] as $hidden) {
+            $response->assertDontSee($hidden);
+        }
+
+        // ?status filtering still applies, with providers on what remains.
+        $this->withoutMiddleware()
+            ->getJson('/api/dashboard/currencies?status=disabled', ['storeId' => (string) self::STORE_ID])
+            ->assertOk()->assertJsonCount(0, 'data.additional')
+            ->assertJsonPath('data.default.paymentProviders.0.methodCode', 'stripe');
+    }
+
+    public function test_disabled_providers_disappear_from_the_matching_currency_responses(): void
+    {
+        $this->currencyProvidersScenario();
+        $headers = ['storeId' => (string) self::STORE_ID];
+        $codes = fn ($response, string $currency) => array_column($this->providersFor($response, $currency), 'methodCode');
+
+        // Disabling Stripe for GBP affects GBP only.
+        Http::fake(['https://connect.stripe.com/oauth/deauthorize' => Http::response([], 200)]);
+        $this->withoutMiddleware()
+            ->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => 'GBP'], $headers)
+            ->assertOk();
+        $response = $this->dashboardCurrencies();
+        $this->assertSame(['bank_deposit'], $codes($response, 'GBP'));
+        foreach (['USD', 'PKR', 'EUR'] as $currency) {
+            $this->assertSame(['stripe', 'cash_on_delivery'], $codes($response, $currency));
+        }
+
+        // Disabling bank deposit for GBP leaves GBP with no providers.
+        $this->withoutMiddleware()
+            ->patchJson('/api/dashboard/payment-settings/bank_deposit/disable', ['currency' => 'GBP'], $headers)
+            ->assertOk();
+        $response = $this->dashboardCurrencies();
+        $this->assertSame([], $codes($response, 'GBP'));
+
+        // Disabling a default-currency provider removes it from USD and every
+        // display-only currency.
+        $this->withoutMiddleware()
+            ->patchJson('/api/dashboard/payment-settings/cash_on_delivery/disable', [], $headers)
+            ->assertOk();
+        $response = $this->dashboardCurrencies();
+        foreach (['USD', 'PKR', 'EUR'] as $currency) {
+            $this->assertSame(['stripe'], $codes($response, $currency));
+        }
+
+        // A connected account that can no longer charge is not offered.
+        \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->update([
+            'account_status' => json_encode(['chargesEnabled' => false, 'cardPayments' => 'inactive', 'supportedCurrencies' => ['USD']]),
+        ]);
+        $response = $this->dashboardCurrencies();
+        foreach (['USD', 'PKR', 'EUR', 'GBP', 'ZAR'] as $currency) {
+            $this->assertSame([], $this->providersFor($response, $currency), $currency);
+        }
+    }
+
+    public function test_currency_payment_providers_match_storefront_checkout_for_the_charge_currency(): void
+    {
+        $this->currencyProvidersScenario();
+        $response = $this->dashboardCurrencies();
+
+        // Default and display-only currencies list exactly what USD checkout offers.
+        $usdCheckout = array_column($this->storefrontStripe('USD')->json('data.paymentMethods'), 'methodCode');
+        foreach (['USD', 'PKR', 'EUR'] as $currency) {
+            $this->assertSame($usdCheckout, array_column($this->providersFor($response, $currency), 'methodCode'), $currency);
+        }
+
+        // A transactional currency lists only providers configured for it:
+        // a subset of its checkout, which also falls back to store-wide
+        // (legacy) offline settings that are not GBP-specific.
+        $gbpCheckout = array_column($this->storefrontStripe('GBP')->json('data.paymentMethods'), 'methodCode');
+        $this->assertSame(['stripe', 'cash_on_delivery', 'bank_deposit'], $gbpCheckout);
+        $this->assertSame(['stripe', 'bank_deposit'], array_column($this->providersFor($response, 'GBP'), 'methodCode'));
+    }
+
+    /**
+     * USD default; PKR and EUR display-only; GBP transactional with its own
+     * Stripe account and bank deposit; ZAR transactional with nothing set up.
+     */
+    private function currencyProvidersScenario(): void
+    {
+        $this->configureStripeConnectPlatform();
+        foreach ([['PKR', false], ['EUR', false], ['GBP', true], ['ZAR', true]] as [$code, $transactional]) {
+            DB::connection('tenant')->table('currencies')->insert([
+                'store_id' => self::STORE_ID, 'code' => $code, 'enabled' => true,
+                'is_default' => false, 'is_transactional' => $transactional,
+            ]);
+        }
+
+        $card = ['payment_methods' => ['card' => true]];
+        $this->method('stripe', true, true, [
+            'currencySettings' => [
+                'USD' => ['isEnabled' => true, 'isConfigured' => true] + $card,
+                'GBP' => ['isEnabled' => true, 'isConfigured' => true] + $card,
+            ],
+        ], [], null, ['*']);
+        $this->currencyConnection('USD', 'acct_usd_default', true, true, $card);
+        $this->currencyConnection('GBP', 'acct_gbp_own', true, true, $card);
+
+        // Store-wide (legacy) offline setup: the default currency's provider.
+        $this->method('cash_on_delivery', true, true, ['delivery_information' => 'Pay on delivery'], [], null, ['*']);
+        // Configured for GBP only.
+        $this->method('bank_deposit', false, false, [
+            'currencySettings' => [
+                'GBP' => ['isEnabled' => true, 'isConfigured' => true, 'account_information' => 'GBP bank'],
+            ],
+        ], [], null, ['*']);
+        // Disabled, incomplete and unverifiable providers.
+        $this->method('check', false, true, ['payment_information' => 'Disabled'], [], null, ['*']);
+        $this->method('paypal', true, true, [], ['client_id' => 'x', 'client_secret' => 'y'], null, ['*']);
+        // Another tenant store's enabled provider.
+        $this->method('money_order', true, true, ['payment_information' => 'Other store'], [], null, ['*'], 11);
+    }
+
+    private function dashboardCurrencies()
+    {
+        return $this->withoutMiddleware()
+            ->getJson('/api/dashboard/currencies', ['storeId' => (string) self::STORE_ID])
+            ->assertOk()
+            ->assertJsonPath('status', true);
+    }
+
+    private function providersFor($response, string $code): array
+    {
+        $currencies = array_merge([$response->json('data.default')], $response->json('data.additional'));
+        foreach ($currencies as $currency) {
+            if ($currency['code'] === $code) {
+                $this->assertArrayHasKey('paymentProviders', $currency);
+
+                return $currency['paymentProviders'];
+            }
+        }
+        $this->fail("Currency {$code} is missing from the response.");
+    }
+
     private function configureStripeConnectPlatform(): void
     {
         config([
