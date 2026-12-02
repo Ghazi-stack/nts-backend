@@ -243,35 +243,105 @@ class StripeCurrencyConnectionService
             if (!hash_equals($accountId, (string) ($credentials['stripe_user_id'] ?? ''))) {
                 throw new RuntimeException('Connected Stripe currency account could not be resolved.');
             }
-            $environment = $connection->livemode ? 'live' : 'sandbox';
-
-            $stripeConfig = config("services.stripe.connect.{$environment}", []);
-            $secret = $stripeConfig['secret'] ?? null;
-            $clientId = $stripeConfig['client_id'] ?? null;
-            if (!$secret || !$clientId) {
-                throw new RuntimeException('Stripe platform configuration is incomplete.');
-            }
-
-            $response = Http::withBasicAuth($secret, '')
-                ->asForm()
-                ->timeout(30)
-                ->post('https://connect.stripe.com/oauth/deauthorize', [
-                    'client_id' => $clientId,
-                    'stripe_user_id' => $accountId,
-                ]);
-
-            if (!$response->successful()) {
-                Log::error('Stripe currency deauthorization failed', [
-                    'store_id' => $storeId,
-                    'currency' => $currency,
-                    'environment' => $environment,
-                    'status' => $response->status(),
-                ]);
-                throw new RuntimeException('Stripe could not revoke this currency connection.');
-            }
+            $this->deauthorize($accountId, $connection->livemode ? 'live' : 'sandbox', $storeId, $currency);
         }
 
         $this->removeConnection($storeId, $currency, $accountId);
+    }
+
+    /**
+     * Remove the store-level (pre-registry) Stripe OAuth credentials kept on
+     * the stripe payment method: revoke the account at Stripe unless one of
+     * this store's currency connections still uses it, then clear the
+     * credentials, the account fields in its configuration and the central
+     * stores.stripe_* reference. Idempotent; a failed revocation throws so
+     * the disable can be retried. Payments keep their own snapshots.
+     *
+     * @return bool whether store-level credentials were present
+     */
+    public function revokeStoreLevelAccount(int $storeId): bool
+    {
+        $method = StorePaymentMethod::forStore($storeId)->where('method_code', 'stripe')->first();
+        $credentials = $method?->credentials ?? [];
+        if (!$method || $credentials === []) {
+            return false;
+        }
+
+        $accountId = (string) ($credentials['stripe_user_id'] ?? '');
+        if ($accountId !== '' && !empty($credentials['access_token'])) {
+            $stillUsed = StoreStripeCurrencyConnection::forStore($storeId)
+                ->where('stripe_account_id', $accountId)
+                ->where('is_connected', true)
+                ->exists();
+            $environment = !empty($credentials['livemode']) ? 'live' : 'sandbox';
+            $connectConfigured = filled(config("services.stripe.connect.{$environment}.secret"))
+                && filled(config("services.stripe.connect.{$environment}.client_id"));
+            if (!$stillUsed && $connectConfigured) {
+                $this->deauthorize($accountId, $environment, $storeId, null);
+            } elseif (!$stillUsed) {
+                // Legacy platform mode without Connect configured: nothing to
+                // revoke with. The credentials are still removed locally.
+                Log::warning('Store-level Stripe credentials removed without Stripe revocation (Connect not configured).', [
+                    'store_id' => $storeId,
+                    'environment' => $environment,
+                ]);
+            }
+        }
+
+        DB::connection('tenant')->transaction(function () use ($storeId) {
+            $method = StorePaymentMethod::forStore($storeId)->where('method_code', 'stripe')->lockForUpdate()->first();
+            if (!$method) {
+                return;
+            }
+            $configuration = $method->configuration ?? [];
+            unset($configuration['account_id'], $configuration['connection_type'], $configuration['livemode']);
+            $method->credentials = null;
+            $method->configuration = $configuration;
+            $method->save();
+        });
+
+        if ($accountId !== '') {
+            DB::connection('central')->table('stores')
+                ->where('legacy_store_id', $storeId)
+                ->where('stripe_account_id', $accountId)
+                ->update([
+                    'stripe_account_id' => null,
+                    'stripe_livemode' => null,
+                    'stripe_connected_at' => null,
+                    'updated_at' => now(),
+                ]);
+        }
+
+        return true;
+    }
+
+    /** Revoke the platform's access to a connected account (Stripe OAuth deauthorize). */
+    private function deauthorize(string $accountId, string $environment, int $storeId, ?string $currency): void
+    {
+        $stripeConfig = config("services.stripe.connect.{$environment}", []);
+        $secret = $stripeConfig['secret'] ?? null;
+        $clientId = $stripeConfig['client_id'] ?? null;
+        if (!$secret || !$clientId) {
+            throw new RuntimeException('Stripe platform configuration is incomplete.');
+        }
+
+        $response = Http::withBasicAuth($secret, '')
+            ->asForm()
+            ->timeout(30)
+            ->post('https://connect.stripe.com/oauth/deauthorize', [
+                'client_id' => $clientId,
+                'stripe_user_id' => $accountId,
+            ]);
+
+        if (!$response->successful()) {
+            Log::error('Stripe currency deauthorization failed', [
+                'store_id' => $storeId,
+                'currency' => $currency,
+                'environment' => $environment,
+                'status' => $response->status(),
+            ]);
+            throw new RuntimeException('Stripe could not revoke this currency connection.');
+        }
     }
 
     /**

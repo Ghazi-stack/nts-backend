@@ -92,6 +92,8 @@ class StripeDynamicIntegrationTest extends TestCase
 
         $this->stripeApi = new FakeStripeHttpClient();
         ApiRequestor::setHttpClient($this->stripeApi);
+        // No test may reach Stripe over HTTP (OAuth token, deauthorize, ...).
+        Http::preventStrayRequests();
     }
 
     protected function tearDown(): void

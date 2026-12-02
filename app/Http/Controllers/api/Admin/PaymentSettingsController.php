@@ -826,38 +826,17 @@ class PaymentSettingsController extends Controller
                 ], 404);
             }
 
-            if ($currency !== null) {
-                // Currency-specific disablement clears only this currency's
-                // settings. Shared legacy Stripe credentials are retained; a
-                // dedicated Stripe connection for this currency is revoked.
-                $method = $this->paymentSettings->disableCurrency(
-                    $storeId,
-                    $methodCode,
-                    $currency
-                );
-            // Stripe requires OAuth revocation for a global disable.
-            } elseif ($methodCode === 'stripe') {
-                if ($method->category !== 'online') {
-                    throw new RuntimeException(
-                        'Stripe must be configured as an online payment method.'
-                    );
-                }
-
-                $this->stripeDisconnector->disconnectForStoreId($storeId);
-
-                // The disconnector clears the Stripe record and disconnects
-                // the tenant database connection. Update the loaded model
-                // for the response without querying the database again.
-                $method->configuration = null;
-                $method->credentials = null;
-                $method->is_enabled = false;
-                $method->is_configured = false;
-            } else {
-                $method = $this->paymentSettings->disableMethod(
-                    $storeId,
-                    $methodCode
+            if ($methodCode === 'stripe' && $method->category !== 'online') {
+                throw new RuntimeException(
+                    'Stripe must be configured as an online payment method.'
                 );
             }
+
+            // One lifecycle for every method: removes the active
+            // configuration, credentials and provider connections in scope
+            // (this currency, or the whole method).
+            $method = app(\App\Services\PaymentMethodLifecycleService::class)
+                ->disable($storeId, $methodCode, $currency);
 
             return response()->json([
                 'status' => true,
