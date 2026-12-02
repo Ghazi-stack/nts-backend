@@ -96,12 +96,13 @@ class PaymentMethodLifecycleService
     private function disableStripe(int $storeId, ?string $currency): StorePaymentMethod
     {
         if ($currency !== null) {
-            $hadConnection = StoreStripeCurrencyConnection::forStore($storeId)->forCurrency($currency)->exists();
             $method = $this->paymentSettings->disableCurrency($storeId, 'stripe', $currency);
 
-            // A currency served by the store-level (pre-registry) account has
-            // no connection row: its credentials are that account.
-            if (!$hadConnection && $this->stripeResolver->defaultCurrency($storeId) === $currency) {
+            // The default currency can still resolve through legacy store-level
+            // credentials even when a stale or inactive currency row existed.
+            // Always clear that fallback after disabling the default currency;
+            // this is idempotent when disconnect() already removed it.
+            if ($this->stripeResolver->defaultCurrency($storeId) === $currency) {
                 $this->stripeConnections->revokeStoreLevelAccount($storeId);
             }
 

@@ -1177,6 +1177,85 @@ class StorefrontPaymentMethodsTest extends TestCase
         );
     }
 
+    public function test_currency_disable_clears_legacy_fallback_when_a_stale_inactive_connection_row_exists(): void
+    {
+        $this->configureStripeConnectPlatform();
+        Http::fake(['https://connect.stripe.com/oauth/deauthorize' => Http::response([], 200)]);
+        $this->method('stripe', false, false, [
+            'currencySettings' => ['USD' => ['isEnabled' => false, 'isConfigured' => false]],
+            'account_id' => 'acct_legacy_usd',
+            'livemode' => false,
+        ], [
+            'stripe_user_id' => 'acct_legacy_usd',
+            'access_token' => 'LEGACY-STRIPE-TOKEN',
+            'livemode' => false,
+        ], null, ['*']);
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update([
+            'stripe_account_id' => 'acct_legacy_usd',
+            'stripe_livemode' => false,
+        ]);
+
+        // A stale disconnected currency row used to make disable skip cleanup
+        // of the still-resolvable legacy store-level account.
+        $this->currencyConnection('USD', 'acct_stale_row', false, false, []);
+        \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)
+            ->forCurrency('USD')->update(['is_connected' => false]);
+
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/stripe/disable', [
+            'currency' => 'USD',
+        ], $headers)->assertOk()
+            ->assertJsonPath('data.isEnabled', false)
+            ->assertJsonPath('data.isConfigured', false)
+            ->assertJsonPath('data.hasCredentials', false)
+            ->assertJsonPath('data.connection.connected', false)
+            ->assertJsonPath('data.connection.accountId', null)
+            ->assertJsonPath('data.storefrontAvailability.isAvailable', false)
+            ->assertDontSee('LEGACY-STRIPE-TOKEN');
+
+        $this->assertNull(StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->value('credentials'));
+        $this->assertNull(DB::connection('central')->table('stores')->where('legacy_store_id', self::STORE_ID)->value('stripe_account_id'));
+        Http::assertSent(fn ($request) => str_contains($request->url(), 'oauth/deauthorize')
+            && ($request['stripe_user_id'] ?? null) === 'acct_legacy_usd');
+
+        $this->dashboard()->getJson('/api/dashboard/payment-settings/stripe/configuration?currency=USD', $headers)
+            ->assertOk()->assertJsonPath('data.connection.connected', false)
+            ->assertJsonPath('data.connection.accountId', null);
+        $this->dashboard()->getJson('/api/dashboard/payment-settings?currency=USD', $headers)
+            ->assertOk()->assertJsonPath('data.online.0.hasCredentials', false)
+            ->assertJsonPath('data.online.0.connection.connected', false)
+            ->assertJsonPath('data.online.0.connection.accountId', null);
+        $this->assertNotContains('stripe', array_column($this->storefrontStripe('USD')->json('data.paymentMethods'), 'methodCode'));
+        $this->assertFalse(app(\App\Services\StripePaymentSettingsResolver::class)->resolve(self::STORE_ID, 'USD')['active']);
+    }
+
+    public function test_stripe_configuration_get_does_not_reuse_default_currency_credentials_for_another_currency(): void
+    {
+        $this->configureStripeConnectPlatform();
+        $this->additionalCurrencies();
+        $this->method('stripe', true, true, [
+            'currencySettings' => [
+                'USD' => ['isEnabled' => true, 'isConfigured' => true, 'payment_methods' => ['card' => true]],
+                'EUR' => ['isEnabled' => false, 'isConfigured' => false],
+            ],
+        ], [], null, ['*']);
+        $this->legacyStripeOauth('acct_legacy_usd');
+
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+        $this->dashboard()->getJson('/api/dashboard/payment-settings/stripe/configuration?currency=EUR', $headers)
+            ->assertOk()
+            ->assertJsonPath('data.isEnabled', false)
+            ->assertJsonPath('data.isConfigured', false)
+            ->assertJsonPath('data.connection.connected', false)
+            ->assertJsonPath('data.connection.accountId', null)
+            ->assertJsonPath('data.connection.currency', 'EUR');
+        $this->dashboard()->getJson('/api/dashboard/payment-settings?currency=EUR', $headers)
+            ->assertOk()
+            ->assertJsonPath('data.online.0.hasCredentials', false)
+            ->assertJsonPath('data.online.0.connection.connected', false)
+            ->assertJsonPath('data.online.0.connection.accountId', null);
+    }
+
     public function test_global_stripe_disable_removes_every_currency_connection_and_the_store_level_account(): void
     {
         $this->configureStripeConnectPlatform();

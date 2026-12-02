@@ -78,16 +78,22 @@ class StripePaymentSettingsController extends Controller
             $this->defaultConfiguration(),
             $effective['configuration']
         );
+        $connectionCurrency = $currency
+            ?? app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
         try {
-            $connection = $currency !== null
-                ? app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve($storeId, $currency)
+            $connection = $connectionCurrency !== null
+                ? app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve($storeId, $connectionCurrency)
                 : null;
         } catch (\RuntimeException) {
             // Inconsistent tenant/central records (logged by
             // getEffectiveSettings): reported as not connected.
             $connection = null;
         }
-        $credentials = $connection['credentials'] ?? ($method->credentials ?? []);
+        // Only the shared resolver can identify credentials as the active
+        // connection for this store/currency. Legacy credential columns may
+        // remain for historical compatibility, but are not an active state
+        // fallback when the resolver returns no connection.
+        $credentials = $connection['credentials'] ?? [];
         if (array_key_exists('livemode', $credentials)) {
             // Stripe's shared OAuth connection is authoritative for mode.
             $configuration['test_mode'] = !(bool) $credentials['livemode'];
@@ -111,11 +117,11 @@ class StripePaymentSettingsController extends Controller
                 'storefrontAvailability' => app(\App\Http\Controllers\api\Web\StorefrontPaymentMethodController::class)
                     ->stripeStorefrontStatus($request, $storeId, $currency),
                 'connection' => [
-                    'connected' => !empty($credentials['stripe_user_id']),
-                    'accountId' => $connection['stripeAccountId'] ?? ($credentials['stripe_user_id'] ?? null),
+                    'connected' => (bool) ($connection['isConnected'] ?? false),
+                    'accountId' => $connection['stripeAccountId'] ?? null,
                     'livemode' => $connection['livemode'] ?? ($credentials['livemode'] ?? null),
                     'currency' => $currency,
-                    'connectionType' => $connection['connectionType'] ?? ($credentials['connection_type'] ?? null),
+                    'connectionType' => $connection['connectionType'] ?? null,
                 ],
             ],
         ]);

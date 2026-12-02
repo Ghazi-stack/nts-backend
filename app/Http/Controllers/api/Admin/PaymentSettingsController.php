@@ -226,24 +226,32 @@ class PaymentSettingsController extends Controller
             'createdAt' => $method->created_at,
             'updatedAt' => $method->updated_at,
         ];
-        if ($method->method_code === 'stripe' && $currency !== null) {
+        if ($method->method_code === 'stripe') {
+            $connectionCurrency = $currency !== null
+                ? strtoupper($currency)
+                : app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency((int) $method->store_id);
             $connectionError = null;
             try {
-                $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve($method->store_id, $currency);
+                $connection = $connectionCurrency !== null
+                    ? app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve((int) $method->store_id, $connectionCurrency)
+                    : null;
             } catch (\RuntimeException) {
                 // Logged by getEffectiveSettings; shown as not connected.
                 $connection = null;
                 $connectionError = 'connection_inconsistent';
             }
-            $result['hasCredentials'] = !empty($connection['credentials']['access_token'] ?? null);
-            $result['connection'] = [
-                'currency' => strtoupper($currency),
-                'connected' => (bool) ($connection['isConnected'] ?? false),
-                'accountId' => $connection['stripeAccountId'] ?? null,
-                'connectionType' => $connection['connectionType'] ?? null,
-                'livemode' => $connection['livemode'] ?? null,
-                'error' => $connectionError,
-            ];
+            $result['hasCredentials'] = (bool) ($connection['isConnected'] ?? false)
+                && !empty($connection['credentials']['access_token'] ?? null);
+            if ($currency !== null) {
+                $result['connection'] = [
+                    'currency' => strtoupper($currency),
+                    'connected' => (bool) ($connection['isConnected'] ?? false),
+                    'accountId' => $connection['stripeAccountId'] ?? null,
+                    'connectionType' => $connection['connectionType'] ?? null,
+                    'livemode' => $connection['livemode'] ?? null,
+                    'error' => $connectionError,
+                ];
+            }
         }
         if ($method->method_code === 'stripe') {
             // What the storefront actually does for this currency, computed by
