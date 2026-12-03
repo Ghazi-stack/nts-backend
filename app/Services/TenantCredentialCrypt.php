@@ -8,7 +8,8 @@ class TenantCredentialCrypt
 {
     private function getKey(): string
     {
-        $encodedKey = env('TENANT_CREDENTIALS_KEY');
+        // ECOMAPI-38: via config; env() returns null once config is cached.
+        $encodedKey = config('database.tenant_credentials_key');
 
         if (!is_string($encodedKey) || $encodedKey === '') {
             throw new RuntimeException(

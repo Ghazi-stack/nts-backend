@@ -41,6 +41,8 @@ class Kernel extends HttpKernel
         ],
 
         'api' => [
+            // ECOMAPI-24: first, so it sees the final 5xx response body.
+            \App\Http\Middleware\SanitizeServerErrorResponses::class,
             // \Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class,
             \Illuminate\Routing\Middleware\ThrottleRequests::class.':api',
             \Illuminate\Routing\Middleware\SubstituteBindings::class,

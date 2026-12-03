@@ -372,6 +372,27 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertSame('LA Courier', $result['rates'][0]['display_name']);
     }
 
+    public function test_static_shipping_currency_conversion_failure_returns_no_usable_rates(): void
+    {
+        $zone = $this->zone(['name' => 'United Kingdom', 'zone_type' => 'country', 'countries' => ['GB']]);
+        $this->flat($zone, 'UK Standard', 12.50);
+
+        $conversion = \Mockery::mock(\App\Services\CurrencyConversionService::class);
+        $conversion->shouldReceive('convert')->once()->andThrow(new \RuntimeException('unavailable'));
+        $this->app->instance(\App\Services\CurrencyConversionService::class, $conversion);
+
+        $result = app(\App\Services\FedEx\ShippingRateService::class)->getCheckoutShippingRates(
+            ['country_code' => 'GB', 'postal_code' => 'SW1A 1AA'],
+            ['total_weight' => 1, 'item_count' => 1, 'order_total' => 10],
+            self::STORE_ID, null, 'GBP'
+        );
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('SHIPPING_CURRENCY_CONVERSION_FAILED', $result['code']);
+        $this->assertSame([], $result['rates']);
+        $this->assertStringNotContainsString('unavailable', $result['error']);
+    }
+
     // ---------------------------------------------------- tenant isolation
 
     public function test_zones_are_isolated_per_store(): void

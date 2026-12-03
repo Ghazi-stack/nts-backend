@@ -2457,26 +2457,57 @@ class CartController extends Controller
                 ], 422);
             }
 
+            // Older clients send only `country` as an ISO-2 code; accept it as countryCode.
+            if (!$request->filled('countryCode')
+                && is_string($request->input('country'))
+                && preg_match('/^[A-Za-z]{2}$/', trim($request->input('country')))) {
+                $request->merge(['countryCode' => strtoupper(trim($request->input('country')))]);
+            }
+
+            // The checkout rates API returns camelCase rates (methodId,
+            // serviceType, methodType, totalCharge); accept those keys too.
+            // An explicit snake_case value always wins (existing clients).
+            $aliases = ['methodId' => 'method_id', 'serviceType' => 'service_type', 'methodType' => 'method_type', 'totalCharge' => 'total_charge'];
+            $topLevel = [];
+            foreach ($aliases as $camel => $snake) {
+                if (!$request->has($snake) && $request->has($camel)) {
+                    $topLevel[$snake] = $request->input($camel);
+                }
+            }
+            $rate = $request->input('rate');
+            if (is_array($rate)) {
+                foreach ($aliases as $camel => $snake) {
+                    if (!array_key_exists($snake, $rate) && array_key_exists($camel, $rate)) {
+                        $rate[$snake] = $rate[$camel];
+                    }
+                }
+                $topLevel['rate'] = $rate;
+            }
+            if ($topLevel !== []) {
+                $request->merge($topLevel);
+            }
+
             $validated = $request->validate([
                 'cartId' => 'nullable',
                 'cartIds' => 'nullable|array',
 
                 'country' => 'nullable|string',
+                'countryCode' => 'required|string|size:2',
                 'state' => 'nullable|string',
                 'city' => 'nullable|string',
                 'zip' => 'nullable|string',
 
                 'service_type' => 'nullable|string',
                 'method_type' => 'nullable|string',
-                'total_charge' => 'nullable|numeric',
+                'total_charge' => 'nullable|numeric|min:0',
                 // shipping_methods.id of the chosen rate (rates' method_id).
-                'method_id' => 'nullable|integer',
+                'method_id' => 'required_without:rate.method_id|integer|min:1',
 
                 'rate' => 'nullable|array',
                 'rate.service_type' => 'nullable|string',
                 'rate.method_type' => 'nullable|string',
                 'rate.total_charge' => 'nullable|numeric',
-                'rate.method_id' => 'nullable|integer',
+                'rate.method_id' => 'required_without:method_id|integer|min:1',
             ]);
 
             // The method must be one of this store's shipping methods.
@@ -2499,9 +2530,6 @@ class CartController extends Controller
 
             $methodType = $validated['method_type']
                 ?? data_get($validated, 'rate.method_type');
-
-            $totalCharge = $validated['total_charge']
-                ?? data_get($validated, 'rate.total_charge');
 
             /*
             |--------------------------------------------------------------------------
@@ -2553,6 +2581,34 @@ class CartController extends Controller
                 ], 404);
             }
 
+            $destination = [
+                'country_code' => strtoupper($validated['countryCode']),
+                'state' => $validated['state'] ?? null,
+                'city' => $validated['city'] ?? null,
+                'postal_code' => $validated['zip'] ?? null,
+            ];
+            $cartItemsForQuote = \App\Models\Cart::query()
+                ->where('store_id', $storeId)
+                ->whereIn('id', $cartIds)
+                ->get(['product_id', 'quantity'])
+                ->map(fn ($item) => ['product_id' => (int) $item->product_id, 'quantity' => (int) $item->quantity])
+                ->all();
+            try {
+                $matchedRate = app(\App\Services\CheckoutShippingQuoteService::class)->quote(
+                    (int) $storeId,
+                    strtoupper((string) ($request->input('currency') ?: 'USD')),
+                    $cartItemsForQuote,
+                    $destination,
+                    $shippingMethodId,
+                    $serviceType
+                );
+            } catch (\RuntimeException $e) {
+                return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+            }
+            $serviceType = $matchedRate['service_type'] ?? $serviceType;
+            $methodType = $matchedRate['method_type'] ?? $methodType;
+            $totalCharge = (float) $matchedRate['total_charge'];
+
             /*
             |--------------------------------------------------------------------------
             | Find existing shipping rate for CURRENT context
@@ -2597,7 +2653,7 @@ class CartController extends Controller
                 'cart_ids'     => $cartIds,
                 // A new rate replaces the previous one, method included.
                 'shipping_method_id' => $shippingMethodId,
-                'country'      => $validated['country'] ?? null,
+                'country'      => $validated['country'] ?? $validated['countryCode'],
                 'state'        => $validated['state'] ?? null,
                 'city'         => $validated['city'] ?? null,
                 'zip'          => $validated['zip'] ?? null,

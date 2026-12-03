@@ -40,11 +40,7 @@ class AbandonedCartMail extends StoreMailable
         $logo = Logo::where('store_id', $storeId)->first();
         $this->logoUrl = $logo?->logo_url;
 
-        $this->storePath = rtrim(
-            $this->store->base_url
-                ?: config('app.frontend_url', ''),
-            '/'
-        );
+        $this->storePath = rtrim((string) $this->store->base_url, '/');
     }
 
     public function build()

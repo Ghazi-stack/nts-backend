@@ -137,6 +137,18 @@ class ShippingRateService
                                 'error' => $e->getMessage(),
                             ]
                         );
+                        // A configured static method cannot be quoted safely
+                        // when currency conversion fails. Do not return a
+                        // partial list that could make checkout use a stale or
+                        // client-supplied amount for this method.
+                        return [
+                            'success' => false,
+                            'code' => 'SHIPPING_CURRENCY_CONVERSION_FAILED',
+                            'error' => 'Shipping rates could not be converted to the selected currency.',
+                            'zone' => $zoneSummary,
+                            'origin' => $origin,
+                            'rates' => [],
+                        ];
                     }
                 }
                 continue;

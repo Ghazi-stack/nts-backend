@@ -36,6 +36,10 @@ class CentralUser extends Authenticatable
     protected $hidden = [
         'password',
         'remember_token',
+        // Second factor material must never reach an API response.
+        'two_factor_secret',
+        'two_factor_otp',
+        'two_factor_otp_expires_at',
     ];
 
     protected function casts(): array
@@ -142,4 +146,28 @@ class CentralUser extends Authenticatable
             ->exists();
     }
 
+    /**
+     * Permission ids in $permissionIds that this user may NOT grant in the
+     * store: the owner may grant anything; anyone else only permissions they
+     * hold there themselves (no privilege escalation through user management).
+     *
+     * @param  array<int|string>  $permissionIds
+     * @return array<int>
+     */
+    public function ungrantablePermissionIds(array $permissionIds, ?int $registryStoreId): array
+    {
+        $requested = array_values(array_unique(array_map('intval', $permissionIds)));
+        if ($requested === [] || $this->ownsStore($registryStoreId)) {
+            return [];
+        }
+
+        $held = \Illuminate\Support\Facades\DB::connection('central')->table('user_permissions')
+            ->where('user_id', $this->id)
+            ->where('store_id', (int) $registryStoreId)
+            ->pluck('permission_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        return array_values(array_diff($requested, $held));
+    }
 }

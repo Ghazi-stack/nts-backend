@@ -95,15 +95,20 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
         $root = config('database.connections.tenant');
         config([
             'database.connections.provisioner' => array_merge($root, ['database' => self::CENTRAL_DB]),
-            'database.connections.tenant.account_host' => '127.0.0.1',
+            // The Windows test host reaches the disposable Docker MySQL server
+            // through its gateway address; tenant users remain scoped to each
+            // generated database, but use '%' for this isolated test server.
+            'database.connections.tenant.account_host' => '%',
         ]);
         DB::purge('provisioner');
 
         try {
             $stores = [];
             foreach (['nts-test-provision-a', 'nts-test-provision-b'] as $name) {
+                $legacyStoreId = 100 + count($stores);
                 $registryId = DB::connection('central')->table('stores')->insertGetId([
                     'name' => $name,
+                    'legacy_store_id' => $legacyStoreId,
                     'provisioning_status' => 'pending',
                     'created_at' => now(),
                     'updated_at' => now(),
@@ -133,8 +138,8 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
 
                 // Seeders ran against this tenant only, scoped to its own store id.
                 $this->assertSame(1, $this->scalar("SELECT COUNT(*) FROM `{$store->tenant_database}`.`roles` WHERE user_role_id = 2"));
-                $this->assertGreaterThan(0, $this->scalar("SELECT COUNT(*) FROM `{$store->tenant_database}`.`store_payment_methods` WHERE store_id = ?", [$registryId]));
-                $this->assertSame(0, $this->scalar("SELECT COUNT(*) FROM `{$store->tenant_database}`.`store_payment_methods` WHERE store_id <> ?", [$registryId]));
+                $this->assertGreaterThan(0, $this->scalar("SELECT COUNT(*) FROM `{$store->tenant_database}`.`store_payment_methods` WHERE store_id = ?", [$store->legacy_store_id]));
+                $this->assertSame(0, $this->scalar("SELECT COUNT(*) FROM `{$store->tenant_database}`.`store_payment_methods` WHERE store_id <> ?", [$store->legacy_store_id]));
             }
         } finally {
             $this->dropProvisionedResources($created);
@@ -185,7 +190,9 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
             $this->assertSame($columns, implode(',', $actual), "{$schema}: unique key {$table}.{$index}.");
         }
 
-        $migrationFiles = array_map(fn ($f) => basename($f, '.php'), glob(database_path('migrations/tenant/*.php')));
+        // Laravel strips every `.php` segment when deriving a migration name;
+        // one historical source file has the deployed name `.php.php`.
+        $migrationFiles = array_map(fn ($f) => str_replace('.php', '', basename($f)), glob(database_path('migrations/tenant/*.php')));
         $ran = $this->column("SELECT migration FROM `{$schema}`.`tenant_migrations`");
         sort($migrationFiles);
         sort($ran);
@@ -213,7 +220,7 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
                 $pdo->exec("DROP DATABASE IF EXISTS `{$database}`");
             }
             if (preg_match('/^tn_[a-z0-9]{12}$/', (string) $username)) {
-                $pdo->exec('DROP USER IF EXISTS ' . $pdo->quote($username) . '@' . $pdo->quote('127.0.0.1'));
+                $pdo->exec('DROP USER IF EXISTS ' . $pdo->quote($username) . '@' . $pdo->quote('%'));
             }
         }
     }
@@ -251,11 +258,21 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
         if ($value === null) {
             putenv($name);
             unset($_ENV[$name], $_SERVER[$name]);
+            $this->syncConfig($name, null);
 
             return;
         }
         putenv("{$name}={$value}");
         $_ENV[$name] = $value;
         $_SERVER[$name] = $value;
+        $this->syncConfig($name, $value);
+    }
+
+    // TenantCredentialCrypt reads the key from config (not env()).
+    private function syncConfig(string $name, ?string $value): void
+    {
+        if ($name === 'TENANT_CREDENTIALS_KEY') {
+            config(['database.tenant_credentials_key' => $value]);
+        }
     }
 }

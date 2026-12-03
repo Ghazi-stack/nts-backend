@@ -144,9 +144,10 @@ class BlogPostController extends Controller
             // ✅ Upload thumbnail if exists
             $thumbnailName = null;
             if ($request->hasFile('thumbnail')) {
-                $file = $request->file('thumbnail');
-                $thumbnailName = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-                $file->move(public_path('blog_images'), $thumbnailName);
+                // Persistent storage (S3): public/ is replaced on every
+                // deployment. thumbnail_image keeps the full URL.
+                $thumbnailName = app(\App\Services\PersistentMedia::class)
+                    ->store($request->file('thumbnail'), 'blog_images', (int) $storeId);
             }
 
             // ✅ Create post
@@ -212,15 +213,9 @@ class BlogPostController extends Controller
 
             // ✅ Handle new thumbnail upload
             if ($request->hasFile('thumbnail')) {
-                // Delete old file if exists
-                if ($post->thumbnail_image && file_exists(public_path('blog_images/' . $post->thumbnail_image))) {
-                    unlink(public_path('blog_images/' . $post->thumbnail_image));
-                }
-
-                $file = $request->file('thumbnail');
-                $thumbnailName = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-                $file->move(public_path('blog_images'), $thumbnailName);
-                $validated['thumbnail_image'] = $thumbnailName;
+                // Upload first; the model queues safe old-key cleanup only after save commits.
+                $media = app(\App\Services\PersistentMedia::class);
+                $validated['thumbnail_image'] = $media->store($request->file('thumbnail'), 'blog_images', (int) $storeId);
             }
 
             $post->update([
@@ -321,9 +316,6 @@ class BlogPostController extends Controller
             }
 
             foreach ($posts as $post) {
-                if ($post->thumbnail_image && file_exists(public_path('blog_images/' . $post->thumbnail_image))) {
-                    unlink(public_path('blog_images/' . $post->thumbnail_image));
-                }
                 $post->delete();
             }
 

@@ -395,16 +395,11 @@ class CategoryController extends Controller
                 $extension = $file->getClientOriginalExtension();
                 $fileName = time() . '_' . $name . '.' . $extension;
 
-                $path = Storage::disk('s3')->putFileAs(
-                    "category_images/{$storeId}",
-                    $file,
-                    $fileName
+                $legacyStoreId = current_legacy_store_id();
+                if (!$legacyStoreId) return response()->json(['status' => false, 'message' => 'Store storage identity is unavailable.'], 422);
+                $path = app(\App\Services\StoreScopedMedia::class)->putFile(
+                    $file, 'category_images', $legacyStoreId, (int) $category->id
                 );
-
-                // Delete old image from S3
-                if (!empty($category->image)) {
-                    Storage::disk('s3')->delete($category->image);
-                }
 
                 $data['image'] = $path;
             }

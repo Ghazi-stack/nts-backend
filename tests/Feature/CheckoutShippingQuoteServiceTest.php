@@ -1,0 +1,84 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Services\CheckoutShippingQuoteService;
+use App\Services\FedEx\ShippingRateService;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Mockery;
+use RuntimeException;
+use Tests\TestCase;
+
+class CheckoutShippingQuoteServiceTest extends TestCase
+{
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config([
+            'database.connections.tenant' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
+            'database.default' => 'tenant',
+        ]);
+        DB::purge('tenant');
+        Schema::connection('tenant')->create('products', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('store_id');
+            $table->string('name');
+            $table->decimal('price', 10, 2)->default(0);
+            $table->decimal('sale_price', 10, 2)->nullable();
+            $table->decimal('weight', 10, 2)->nullable();
+            $table->json('dimensions')->nullable();
+        });
+        DB::connection('tenant')->table('products')->insert([
+            'id' => 8, 'store_id' => 70, 'name' => 'Widget', 'price' => 25,
+            'sale_price' => 20, 'weight' => 2.5, 'dimensions' => null,
+        ]);
+    }
+
+    public function test_quote_uses_tenant_product_package_and_server_returned_rate(): void
+    {
+        $shipping = Mockery::mock(ShippingRateService::class);
+        $shipping->shouldReceive('getCheckoutShippingRates')
+            ->once()
+            ->with(
+                ['country_code' => 'US', 'postal_code' => null],
+                ['total_weight' => 5.0, 'weight_unit' => 'LB', 'order_total' => 40.0, 'item_count' => 2, 'package_value' => 40.0],
+                70,
+                null,
+                'GBP'
+            )
+            ->andReturn(['success' => true, 'rates' => [
+                ['method_id' => 12, 'service_type' => 'GROUND', 'total_charge' => 9.75],
+            ]]);
+        $this->app->instance(ShippingRateService::class, $shipping);
+
+        $rate = app(CheckoutShippingQuoteService::class)->quote(
+            70,
+            'GBP',
+            [['product_id' => 8, 'quantity' => 2]],
+            ['countryCode' => 'US'],
+            12,
+            'GROUND'
+        );
+
+        $this->assertSame(9.75, $rate['total_charge']);
+    }
+
+    public function test_unavailable_method_is_rejected_instead_of_falling_back_to_client_amount(): void
+    {
+        $shipping = Mockery::mock(ShippingRateService::class);
+        $shipping->shouldReceive('getCheckoutShippingRates')
+            ->once()
+            ->andReturn(['success' => true, 'rates' => [
+                ['method_id' => 13, 'service_type' => 'GROUND', 'total_charge' => 0],
+            ]]);
+        $this->app->instance(ShippingRateService::class, $shipping);
+
+        $this->expectException(RuntimeException::class);
+        app(CheckoutShippingQuoteService::class)->quote(
+            70, 'USD', [['product_id' => 8, 'quantity' => 1]],
+            ['country_code' => 'US'], 12
+        );
+    }
+}

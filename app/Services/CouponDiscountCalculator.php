@@ -386,6 +386,36 @@ class CouponDiscountCalculator
         return array_map(fn($ids) => array_values(array_unique($ids)), $map);
     }
 
+    /** Set while lockedUsageLimitError() runs: counts use locking reads. */
+    private bool $lockingReads = false;
+
+    /**
+     * ECOMAPI-23: usage-limit check for the checkout transaction. Locks the
+     * coupon row (serialising concurrent checkouts with the same coupon) and
+     * counts with locking reads, which see orders committed by a checkout
+     * that held the lock before. Must run inside the open tenant transaction.
+     * Returns an error message, or null when the coupon may still be used.
+     */
+    public function lockedUsageLimitError(CouponCode $coupon, array $context = []): ?string
+    {
+        $locked = CouponCode::query()
+            ->whereKey($coupon->getKey())
+            ->where('store_id', $coupon->store_id)
+            ->lockForUpdate()
+            ->first();
+
+        if (!$locked || !$this->bool($locked->enabled)) {
+            return self::MSG_TOTAL_LIMIT;
+        }
+
+        $this->lockingReads = true;
+        try {
+            return $this->usageLimitError($locked, $context);
+        } finally {
+            $this->lockingReads = false;
+        }
+    }
+
     /** Placed (non-draft) orders that used this coupon. */
     protected function countTotalUses(CouponCode $coupon): int
     {
@@ -393,6 +423,7 @@ class CouponDiscountCalculator
             ->where('store_id', $coupon->store_id)
             ->where('coupon_code', $coupon->couponCode)
             ->where('is_draft', 0)
+            ->when($this->lockingReads, fn ($query) => $query->sharedLock())
             ->count();
     }
 
@@ -411,6 +442,7 @@ class CouponDiscountCalculator
                     $q->orWhereRaw('LOWER(email) = ?', [$email]);
                 }
             })
+            ->when($this->lockingReads, fn ($query) => $query->sharedLock())
             ->count();
     }
 

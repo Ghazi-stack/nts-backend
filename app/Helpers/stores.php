@@ -50,6 +50,17 @@ if (!function_exists('current_store_registry')) {
     }
 }
 
+if (!function_exists('current_legacy_store_id')) {
+    /** Trusted canonical storage namespace from the central store registry. */
+    function current_legacy_store_id(): ?int
+    {
+        $store = current_store_registry();
+        $legacyId = (int) ($store->legacy_store_id ?? 0);
+
+        return $legacyId > 0 ? $legacyId : null;
+    }
+}
+
 if (!function_exists('store_frontend_url')) {
     /**
      * Storefront URL (central stores.base_url) for links in customer emails,

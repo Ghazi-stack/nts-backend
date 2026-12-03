@@ -41,6 +41,10 @@ class BillingInformation extends Model
 
     public function user()
     {
-        return $this->belongsTo(User::class);
+        // ECOMAPI-12: user_id is a tenant shopper ID. Never resolve it against
+        // central users (on api/dashboard/* the User model defaults to central).
+        $user = (new User())->setConnection('tenant');
+
+        return $this->newBelongsTo($user->newQuery(), $this, 'user_id', $user->getKeyName(), 'user');
     }
 }

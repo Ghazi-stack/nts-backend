@@ -19,7 +19,10 @@ return [
 
     'allowed_methods' => ['*'],
 
-    'allowed_origins' => ['*'],
+    // ECOMAPI-32: set CORS_ALLOWED_ORIGINS (comma-separated) in production.
+    // Default keeps the current behaviour until the storefront and dashboard
+    // origins are confirmed.
+    'allowed_origins' => array_values(array_filter(array_map('trim', explode(',', (string) env('CORS_ALLOWED_ORIGINS', '*'))))),
 
     'allowed_origins_patterns' => [],
 
@@ -29,6 +32,8 @@ return [
 
     'max_age' => 0,
 
-    'supports_credentials' => true,
+    // Auth uses Bearer tokens, not cookies; set CORS_SUPPORTS_CREDENTIALS=false
+    // once no frontend sends credentialed (cookie) requests.
+    'supports_credentials' => (bool) env('CORS_SUPPORTS_CREDENTIALS', true),
 
 ];

@@ -6,10 +6,18 @@ use App\Models\Store;
 use App\Models\Product;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use App\Models\Concerns\QueuesStoreMediaCleanup;
 
 class ProductImage extends Model
 {
     use HasFactory;
+    use QueuesStoreMediaCleanup;
+    use \App\Models\Concerns\BumpsProductCache;
+
+    protected array $storeMediaAttributes = [
+        'path' => 'product_images',
+        'url' => 'product_images',
+    ];
 
     protected $connection = 'tenant';
     

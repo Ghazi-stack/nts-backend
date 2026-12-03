@@ -17,12 +17,17 @@ class TransactionalEmailTemplateSeeder extends Seeder
             ->where('tenant_database', $dbName)
             ->first();
 
+        // ECOMAPI-29: fail loudly (callers count failures) and never fall
+        // back to the central registry ID for tenant rows.
         if (!$store) {
-            $this->command->error("Store not found for database: {$dbName}");
-            return;
+            throw new \RuntimeException('No central store is registered for the current tenant database.');
         }
 
-        $storeId = $store->legacy_store_id ?? $store->id;
+        if (empty($store->legacy_store_id)) {
+            throw new \RuntimeException('The store has no legacy_store_id.');
+        }
+
+        $storeId = (int) $store->legacy_store_id;
         $this->command->info("Seeding for Store ID: {$storeId} | DB: {$dbName}");
 
         $templates = $this->getTemplates();

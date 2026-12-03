@@ -50,6 +50,14 @@ class UpdateCurrencyRates extends Command
                 foreach ($storeIds as $storeId) {
                     $result = $rates->refreshAutoRates((int) $storeId);
 
+                    // No automatic rate could be refreshed at all (e.g. the
+                    // rate provider is down): the store keeps stale rates,
+                    // which must show up as a failed run, not "Done".
+                    if ($result['updated'] === [] && $result['missing'] !== []) {
+                        $this->error("Store {$store->id} (tenant store {$storeId}): no live rate for [" . implode(', ', $result['missing']) . ']; rates were not refreshed.');
+                        $failed++;
+                    }
+
                     if ($result['updated'] !== [] || $result['missing'] !== []) {
                         $this->info(sprintf(
                             'Store %s (tenant store %s): updated [%s]%s',

@@ -531,7 +531,7 @@ class ProductController extends Controller
             ], 400);
         }
 
-        $cacheKey = "product_detail_store_{$storeId}_sku_" . md5($sku);
+        $cacheKey = \App\Services\ProductCache::key($storeId, "product_detail_store_{$storeId}_sku_" . md5($sku));
 
         try {
 
@@ -578,7 +578,7 @@ class ProductController extends Controller
             //     return $product->categories()->with('parent.parent')->get();
             // });
 
-            $reviews = Cache::remember("product_reviews_{$product->id}", 300, function () use ($product) {
+            $reviews = Cache::remember(\App\Services\ProductCache::key($product->store_id, "product_reviews_store_{$product->store_id}_{$product->id}"), 300, function () use ($product) {
                 // **LIMIT reviews** to 10 (fast)
                 return $product->reviews()
                     ->with('user:id,name')
@@ -676,7 +676,7 @@ class ProductController extends Controller
         $slug = trim($slug, '/');
         $slugWithSlash = $slug . '/';
 
-        $cacheKey = "product_by_url_store_{$storeId}_slug_" . md5($slug);
+        $cacheKey = \App\Services\ProductCache::key($storeId, "product_by_url_store_{$storeId}_slug_" . md5($slug));
 
         try {
             $product = Cache::remember($cacheKey, 5, function () use ($slug, $slugWithSlash, $storeId) {
@@ -736,7 +736,7 @@ class ProductController extends Controller
                 ], 403);
             }
 
-            $reviews = Cache::remember("product_reviews_{$product->id}", 5, function () use ($product) {
+            $reviews = Cache::remember(\App\Services\ProductCache::key($product->store_id, "product_reviews_store_{$product->store_id}_{$product->id}"), 5, function () use ($product) {
                 return $product->reviews()
                     ->with('user:id,name')
                     ->latest()
@@ -763,11 +763,14 @@ class ProductController extends Controller
 
     public function addProduct(Request $request)
     {
+        $uploadedMediaKeys = [];
         try {
             $storeId = current_store_id();
             if (!$storeId) {
                 return response()->json(['error' => 'Store not selected or token invalid.'], 400);
             }
+            $legacyStoreId = current_legacy_store_id();
+            if (!$legacyStoreId) return response()->json(['error' => 'Store storage identity is unavailable.'], 422);
 
             $validated = $request->validate([
                 'name' => 'required|string|max:255',
@@ -956,37 +959,52 @@ class ProductController extends Controller
                             pathinfo($file->getClientOriginalName(), PATHINFO_FILENAME)
                         );
 
-                        $extension = $file->getClientOriginalExtension();
+                        // Extension from the validated content, not the client filename.
+                        $extension = \App\Services\SafeImageFetcher::extensionFor($file->extension(), (string) $file->getMimeType());
                         $fileName = $name . '.' . $extension;
 
-                        $path = Storage::disk('s3')->putFileAs(
-                            "product_images/{$product->id}",
+                        $legacyStoreId = current_legacy_store_id();
+                        if (!$legacyStoreId) {
+                            return response()->json(['status' => false, 'message' => 'Store storage identity is unavailable.'], 422);
+                        }
+                        $path = app(\App\Services\StoreScopedMedia::class)->putFile(
                             $file,
-                            $fileName
+                            'product_images',
+                            $legacyStoreId,
+                            (int) $product->id
                         );
+                        $uploadedMediaKeys[] = $path;
                     }
 
                     // ✅ URL IMAGE
                     elseif (!empty($img['url'])) {
 
-                        $response = Http::timeout(10)->get($img['url']);
-                        if (!$response->successful()) continue;
+                        // ECOMAPI-13: SSRF-safe fetch (public hosts only).
+                        $fetched = app(\App\Services\SafeImageFetcher::class)->fetch((string) $img['url'], 10);
+                        if ($fetched === null) continue;
 
                         $originalName = pathinfo(
-                            parse_url($img['url'], PHP_URL_PATH),
+                            (string) parse_url($img['url'], PHP_URL_PATH),
                             PATHINFO_FILENAME
                         );
 
-                        $extension = pathinfo(
-                            parse_url($img['url'], PHP_URL_PATH),
-                            PATHINFO_EXTENSION
-                        ) ?: 'jpg';
+                        $extension = \App\Services\SafeImageFetcher::extensionFor(
+                            pathinfo((string) parse_url($img['url'], PHP_URL_PATH), PATHINFO_EXTENSION),
+                            $fetched['contentType']
+                        );
 
-                        $fileName = Str::slug($originalName) . '.' . $extension;
+                        $fileName = (Str::slug($originalName) ?: 'image') . '.' . $extension;
 
-                        $path = "product_images/{$product->id}/{$fileName}";
-
-                        Storage::disk('s3')->put($path, $response->body());
+                        // Store-scoped key: product IDs repeat across stores.
+                        $legacyStoreId = current_legacy_store_id();
+                        if (!$legacyStoreId) {
+                            return response()->json(['status' => false, 'message' => 'Store storage identity is unavailable.'], 422);
+                        }
+                        $path = app(\App\Services\StoreScopedMedia::class)->put(
+                            $fetched['body'], 'product_images', $legacyStoreId, (int) $product->id,
+                            $fileName, ['ContentType' => $fetched['contentType']]
+                        );
+                        $uploadedMediaKeys[] = $path;
                     }
 
                     if (!$path) continue;
@@ -1061,8 +1079,10 @@ class ProductController extends Controller
                 )
             ], 201);
         } catch (ValidationException $e) {
+            $this->queueUnpersistedMediaCleanup($uploadedMediaKeys);
             return response()->json(['errors' => $e->errors()], 422);
         } catch (\Exception $e) {
+            $this->queueUnpersistedMediaCleanup($uploadedMediaKeys);
             return response()->json(['error' => $e->getMessage()], 500);
         }
     }
@@ -1506,11 +1526,14 @@ class ProductController extends Controller
 
     public function updateProduct(Request $request)
     {
+        $uploadedMediaKeys = [];
         try {
             $storeId = current_store_id();
             if (!$storeId) {
                 return response()->json(['error' => 'Store not selected or token invalid.'], 400);
             }
+            $legacyStoreId = current_legacy_store_id();
+            if (!$legacyStoreId) return response()->json(['error' => 'Store storage identity is unavailable.'], 422);
 
             $data = $request->validate([
                 'products' => 'required|array|min:1',
@@ -1863,8 +1886,10 @@ class ProductController extends Controller
                 'data' => $updatedProducts,
             ]);
         } catch (ValidationException $e) {
+            $this->queueUnpersistedMediaCleanup($uploadedMediaKeys);
             return response()->json(['errors' => $e->errors()], 422);
         } catch (\Exception $e) {
+            $this->queueUnpersistedMediaCleanup($uploadedMediaKeys);
             return response()->json(['error' => $e->getMessage()], 500);
         }
     }
@@ -1885,7 +1910,7 @@ class ProductController extends Controller
             $pageSize = (int) $request->input('pageSize', 50);
 
             // Cache key with query + page
-            $cacheKey = "product_search_store_{$storeId}_query_" . md5($queryStr) . "_page_{$page}_size_{$pageSize}";
+            $cacheKey = \App\Services\ProductCache::key($storeId, "product_search_store_{$storeId}_query_" . md5($queryStr) . "_page_{$page}_size_{$pageSize}");
 
             // Cache results for 30 seconds
             $products = Cache::remember($cacheKey, 30, function () use ($queryStr, $storeId, $page, $pageSize) {
@@ -1941,26 +1966,31 @@ class ProductController extends Controller
                 return $query->paginate($pageSize, ['*'], 'page', $page);
             });
 
-            // Background mein search count update (non-blocking)
+            // Search counts are written now, on the tenant connection. An
+            // after-response callback runs once the tenant middleware has
+            // reset the connection, so it wrote to the old shared database.
             if ($products->isNotEmpty()) {
-                $productIds = $products->pluck('id')->toArray();
+                $productIds = array_values(array_unique(array_map('intval', $products->pluck('id')->toArray())));
 
-                dispatch(function () use ($productIds, $storeId) {
-                    if (empty($productIds)) return;
+                try {
+                    $placeholders = implode(',', array_fill(0, count($productIds), '(?, ?, 1, NOW(), NOW())'));
+                    $bindings = [];
+                    foreach ($productIds as $productId) {
+                        $bindings[] = $productId;
+                        $bindings[] = (int) $storeId;
+                    }
 
-                    $values = implode(',', array_map(
-                        fn($id) => "($id, $storeId, 1, NOW(), NOW())",
-                        $productIds
-                    ));
-
-                    DB::statement("
+                    DB::connection('tenant')->statement("
                     INSERT INTO product_searches (product_id, store_id, search_count, created_at, updated_at)
-                    VALUES {$values}
-                    ON DUPLICATE KEY UPDATE 
+                    VALUES {$placeholders}
+                    ON DUPLICATE KEY UPDATE
                         search_count = search_count + 1,
                         updated_at = NOW()
-                ");
-                })->afterResponse();
+                ", $bindings);
+                } catch (\Throwable $countError) {
+                    // Counting must never break search results.
+                    report($countError);
+                }
             }
 
             return response()->json([
@@ -2130,7 +2160,7 @@ class ProductController extends Controller
 
             $brandId = $request->brand_id;
 
-            $cacheKey = "brand_products_full_store_{$storeId}_brand_{$brandId}";
+            $cacheKey = \App\Services\ProductCache::key($storeId, "brand_products_full_store_{$storeId}_brand_{$brandId}");
 
             $products = Cache::remember($cacheKey, 300, function () use ($storeId, $brandId) {
 
@@ -2585,7 +2615,7 @@ class ProductController extends Controller
             $perPage = request()->get('per_page', 20); // default 20, max 100
             $perPage = min((int) $perPage, 100);
 
-            $cacheKey = "last_week_products_store_{$storeId}_page_{$page}_per_{$perPage}";
+            $cacheKey = \App\Services\ProductCache::key($storeId, "last_week_products_store_{$storeId}_page_{$page}_per_{$perPage}");
 
             $products = Cache::remember($cacheKey, 10, function () use ($storeId, $perPage) {
                 return Product::where('store_id', $storeId)->where('visible_on_storefront', 1)
@@ -2803,6 +2833,17 @@ class ProductController extends Controller
     /**
      * Staff action log entry for a deleted product.
      */
+    private function queueUnpersistedMediaCleanup(array $keys): void
+    {
+        $legacyStoreId = current_legacy_store_id();
+        $storeHash = current_store_hash();
+        if (!$legacyStoreId || !$storeHash) return;
+
+        foreach (array_unique($keys) as $key) {
+            \App\Jobs\DeleteStoreMediaObject::dispatch($storeHash, $legacyStoreId, $key)->afterCommit();
+        }
+    }
+
     private function logProductDeleted(Product $product, int $storeId): void
     {
         \App\Services\StoreLogService::staffAction(
@@ -2926,7 +2967,7 @@ class ProductController extends Controller
     //     $storedFilePath = $file->store('imports'); // e.g., imports/file.xlsx
 
     //     // Unique progress key
-    //     $progressKey = 'import_progress_' . Str::uuid();
+    //     $progressKey = 'import_progress_s' . (int) $storeId . '_' . Str::uuid(); // bound to this store
 
     //     // Initialize progress tracking
     //     Cache::put($progressKey, [
@@ -2966,7 +3007,10 @@ class ProductController extends Controller
         $ignoredFields = $request->input('ignored_fields', []);
 
         $storeId = current_store_id(); // your helper to get current store
-        if (!$storeId) {
+        // The queued chunk jobs reconnect to this store's tenant database by
+        // its hash (set by the store.hash / tenant.dashboard middleware).
+        $storeHash = current_store_hash();
+        if (!$storeId || !$storeHash) {
             return response()->json(['error' => 'Store not selected.'], 400);
         }
 
@@ -2975,7 +3019,7 @@ class ProductController extends Controller
         $fullPath = storage_path('app/' . $storedFilePath);
 
         // Unique progress key
-        $progressKey = 'import_progress_' . Str::uuid();
+        $progressKey = 'import_progress_s' . (int) $storeId . '_' . Str::uuid(); // bound to this store
 
         // Initialize progress tracking
         Cache::put($progressKey, [
@@ -3075,7 +3119,9 @@ class ProductController extends Controller
                 $storeId,
                 $progressKey,
                 $fullPath,
-                $ignoredFields
+                $ignoredFields,
+                $storeHash,
+                current_legacy_store_id()
             ),
             $storedFilePath
         )->onQueue('imports');
@@ -3102,8 +3148,22 @@ class ProductController extends Controller
     /**
      * Get the current import progress
      */
+    /**
+     * Import progress keys carry the store that started the import; another
+     * store's admin cannot read or cancel it, even holding the key.
+     */
+    private static function isOwnImportProgressKey($progressKey): bool
+    {
+        return is_string($progressKey)
+            && preg_match('/^import_progress_s' . (int) current_store_id() . '_[0-9a-f-]{36}$/', $progressKey) === 1;
+    }
+
     public function importProgress($progressKey)
     {
+        if (!self::isOwnImportProgressKey($progressKey)) {
+            return response()->json(['current' => 0, 'status' => 'unknown', 'message' => 'Progress not found.'], 404);
+        }
+
         $progress = Cache::get($progressKey, [
             'current' => 0,
             'status' => 'unknown',
@@ -3112,17 +3172,28 @@ class ProductController extends Controller
         // Add total from cache (calculated in background)
         $progress['total'] = Cache::get($progressKey . "_total", 0);
 
+        // Row outcomes: current = rows processed; imported / skipped /
+        // failed split it. status ends as completed, completed_with_errors,
+        // failed or cancelled; never "completed" while rows failed.
+        foreach (['imported', 'skipped', 'failed'] as $outcome) {
+            $progress[$outcome] = (int) ($progress[$outcome] ?? Cache::get($progressKey . '_' . $outcome, 0));
+        }
+        $progress['errors'] = Cache::get($progressKey . '_errors', []);
+
         // Staff action log once per import, when the dashboard sees it finished
         // (the import runs in a queue worker without the staff user / tenant context).
-        if (($progress['status'] ?? null) === 'completed' && Cache::add($progressKey . '_staff_logged', true, 7200)) {
-            $imported = (int) ($progress['current'] ?? 0);
+        if (in_array($progress['status'] ?? null, ['completed', 'completed_with_errors', 'failed'], true)
+            && Cache::add($progressKey . '_staff_logged', true, 7200)) {
+            $imported = (int) $progress['imported'];
+            $failed = (int) $progress['failed'] + (int) $progress['skipped'];
             \App\Services\StoreLogService::staffAction(
-                'Imported ' . $imported . ' ' . ($imported === 1 ? 'product' : 'products'),
+                'Imported ' . $imported . ' ' . ($imported === 1 ? 'product' : 'products')
+                    . ($failed > 0 ? ' (' . $failed . ' ' . ($failed === 1 ? 'row' : 'rows') . ' not imported)' : ''),
                 'product_import',
                 'Product',
                 null,
                 null,
-                ['imported' => $imported, 'total' => (int) $progress['total']]
+                ['imported' => $imported, 'failed' => (int) $progress['failed'], 'skipped' => (int) $progress['skipped'], 'total' => (int) $progress['total'], 'status' => $progress['status']]
             );
         }
 
@@ -3138,6 +3209,9 @@ class ProductController extends Controller
 
         if (!$progressKey) {
             return response()->json(['error' => 'Progress key is required.'], 400);
+        }
+        if (!self::isOwnImportProgressKey($progressKey)) {
+            return response()->json(['error' => 'Progress not found.'], 404);
         }
 
         // Set cancel flag
@@ -3608,38 +3682,50 @@ class ProductController extends Controller
                     pathinfo($file->getClientOriginalName(), PATHINFO_FILENAME)
                 );
 
-                $extension = $file->getClientOriginalExtension();
+                // Extension from the validated content, not the client filename.
+                $extension = \App\Services\SafeImageFetcher::extensionFor($file->extension(), (string) $file->getMimeType());
                 $fileName = $name . '-' . time() . '.' . $extension;
 
-                $path = Storage::disk('s3')->putFileAs(
-                    "product_images/{$product->id}",
-                    $file,
-                    $fileName
+                $legacyStoreId = current_legacy_store_id();
+                if (!$legacyStoreId) {
+                    return response()->json(['status' => false, 'message' => 'Store storage identity is unavailable.'], 422);
+                }
+                $path = app(\App\Services\StoreScopedMedia::class)->putFile(
+                    $file, 'product_images', $legacyStoreId, (int) $product->id
                 );
+                $uploadedMediaKeys[] = $path;
             }
 
             // ---------------- ✅ NEW URL (download only if NOT existing)
             elseif (!$path && !empty($img['url'])) {
 
                 try {
-                    $response = Http::timeout(10)->get($img['url']);
-                    if (!$response->successful()) continue;
+                    // ECOMAPI-13: SSRF-safe fetch (public hosts only).
+                    $fetched = app(\App\Services\SafeImageFetcher::class)->fetch((string) $img['url'], 10);
+                    if ($fetched === null) continue;
 
                     $originalName = pathinfo(
-                        parse_url($img['url'], PHP_URL_PATH),
+                        (string) parse_url($img['url'], PHP_URL_PATH),
                         PATHINFO_FILENAME
                     );
 
-                    $extension = pathinfo(
-                        parse_url($img['url'], PHP_URL_PATH),
-                        PATHINFO_EXTENSION
-                    ) ?: 'jpg';
+                    $extension = \App\Services\SafeImageFetcher::extensionFor(
+                        pathinfo((string) parse_url($img['url'], PHP_URL_PATH), PATHINFO_EXTENSION),
+                        $fetched['contentType']
+                    );
 
-                    $fileName = Str::slug($originalName) . '-' . time() . '.' . $extension;
+                    $fileName = (Str::slug($originalName) ?: 'image') . '-' . time() . '.' . $extension;
 
-                    $path = "product_images/{$product->id}/{$fileName}";
-
-                    Storage::disk('s3')->put($path, $response->body());
+                    // Store-scoped key: product IDs repeat across stores.
+                    $legacyStoreId = current_legacy_store_id();
+                    if (!$legacyStoreId) {
+                        return response()->json(['status' => false, 'message' => 'Store storage identity is unavailable.'], 422);
+                    }
+                    $path = app(\App\Services\StoreScopedMedia::class)->put(
+                        $fetched['body'], 'product_images', $legacyStoreId, (int) $product->id,
+                        $fileName, ['ContentType' => $fetched['contentType']]
+                    );
+                    $uploadedMediaKeys[] = $path;
                 } catch (\Exception $e) {
                     continue;
                 }
@@ -3666,11 +3752,9 @@ class ProductController extends Controller
         $toDelete = array_diff($existingPaths, $keepPaths);
 
         foreach ($toDelete as $oldPath) {
-            Storage::disk('s3')->delete($oldPath);
-
-            $product->images()
-                ->where('path', $oldPath)
-                ->delete();
+            foreach ($product->images()->where('path', $oldPath)->get() as $oldImage) {
+                $oldImage->delete();
+            }
         }
     }
 }

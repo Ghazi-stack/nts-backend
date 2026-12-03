@@ -58,6 +58,13 @@ class ShipmentController extends Controller
         ])
             ->where('store_id', $storeId);
 
+        // Storefront: only shipments of the signed-in shopper's own orders
+        // (the same action lists every shipment on the dashboard).
+        if ($request->is('api/web/*')) {
+            $shopperId = (int) optional(auth('sanctum')->user())->id;
+            $query->whereHas('order', fn ($order) => $order->where('user_id', $shopperId));
+        }
+
         if ($keyword !== null && $keyword !== '') {
             $query->where(function ($q) use ($keyword) {
                 // Orders are matched by order number only, never orders.id
@@ -347,7 +354,7 @@ class ShipmentController extends Controller
         event(new ShipmentCreated($shipment));
         sleep(1);
 
-        $emailStatus = Cache::pull('shipment_email_status_' . $shipment->id);
+        $emailStatus = Cache::pull('shipment_email_status_' . $shipment->store_id . '_' . $shipment->id);
 
         return response()->json([
             'status' => true,

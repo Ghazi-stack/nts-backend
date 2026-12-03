@@ -88,8 +88,8 @@ class NewsletterController extends Controller
             Mail::to($newsletter->email)
                 ->send(new NewsletterSubscribedMail($newsletter));
 
-            $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
-            Mail::to($adminEmail)
+            $adminEmail = config('mail.admin_notification_address');
+            if ($adminEmail) Mail::to($adminEmail)
                 ->send(new NewsletterSubscribedMail($newsletter, true));
         } catch (\Exception $e) {
             \Log::error('NEWSLETTER EMAIL FAILED', [

@@ -5,6 +5,8 @@ namespace Tests\Feature\Mysql;
 use App\Http\Controllers\api\Web\OrderController;
 use App\Models\User;
 use App\Services\TenantCredentialResolver;
+use App\Services\StripeWebhookEventLedger;
+use App\Services\FedEx\ShippingRateService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
@@ -53,6 +55,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         DB::connection('central')->table('stores')->insert([
             'id' => 1, 'store_hash' => self::STORE_HASH, 'legacy_store_id' => self::STORE_ID,
             'name' => 'Test store', 'provisioning_status' => 'active',
+            'tenant_database' => DB::connection('tenant')->getDatabaseName(),
             'created_at' => now(), 'updated_at' => now(),
         ]);
         $store = DB::connection('central')->table('stores')->where('id', 1)->first();
@@ -60,6 +63,17 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $resolver->shouldReceive('connectByStoreHash')->andReturn($store);
         $resolver->shouldReceive('disconnect')->zeroOrMoreTimes();
         $this->app->instance(TenantCredentialResolver::class, $resolver);
+
+        $shipping = Mockery::mock(ShippingRateService::class);
+        $shipping->shouldReceive('getCheckoutShippingRates')
+            ->byDefault()
+            ->andReturn(['success' => true, 'rates' => [[
+                'method_id' => 1,
+                'service_type' => 'GROUND',
+                'display_name' => 'Ground',
+                'total_charge' => 0.0,
+            ]]]);
+        $this->app->instance(ShippingRateService::class, $shipping);
 
         DB::table('store_settings')->insert([
             'store_id' => self::STORE_ID,
@@ -89,6 +103,37 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         ApiRequestor::setHttpClient(null);
         Stripe::setApiKey(null);
         parent::tearDown();
+    }
+
+    public function test_stripe_webhook_claims_block_concurrent_processing_and_recover_after_owner_release(): void
+    {
+        $event = (object) ['id' => 'evt_claim_recovery', 'type' => 'payment_intent.succeeded', 'livemode' => false];
+        $owner = app(StripeWebhookEventLedger::class);
+        $competitor = app(StripeWebhookEventLedger::class);
+
+        $this->assertSame(StripeWebhookEventLedger::CLAIMED, $owner->claim(self::STORE_ID, $event, 'platform'));
+        $this->assertSame(StripeWebhookEventLedger::IN_PROGRESS, $competitor->claim(self::STORE_ID, $event, 'platform'));
+        $this->assertTrue($owner->release(self::STORE_ID, $event->id));
+
+        $recovery = app(StripeWebhookEventLedger::class);
+        $this->assertSame(StripeWebhookEventLedger::CLAIMED, $recovery->claim(self::STORE_ID, $event, 'platform'));
+        $this->assertTrue($recovery->markProcessed(self::STORE_ID, $event->id));
+        $this->assertSame(StripeWebhookEventLedger::DUPLICATE, app(StripeWebhookEventLedger::class)->claim(self::STORE_ID, $event, 'platform'));
+
+        $abandoned = (object) ['id' => 'evt_claim_abandoned', 'type' => 'payment_intent.succeeded', 'livemode' => false];
+        DB::table('stripe_webhook_events')->insert([
+            'store_id' => self::STORE_ID,
+            'event_id' => $abandoned->id,
+            'event_type' => $abandoned->type,
+            'livemode' => false,
+            'source' => 'platform',
+            'claim_token' => 'orphaned-worker-token',
+            'created_at' => now()->subHours(2),
+            'updated_at' => now()->subHours(2),
+        ]);
+        $recovery = app(StripeWebhookEventLedger::class);
+        $this->assertSame(StripeWebhookEventLedger::CLAIMED, $recovery->claim(self::STORE_ID, $abandoned, 'platform'));
+        $this->assertTrue($recovery->markProcessed(self::STORE_ID, $abandoned->id));
     }
 
     // ================================================================
@@ -176,6 +221,105 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame('refunded', DB::table('payments')->value('payment_status'));
         $this->assertSame('/v1/refunds', $this->stripeApi->requests[0]['path']);
         $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor(0));
+    }
+
+    // ------------------------------------------- ECOMAPI-05/08/19/20 regressions
+
+    private function idempotencyKeyOf(string $method, string $path): ?string
+    {
+        foreach ($this->stripeApi->requests as $request) {
+            if ($request['method'] !== $method || $request['path'] !== $path) continue;
+            foreach ($request['headers'] as $header) {
+                if (stripos($header, 'Idempotency-Key:') === 0) {
+                    return trim(substr($header, strlen('Idempotency-Key:')));
+                }
+            }
+        }
+
+        return null;
+    }
+
+    public function test_a_client_supplied_manual_discount_is_never_charged(): void
+    {
+        $this->stripeApi->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'));
+
+        // The shopper deducts a self-chosen discount: the server ignores it,
+        // so the totals disagree and nothing is created or charged.
+        $this->placeOrder(['manualDiscount' => 20, 'amount' => 500])
+            ->assertStatus(422)
+            ->assertJsonPath('calculated', 2500);
+
+        $this->assertSame(0, DB::table('orders')->count());
+        $this->assertNull($this->idempotencyKeyOf('POST', '/v1/payment_intents'));
+    }
+
+    public function test_tracked_inventory_cannot_be_oversold(): void
+    {
+        DB::table('products')->where('id', $this->productId)->update(['track_inventory' => 1, 'current_stock' => 0]);
+        $this->stripeApi->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'));
+
+        $this->placeOrder()->assertStatus(422)->assertJsonPath('message', 'Insufficient stock for Widget.');
+
+        $this->assertSame(0, DB::table('orders')->count());
+        $this->assertSame(0, (int) DB::table('products')->value('current_stock'));
+        $this->assertNull($this->idempotencyKeyOf('POST', '/v1/payment_intents'), 'No charge may be attempted.');
+    }
+
+    public function test_untracked_inventory_keeps_the_previous_decrement(): void
+    {
+        DB::table('products')->where('id', $this->productId)->update(['track_inventory' => 0, 'current_stock' => 0]);
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_ok', 'requires_capture'));
+
+        $this->placeOrder()->assertOk()->assertJsonPath('status', true);
+        $this->assertSame(-1, (int) DB::table('products')->value('current_stock'));
+    }
+
+    public function test_checkout_idempotency_key_is_scoped_to_store_and_shopper(): void
+    {
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_once', 'requires_capture'));
+        $this->placeOrder()->assertOk();
+        $first = $this->idempotencyKeyOf('POST', '/v1/payment_intents');
+        $this->assertStringStartsWith('payment_s' . self::STORE_ID . '_', (string) $first);
+        $this->assertStringNotContainsString('checkout-attempt-1', (string) $first, 'The raw client key is not used as-is.');
+
+        // Another shopper reuses the same client key. Even if Stripe replays
+        // the first intent, that shopper must not receive the first order.
+        $this->stripeApi->requests = [];
+        $this->stripeApi->on('GET', '/v1/payment_intents/pi_once', $this->intent('pi_once', 'requires_capture'));
+        $this->placeOrder(['email' => 'mallory@example.test'])
+            ->assertStatus(409)
+            ->assertJsonMissingPath('data');
+
+        $this->assertNotSame($first, $this->idempotencyKeyOf('POST', '/v1/payment_intents'));
+        $this->assertSame(1, DB::table('orders')->count());
+    }
+
+    public function test_refunding_an_uncaptured_authorization_cancels_it(): void
+    {
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_held', 'requires_capture'));
+        $this->placeOrder()->assertOk();
+        $this->assertSame('authorized', DB::table('payments')->value('payment_status'));
+
+        $this->stripeApi->requests = [];
+        $this->stripeApi
+            ->on('GET', '/v1/payment_intents/pi_held', $this->intent('pi_held', 'requires_capture'))
+            ->on('POST', '/v1/payment_intents/pi_held/cancel', $this->intent('pi_held', 'canceled'));
+
+        $refund = app(OrderController::class)->refund((string) DB::table('orders')->value('order_number'));
+
+        $this->assertSame(200, $refund->status(), $refund->getContent());
+        $this->assertSame('cancelled', DB::table('payments')->value('payment_status'));
+        $this->assertSame(
+            'order_void_' . DB::table('orders')->value('id'),
+            $this->idempotencyKeyOf('POST', '/v1/payment_intents/pi_held/cancel')
+        );
+        $this->assertNull($this->idempotencyKeyOf('POST', '/v1/refunds'), 'An uncaptured intent is not refunded.');
     }
 
     public function test_declined_card_leaves_no_order_customer_stock_change_or_number(): void
@@ -276,13 +420,25 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame(0, DB::table('customers')->count());
     }
 
-    public function test_dynamic_checkout_refuses_unverified_currency_accounts(): void
+    public function test_dynamic_checkout_uses_sandbox_platform_fallback_for_unverified_test_accounts(): void
     {
         $this->enableDynamicMode();
         $this->connect('GBP', 'acct_gb', status: null);
-        $this->placeOrder(['selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1]])->assertStatus(422)
-            ->assertJsonPath('message', 'The Stripe account connected for GBP has not been verified yet. Refresh its status in payment settings.');
-        $this->assertSame([], $this->stripeApi->requests);
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_gb', 'requires_capture', 'gbp'));
+
+        $this->placeOrder(['selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1]])
+            ->assertOk()->assertJsonPath('status', true);
+
+        foreach (array_keys($this->stripeApi->requests) as $i) {
+            $this->assertNull($this->stripeApi->stripeAccountHeaderFor($i), 'Sandbox fallback uses the platform test account.');
+            $this->assertSame('Bearer sk_test_connect_platform', $this->stripeApi->authorizationFor($i));
+        }
+        $payment = DB::table('payments')->first();
+        $this->assertNull($payment->stripe_account_id);
+        $this->assertSame('GBP', $payment->stripe_currency);
+        $this->assertSame(0, (int) $payment->stripe_livemode);
     }
 
     /**
@@ -638,6 +794,9 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             'isMultiAddress' => false,
             'amount' => 2500,
             'shippingCost' => 0,
+            'method_id' => 1,
+            'service_type' => 'GROUND',
+            'destination' => ['country_code' => 'GB'],
             'selectedCurrency' => ['id' => $this->usdId, 'exchangeRate' => 1],
             'products' => [['product_id' => $this->productId, 'quantity' => 1]],
         ], $overrides);
@@ -686,6 +845,9 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             'isMultiAddress' => false,
             'amount' => 2500,
             'shippingCost' => 0,
+            'method_id' => 1,
+            'service_type' => 'GROUND',
+            'destination' => ['country_code' => 'GB'],
             'selectedCurrency' => ['id' => $this->usdId, 'exchangeRate' => 1],
             'products' => [['product_id' => $this->productId, 'quantity' => 1]],
         ], $overrides), [

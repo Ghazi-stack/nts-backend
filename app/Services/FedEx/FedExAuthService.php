@@ -17,7 +17,7 @@ class FedExAuthService
      */
     public function getAccessToken(FedexConfiguration $config): ?string
     {
-        $cacheKey = 'fedex_token_' . $config->id;
+        $cacheKey = self::tokenCacheKey($config);
 
         // Return cached token if available
         if (Cache::has($cacheKey)) {
@@ -73,6 +73,21 @@ class FedExAuthService
      */
     public function clearToken(FedexConfiguration $config): void
     {
-        Cache::forget('fedex_token_' . $config->id);
+        Cache::forget(self::tokenCacheKey($config));
+    }
+
+    /**
+     * A token belongs to the FedEx credentials that obtained it. Tenant
+     * databases each number their FedEx configurations from 1, so a key built
+     * from the row id alone handed one store another store's token (and
+     * account). The key is derived from the credentials themselves.
+     */
+    public static function tokenCacheKey(FedexConfiguration $config): string
+    {
+        return 'fedex_token_' . hash('sha256', implode('|', [
+            (string) $config->api_base_url,
+            (string) $config->client_id,
+            (string) $config->client_secret,
+        ]));
     }
 }

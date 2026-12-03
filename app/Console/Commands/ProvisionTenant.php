@@ -63,12 +63,16 @@ class ProvisionTenant extends Command
                 return self::FAILURE;
             }
 
-            if (!$this->confirm(
+            // ECOMAPI-28: --confirm is the confirmation for automation
+            // (non-interactive runs never prompt). An interactive operator
+            // is still asked; declining is reported as a failure, not as
+            // a successful run.
+            if ($this->input->isInteractive() && !$this->confirm(
                 "Provision registry store ID {$storeId}? "
                 . 'This creates a database and MySQL user.'
             )) {
-                $this->info('Cancelled. No changes made.');
-                return self::SUCCESS;
+                $this->warn('Cancelled. No changes made.');
+                return self::FAILURE;
             }
 
             $result = $provisioner->provisionDatabase($storeId);

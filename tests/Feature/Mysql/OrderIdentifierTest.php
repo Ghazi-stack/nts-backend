@@ -307,6 +307,15 @@ class OrderIdentifierTest extends MysqlIntegrationTestCase
         $controller = app(OrderController::class);
         $this->request('DELETE', '/x');
 
+        // The storefront route is auth:sanctum; another user's draft is not found.
+        $this->actingAs($this->admin, 'sanctum');
+        try {
+            $controller->deleteDraftOrder('3');
+            $this->fail('Only the shopper who owns the draft may delete it.');
+        } catch (ModelNotFoundException) {
+        }
+
+        $this->actingAs($this->shopper, 'sanctum');
         try {
             $controller->deleteDraftOrder('50');
             $this->fail('A placed order must not be deletable as a draft.');

@@ -76,6 +76,7 @@ class StripeDynamicIntegrationTest extends TestCase
         foreach ([
             '2026_12_01_000001_create_stripe_webhook_events_table.php',
             '2026_12_01_000002_add_account_status_to_store_stripe_currency_connections.php',
+            '2026_12_02_000001_add_claim_token_to_stripe_webhook_events.php',
         ] as $migration) {
             (require database_path('migrations/tenant/' . $migration))->up();
         }
@@ -337,7 +338,9 @@ class StripeDynamicIntegrationTest extends TestCase
     public function test_platform_webhook_applies_an_event_once_even_when_redelivered(): void
     {
         $payment = $this->payment('pi_once', null, 'USD', status: 'authorized');
-        $event = $this->event('evt_once', 'payment_intent.succeeded', $this->intentPayload('pi_once', 'succeeded'));
+        $intent = $this->intentPayload('pi_once', 'succeeded');
+        $intent['currency'] = 'usd';
+        $event = $this->event('evt_once', 'payment_intent.succeeded', $intent);
 
         $this->platformWebhook($event)->assertOk()->assertJsonPath('status', 'success');
         $this->assertSame('completed', $payment->fresh()->payment_status);
@@ -382,6 +385,65 @@ class StripeDynamicIntegrationTest extends TestCase
             $this->platformWebhook($this->event('evt_rolled_back_' . $i, $type, $this->intentPayload('pi_missing', 'canceled')))
                 ->assertOk();
         }
+    }
+
+    // ------------------------------------------------- ECOMAPI-14 state guards
+
+    public function test_late_success_never_reopens_a_refunded_payment_or_moves_a_shipped_order(): void
+    {
+        $refunded = $this->payment('pi_late_refunded', null, 'USD', status: 'refunded');
+        $refunded->order->update(['status' => 'Refunded']);
+        $shipped = $this->payment('pi_late_shipped', null, 'USD', status: 'authorized');
+        $shipped->order->update(['status' => 'Shipped']);
+
+        foreach (['pi_late_refunded' => 'evt_late_1', 'pi_late_shipped' => 'evt_late_2'] as $intentId => $eventId) {
+            $intent = $this->intentPayload($intentId, 'succeeded');
+            $intent['currency'] = 'usd';
+            $this->platformWebhook($this->event($eventId, 'payment_intent.succeeded', $intent))->assertOk();
+        }
+
+        $this->assertSame('refunded', $refunded->fresh()->payment_status);
+        $this->assertSame('Refunded', $refunded->order->fresh()->status);
+        $this->assertSame('completed', $shipped->fresh()->payment_status);
+        $this->assertSame('Shipped', $shipped->order->fresh()->status);
+    }
+
+    public function test_late_failure_never_overwrites_a_refunded_payment(): void
+    {
+        $payment = $this->payment('pi_late_fail', null, 'USD', status: 'refunded');
+        $payment->order->update(['status' => 'Refunded']);
+        $intent = $this->intentPayload('pi_late_fail', 'requires_payment_method');
+        $intent['currency'] = 'usd';
+
+        $this->platformWebhook($this->event('evt_late_fail', 'payment_intent.payment_failed', $intent))->assertOk();
+
+        $this->assertSame('refunded', $payment->fresh()->payment_status);
+        $this->assertSame('Refunded', $payment->order->fresh()->status);
+    }
+
+    public function test_an_intent_in_another_currency_is_not_applied(): void
+    {
+        $payment = $this->payment('pi_currency', null, 'USD', status: 'authorized');
+        $intent = $this->intentPayload('pi_currency', 'succeeded'); // gbp
+
+        $this->platformWebhook($this->event('evt_currency', 'payment_intent.succeeded', $intent))->assertOk();
+
+        $this->assertSame('authorized', $payment->fresh()->payment_status);
+    }
+
+    public function test_unknown_intents_of_other_stores_or_old_events_are_acknowledged_not_retried(): void
+    {
+        $foreign = $this->intentPayload('pi_foreign', 'succeeded');
+        $foreign['metadata'] = ['store_id' => '999'];
+        $this->platformWebhook($this->event('evt_foreign', 'payment_intent.succeeded', $foreign))->assertOk();
+
+        $old = $this->event('evt_old', 'payment_intent.succeeded', $this->intentPayload('pi_old', 'succeeded'));
+        $old['created'] = now()->subHours(3)->timestamp;
+        $this->platformWebhook($old)->assertOk();
+
+        $express = $this->intentPayload('pi_express', 'succeeded');
+        $express['metadata']['checkout_type'] = 'express_checkout';
+        $this->platformWebhook($this->event('evt_express', 'payment_intent.succeeded', $express))->assertOk();
     }
 
     public function test_refresh_command_is_a_dry_run_unless_applied(): void
@@ -501,6 +563,26 @@ class StripeDynamicIntegrationTest extends TestCase
         $this->assertSame(StripeWebhookEventLedger::DUPLICATE, $ledger->claim(self::STORE_ID, $event, 'platform'));
         // Event ids are scoped per store.
         $this->assertSame(StripeWebhookEventLedger::CLAIMED, $ledger->claim(self::OTHER_STORE_ID, $event, 'platform'));
+    }
+
+    public function test_abandoned_webhook_claim_is_recovered_with_fencing_against_old_owner(): void
+    {
+        $event = (object) ['id' => 'evt_recovered', 'type' => 'payment_intent.succeeded', 'livemode' => false];
+        $oldOwner = app(StripeWebhookEventLedger::class);
+        $this->assertSame(StripeWebhookEventLedger::CLAIMED, $oldOwner->claim(self::STORE_ID, $event, 'platform'));
+        $this->assertSame(StripeWebhookEventLedger::IN_PROGRESS, app(StripeWebhookEventLedger::class)->claim(self::STORE_ID, $event, 'platform'));
+
+        DB::connection('tenant')->table('stripe_webhook_events')
+            ->where('store_id', self::STORE_ID)->where('event_id', 'evt_recovered')
+            ->update(['updated_at' => now()->subMinutes(StripeWebhookEventLedger::STALE_CLAIM_MINUTES + 1)]);
+
+        $recoveryOwner = app(StripeWebhookEventLedger::class);
+        $this->assertSame(StripeWebhookEventLedger::CLAIMED, $recoveryOwner->claim(self::STORE_ID, $event, 'platform'));
+        $this->assertFalse($oldOwner->ownsClaim(self::STORE_ID, 'evt_recovered'));
+        $this->assertFalse($oldOwner->markProcessed(self::STORE_ID, 'evt_recovered'));
+        $this->assertFalse($oldOwner->release(self::STORE_ID, 'evt_recovered'));
+        $this->assertTrue($recoveryOwner->markProcessed(self::STORE_ID, 'evt_recovered'));
+        $this->assertSame(StripeWebhookEventLedger::DUPLICATE, app(StripeWebhookEventLedger::class)->claim(self::STORE_ID, $event, 'platform'));
     }
 
     // ------------------------------------------------------------------
@@ -1348,7 +1430,7 @@ class StripeDynamicIntegrationTest extends TestCase
     private function event(string $id, string $type, array $object, ?string $account = null): array
     {
         return array_filter([
-            'id' => $id, 'object' => 'event', 'type' => $type, 'livemode' => false,
+            'id' => $id, 'object' => 'event', 'type' => $type, 'livemode' => false, 'created' => now()->timestamp,
             'account' => $account, 'data' => ['object' => $object],
         ], fn ($value) => $value !== null);
     }

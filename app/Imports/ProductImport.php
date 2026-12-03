@@ -23,27 +23,45 @@ use Illuminate\Support\Facades\Storage;
 use Aws\S3\Exception\S3Exception;
 use App\Jobs\ProcessProductImage;
 use Maatwebsite\Excel\Concerns\SkipsEmptyRows;
+use Maatwebsite\Excel\Concerns\WithEvents;
+use Maatwebsite\Excel\Events\AfterImport;
+use Maatwebsite\Excel\Events\ImportFailed;
+use App\Jobs\Middleware\RunInTenant;
 
-class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, ShouldQueue, SkipsEmptyRows
+class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, ShouldQueue, SkipsEmptyRows, WithEvents
 {
+    /** Row errors kept for the progress endpoint (newest are dropped). */
+    private const MAX_ERRORS = 50;
+
     protected $storeId;
     protected $progressKey;
     protected $filePath;
     protected $ignoredFields = [];
-    public $timeout = 0;
-    public $tries = 1;
+    /** Store whose tenant database every chunk job connects to. */
+    protected ?string $storeHash = null;
+    /** Canonical storage namespace, resolved from the central registry. */
+    protected ?int $legacyStoreId = null;
+    // Each queued Laravel Excel chunk runs in a worker with a finite timeout.
+    // Keep this below the configured queue retry_after (default 3600 seconds).
+    public $timeout = 3300;
+    public $tries = 3;
+    public $backoff = [60, 300, 900];
 
-    protected static $brandCache = [];
-    protected static $categoryCache = [];
+    // RT-08: per-import instance state. Static arrays survived across
+    // queued jobs in a long-running worker (stale/foreign IDs).
+    protected array $brandCache = [];
+    protected array $categoryCache = [];
 
     protected $tmpDir;
 
-    public function __construct($storeId, $progressKey, $filePath, $ignoredFields = [])
+    public function __construct($storeId, $progressKey, $filePath, $ignoredFields = [], ?string $storeHash = null, ?int $legacyStoreId = null)
     {
         $this->storeId       = $storeId;
         $this->progressKey   = $progressKey;
         $this->filePath      = $filePath;
-        $this->ignoredFields = array_map('strtolower', $ignoredFields);
+        $this->ignoredFields = array_map(fn ($field) => $this->normalizeKey((string) $field), $ignoredFields);
+        $this->storeHash     = $storeHash;
+        $this->legacyStoreId = $legacyStoreId && $legacyStoreId > 0 ? $legacyStoreId : null;
 
         $this->tmpDir = storage_path('app/tmp');
 
@@ -52,10 +70,32 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
         }
 
         // Har naye import pe cache reset
-        self::$brandCache    = [];
-        self::$categoryCache = [];
+        $this->brandCache    = [];
+        $this->categoryCache = [];
 
         \DB::connection()->disableQueryLog();
+    }
+
+    /**
+     * Each queued chunk job (Maatwebsite ReadChunk) runs connected to the
+     * store's tenant database. A queue worker has no tenant connection.
+     */
+    public function middleware(): array
+    {
+        return $this->storeHash ? [new RunInTenant($this->storeHash)] : [];
+    }
+
+    /**
+     * The final status is set once, after the last chunk: completed,
+     * completed_with_errors, failed or cancelled. Never "completed" while
+     * rows failed.
+     */
+    public function registerEvents(): array
+    {
+        return [
+            AfterImport::class => fn () => $this->finalizeProgress(),
+            ImportFailed::class => fn (ImportFailed $event) => $this->markFailed($event->getException()),
+        ];
     }
 
     public function chunkSize(): int
@@ -77,7 +117,13 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
 
         try {
             $raw  = $row->toArray();
-            $data = array_change_key_case(array_map('trim', $raw), CASE_LOWER);
+            // Canonicalize uploaded headers and candidate aliases alike. This
+            // makes Product Code/SKU, Product Code - SKU and
+            // product_code_sku resolve to the same field.
+            $data = [];
+            foreach ($raw as $header => $value) {
+                $data[$this->normalizeKey((string) $header)] = is_string($value) ? trim($value) : $value;
+            }
             // ----------------------------
             // DEBUG: Log all raw + normalized headers
             // ----------------------------
@@ -96,10 +142,7 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
 
             // Cancel check
             if (Cache::get($this->progressKey . "_cancel")) {
-                Cache::put($this->progressKey, [
-                    'current' => Cache::get($this->progressKey . "_count"),
-                    'status'  => 'cancelled',
-                ]);
+                $this->publishProgress('cancelled');
                 return;
             }
 
@@ -133,9 +176,7 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
                 //     'name' => $productName,
                 // ]);
 
-                if ($rowIndex % 20 === 0) {
-                    $this->updateProgress();
-                }
+                $this->recordRow('skipped', $rowIndex, 'Missing SKU or product name.');
                 return;
             }
 
@@ -144,7 +185,7 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
             $brandName = $this->getField($data, ['brand name', 'brand', 'manufacturer']) ?? 'Unknown Brand';
             $brandKey  = $this->storeId . '_' . strtolower(trim($brandName));
 
-            if (!isset(self::$brandCache[$brandKey])) {
+            if (!isset($this->brandCache[$brandKey])) {
 
                 // Pehle is store ke against dhoondo
                 $brand = Brand::where('store_id', $this->storeId)
@@ -185,10 +226,10 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
                     }
                 }
 
-                self::$brandCache[$brandKey] = $brand->id;
+                $this->brandCache[$brandKey] = $brand->id;
             }
 
-            $brandId = self::$brandCache[$brandKey];
+            $brandId = $this->brandCache[$brandKey];
 
             // --- Category -----------------------------------------------------
             $categoryRaw = $this->getField($data, ['category', 'gps category', 'gps_category'], 'Uncategorized');
@@ -394,35 +435,11 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
                 if (filter_var($imageValue, FILTER_VALIDATE_URL)) {
 
                     try {
-                        $response = Http::timeout(20)
-                            ->retry(3, 500)
-                            ->withHeaders([
-                                'User-Agent' => 'Mozilla/5.0',
-                                'Accept' => 'image/*,*/*',
-                            ])
-                            ->withOptions([
-                                'verify' => false,
-                                'allow_redirects' => true,
-                            ])
-                            ->get($imageValue);
+                        // ECOMAPI-13: SSRF-safe fetch (public hosts only, TLS
+                        // verified, redirects re-validated, size capped).
+                        $fetched = app(\App\Services\SafeImageFetcher::class)->fetch($imageValue, 20, 2);
 
-                        // logger()->info('IMAGE FETCH RESULT', [
-                        //     'url' => $imageValue,
-                        //     'status' => optional($response)->status(),
-                        //     'ok' => optional($response)->successful(),
-                        // ]);
-                        if (
-                            !$response->successful() ||
-                            !str_starts_with(
-                                $response->header('Content-Type'),
-                                'image/'
-                            )
-                        ) {
-                            // Log::warning('IMAGE SKIPPED (INVALID RESPONSE)', [
-                            //     'url' => $imageValue,
-                            //     'status' => $response->status(),
-                            //     'content_type' => $response->header('Content-Type'),
-                            // ]);
+                        if ($fetched === null) {
                             continue;
                         }
 
@@ -441,14 +458,23 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
 
                         // $savedPath = "product_images/{$product->id}/{$fileName}";
 
-                        $extension = pathinfo(
-                            parse_url($imageValue, PHP_URL_PATH),
-                            PATHINFO_EXTENSION
-                        ) ?: 'jpg';
+                        $extension = \App\Services\SafeImageFetcher::extensionFor(
+                            pathinfo((string) parse_url($imageValue, PHP_URL_PATH), PATHINFO_EXTENSION),
+                            $fetched['contentType']
+                        );
 
-                        $extension = strtolower($extension);
-
-                        $savedPath = "product_images/{$product->id}/primary.{$extension}";
+                        // Store-scoped key: product IDs repeat across stores.
+                        if (!$this->legacyStoreId) {
+                            throw new \RuntimeException('Product image upload requires the central registry legacy_store_id.');
+                        }
+                        $savedPath = app(\App\Services\StoreScopedMedia::class)->put(
+                            $fetched['body'],
+                            'product_images',
+                            $this->legacyStoreId,
+                            (int) $product->id,
+                            "primary.{$extension}",
+                            ['ContentType' => $fetched['contentType'] ?: 'image/jpeg']
+                        );
                         $uploaded  = false;
 
                         // Log::info("[$traceId] IMAGE SIZE", [
@@ -474,17 +500,11 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
 
                         $tmpPath = $this->tmpDir . '/' . uniqid('img_');
 
-                        file_put_contents($tmpPath, $response->body());
+                        file_put_contents($tmpPath, $fetched['body']);
 
                         $stream = fopen($tmpPath, 'r');
 
-                        $uploaded = Storage::disk('s3')->put(
-                            $savedPath,
-                            $stream,
-                            [
-                                'ContentType' => $response->header('Content-Type') ?? 'image/jpeg',
-                            ]
-                        );
+                        $uploaded = true;
 
                         fclose($stream);
 
@@ -571,19 +591,21 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
                     ===================================================== */
                     else {
 
-                        $localPath = public_path('product_images/' . $imageValue);
+                        // ECOMAPI-13: confined to public/product_images (no ../).
+                        $localPath = app(\App\Services\SafeImageFetcher::class)->localImagePath($imageValue);
 
-                        if (file_exists($localPath)) {
+                        if ($localPath !== null) {
 
-                            $extension = pathinfo($imageValue, PATHINFO_EXTENSION) ?: 'jpg';
-                            $extension = strtolower($extension);
+                            $extension = strtolower(pathinfo($localPath, PATHINFO_EXTENSION));
 
                             /*
                             * IMPORTANT:
                             * Use a stable filename.
                             * Do NOT use time() or uniqid().
                             */
-                            $savedPath = "product_images/{$product->id}/primary.{$extension}";
+                            if (!$this->legacyStoreId) {
+                                throw new \RuntimeException('Product image upload requires the central registry legacy_store_id.');
+                            }
 
                             $tmpPath = $this->tmpDir . '/' . uniqid('img_');
 
@@ -596,14 +618,16 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
 
                                 $stream = fopen($tmpPath, 'r');
 
-                                $uploaded = Storage::disk('s3')->put(
-                                    $savedPath,
-                                    $stream,
-                                    [
-                                        'ContentType' => mime_content_type($localPath) ?: 'image/jpeg',
-                                    ]
+                                $savedPath = app(\App\Services\StoreScopedMedia::class)->put(
+                                    file_get_contents($localPath),
+                                    'product_images',
+                                    $this->legacyStoreId,
+                                    (int) $product->id,
+                                    "primary.{$extension}",
+                                    ['ContentType' => mime_content_type($localPath) ?: 'image/jpeg']
                                 );
 
+                                $uploaded = true;
                                 fclose($stream);
 
                                 @unlink($tmpPath);
@@ -672,38 +696,131 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
             }
 
             // --- Progress update for successful row ---------------------------
-            $this->updateProgress();
+            $this->recordRow('imported', $rowIndex);
         } catch (\Throwable $e) {
-            // Do not stop the whole job if one row fails
+            // A lost or misconfigured database connection is not a bad row:
+            // every following row would fail the same way. Fail the job so
+            // the import is reported as failed instead of "done".
+            if (self::isConnectionFailure($e)) {
+                throw $e;
+            }
+
+            // A bad row does not stop the import; it is counted as failed.
             Log::error('Import row error', [
                 'row'   => $rowIndex,
                 'error' => $e->getMessage(),
             ]);
 
-            // Still move progress forward
-            if ($rowIndex % 20 === 0) {
-                $this->updateProgress();
-            }
+            $this->recordRow('failed', $rowIndex, $e->getMessage());
         }
     }
 
     /**
-     * Centralized progress update.
+     * Count one processed row by outcome (imported, skipped, failed) and
+     * publish progress. The status stays "processing" until
+     * finalizeProgress() runs after the last chunk.
      */
-    private function updateProgress(): void
+    private function recordRow(string $outcome, int $rowIndex, ?string $error = null): void
     {
-        Cache::increment($this->progressKey . "_count");
+        $rowKey = $this->progressKey . '_row_outcome_' . $rowIndex;
+        Cache::lock($this->progressKey . '_progress_lock', 10)->block(5, function () use ($rowKey, $outcome) {
+            $previousOutcome = Cache::get($rowKey);
+            if ($previousOutcome === $outcome) {
+                return;
+            }
 
-        $current = Cache::get($this->progressKey . "_count");
-        $total   = Cache::get($this->progressKey . "_total", 0);
+            if ($previousOutcome !== null) {
+                Cache::decrement($this->progressKey . '_' . $previousOutcome);
+            } else {
+                Cache::increment($this->progressKey . '_count');
+            }
+            Cache::put($rowKey, $outcome, 86400);
+            Cache::increment($this->progressKey . '_' . $outcome);
+        });
 
-        $status = ($total > 0 && $current >= $total) ? 'completed' : 'processing';
+        if ($error !== null && $outcome !== 'imported') {
+            $errors = collect(Cache::get($this->progressKey . '_errors', []))
+                ->reject(fn ($item) => (int) ($item['row'] ?? 0) === $rowIndex)
+                ->take(self::MAX_ERRORS - 1)
+                ->push(['row' => $rowIndex, 'outcome' => $outcome, 'error' => Str::limit($error, 200)])
+                ->values()->all();
+            Cache::put($this->progressKey . '_errors', $errors, 86400);
+        } elseif ($outcome === 'imported') {
+            Cache::put($this->progressKey . '_errors', collect(Cache::get($this->progressKey . '_errors', []))
+                ->reject(fn ($item) => (int) ($item['row'] ?? 0) === $rowIndex)
+                ->values()->all(), 86400);
+        }
 
-        Cache::put($this->progressKey, [
-            'current' => $current,
-            'total'   => $total,
-            'status'  => $status,
-        ]);
+        $this->publishProgress(Cache::get($this->progressKey . "_cancel") ? 'cancelled' : 'processing');
+    }
+
+    private function publishProgress(string $status, ?string $message = null): void
+    {
+        $progress = [
+            'current'  => (int) Cache::get($this->progressKey . "_count", 0),
+            'total'    => (int) Cache::get($this->progressKey . "_total", 0),
+            'imported' => (int) Cache::get($this->progressKey . '_imported', 0),
+            'skipped'  => (int) Cache::get($this->progressKey . '_skipped', 0),
+            'failed'   => (int) Cache::get($this->progressKey . '_failed', 0),
+            'status'   => $status,
+        ];
+        if ($message !== null) {
+            $progress['message'] = $message;
+        }
+
+        Cache::put($this->progressKey, $progress, 86400);
+    }
+
+    /** After the last chunk: the outcome reflects every row. */
+    public function finalizeProgress(): void
+    {
+        if (Cache::get($this->progressKey . "_cancel")) {
+            $this->publishProgress('cancelled');
+
+            return;
+        }
+
+        $imported = (int) Cache::get($this->progressKey . '_imported', 0);
+        $failed   = (int) Cache::get($this->progressKey . '_failed', 0);
+        $skipped  = (int) Cache::get($this->progressKey . '_skipped', 0);
+
+        $status = match (true) {
+            $imported === 0 && ($failed > 0 || $skipped > 0) => 'failed',
+            $failed > 0 || $skipped > 0                       => 'completed_with_errors',
+            default                                           => 'completed',
+        };
+
+        $this->publishProgress($status);
+    }
+
+    /** The import stopped (a chunk job threw). */
+    public function markFailed(\Throwable $e): void
+    {
+        report($e);
+        $this->publishProgress('failed', 'The import stopped because of an unexpected error. No further rows were processed.');
+    }
+
+    /**
+     * Errors that come from the database connection itself (no database
+     * selected, access denied, server gone), as opposed to a bad row.
+     */
+    public static function isConnectionFailure(\Throwable $e): bool
+    {
+        $previous = $e;
+        while ($previous !== null) {
+            if ($previous instanceof \PDOException || $previous instanceof \Illuminate\Database\QueryException) {
+                $sqlState = (string) ($previous->errorInfo[0] ?? $previous->getCode());
+                $driverCode = (int) ($previous->errorInfo[1] ?? 0);
+                if (str_starts_with($sqlState, '08')
+                    || in_array($driverCode, [1044, 1045, 1046, 1049, 2002, 2003, 2006, 2013], true)
+                    || preg_match('/No database selected|Access denied for user|server has gone away/i', $previous->getMessage())) {
+                    return true;
+                }
+            }
+            $previous = $previous->getPrevious();
+        }
+
+        return false;
     }
 
     /**
@@ -737,8 +854,8 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
     {
         $k = trim($key);
         $k = preg_replace('/[\x00-\x1F\x7F\xA0\x{200B}-\x{200D}\x{FEFF}]/u', '', $k);
-        $k = str_replace(['\\', '/'], '/', $k);
-        $k = str_replace('_', ' ', $k);
+        $k = str_replace(['\\', '/', '_', '-'], ' ', $k);
+        $k = preg_replace('/[^\pL\pN ]/u', ' ', $k);
         $k = preg_replace('/\s+/', ' ', $k);
         return mb_strtolower($k);
     }
@@ -756,7 +873,7 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
             $slug = Str::slug($segment);
             $key  = $this->storeId . '_' . ($parent ?: 0) . '_' . $slug;
 
-            if (!isset(self::$categoryCache[$key])) {
+            if (!isset($this->categoryCache[$key])) {
 
                 // Pehle is store + parent ke against dhoondo
                 $category = Category::where('store_id', $this->storeId)
@@ -815,16 +932,16 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
                     }
                 }
 
-                self::$categoryCache[$key] = $category->id;
+                $this->categoryCache[$key] = $category->id;
             }
 
-            $parent = self::$categoryCache[$key];
+            $parent = $this->categoryCache[$key];
         }
 
         // Agar bilkul empty path aaya
         if (!$parent) {
             $fallbackKey = $this->storeId . '_0_uncategorized';
-            if (!isset(self::$categoryCache[$fallbackKey])) {
+            if (!isset($this->categoryCache[$fallbackKey])) {
                 $cat = Category::firstOrCreate(
                     [
                         'store_id'  => $this->storeId,
@@ -835,9 +952,9 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
                         'name' => 'Uncategorized',
                     ]
                 );
-                self::$categoryCache[$fallbackKey] = $cat->id;
+                $this->categoryCache[$fallbackKey] = $cat->id;
             }
-            $parent = self::$categoryCache[$fallbackKey];
+            $parent = $this->categoryCache[$fallbackKey];
         }
 
         return $parent;

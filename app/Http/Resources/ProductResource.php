@@ -205,7 +205,11 @@ class ProductResource extends JsonResource
                 "hasMerchantReturnPolicy" => [
                     "@type" => "MerchantReturnPolicy",
                     "name" => "Return Policy",
-                    "url" => "https://nts-ecommerce.vercel.app/returnPolicy",
+                    // ECOMAPI-26: the requesting store's own storefront, not
+                    // one hardcoded site for every store.
+                    "url" => ($storeBaseUrl = rtrim((string) optional(request()->attributes->get('resolved_store'))->base_url, '/'))
+                        ? $storeBaseUrl . '/returnPolicy'
+                        : null,
                     "returnPolicyCategory" => "https://schema.org/MerchantReturnFiniteReturnWindow",
                     "merchantReturnDays" => 30,
                     "returnFees" => "FreeReturn",

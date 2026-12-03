@@ -581,10 +581,13 @@ class StripePaymentController extends Controller
             $captureSucceeded = false;
 
             try {
+                // Only this store's payments can be captured (no IDOR on
+                // another store's intent id).
                 $payment = Payment::where(
                     'stripe_session_id',
                     $intentId
-                )->first();
+                )->whereHas('order', fn ($query) => $query->where('store_id', current_store_id()))
+                    ->first();
 
                 if (!$payment) {
                     $failedCount++;
@@ -609,6 +612,20 @@ class StripePaymentController extends Controller
                         'order_id' => $payment->order?->public_id,
                         'status' => false,
                         'message' => 'Payment already captured.',
+                    ];
+
+                    continue;
+                }
+
+                // ECOMAPI-14: a refunded or cancelled payment cannot be captured.
+                if (!\App\Services\StripeWebhookPaymentGuard::paymentIsOpen($payment)) {
+                    $failedCount++;
+
+                    $results[] = [
+                        'payment_intent_id' => $intentId,
+                        'order_id' => $payment->order?->public_id,
+                        'status' => false,
+                        'message' => 'Payment cannot be captured. Current status: ' . $payment->payment_status,
                     ];
 
                     continue;
@@ -1252,6 +1269,15 @@ class StripePaymentController extends Controller
                 $paymentIntentId
             )->first();
 
+            // The payment must belong to an order of this store.
+            if ($payment && $payment->order && (int) $payment->order->store_id !== (int) $storeId) {
+                Log::warning('Stripe webhook payment belongs to another store.', [
+                    'store_id' => $storeId,
+                    'payment_id' => $payment->id,
+                ]);
+                $payment = null;
+            }
+
             if (!$payment) {
                 Log::warning('Stripe webhook payment record not found.', [
                     'store_id' => $storeId,
@@ -1264,7 +1290,10 @@ class StripePaymentController extends Controller
                 // cancellation of an intent whose checkout was rolled back
                 // (declines, abandoned 3D Secure, released holds) has no
                 // payment row by design and is acknowledged.
-                if (in_array($event->type, ['payment_intent.succeeded', 'payment_intent.amount_capturable_updated'], true)) {
+                // ECOMAPI-14: only this store's own recent checkout intents
+                // are retried; other events are acknowledged, otherwise
+                // Stripe redelivers them for days (retry storm).
+                if (\App\Services\StripeWebhookPaymentGuard::shouldRetryUnmatched($event, $intent, (int) $storeId)) {
                     return response()->json([
                         'error' => 'Payment record not found yet.',
                     ], 500);
@@ -1308,8 +1337,15 @@ class StripePaymentController extends Controller
                 return response()->json(['error' => 'Event is being processed.'], 409);
             }
             $claimedEventId = (string) $event->id;
+            if (!$ledger->ownsClaim($storeId, $claimedEventId)) {
+                return response()->json(['error' => 'Event claim ownership was lost.'], 409);
+            }
 
-            switch ($event->type) {
+            // ECOMAPI-14: never apply an intent in a different currency.
+            $intentMatches = ($intent->object ?? null) !== 'payment_intent'
+                || \App\Services\StripeWebhookPaymentGuard::intentMatchesPayment($payment, $intent, $claimedEventId);
+
+            switch ($intentMatches ? $event->type : 'ignored') {
                 case 'charge.refunded':
                     app(\App\Services\StripeRefundWebhookRecorder::class)
                         ->record($payment, $intent, $orderStoreId);
@@ -1318,7 +1354,7 @@ class StripePaymentController extends Controller
 
                 case 'payment_intent.amount_capturable_updated':
 
-                    if ($payment->payment_status !== 'completed') {
+                    if (\App\Services\StripeWebhookPaymentGuard::paymentIsOpen($payment)) {
                         $payment->update([
                             'payment_status' => 'authorized',
                         ]);
@@ -1334,14 +1370,18 @@ class StripePaymentController extends Controller
 
                 case 'payment_intent.succeeded':
 
-                    $payment->update([
-                        'payment_status' => 'completed',
-                    ]);
+                    // ECOMAPI-14: a late or replayed success must not reopen
+                    // a refunded/cancelled payment or move a shipped order.
+                    if (\App\Services\StripeWebhookPaymentGuard::paymentIsOpen($payment)) {
+                        $payment->update([
+                            'payment_status' => 'completed',
+                        ]);
+                    }
 
                     if ($order) {
                         $previousStatus = $order->status;
 
-                        if ($previousStatus !== 'Awaiting Fulfillment') {
+                        if ($previousStatus !== 'Awaiting Fulfillment' && \App\Services\StripeWebhookPaymentGuard::orderAwaitsPayment($order)) {
                             $order->update([
                                 'status' => 'Awaiting Fulfillment',
                             ]);
@@ -1405,7 +1445,7 @@ class StripePaymentController extends Controller
                             'payment_status' => 'expired',
                         ]);
 
-                        if ($order) {
+                        if (\App\Services\StripeWebhookPaymentGuard::orderAwaitsPayment($order)) {
                             $order->update([
                                 'status' => 'Payment Expired',
                             ]);
@@ -1416,14 +1456,14 @@ class StripePaymentController extends Controller
 
                 case 'payment_intent.payment_failed':
 
-                    if ($payment->payment_status !== 'completed') {
+                    if (\App\Services\StripeWebhookPaymentGuard::paymentIsOpen($payment)) {
                         $alreadyFailed = $payment->payment_status === 'failed';
 
                         $payment->update([
                             'payment_status' => 'failed',
                         ]);
 
-                        if ($order) {
+                        if (\App\Services\StripeWebhookPaymentGuard::orderAwaitsPayment($order)) {
                             $order->update([
                                 'status' => 'Payment Failed',
                             ]);
@@ -1453,7 +1493,9 @@ class StripePaymentController extends Controller
                     break;
             }
 
-            $ledger->markProcessed($storeId, $claimedEventId);
+            if (!$ledger->markProcessed($storeId, $claimedEventId)) {
+                return response()->json(['error' => 'Event claim ownership was lost.'], 409);
+            }
             $claimedEventId = null;
 
             // Record the latest successfully processed event.
@@ -1480,8 +1522,15 @@ class StripePaymentController extends Controller
             // Let Stripe redeliver an event whose processing failed.
             if (!empty($claimedEventId) && isset($storeId)) {
                 try {
-                    app(\App\Services\StripeWebhookEventLedger::class)->release($storeId, $claimedEventId);
-                } catch (\Throwable) {
+                    ($ledger ?? app(\App\Services\StripeWebhookEventLedger::class))->release($storeId, $claimedEventId);
+                } catch (\Throwable $releaseError) {
+                    // The event stays claimed: Stripe's redeliveries are then
+                    // refused as in progress. Make it visible for follow-up.
+                    report($releaseError);
+                    Log::critical('Stripe webhook claim could not be released; redeliveries of this event are refused until the claim goes stale.', [
+                        'store_id' => $storeId,
+                        'event_id' => $claimedEventId,
+                    ]);
                 }
             }
 
@@ -1541,6 +1590,14 @@ class StripePaymentController extends Controller
             ],
 
             'shippingCost' => 'nullable|numeric|min:0',
+            'methodId' => 'required|integer|min:1',
+            'serviceType' => 'nullable|string|max:255',
+            'destination' => 'required|array',
+            'destination.country_code' => 'nullable|string|size:2',
+            'destination.countryCode' => 'nullable|string|size:2',
+            'destination.state' => 'nullable|string|max:255',
+            'destination.city' => 'nullable|string|max:255',
+            'destination.postal_code' => 'nullable|string|max:50',
 
             'discountAmount' => 'nullable|numeric|min:0',
 
@@ -1564,6 +1621,12 @@ class StripePaymentController extends Controller
                     'message' => 'Store not selected.',
                 ], 400);
             }
+
+            if (($validated['isMultiAddress'] ?? false) === true) {
+                return response()->json(['status' => false, 'message' => 'Express checkout does not support multi-destination orders.'], 422);
+            }
+
+            $paymentCurrency = strtoupper($validated['currency'] ?? 'USD');
 
             /*
             |--------------------------------------------------------------------------
@@ -1596,8 +1659,9 @@ class StripePaymentController extends Controller
                     ], 422);
                 }
 
-                $productTotal +=
-                    ((float) $product->price * (int) $item['quantity']);
+                $salePrice = $product->getAttribute('sale_price');
+                $unitPrice = $salePrice !== null ? (float) $salePrice : (float) $product->price;
+                $productTotal += $unitPrice * (int) $item['quantity'];
             }
 
             /*
@@ -1606,9 +1670,19 @@ class StripePaymentController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $shippingCost = (float) (
-                $validated['shippingCost'] ?? 0
-            );
+            try {
+                $shippingRate = app(\App\Services\CheckoutShippingQuoteService::class)->quote(
+                    (int) $storeId,
+                    $paymentCurrency,
+                    $validated['products'],
+                    $validated['destination'],
+                    $validated['methodId'],
+                    $validated['serviceType'] ?? null
+                );
+            } catch (\RuntimeException $e) {
+                return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+            }
+            $shippingCost = (float) $shippingRate['total_charge'];
 
             /*
             |--------------------------------------------------------------------------
@@ -1616,13 +1690,13 @@ class StripePaymentController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $discountAmount = (float) (
-                $validated['discountAmount'] ?? 0
-            );
+            // ECOMAPI-05: discounts sent by the storefront are not trusted.
+            // Express checkout has no server-side coupon/draft context, so
+            // no client discount is applied to the charged amount. The keys
+            // are still accepted (validated above) for compatibility.
+            $discountAmount = 0.0;
 
-            $manualDiscount = (float) (
-                $validated['manualDiscount'] ?? 0
-            );
+            $manualDiscount = 0.0;
 
             /*
             |--------------------------------------------------------------------------
@@ -1659,7 +1733,6 @@ class StripePaymentController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $paymentCurrency = strtoupper($validated['currency'] ?? 'USD');
             $stripeOptions = $this->connectedStripeOptions($request, $paymentCurrency);
 
             /*
@@ -1752,6 +1825,8 @@ class StripePaymentController extends Controller
                     $storeId . '_' .
                     sha1(json_encode([
                         'client_key' => (string) ($request->header('Idempotency-Key') ?: Str::uuid()),
+                        // ECOMAPI-20: never shared between shoppers.
+                        'owner' => (string) (optional(auth('sanctum')->user())->id ?? ('session:' . $request->header('X-Session-ID', ''))),
                         'products' => $validated['products'],
                         'shipping' => $shippingCost,
                         'discount' => $discountAmount,
@@ -1835,7 +1910,17 @@ class StripePaymentController extends Controller
                 'min:1',
             ],
 
-            'shippingCost' => 'required|numeric|min:0',
+            // Kept as a backward-compatible input key; the server resolves
+            // the selected shipping rate and does not trust this amount.
+            'shippingCost' => 'nullable|numeric|min:0',
+            'methodId' => 'required|integer|min:1',
+            'serviceType' => 'nullable|string|max:255',
+            'destination' => 'required|array',
+            'destination.country_code' => 'nullable|string|size:2',
+            'destination.countryCode' => 'nullable|string|size:2',
+            'destination.state' => 'nullable|string|max:255',
+            'destination.city' => 'nullable|string|max:255',
+            'destination.postal_code' => 'nullable|string|max:50',
 
             'discountAmount' => 'nullable|numeric|min:0',
 
@@ -1876,9 +1961,11 @@ class StripePaymentController extends Controller
             |--------------------------------------------------------------------------
             */
 
+            // The intent must have been created by this store's express
+            // checkout; an intent without store metadata is not ours.
             if (
-                ($intent->metadata->store_id ?? null)
-                && (string) $intent->metadata->store_id !== (string) $storeId
+                (string) ($intent->metadata->store_id ?? '') !== (string) $storeId
+                || (string) ($intent->metadata->checkout_type ?? '') !== 'express_checkout'
             ) {
                 return response()->json([
                     'status' => false,
@@ -1939,9 +2026,9 @@ class StripePaymentController extends Controller
                     ], 422);
                 }
 
-                $productTotal +=
-                    (float) $product->price
-                    * (int) $item['quantity'];
+                $salePrice = $product->getAttribute('sale_price');
+                $unitPrice = $salePrice !== null ? (float) $salePrice : (float) $product->price;
+                $productTotal += $unitPrice * (int) $item['quantity'];
             }
 
             /*
@@ -1950,15 +2037,24 @@ class StripePaymentController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $shippingCost = (float) $validated['shippingCost'];
+            try {
+                $shippingRate = app(\App\Services\CheckoutShippingQuoteService::class)->quote(
+                    (int) $storeId,
+                    $paymentCurrency,
+                    $validated['products'],
+                    $validated['destination'],
+                    $validated['methodId'],
+                    $validated['serviceType'] ?? null
+                );
+            } catch (\RuntimeException $e) {
+                return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+            }
+            $shippingCost = (float) $shippingRate['total_charge'];
 
-            $discountAmount = (float) (
-                $validated['discountAmount'] ?? 0
-            );
+            // ECOMAPI-05: client-sent discounts are ignored (see create).
+            $discountAmount = 0.0;
 
-            $manualDiscount = (float) (
-                $validated['manualDiscount'] ?? 0
-            );
+            $manualDiscount = 0.0;
 
             $totalAmount =
                 $productTotal
@@ -1993,6 +2089,7 @@ class StripePaymentController extends Controller
                 'metadata' => [
                     'store_id' => (string) $storeId,
                     'checkout_type' => 'express_checkout',
+                    'currency' => strtolower($paymentCurrency),
                     'shipping_cost' => (string) $shippingCost,
                 ],
             ], $stripeOptions);

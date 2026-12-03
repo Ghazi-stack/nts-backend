@@ -32,7 +32,7 @@ class CustomerAddressController extends Controller
         // Customer (userRole = 2) → sirf apne addresses
         // Admin / Sub-user (userRole = 1) → customer_id optional (query param se)
         if ($user && (int) $user->userRole === 2) {
-            $query->where('customer_id', $user->customer_id ?: $user->id);
+            $query->where('customer_id', (int) $user->customer_id); // no customer record: no addresses (never the user id)
         } else {
             if ($request->filled('customer_id')) {
                 $query->where('customer_id', $request->customer_id);
@@ -164,7 +164,7 @@ class CustomerAddressController extends Controller
     //     ]);
 
     //     if ($user && (int) $user->userRole === 2) {
-    //         $customerId = $user->customer_id ?: $user->id;
+    //         $customerId = (int) $user->customer_id; // never fall back to the user id: it can be another customer's id
     //     } else {
     //         $customerId = $validated['customer_id'] ?? null;
     //     }
@@ -239,7 +239,7 @@ class CustomerAddressController extends Controller
     |--------------------------------------------------------------------------
     */
         if ($user && (int) $user->userRole === 2) {
-            $customerId = $user->customer_id ?: $user->id;
+            $customerId = (int) $user->customer_id; // never fall back to the user id: it can be another customer's id
         } else {
             $customerId = $validated['customerId'] ?? null;
         }
@@ -394,7 +394,7 @@ class CustomerAddressController extends Controller
             ->where('store_id', $storeId);
 
         if ($user && (int) $user->userRole === 2) {
-            $query->where('customer_id', $user->customer_id ?: $user->id);
+            $query->where('customer_id', (int) $user->customer_id); // no customer record: no addresses (never the user id)
         }
 
         $address = $query->first();
@@ -493,7 +493,7 @@ class CustomerAddressController extends Controller
         // Customer → sirf apna address delete
         // Admin/Sub-user → koi bhi address (us store ka)
         if ($user && (int) $user->userRole === 2) {
-            $query->where('customer_id', $user->customer_id ?: $user->id);
+            $query->where('customer_id', (int) $user->customer_id); // no customer record: no addresses (never the user id)
         }
 
         $address = $query->first();

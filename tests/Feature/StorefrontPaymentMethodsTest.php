@@ -125,6 +125,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         foreach ([
             '2026_12_01_000001_create_stripe_webhook_events_table.php',
             '2026_12_01_000002_add_account_status_to_store_stripe_currency_connections.php',
+            '2026_12_02_000001_add_claim_token_to_stripe_webhook_events.php',
         ] as $migration) {
             (require database_path('migrations/tenant/' . $migration))->up();
         }

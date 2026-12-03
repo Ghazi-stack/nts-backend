@@ -113,9 +113,8 @@ class RealtimeController extends Controller
         }
 
         $base = rtrim(
-            config('filesystems.disks.s3.url')
-                ?? env('AWS_URL')
-                ?? 'https://dn3xtdxrpdtqv.cloudfront.net',
+            // ECOMAPI-38: config only (AWS_URL feeds filesystems.disks.s3.url).
+            (string) config('filesystems.disks.s3.url'),
             '/'
         );
 

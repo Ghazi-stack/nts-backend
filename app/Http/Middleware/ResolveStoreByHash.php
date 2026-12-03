@@ -13,7 +13,7 @@ class ResolveStoreByHash
     public function handle(Request $request, Closure $next): Response
     {
 
-        Log::info('ResolveStoreByHash entered', [
+        Log::debug('ResolveStoreByHash entered', [
             'path' => $request->path(),
             'method' => $request->method(),
             'store_hash_header_present' => $request->hasHeader('X-Store-Hash'),

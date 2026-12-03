@@ -66,18 +66,18 @@ use App\Http\Controllers\api\FedEx\ShippingMethodController;
 use App\Http\Controllers\api\FedEx\FedexConfigurationController;
 use App\Http\Controllers\api\FedEx\CheckoutShippingController;
 use App\Http\Controllers\api\FedEx\StoreShippingAddressController;
-use App\Http\Controllers\FedExTestController;
 use Illuminate\Support\Facades\DB;
 
 // ===============================
-// 🔐 AUTHENTICATED USER CHECK
+// ðŸ” AUTHENTICATED USER CHECK
 // ===============================
 Route::middleware('auth:sanctum')->get('/user', function (Request $request) {
-    return $request->user();
+    // Safe fields only: the raw model would include 2FA secrets / OTPs.
+    return new \App\Http\Resources\UserResource($request->user());
 });
 
 // ===============================
-// 🔐 AUTH ROUTES
+// ðŸ” AUTH ROUTES
 // ===============================
 
 
@@ -93,10 +93,12 @@ Route::middleware('auth:sanctum')->get('/user', function (Request $request) {
 // });
 
 // Customer registration: resolve store and connect tenant
+// Throttled: anonymous owner sign-up provisions a store database, and the
+// existing-owner branch checks a password.
 Route::post('/dashboard/user/register', [
     AuthController::class,
     'registerOwner',
-]);
+])->middleware('throttle:5,1');
 
 // Stripe Connect OAuth callback.
 // Public endpoint: Stripe redirects the merchant here.
@@ -110,17 +112,17 @@ Route::prefix('user')->controller(AuthController::class)->group(function () {
 
     // Customer registration: resolve store and connect tenant
     Route::post('/register', 'register')
-        ->middleware(['store.hash', 'tenant.database']);
+        ->middleware(['throttle:10,1', 'store.hash', 'tenant.database']);
 
     // Admin login: central database only; no store required
-    Route::post('/login', 'login');
+    Route::post('/login', 'login')->middleware('throttle:10,1');
 
     // Customer password reset endpoints
     Route::post('/forgot-password', 'forgotPassword')
-        ->middleware(['store.hash', 'tenant.database']);
+        ->middleware(['throttle:5,1', 'store.hash', 'tenant.database']);
 
     Route::post('/reset-password', 'resetPassword')
-        ->middleware(['store.hash', 'tenant.database']);
+        ->middleware(['throttle:5,1', 'store.hash', 'tenant.database']);
 
     // Customer logout
     Route::middleware([
@@ -146,27 +148,28 @@ Route::prefix('web')->middleware([
  
 
 
-Route::post('/auth/login', [AuthController::class, 'login']);
-Route::post('/customer-login', [AuthController::class, 'customerLogin'])->middleware(['store.hash', 'tenant.database']);
-Route::post('/admin/forgot-password', [AuthController::class, 'adminForgotPassword']);
-Route::post('/admin/reset-password', [AuthController::class, 'adminResetPassword']);
+// Credential, reset and one-time-code endpoints are rate limited per client.
+Route::post('/auth/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
+Route::post('/customer-login', [AuthController::class, 'customerLogin'])->middleware(['throttle:10,1', 'store.hash', 'tenant.database']);
+Route::post('/admin/forgot-password', [AuthController::class, 'adminForgotPassword'])->middleware('throttle:5,1');
+Route::post('/admin/reset-password', [AuthController::class, 'adminResetPassword'])->middleware('throttle:5,1');
 
 Route::post('/auth/send-magic-link', [
     AuthController::class,
     'sendMagicLink',
-])->middleware(['store.hash', 'tenant.database']);
+])->middleware(['throttle:5,1', 'store.hash', 'tenant.database']);
 
 Route::post('/auth/verify-magic-link', [
     AuthController::class,
     'verifyMagicLink',
-])->middleware(['store.hash', 'tenant.database']);
+])->middleware(['throttle:10,1', 'store.hash', 'tenant.database']);
 
-Route::prefix('2fa')->group(function () {
+Route::prefix('2fa')->middleware('throttle:10,1')->group(function () {
     Route::post('/verify',     [TwoFactorController::class, 'verify']);      // OTP verify → real token
     Route::post('/resend-otp', [TwoFactorController::class, 'resendOtp']);   // Email OTP dobara bhejo
 });
 
-// ─── Protected (auth:sanctum middleware) ─────────────────────
+// â”€â”€â”€ Protected (auth:sanctum middleware) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 Route::middleware('auth:sanctum')->group(function () {
 
@@ -180,7 +183,7 @@ Route::middleware('auth:sanctum')->group(function () {
 });
 
 // ===============================
-// 🛠️ ADMIN ROUTES (Protected)
+// ðŸ› ï¸ ADMIN ROUTES (Protected)
 // ===============================
 
 
@@ -191,7 +194,9 @@ Route::prefix('dashboard')->middleware([
 ])->group(function () {
 
 
-    Route::middleware(['auth:sanctum', 'staff.settings.log:Payments'])->prefix('payment-settings')->group(function () {
+    // Store membership + Manage Payments: these routes read and change
+    // Stripe credentials, OAuth, webhook configuration and payment methods.
+    Route::middleware(['auth:sanctum', 'tenant.dashboard', 'permission:manage_payments', 'staff.settings.log:Payments'])->prefix('payment-settings')->group(function () {
 
         Route::get('/catalog', [PaymentSettingsController::class, 'catalog']);
         // Retrieve all payment methods.
@@ -249,7 +254,7 @@ Route::prefix('dashboard')->middleware([
     });
 
     // Settings -> Localization
-    Route::prefix('settings/localization')->middleware('staff.settings.log:Localization')->group(function () {
+    Route::prefix('settings/localization')->middleware(['tenant.dashboard', 'permission:settings', 'staff.settings.log:Localization'])->group(function () {
 
         Route::get('/', [LocalizationController::class, 'index']);
 
@@ -352,10 +357,14 @@ Route::prefix('dashboard')->middleware([
     });
 
     // Permissions (no permission needed — self check)
-    Route::get('/permissions', [PermissionController::class, 'index']);
-    Route::get('/permissions/my', [PermissionController::class, 'myPermissions']);
-    Route::get('/permissions/user/{userId}', [PermissionController::class, 'getUserPermissions']);
-    Route::post('/permissions/assign/{userId}', [PermissionController::class, 'assignPermissions']);
+    // tenant.dashboard: the caller must own or be a member of the store
+    // (central store_user) before the controller's permission checks.
+    Route::middleware(['tenant.dashboard'])->group(function () {
+        Route::get('/permissions', [PermissionController::class, 'index']);
+        Route::get('/permissions/my', [PermissionController::class, 'myPermissions']);
+        Route::get('/permissions/user/{userId}', [PermissionController::class, 'getUserPermissions']);
+        Route::post('/permissions/assign/{userId}', [PermissionController::class, 'assignPermissions']);
+    });
 
     // ===================== ORDERS =====================
     Route::prefix('orders')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_orders'])->controller(OrderController::class)->group(function () {
@@ -539,6 +548,17 @@ Route::prefix('dashboard')->middleware([
         Route::put('/update-customer/{id}', [CustomerController::class, 'update'])->middleware('permission:edit_customers');
         Route::delete('/delete-customer/{id?}', [CustomerController::class, 'destroy'])->middleware('permission:delete_customers');
     });
+    // Contact requests and newsletter subscribers hold customer personal
+    // data: listed and managed from the dashboard only (moved from /web).
+    Route::middleware(['store.hash', 'tenant.dashboard'])->group(function () {
+        Route::get('/contact-requests', [ContactRequestController::class, 'index'])->middleware('permission:customers');
+        Route::get('/contact-requests/{contactRequest}', [ContactRequestController::class, 'show'])->middleware('permission:customers');
+        Route::get('/newsletters', [NewsletterController::class, 'index'])->middleware('permission:email_marketing,export_subscribers');
+        Route::get('/newsletters/{newsletter}', [NewsletterController::class, 'show'])->middleware('permission:email_marketing,export_subscribers');
+        Route::match(['put', 'patch'], '/newsletters/{newsletter}', [NewsletterController::class, 'update'])->middleware('permission:email_marketing');
+        Route::delete('/newsletters/{newsletter}', [NewsletterController::class, 'destroy'])->middleware('permission:email_marketing');
+    });
+
     Route::prefix('customers')->middleware(['store.hash', 'tenant.dashboard'])->group(function () {
         Route::get('/get-customers', [CustomerController::class, 'index'])->middleware('permission:all_customers');
         Route::get('/get-customer/{id}', [CustomerController::class, 'show'])->middleware('permission:all_customers');
@@ -546,7 +566,8 @@ Route::prefix('dashboard')->middleware([
 
     Route::prefix('customer-messages')->middleware([
         'store.hash',
-        'tenant.dashboard'
+        'tenant.dashboard',
+        'permission:order_messages',
     ])->controller(CustomerMessageController::class)->group(function () {
 
         // Admin APIs
@@ -581,17 +602,19 @@ Route::prefix('dashboard')->middleware([
         Route::get('/export', [CustomerController::class, 'exportCSV']);
     });
 
-    Route::prefix('customer-address')->middleware(['store.hash', 'tenant.dashboard'])->controller(CustomerAddressController::class)->group(function () {
-        Route::post('/store', 'store');
-        Route::put('/update/{id}', 'update');
-        Route::delete('/delete/{id}', 'destroy');
+    // Customer addresses: reading needs the customers permission, changing
+    // them needs Edit Customers.
+    Route::prefix('customer-address')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_customers'])->controller(CustomerAddressController::class)->group(function () {
+        Route::post('/store', 'store')->middleware('permission:edit_customers');
+        Route::put('/update/{id}', 'update')->middleware('permission:edit_customers');
+        Route::delete('/delete/{id}', 'destroy')->middleware('permission:edit_customers');
         Route::get('/list', 'index');
         Route::get('/show/{id}', 'show');
-        Route::delete('/delete-multiple', 'destroyMultiple');
+        Route::delete('/delete-multiple', 'destroyMultiple')->middleware('permission:edit_customers');
     });
 
 
-    Route::prefix('saved-addresses')->middleware('auth:sanctum')->controller(OrderController::class)->group(function () {
+    Route::prefix('saved-addresses')->middleware(['auth:sanctum', 'tenant.dashboard', 'permission:edit_customers'])->controller(OrderController::class)->group(function () {
         Route::get('/list', 'getSavedAddress');
         Route::delete('/delete/{id}', 'destroySavedAddress');
     });
@@ -749,10 +772,11 @@ Route::prefix('dashboard')->middleware([
     // Analytics — Visitor Sessions
     Route::prefix('analytics')->middleware(['store.hash', 'tenant.dashboard'])->controller(RealtimeController::class)->group(function () {
         Route::get('/realtime', 'index')->middleware('permission:real_time');
-        Route::get('/dashboard/search', 'searchIndex');
-        Route::get('/customers/{id}/details', 'showSearchCustomersDetails');
-        Route::get('/orders/{id}/details', 'showSearchOrderDetails');
-        Route::get('/products/{id}/details', 'showSearchProductDetails');
+        // Customer / order / product details expose personal and sales data.
+        Route::get('/dashboard/search', 'searchIndex')->middleware('permission:all_customers,all_orders,all_products');
+        Route::get('/customers/{id}/details', 'showSearchCustomersDetails')->middleware('permission:all_customers');
+        Route::get('/orders/{id}/details', 'showSearchOrderDetails')->middleware('permission:all_orders');
+        Route::get('/products/{id}/details', 'showSearchProductDetails')->middleware('permission:all_products');
         Route::get('/analytics-customers', 'analyticsCustomers')->middleware('permission:customers');
         Route::get('/analytics-orders', 'orderIndex')->middleware('permission:orders');
         Route::get('/analytics-products', 'productIndex')->middleware('permission:merchandising');
@@ -766,7 +790,7 @@ Route::prefix('dashboard')->middleware([
     });
 
     // Returns Settings Routes (naya)
-    Route::prefix('order-returns')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Returns'])->controller(ReturnSettingController::class)->group(function () {
+    Route::prefix('order-returns')->middleware(['store.hash', 'tenant.dashboard', 'permission:manage_order_settings', 'staff.settings.log:Returns'])->controller(ReturnSettingController::class)->group(function () {
         Route::get('/settings', 'getSettings');
         Route::post('/settings', 'saveSettings');
     });
@@ -779,19 +803,19 @@ Route::prefix('dashboard')->middleware([
     });
 
     // inventory Settings Routes (naya)
-    Route::prefix('inventory')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Inventory'])->controller(InventorySettingController::class)->group(function () {
+    Route::prefix('inventory')->middleware(['store.hash', 'tenant.dashboard', 'permission:settings', 'staff.settings.log:Inventory'])->controller(InventorySettingController::class)->group(function () {
         Route::get('/settings', 'getSettings');
         Route::post('/settings', 'saveSettings');
     });
 
     // comments Settings Routes (naya)
-    Route::prefix('comments')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Comments'])->controller(CommentSettingController::class)->group(function () {
+    Route::prefix('comments')->middleware(['store.hash', 'tenant.dashboard', 'permission:settings', 'staff.settings.log:Comments'])->controller(CommentSettingController::class)->group(function () {
         Route::get('/settings', 'getSettings');
         Route::post('/settings', 'saveSettings');
     });
 
     // promotions Settings Routes (naya)
-    Route::prefix('promotions')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Promotions'])->controller(PromotionSettingController::class)->group(function () {
+    Route::prefix('promotions')->middleware(['store.hash', 'tenant.dashboard', 'permission:manage_promotions', 'staff.settings.log:Promotions'])->controller(PromotionSettingController::class)->group(function () {
         Route::get('/settings', 'getSettings');
         Route::post('/settings', 'saveSettings');
     });
@@ -970,7 +994,7 @@ Route::prefix('dashboard')->middleware([
         Route::delete('/subscribers/delete-all', [NewsletterController::class, 'deleteAllSubscribers']);
     });
 
-    // ── Checkout Shipping Rates (Dashboard) ──
+    // â”€â”€ Checkout Shipping Rates (Dashboard) â”€â”€
     Route::prefix('checkout')->controller(CheckoutShippingController::class)->middleware(['store.hash', 'tenant.dashboard'])->group(function () {
         Route::get('/get-shipping-rates', 'getRates');
         Route::post('/get-shipping-rates', 'getRates');
@@ -998,11 +1022,11 @@ Route::post('/stripe/connect/webhook', [
 ]);
 
 // ===============================
-// 🌐 PUBLIC + WEB ROUTES
+// ðŸŒ PUBLIC + WEB ROUTES
 // ===============================
 
 
-// 🔓 Public Routes (accessible without login)
+// ðŸ”“ Public Routes (accessible without login)
 
 Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class, \App\Http\Middleware\ConnectTenantDatabase::class])->group(function () {
 
@@ -1014,8 +1038,9 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     Route::middleware('auth:sanctum')->get('/customer-profile', [AuthController::class, 'getCustomerProfile']);
     Route::post('/customer/check-token', [AuthController::class, 'checkCustomerToken']);
 
-    Route::prefix('shipments')->controller(ShipmentController::class)->group(function () {
-        Route::get('/', 'index');      // View only their orders' shipments
+    // A shopper's own orders' shipments only (scoped in the controller).
+    Route::prefix('shipments')->middleware('auth:sanctum')->controller(ShipmentController::class)->group(function () {
+        Route::get('/', 'index');
     });
 
     Route::prefix('blogs')->controller(BlogPostController::class)->group(function () {
@@ -1036,7 +1061,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         Route::get('/brands', 'index');
         Route::get('/brands/{id}', 'showBrands');
     });
-    // 🏷️ Public Brands
+    // ðŸ·ï¸ Public Brands
     Route::prefix('webpages')->controller(WebPageController::class)->group(function () {
         Route::get('/web-pages', 'index');
         Route::get('/single-page/{id}', 'show');
@@ -1056,7 +1081,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         Route::get('/product-byIds/{id?}', 'showProductsByIds')
             ->where('id', '[0-9]+');
     });
-    // 🛒 Cart (Guest + Auth dono)
+    // ðŸ›’ Cart (Guest + Auth dono)
     Route::prefix('cart')->controller(CartController::class)->group(function () {
         Route::get('/list',           'index');       // GET   - Cart list dekho     
         Route::post('/add-cart',      'storeCart');   // POST  - Item add karo
@@ -1072,7 +1097,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
 
     Route::get('/customer-discounts', [OrderController::class, 'getCustomerOrderDiscounts']);
 
-    // 🔀 Cart Transfer (auth required)
+    // ðŸ”€ Cart Transfer (auth required)
     Route::prefix('cart')->middleware(['auth:sanctum'])->controller(CartController::class)->group(function () {
         Route::post('/transfer', 'transferGuestCartToUser');
     });
@@ -1081,7 +1106,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         Route::post('/load-saved-quote', 'loadSavedQuote');
     });
 
-    // ❤️ Wishlist (auth required)
+    // â¤ï¸ Wishlist (auth required)
     Route::prefix('wishlist')->middleware('auth:sanctum')->controller(WishlistController::class)->group(function () {
         Route::get('/list', 'index');
         Route::post('/add', 'store');
@@ -1094,11 +1119,12 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         Route::post('/place-order', 'store');
         Route::post('/order-calculate', 'calculate');
         Route::get('/order-detail', 'detail');
-        Route::post('/track-order', 'trackOrder');
-        Route::post('/add-notes/{orderId}', 'addOrderNote');
+        Route::post('/track-order', 'trackOrder')->middleware('throttle:20,1');
+        // A shopper's own order only (scoped in the controller).
+        Route::post('/add-notes/{orderId}', 'addOrderNote')->middleware('auth:sanctum');
         Route::get('/my-orders-list', 'myOrdersList');
     });
-    // 🧾 Orders (auth required)
+    // ðŸ§¾ Orders (auth required)
     Route::prefix('orders')->middleware('auth:sanctum')->controller(OrderController::class)->group(function () {
         Route::get('/my-orders', 'index');
         Route::get('/show/{id}', 'show');
@@ -1134,7 +1160,8 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         // Route::delete('/delete-my-address/{addressId}', 'deleteMyAddress');
         Route::put('/update-customer/{id}', 'update');
     });
-    Route::prefix('order-items')->middleware('auth:sanctum')->controller(OrderController::class)->group(function () {
+    // webIndex lives on OrderItemController (scoped to the shopper's order).
+    Route::prefix('order-items')->middleware('auth:sanctum')->controller(OrderItemController::class)->group(function () {
         Route::get('/order-items/{orderId}', 'webIndex');
     });
     Route::prefix('customer-address')->middleware('auth:sanctum')->controller(CustomerAddressController::class)->group(function () {
@@ -1143,7 +1170,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         Route::put('/update/{id}', 'update');
         Route::delete('/delete/{id}', 'destroy');
     });
-    // ⭐ Reviews
+    // â­ Reviews
     Route::prefix('reviews')->controller(ReviewController::class)->group(function () {
         Route::get('/product/{productId}', 'index');
         Route::post('/add', 'store');
@@ -1176,9 +1203,9 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     //Contact Us
     Route::prefix('contact-requests')->controller(ContactRequestController::class)->group(function () {
 
-        Route::post('/submit', 'store');           // POST - Form Submit
-        Route::get('/', 'index');                  // GET  - All Requests
-        Route::get('/{contactRequest}', 'show');   // GET  - Single Request
+        // Public: submit only. Listing / viewing moved to the dashboard
+        // (GET /api/dashboard/contact-requests).
+        Route::post('/submit', 'store')->middleware('throttle:10,1');
     });
 
     Route::prefix('bulk-inquiries')->controller(BulkInquiryController::class)->group(function () {
@@ -1192,7 +1219,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
 
 
     Route::prefix('coupons')->controller(CouponCodeController::class)->group(function () {
-        Route::get('/get-couponcode', 'showWebCouponCode');
+        Route::get('/get-couponcode', 'showWebCouponCode')->middleware('throttle:30,1');
         Route::get('/my-coupon-usage', 'getMyCouponUsage');
         Route::delete('/my-coupon-usage/{id?}', 'deleteMyCouponUsage');
     });
@@ -1205,7 +1232,9 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     // banner get
     Route::get('banners/by-location', [BannerController::class, 'getByLocation']);
     //Newsletters
-    Route::apiResource('newsletters', NewsletterController::class);
+    // Public: subscribe only. Listing / editing / deleting subscribers moved
+    // to the dashboard (/api/dashboard/newsletters).
+    Route::post('newsletters', [NewsletterController::class, 'store'])->middleware('throttle:10,1');
 
     //VisitorSession
     Route::post('/visitor-session', [VisitorSessionController::class, 'store']);
@@ -1219,7 +1248,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     Route::get('/currencies/for-country', [CurrencyController::class, 'webForCountry']);
     Route::get('/currencies/convert', [CurrencyController::class, 'webConvert']);
 
-    // 💳 Stripe - User/Guest (token optional)
+    // ðŸ’³ Stripe - User/Guest (token optional)
     // Route::post('/stripe/pay', [StripePaymentController::class, 'pay']);
 
     Route::post(
@@ -1232,7 +1261,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         [StripePaymentController::class, 'updateExpressCheckoutIntent']
     );
 
-    // ── Checkout Shipping Rates (public) ──
+    // â”€â”€ Checkout Shipping Rates (public) â”€â”€
     Route::prefix('checkout')->controller(CheckoutShippingController::class)->group(function () {
         Route::get('/get-shipping-rates', 'getRates');
         Route::post('/get-shipping-rates', 'getRates');
@@ -1260,41 +1289,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
 //     Route::post('/clear-cache', [SitemapController::class, 'clearCache']);
 // });
 
-// Product current Url
-Route::prefix('web')
-    ->middleware(['store.hash', 'tenant.database'])
-    ->group(function () {
-        Route::get('/check-redirect', function (\Illuminate\Http\Request $request) {
-            $path = $request->query('path');
-            $storeId = current_store_id();
-
-            if (!$path || !$storeId) {
-                return response()->json(['redirect' => null]);
-            }
-
-            $seo = \App\Models\ProductSeo::where('store_id', $storeId)
-                ->where(function ($q) use ($path) {
-                    $clean = rtrim($path, '/');
-                    $q->where('product_url', $path)
-                        ->orWhere('product_url', $clean)
-                        ->orWhere('product_url', $clean . '/');
-                })
-                ->first();
-
-            if ($seo) {
-                $redirect = \App\Models\Redirect::where('store_id', $storeId)
-                    ->where('old_url', $seo->product_url)
-                    ->where('is_active', true)
-                    ->first();
-
-                if ($redirect && !empty($redirect->new_url) && $redirect->new_url !== $seo->product_url) {
-                    return response()->json(['redirect' => $redirect->new_url]);
-                }
-            }
-
-            return response()->json(['redirect' => null]);
-        });
-    });
+// (A duplicate /web/check-redirect product closure was removed: the route below, registered on the same URI, always overrode it.)
 
 // category current Url
 Route::prefix('web')
@@ -1351,34 +1346,19 @@ Route::prefix('web')
         });
     });
 
-// WebPage current Url
+// WebPage current Url (legacy path). The store comes from X-Store-Hash and
+// its own tenant connection; it no longer takes a raw store_id or rewrites
+// the process-wide tenant configuration.
 Route::get('/check-redirect', function (\Illuminate\Http\Request $request) {
     $path = $request->query('path');
-    $storeId = $request->query('store_id');
+    $storeId = current_store_id();
 
     if (!$path || !$storeId) {
         return response()->json(['redirect' => null]);
     }
 
-    // Tenant database connect
-    $tenantDb = \DB::connection('central')
-        ->table('stores')
-        ->where('id', $storeId)
-        ->value('db_name');
-
-    if (!$tenantDb) {
-        return response()->json(['redirect' => null]);
-    }
-
-    config(['database.connections.tenant.database' => $tenantDb]);
-    \DB::purge('tenant');
-    \DB::reconnect('tenant');
-
     $clean = rtrim($path, '/');
-
-    // Redirects table check (Product, Category, Web Page)
-    $redirect = \App\Models\Redirect::on('tenant')
-        ->where('store_id', $storeId)
+    $redirect = \App\Models\Redirect::where('store_id', $storeId)
         ->where('is_active', true)
         ->where(function ($q) use ($path, $clean) {
             $q->where('old_url', $path)
@@ -1395,7 +1375,7 @@ Route::get('/check-redirect', function (\Illuminate\Http\Request $request) {
     }
 
     return response()->json(['redirect' => null]);
-});
+})->middleware(['store.hash', 'tenant.database']);
 
 
 Route::prefix('sitemap')
@@ -1416,18 +1396,9 @@ Route::prefix('sitemap')
             ->where('page', '[0-9]+');
 
         Route::post('/clear-cache', [SitemapController::class, 'clearCache'])
-            ->middleware('auth:sanctum');
+            ->middleware(['auth:sanctum', 'tenant.dashboard', 'permission:google_xml_sitemap,settings']);
     });
 
-Route::get('/test-s3', function () {
-    $path = 'debug/tests.txt';
-
-    return [
-        'put_result' => Storage::disk('s3')->put($path, 'S3 DEBUG FILE'),
-        'exists' => Storage::disk('s3')->exists($path),
-        'url' => Storage::disk('s3')->url($path),
-    ];
-});
 
 // Route::post('/test/fedex/rates', [FedExTestController::class, 'rates']);
 

@@ -7,6 +7,7 @@ use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Throwable;
 use Illuminate\Support\Facades\Log;
 
@@ -49,7 +50,7 @@ class ResolveDashboardTenant
             $user = auth('sanctum')->user();
             $store = $request->attributes->get('resolved_store');
 
-            Log::info('Dashboard Tenant Authorization Debug', [
+            Log::debug('Dashboard Tenant Authorization Debug', [
                 'authenticated_user_id' => $user?->id,
                 'authenticated_user_role' => $user?->userRole,
                 'resolved_store_id' => $store?->id,
@@ -69,7 +70,7 @@ class ResolveDashboardTenant
                 ->where('user_id', $user->id)
                 ->exists();
 
-            Log::info('Dashboard Tenant Authorization Result', [
+            Log::debug('Dashboard Tenant Authorization Result', [
                 'is_owner' => $isOwner,
                 'is_member' => $isMember,
             ]);
@@ -107,7 +108,26 @@ class ResolveDashboardTenant
             );
             $request->attributes->set('tenant_store', $connectedStore);
 
-            return $next($request);
+            $response = $next($request);
+
+            // A streamed response (CSV exports) runs its callback after this
+            // middleware has returned. Keep the tenant connection until the
+            // stream has finished, then release it.
+            if ($response instanceof StreamedResponse) {
+                $callback = $response->getCallback();
+                $response->setCallback(function () use ($callback) {
+                    try {
+                        if ($callback !== null) {
+                            $callback();
+                        }
+                    } finally {
+                        $this->resolver->disconnect();
+                    }
+                });
+                $deferCleanup = true;
+            }
+
+            return $response;
         } catch (Throwable $e) {
             report($e);
 
@@ -116,8 +136,11 @@ class ResolveDashboardTenant
                 'message' => 'Unable to process the tenant request.',
             ], 503);
         } finally {
-            // Always release the tenant connection after the request.
-            $this->resolver->disconnect();
+            // Release the tenant connection after the request, unless a
+            // streamed response still needs it (released by its callback).
+            if (empty($deferCleanup)) {
+                $this->resolver->disconnect();
+            }
         }
     }
 }

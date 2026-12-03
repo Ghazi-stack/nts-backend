@@ -15,7 +15,7 @@ class StripeWebhookController extends Controller
 {
     public function handle(Request $request)
     {
-        Stripe::setApiKey(env('STRIPE_KEY'));
+        Stripe::setApiKey(config('services.stripe.key')); // ECOMAPI-38: was env('STRIPE_KEY')
 
         $payload = $request->getContent();
         $sigHeader = $request->header('Stripe-Signature');

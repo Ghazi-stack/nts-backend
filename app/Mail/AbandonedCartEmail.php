@@ -35,7 +35,7 @@ class AbandonedCartEmail extends StoreMailable
         $this->logoUrl   = $logo?->logo_url ?? null;
 
         // Store base URL
-        $this->storePath = $this->store?->base_url ?? config('app.frontend_url');
+        $this->storePath = (string) ($this->store?->base_url ?? '');
     }
 
     public function build()

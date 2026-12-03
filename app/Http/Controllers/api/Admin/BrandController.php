@@ -70,8 +70,6 @@ class BrandController extends Controller
             return response()->json([
                 'status' => false,
                 'message' => 'Failed to retrieve brands',
-                'error' => $e->getMessage(),
-                'line' => $e->getLine(),
             ], 500);
         }
     }
@@ -136,22 +134,19 @@ class BrandController extends Controller
                 'name' => $request->name,
             ];
 
-            if ($request->hasFile('logo')) {
-
-                $file = $request->file('logo');
-
-                $name = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-
-                $path = Storage::disk('s3')->putFileAs(
-                    'brand_logos',
-                    $file,
-                    $name
-                );
-
-                $data['logo'] = Storage::disk('s3')->url($path);
+            $legacyStoreId = current_legacy_store_id();
+            if ($request->hasFile('logo') && !$legacyStoreId) {
+                return response()->json(['status' => false, 'message' => 'Store storage identity is unavailable.'], 422);
             }
-
             $brand = Brand::create($data);
+
+            if ($request->hasFile('logo')) {
+                $path = app(\App\Services\StoreScopedMedia::class)->putFile(
+                    $request->file('logo'), 'brand_logos', $legacyStoreId, (int) $brand->id
+                );
+                $brand->logo = app(\App\Services\StoreScopedMedia::class)->url($path);
+                $brand->save();
+            }
 
             return response()->json([
                 'status' => true,
@@ -223,20 +218,13 @@ class BrandController extends Controller
 
             if ($request->hasFile('logo')) {
 
-                // Delete old logo from S3
-                $this->deleteOldLogoFromS3($brand->logo);
-
                 $file = $request->file('logo');
-
-                $name = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-
-                $path = Storage::disk('s3')->putFileAs(
-                    'brand_logos',
-                    $file,
-                    $name
+                $legacyStoreId = current_legacy_store_id();
+                if (!$legacyStoreId) return response()->json(['status' => false, 'message' => 'Store storage identity is unavailable.'], 422);
+                $path = app(\App\Services\StoreScopedMedia::class)->putFile(
+                    $file, 'brand_logos', $legacyStoreId, (int) $brand->id
                 );
-
-                $brand['logo'] = Storage::disk('s3')->url($path);
+                $brand->logo = app(\App\Services\StoreScopedMedia::class)->url($path);
             }
 
             $brand->save();
@@ -303,9 +291,6 @@ class BrandController extends Controller
                     ->where('brand_id', $brand->id)
                     ->update(['brand_id' => null]);
 
-                // S3 se logo delete
-                $this->deleteOldLogoFromS3($brand->logo);
-
                 // brand delete
                 $brand->delete();
             }
@@ -328,13 +313,6 @@ class BrandController extends Controller
 
     private function deleteOldLogoFromS3(?string $logoUrl): void
     {
-        if (!$logoUrl) return;
-
-        $path = parse_url($logoUrl, PHP_URL_PATH);
-        $path = ltrim($path, '/');
-
-        if ($path) {
-            Storage::disk('s3')->delete($path);
-        }
+        app(\App\Services\PersistentMedia::class)->delete($logoUrl, 'brand_logos');
     }
 }

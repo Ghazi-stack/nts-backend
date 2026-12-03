@@ -64,7 +64,7 @@ class PersonalAccessToken extends SanctumPersonalAccessToken
             $connection = 'central';
         }
 
-        Log::info('Sanctum selecting token database', [
+        Log::debug('Sanctum selecting token database', [
             'path' => $path,
             'connection' => $connection,
             'tenant_context_available' => $hasTenantContext,
@@ -95,7 +95,7 @@ class PersonalAccessToken extends SanctumPersonalAccessToken
                 && is_string($token->token)
                 && hash_equals($token->token, $hash);
 
-            Log::info('Sanctum token lookup', [
+            Log::debug('Sanctum token lookup', [
                 'path' => request()->path(),
                 'connection' => $connection,
                 'database' => $model->getConnection()->getDatabaseName(),

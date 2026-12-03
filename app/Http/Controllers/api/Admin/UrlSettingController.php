@@ -41,32 +41,37 @@ class UrlSettingController extends Controller
     {
         $storeId = $this->getStoreId();
 
-        // Pehle legacy_store_id se try karo
+        // The middleware-resolved registry record is the trusted association
+        // between this tenant request and its central store row. This also
+        // handles new stores with no legacy_store_id.
+        $resolvedStore = current_store_registry();
+        if ($resolvedStore && !empty($resolvedStore->base_url)) {
+            return $this->normalizeDomain((string) $resolvedStore->base_url);
+        }
+
+        $registryStoreId = current_registry_store_id();
+        if ($registryStoreId) {
+            $store = \DB::connection('central')->table('stores')->where('id', $registryStoreId)
+                ->first(['id', 'name', 'base_url']);
+            if ($store && !empty($store->base_url)) {
+                return $this->normalizeDomain((string) $store->base_url);
+            }
+        }
+
+        // current_store_id() is the tenant's legacy store ID. Never fall back
+        // to stores.id: central and tenant IDs are separate namespaces.
         $store = \DB::connection('central')
             ->table('stores')
             ->where('legacy_store_id', $storeId)
             ->first(['id', 'name', 'base_url']);
 
-        // Agar nahi mila to id se try karo
-        if (!$store) {
-            $store = \DB::connection('central')
-                ->table('stores')
-                ->where('id', $storeId)
-                ->first(['id', 'name', 'base_url']);
-        }
+        return !empty($store->base_url) ? $this->normalizeDomain((string) $store->base_url) : null;
+    }
 
-        $baseUrl = $store->base_url ?? null;
-
-        if (!$baseUrl) {
-            return null;
-        }
-
-        $baseUrl = rtrim($baseUrl, '/');
-        if (!str_starts_with($baseUrl, 'http')) {
-            $baseUrl = 'https://' . $baseUrl;
-        }
-
-        return $baseUrl;
+    private function normalizeDomain(string $baseUrl): string
+    {
+        $baseUrl = rtrim(trim($baseUrl), '/');
+        return preg_match('#^https?://#i', $baseUrl) ? $baseUrl : 'https://' . $baseUrl;
     }
     /**
      * ===================== PRODUCT URL SETTINGS =====================
@@ -228,7 +233,7 @@ class UrlSettingController extends Controller
             return response()->json(['status' => true, 'message' => 'No products found.', 'created' => 0]);
         }
 
-        $progressKey = 'url_redirect_' . Str::uuid();
+        $progressKey = 'url_redirect_' . 's' . (int) $storeId . '_' . Str::uuid(); // bound to this store
 
         Cache::put($progressKey, [
             'current' => 0,
@@ -241,7 +246,7 @@ class UrlSettingController extends Controller
             $storeId,
             $progressKey,
             $setting->toArray(),
-            config('database.connections.tenant.database'),
+            current_store_hash(), // the job reconnects with this store's own credentials
             $this->getDomain(),
             'dynamic',
             (bool) $validated['updateAll']
@@ -278,7 +283,7 @@ class UrlSettingController extends Controller
             return response()->json(['status' => true, 'message' => 'No categories found.', 'created' => 0]);
         }
 
-        $progressKey = 'url_redirect_cat_' . Str::uuid();
+        $progressKey = 'url_redirect_cat_' . 's' . (int) $storeId . '_' . Str::uuid(); // bound to this store
 
         Cache::put($progressKey, [
             'current' => 0,
@@ -291,7 +296,7 @@ class UrlSettingController extends Controller
             $storeId,
             $progressKey,
             $setting->toArray(),
-            config('database.connections.tenant.database'),
+            current_store_hash(), // the job reconnects with this store's own credentials
             $this->getDomain(),
             'dynamic',
             (bool) $validated['updateAll']
@@ -328,7 +333,7 @@ class UrlSettingController extends Controller
             return response()->json(['status' => true, 'message' => 'No web pages found.', 'created' => 0]);
         }
 
-        $progressKey = 'url_redirect_page_' . Str::uuid();
+        $progressKey = 'url_redirect_page_' . 's' . (int) $storeId . '_' . Str::uuid(); // bound to this store
 
         Cache::put($progressKey, [
             'current' => 0,
@@ -341,7 +346,7 @@ class UrlSettingController extends Controller
             $storeId,
             $progressKey,
             $setting->toArray(),
-            config('database.connections.tenant.database'),
+            current_store_hash(), // the job reconnects with this store's own credentials
             $this->getDomain(),
             'dynamic',
             (bool) $validated['updateAll']
@@ -355,8 +360,22 @@ class UrlSettingController extends Controller
         ]);
     }
 
+    /**
+     * Progress keys carry the store that started the job; another store's
+     * admin cannot read or cancel it, even holding the key.
+     */
+    private function isOwnProgressKey($progressKey): bool
+    {
+        return is_string($progressKey)
+            && preg_match('/^url_redirect(_cat|_page)?_s' . (int) current_store_id() . '_[0-9a-f-]{36}$/', $progressKey) === 1;
+    }
+
     public function bulkUpdateProgress($progressKey)
     {
+        if (!$this->isOwnProgressKey($progressKey)) {
+            return response()->json(['status' => 'unknown', 'message' => 'Progress not found.'], 404);
+        }
+
         $progress = Cache::get($progressKey, [
             'current' => 0,
             'total'   => 0,
@@ -398,6 +417,9 @@ class UrlSettingController extends Controller
 
         if (!$progressKey) {
             return response()->json(['status' => false, 'message' => 'Progress key is required.'], 400);
+        }
+        if (!$this->isOwnProgressKey($progressKey)) {
+            return response()->json(['status' => false, 'message' => 'Progress not found.'], 404);
         }
 
         Cache::put($progressKey . '_cancel', true, 7200);
@@ -1113,6 +1135,8 @@ class UrlSettingController extends Controller
     {
         try {
             $storeId = $this->getStoreId();
+            $legacyStoreId = current_legacy_store_id();
+            if (!$legacyStoreId) return response()->json(['status' => false, 'message' => 'Store storage identity is unavailable.'], 422);
             $includeDynamicUrl = $request->boolean('exportDynamicUrls', false);
 
             $redirects = Redirect::where('store_id', $storeId)->orderBy('id')->get();
@@ -1128,20 +1152,14 @@ class UrlSettingController extends Controller
 
             $fileName = 'Redirect-Export-' . Str::random(10) . '-' . now()->format('YmdHis') . '.csv';
 
-            // Path 1 try karo
-            $s3Path = "{$storeId}/redirect_exports/{$fileName}";
-            $uploaded = Storage::disk('s3')->put($s3Path, $csv);
-
-            // Agar fail ho to Path 2 try karo
-            if (!$uploaded) {
-                $s3Path = "redirect_exports/{$storeId}/{$fileName}";
-                $uploaded = Storage::disk('s3')->put($s3Path, $csv);
-            }
-
-            if (!$uploaded) {
+            try {
+                $s3Path = app(\App\Services\StoreScopedMedia::class)->put(
+                    $csv, 'redirect_exports', $legacyStoreId, null, $fileName, ['ContentType' => 'text/csv']
+                );
+            } catch (\Throwable $uploadError) {
                 return response()->json([
                     'status'  => false,
-                    'message' => 'S3 upload failed on both paths',
+                    'message' => 'S3 upload failed.',
                 ], 500);
             }
 
@@ -1348,6 +1366,8 @@ class UrlSettingController extends Controller
     {
         try {
             $storeId = $this->getStoreId();
+            $legacyStoreId = current_legacy_store_id();
+            if (!$legacyStoreId) return response()->json(['status' => false, 'message' => 'Store storage identity is unavailable.'], 422);
 
             $validated = $request->validate([
                 'ids'               => 'required|array|min:1',
@@ -1374,20 +1394,14 @@ class UrlSettingController extends Controller
 
             $fileName = 'Redirect-Export-Selected-' . Str::random(8) . '-' . now()->format('YmdHis') . '.csv';
 
-            // Path 1 try karo
-            $s3Path = "{$storeId}/redirect_exports/{$fileName}";
-            $uploaded = Storage::disk('s3')->put($s3Path, $csv);
-
-            // Agar fail ho to Path 2 try karo
-            if (!$uploaded) {
-                $s3Path = "redirect_exports/{$storeId}/{$fileName}";
-                $uploaded = Storage::disk('s3')->put($s3Path, $csv);
-            }
-
-            if (!$uploaded) {
+            try {
+                $s3Path = app(\App\Services\StoreScopedMedia::class)->put(
+                    $csv, 'redirect_exports', $legacyStoreId, null, $fileName, ['ContentType' => 'text/csv']
+                );
+            } catch (\Throwable $uploadError) {
                 return response()->json([
                     'status'  => false,
-                    'message' => 'S3 upload failed on both paths',
+                    'message' => 'S3 upload failed.',
                 ], 500);
             }
 

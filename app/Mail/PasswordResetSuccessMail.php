@@ -6,6 +6,7 @@ use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailable;
 use Illuminate\Queue\SerializesModels;
 use App\Models\User;
+use App\Models\CentralUser;
 use App\Models\Store;
 use App\Models\Logo;
 use App\Mail\StoreMailable;
@@ -19,22 +20,41 @@ class PasswordResetSuccessMail extends StoreMailable
     public $storePath;
     public $store;
 
-    public function __construct(User $user)
+    /**
+     * @param User|CentralUser $user a storefront customer (tenant users,
+     *        store_id = legacy store ID) or a dashboard user (central users,
+     *        e.g. the admin password reset, which runs without a tenant).
+     */
+    public function __construct(User|CentralUser $user)
     {
         $this->user = $user;
 
-        $storeId = $user->store_id ?? null;
+        if ($user instanceof CentralUser) {
+            // Dashboard user: the store they own, else one they belong to.
+            // No tenant database on this route, so no tenant logo lookup.
+            $this->store = Store::on('central')->where('user_id', $user->id)->orderBy('id')->first()
+                ?? $user->stores()->orderBy('stores.id')->first();
+            $this->logoUrl = null;
+        } else {
+            $storeId = (int) ($user->store_id ?? 0);
+            $this->store = $storeId > 0
+                ? Store::on('central')->where('legacy_store_id', $storeId)->first()
+                : null;
 
-        $this->store = $this->findStoreByLegacyId($storeId);
-
-        $logo = Logo::where('store_id', $storeId)->first();
-        $this->logoUrl = $logo ? $logo->logo_url : null;
-
-        if (!$this->store || empty($this->store->base_url)) {
-            throw new \Exception('Store URL not found.');
+            $this->logoUrl = null;
+            if ($storeId > 0 && config('database.connections.tenant.database')) {
+                try {
+                    $this->logoUrl = Logo::where('store_id', $storeId)->first()?->logo_url;
+                } catch (\Throwable $e) {
+                    report($e);
+                }
+            }
         }
 
-        $this->storePath = rtrim($this->store->base_url, '/');
+        // The confirmation is still sent without a storefront URL.
+        $this->storePath = !empty($this->store?->base_url)
+            ? rtrim($this->store->base_url, '/')
+            : '#';
     }
 
     public function build()

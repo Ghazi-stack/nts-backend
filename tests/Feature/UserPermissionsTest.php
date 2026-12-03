@@ -38,8 +38,9 @@ class UserPermissionsTest extends TestCase
         config([
             'database.connections.central' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
             'database.connections.tenant'  => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
-            // Sanctum reads tokens on the default connection: keep it in memory too.
-            'database.default'             => 'central',
+            // Sanctum's PersonalAccessToken model uses the default connection.
+            // Keep auth token lookups inside the in-memory central test DB.
+            'database.default' => 'central',
         ]);
         DB::purge('central');
         DB::purge('tenant');
@@ -295,9 +296,17 @@ class UserPermissionsTest extends TestCase
         return ['x-store-hash' => self::STORE_HASH];
     }
 
-    // Real store.hash resolution; only the tenant database connection is skipped.
+    // Real store.hash resolution and the real tenant.dashboard owner/member
+    // check; only the tenant database connection itself is replaced.
     private function dashboard(): self
     {
+        $resolver = \Mockery::mock(\App\Services\TenantCredentialResolver::class);
+        $resolver->shouldReceive('connectByStoreHash')->andReturnUsing(
+            fn (string $hash) => DB::connection('central')->table('stores')->where('store_hash', $hash)->first()
+        );
+        $resolver->shouldReceive('disconnect')->zeroOrMoreTimes();
+        $this->app->instance(\App\Services\TenantCredentialResolver::class, $resolver);
+
         return $this->withoutMiddleware([\App\Http\Middleware\ConnectTenantDatabase::class]);
     }
 
@@ -453,7 +462,7 @@ class UserPermissionsTest extends TestCase
 
     public function test_user_with_edit_users_can_assign_new_central_permissions(): void
     {
-        $this->grant($this->staff, ['edit_users']);
+        $this->grant($this->staff, ['edit_users', 'all_orders', 'refund_orders']);
         Sanctum::actingAs($this->staff, ['*'], 'sanctum');
 
         $ids = [$this->permissionId('all_orders'), $this->permissionId('refund_orders')];
@@ -468,6 +477,67 @@ class UserPermissionsTest extends TestCase
                 ->where('user_id', $this->other->id)->where('store_id', self::STORE_ID)
                 ->orderBy('permission_id')->pluck('permission_id')->map(fn ($id) => (int) $id)->all()
         );
+    }
+
+    // ------------------------------------------- ECOMAPI-01/11/18 regressions
+
+    public function test_staff_cannot_grant_permissions_they_do_not_hold(): void
+    {
+        $this->grant($this->staff, ['edit_users', 'all_orders']);
+        Sanctum::actingAs($this->staff, ['*'], 'sanctum');
+
+        $this->dashboard()->postJson('/api/dashboard/permissions/assign/' . $this->other->id, [
+            'permissions' => [$this->permissionId('all_orders'), $this->permissionId('manage_payments')],
+        ], $this->headers())->assertStatus(403)
+            ->assertJsonPath('message', 'You cannot grant permissions you do not have.');
+
+        $this->assertSame([], $this->storeUserPermissionIds($this->other));
+    }
+
+    public function test_staff_cannot_escalate_through_the_admin_user_update(): void
+    {
+        $this->grant($this->staff, ['edit_users']);
+        Sanctum::actingAs($this->staff, ['*'], 'sanctum');
+
+        $this->dashboard()->putJson('/api/dashboard/admin-users/' . $this->other->id, [
+            'permissions' => [$this->permissionId('manage_payments')],
+        ], $this->headers())->assertStatus(403)
+            ->assertJsonPath('message', 'You cannot grant permissions you do not have.');
+
+        $this->assertSame([], $this->storeUserPermissionIds($this->other));
+    }
+
+    public function test_another_stores_staff_manager_cannot_change_a_shared_accounts_email(): void
+    {
+        // $this->other also works for a second store: its central identity
+        // (email, password-reset target) is shared across stores.
+        DB::connection('central')->table('stores')->insert([
+            'id' => 2, 'name' => 'Second', 'user_id' => $this->owner->id,
+            'store_hash' => 'store-second0000000', 'legacy_store_id' => 200, 'provisioning_status' => 'active',
+        ]);
+        DB::connection('central')->table('store_user')->insert(['user_id' => $this->other->id, 'store_id' => 2]);
+
+        $this->grant($this->staff, ['edit_users']);
+        Sanctum::actingAs($this->staff, ['*'], 'sanctum');
+
+        $this->dashboard()->putJson('/api/dashboard/admin-users/' . $this->other->id, [
+            'email' => 'attacker@example.com',
+        ], $this->headers())->assertStatus(403)
+            ->assertJsonPath('message', 'This account belongs to other stores; only the account holder can change its email.');
+
+        $this->assertSame('other@example.com', CentralUser::on('central')->find($this->other->id)->email);
+    }
+
+    public function test_admin_forgot_password_does_not_reveal_whether_an_account_exists(): void
+    {
+        \Illuminate\Support\Facades\Mail::fake();
+
+        $unknown = $this->postJson('/api/admin/forgot-password', ['email' => 'nobody@example.com']);
+        $known = $this->postJson('/api/admin/forgot-password', ['email' => 'staff@example.com']);
+
+        $unknown->assertOk();
+        $known->assertOk();
+        $this->assertSame($unknown->json(), $known->json());
     }
 
     public function test_store_owner_permissions_cannot_be_changed(): void
@@ -487,6 +557,54 @@ class UserPermissionsTest extends TestCase
         $this->dashboard()->postJson('/api/dashboard/permissions/assign/' . $outsider->id, [
             'permissions' => [$this->permissionId('all_orders')],
         ], $this->headers())->assertStatus(404);
+    }
+
+    public function test_a_non_member_with_permission_rows_is_refused_by_the_store_membership_gate(): void
+    {
+        // Holds edit_users rows for the store but is neither owner nor
+        // store_user member: tenant.dashboard refuses before the controller.
+        $outsider = $this->user('rows-only@example.com', 3);
+        $this->grant($outsider, ['edit_users']);
+        Sanctum::actingAs($outsider, ['*'], 'sanctum');
+
+        $this->dashboard()->postJson('/api/dashboard/permissions/assign/' . $this->other->id, [
+            'permissions' => [$this->permissionId('edit_orders')],
+        ], $this->headers())->assertStatus(403);
+
+        $this->assertSame(0, DB::connection('central')->table('user_permissions')->where('user_id', $this->other->id)->count());
+    }
+
+    public function test_assigning_the_same_permissions_twice_is_idempotent(): void
+    {
+        $this->grant($this->staff, ['edit_users', 'edit_orders', 'settings']);
+        Sanctum::actingAs($this->staff, ['*'], 'sanctum');
+        $payload = ['permissions' => [$this->permissionId('edit_orders'), $this->permissionId('settings')]];
+
+        foreach ([1, 2] as $attempt) {
+            $this->dashboard()->postJson('/api/dashboard/permissions/assign/' . $this->other->id, $payload, $this->headers())
+                ->assertOk();
+        }
+
+        $rows = DB::connection('central')->table('user_permissions')->where('user_id', $this->other->id)->where('store_id', self::STORE_ID);
+        $this->assertSame(2, $rows->count());
+
+        // A repeated id in one request is a validation error, not a 500.
+        $this->dashboard()->postJson('/api/dashboard/permissions/assign/' . $this->other->id, [
+            'permissions' => [$this->permissionId('edit_orders'), $this->permissionId('edit_orders')],
+        ], $this->headers())->assertStatus(422);
+        $this->assertSame(2, DB::connection('central')->table('user_permissions')->where('user_id', $this->other->id)->count());
+    }
+
+    public function test_store_profile_allows_the_owner_and_settings_staff_but_not_other_staff(): void
+    {
+        $this->addStoreProfileColumns();
+        $this->grant($this->staff, ['settings']);
+
+        foreach ([[$this->owner, 200], [$this->staff, 200], [$this->other, 403]] as [$user, $status]) {
+            Sanctum::actingAs($user, ['*'], 'sanctum');
+            $this->dashboard()->getJson('/api/dashboard/settings/store-profile', $this->headers())
+                ->assertStatus($status);
+        }
     }
 
     public function test_viewing_a_users_permissions_requires_manage_users(): void
@@ -529,6 +647,64 @@ class UserPermissionsTest extends TestCase
             ->assertStatus(401);
 
         $this->assertFalse(DB::connection('central')->table('users')->where('email', 'new.staff@example.com')->exists());
+    }
+
+    public function test_staff_with_a_phone_number_already_in_use_is_a_validation_error_not_a_500(): void
+    {
+        DB::connection('central')->table('users')->where('id', $this->other->id)->update(['phone_number' => '555-0100']);
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+
+        $response = $this->dashboard()->postJson('/api/dashboard/user/register',
+            $this->staffPayload() + ['phoneNumber' => '555-0100'],
+            ['x-store-hash' => self::STORE_HASH]);
+
+        $response->assertStatus(422)->assertJsonValidationErrors(['phoneNumber']);
+        $this->assertStringNotContainsString('SQLSTATE', $response->getContent());
+        $this->assertFalse(DB::connection('central')->table('users')->where('email', 'new.staff@example.com')->exists());
+    }
+
+    public function test_an_existing_account_keeps_its_own_phone_number_when_given_access(): void
+    {
+        DB::connection('central')->table('users')->where('id', $this->other->id)->update(['phone_number' => '555-0100']);
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+
+        // Same person (same email) and same number: not a duplicate.
+        $response = $this->dashboard()->postJson('/api/dashboard/user/register',
+            ['email' => $this->other->email, 'phoneNumber' => '555-0100'] + $this->staffPayload(),
+            ['x-store-hash' => self::STORE_HASH]);
+
+        $this->assertArrayNotHasKey('phoneNumber', $response->json('errors') ?? []);
+    }
+
+    public function test_select_store_validates_against_central_stores_and_allows_owners_and_members_only(): void
+    {
+        foreach ([[$this->owner, 200], [$this->staff, 200]] as [$user, $status]) {
+            Sanctum::actingAs($user, ['*'], 'sanctum');
+            $this->dashboard()->postJson('/api/dashboard/stores/select-store', ['storeId' => self::STORE_ID], $this->headers())
+                ->assertStatus($status);
+        }
+
+        $outsider = $this->user('outsider@example.com', 3);
+        Sanctum::actingAs($outsider, ['*'], 'sanctum');
+        $this->dashboard()->postJson('/api/dashboard/stores/select-store', ['storeId' => self::STORE_ID], $this->headers())
+            ->assertStatus(403);
+        $this->dashboard()->postJson('/api/dashboard/stores/select-store', ['storeId' => 999], $this->headers())
+            ->assertStatus(422);
+    }
+
+    public function test_track_visit_returns_a_controlled_response_instead_of_a_missing_table_error(): void
+    {
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+        $this->dashboard()->postJson('/api/dashboard/track-visit', [], $this->headers())->assertStatus(410);
+    }
+
+    public function test_old_commands_fail_visibly_without_a_trusted_store(): void
+    {
+        // import:products needs an active store for its ID to connect to.
+        $this->artisan('import:products', ['storeId' => 4242, 'progressKey' => 'k', 'filePath' => 'missing.csv'])
+            ->assertExitCode(1);
+        // Retired: replaced by cart:send-abandoned-reminders.
+        $this->artisan('cart:send-abandoned-emails')->assertExitCode(1);
     }
 
     public function test_staff_without_add_users_cannot_create_staff(): void

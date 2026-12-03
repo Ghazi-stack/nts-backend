@@ -248,6 +248,18 @@ class CurrencyModuleTest extends TestCase
         $this->assertNotNull($rows['EUR']->rate_updated_at);
     }
 
+    public function test_scheduled_refresh_fails_visibly_when_the_rate_provider_is_down(): void
+    {
+        $this->gbpDefault();
+        $eur = $this->currency('EUR', ['exchange_rate' => 1.1, 'auto_update' => true]);
+        Http::fake(['api.frankfurter.dev/*' => Http::response(['message' => 'down'], 500)]);
+
+        // Nothing could be refreshed: a failed run, not "Done".
+        $this->artisan('currencies:update-rates')->assertExitCode(1);
+
+        $this->assertSame('1.100000', $eur->refresh()->exchange_rate);
+    }
+
     public function test_provider_failure_keeps_previous_rate_and_records_error(): void
     {
         $this->gbpDefault();
@@ -572,6 +584,12 @@ class CurrencyModuleTest extends TestCase
             $table->softDeletes();
             $table->timestamps();
         });
+        Schema::connection('tenant')->create('billing_information', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('store_id');
+            $table->string('email')->nullable();
+            $table->timestamps();
+        });
         foreach (['order_items', 'payments', 'customer_messages'] as $name) {
             Schema::connection('tenant')->create($name, function (Blueprint $table) {
                 $table->id();
@@ -591,8 +609,13 @@ class CurrencyModuleTest extends TestCase
 
     private function insertOrder(string $number, array $attrs): void
     {
+        $billingInformationId = DB::connection('tenant')->table('billing_information')->insertGetId([
+            'store_id' => self::STORE_ID, 'email' => 'shopper@example.test',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
         DB::connection('tenant')->table('orders')->insert(array_merge([
             'store_id' => self::STORE_ID, 'order_number' => $number, 'status' => 'pending',
+            'billing_information_id' => $billingInformationId,
             'total_amount' => 200, 'shipping_cost' => 10,
             'currency_code' => 'GBP', 'currency_symbol' => '£', 'exchange_rate' => 1,
             'created_at' => now(), 'updated_at' => now(),
@@ -612,8 +635,9 @@ class CurrencyModuleTest extends TestCase
         // Legacy order without display fields.
         $this->insertOrder('600060', []);
 
-        $this->web('/api/web/orders/order-detail?orderId=600059')
-            ->assertOk()
+        $response = $this->web('/api/web/orders/order-detail?orderId=600059&email=shopper%40example.test');
+        $this->assertSame(200, $response->status(), $response->getContent());
+        $response
             ->assertJsonPath('data.currencyCode', 'GBP')
             ->assertJsonPath('data.displayCurrencyCode', 'EUR')
             ->assertJsonPath('data.displayCurrencySymbol', '€')
@@ -622,8 +646,9 @@ class CurrencyModuleTest extends TestCase
             ->assertJsonPath('data.displayTotalAmount', 240.44)
             ->assertJsonPath('data.displayShippingCost', 12.02);
 
-        $this->web('/api/web/orders/order-detail?orderId=600060')
-            ->assertOk()
+        $response = $this->web('/api/web/orders/order-detail?orderId=600060&email=shopper%40example.test');
+        $this->assertSame(200, $response->status(), $response->getContent());
+        $response
             ->assertJsonPath('data.displayCurrencyCode', 'GBP')
             ->assertJsonPath('data.isDisplayOnlyCurrency', false)
             ->assertJsonPath('data.displayTotalAmount', 200);

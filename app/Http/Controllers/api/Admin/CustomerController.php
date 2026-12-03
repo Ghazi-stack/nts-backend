@@ -534,7 +534,9 @@ class CustomerController extends Controller
                 ->isEnabled($storeId, 'account_created');
 
             if (!empty($customer->email) && $rawPassword) {
-                $storeUser = User::create([
+                // ECOMAPI-12: shopper logins live in the tenant database; on
+                // api/dashboard/* the User model would otherwise use central.
+                $storeUser = User::on('tenant')->create([
                     'name'        => trim(($customer->first_name ?? '') . ' ' . ($customer->last_name ?? '')),
                     'email'       => $customer->email,
                     'password'    => Hash::make($rawPassword),
@@ -655,6 +657,25 @@ class CustomerController extends Controller
                     'status' => false,
                     'message' => 'Store not selected or token invalid.'
                 ], 400);
+            }
+
+            // Storefront (/web/customers/update-customer/{id}): a shopper may
+            // only update their own customer record, and never the fields a
+            // merchant controls (store credit, group, forced reset, tax code).
+            if ($request->is('api/web/*')) {
+                $shopper = auth('sanctum')->user();
+                if (!$shopper || (int) $shopper->customer_id !== (int) $id) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'You can only update your own account.',
+                    ], 403);
+                }
+                foreach (['storeCredit', 'customerGroup', 'forcePasswordReset', 'taxExemptCode', 'notes'] as $merchantField) {
+                    $request->request->remove($merchantField);
+                    if ($request->isJson()) {
+                        $request->json()->remove($merchantField);
+                    }
+                }
             }
 
             $customer = Customer::with('addresses')->where('store_id', $storeId)->findOrFail($id);

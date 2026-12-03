@@ -33,6 +33,13 @@ return [
     |
     */
 
+    /*
+    | Base64-encoded 32-byte key for the per-store tenant DB credentials
+    | stored encrypted in the central registry (TenantCredentialCrypt).
+    | Read through config so it survives `php artisan config:cache`.
+    */
+    'tenant_credentials_key' => env('TENANT_CREDENTIALS_KEY'),
+
     'connections' => [
 
         'sqlite' => [

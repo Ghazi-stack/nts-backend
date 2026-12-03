@@ -108,15 +108,15 @@ class SendAbandonedCartEmailJob implements ShouldQueue
                 );
             }
 
-            $storePath = rtrim(
-                $store->base_url ?: config('app.frontend_url', ''),
-                '/'
-            );
+            $storePath = rtrim((string) $store->base_url, '/');
 
             if ($storePath === '') {
-                throw new \RuntimeException(
-                    'No frontend URL is configured for this store.'
-                );
+                Log::warning('Abandoned cart email skipped: store base URL is missing.', [
+                    'store_hash' => $this->storeHash,
+                    'store_id' => $this->storeId,
+                ]);
+
+                return;
             }
 
             $checkoutLink = $storePath . '/checkout';

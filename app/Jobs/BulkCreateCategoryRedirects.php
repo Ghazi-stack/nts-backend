@@ -17,36 +17,59 @@ class BulkCreateCategoryRedirects implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    public $timeout = 3600;
-    public $tries = 1;
+    public $timeout = 3300;
+    public $tries = 3;
+    public $backoff = [60, 300, 900];
 
     protected $storeId;
     protected $progressKey;
     protected $setting;
-    protected $tenantDatabase;
+    /** Store whose tenant database the job runs against (its registry credentials). */
+    protected $storeHash;
     protected $domain;
     protected $redirectType;
     /** true = also update URLs the merchant customized; false = only non-customized URLs. */
     protected $updateAll;
 
-    public function __construct($storeId, $progressKey, $setting, $tenantDatabase = null, $domain = null, $redirectType = 'dynamic', $updateAll = true)
+    public function __construct($storeId, $progressKey, $setting, $storeHash = null, $domain = null, $redirectType = 'dynamic', $updateAll = true)
     {
         $this->storeId = $storeId;
         $this->progressKey = $progressKey;
         $this->setting = (object) $setting;
-        $this->tenantDatabase = $tenantDatabase;
+        $this->storeHash = $storeHash;
         $this->domain = $domain;
         $this->redirectType = $redirectType;
         $this->updateAll = (bool) $updateAll;
     }
 
+    /**
+     * Runs connected to the store's tenant database with that store's own
+     * registry credentials (not the shared login), restored afterwards.
+     */
+    public function middleware(): array
+    {
+        if (!$this->storeHash) {
+            throw new \RuntimeException('Redirect job has no store context.');
+        }
+
+        return [new \App\Jobs\Middleware\RunInTenant($this->storeHash)];
+    }
+
+    /** The job stopped: progress shows failed, not processing forever. */
+    public function failed(\Throwable $e): void
+    {
+        $previous = Cache::get($this->progressKey, []);
+        Cache::put($this->progressKey, [
+            'current' => $previous['current'] ?? 0,
+            'total'   => $previous['total'] ?? 0,
+            'created' => $previous['created'] ?? 0,
+            'status'  => 'failed',
+        ], 7200);
+    }
+
     public function handle()
     {
-        if ($this->tenantDatabase) {
-            config(['database.connections.tenant.database' => $this->tenantDatabase]);
-            DB::purge('tenant');
-            DB::reconnect('tenant');
-        }
+        // Connected to the store's tenant database by middleware() below.
 
         $created = 0;
         $processed = 0;

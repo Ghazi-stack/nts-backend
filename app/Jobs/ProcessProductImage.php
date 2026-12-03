@@ -4,7 +4,6 @@ namespace App\Jobs;
 
 use App\Models\ProductImage;
 use Illuminate\Bus\Queueable;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -22,7 +21,8 @@ class ProcessProductImage implements ShouldQueue
         public $imageValue,
         public $storeId,
         public $productName,
-        public $productSlug
+        public $productSlug,
+        public ?int $legacyStoreId = null
     ) {}
 
     public function handle()
@@ -37,54 +37,31 @@ class ProcessProductImage implements ShouldQueue
             ============================== */
             if (filter_var($this->imageValue, FILTER_VALIDATE_URL)) {
 
-                $response = Http::timeout(12)
-                    ->connectTimeout(5)
-                    ->retry(1, 200)
-                    ->withHeaders([
-                        'User-Agent' => 'Mozilla/5.0',
-                        'Accept' => 'image/*',
-                    ])
-                    ->withOptions([
-                        'verify' => false,
-                    ])
-                    ->get($this->imageValue);
+                // ECOMAPI-13: SSRF-safe fetch (public hosts only, TLS
+                // verified, redirects re-validated, size capped).
+                $fetched = app(\App\Services\SafeImageFetcher::class)->fetch($this->imageValue, 12, 1);
 
-                if (
-                    !$response->successful() ||
-                    !str_starts_with($response->header('Content-Type'), 'image/')
-                ) {
+                if ($fetched === null) {
                     return;
                 }
 
-                $originalName = pathinfo(
-                    parse_url($this->imageValue, PHP_URL_PATH),
-                    PATHINFO_FILENAME
+                $extension = \App\Services\SafeImageFetcher::extensionFor(
+                    pathinfo((string) parse_url($this->imageValue, PHP_URL_PATH), PATHINFO_EXTENSION),
+                    $fetched['contentType']
                 );
-
-                $extension = pathinfo(
-                    parse_url($this->imageValue, PHP_URL_PATH),
-                    PATHINFO_EXTENSION
-                );
-
-                if (!$extension) {
-                    $mime = $response->header('Content-Type');
-                    $extension = explode('/', $mime)[1] ?? 'jpg';
-                }
 
                 $slug = Str::slug($this->productSlug ?: $this->productName);
                 $slug = substr($slug, 0, 50);
 
                 $fileName = $slug . '-' . uniqid() . '.' . $extension;
 
-                $savedPath = "product_images/{$this->productId}/{$fileName}";
-
-                $uploaded = Storage::disk('s3')->put(
-                    $savedPath,
-                    $response->body(),
-                    [
-                        'ContentType' => $response->header('Content-Type') ?? 'image/jpeg',
-                    ]
+                // Store-scoped key: product IDs repeat across stores.
+                if (!$this->legacyStoreId) throw new \RuntimeException('Image job requires central legacy_store_id.');
+                $savedPath = app(\App\Services\StoreScopedMedia::class)->put(
+                    $fetched['body'], 'product_images', $this->legacyStoreId, (int) $this->productId,
+                    $fileName, ['ContentType' => $fetched['contentType'] ?: 'image/jpeg']
                 );
+                $uploaded = true;
             }
 
             /* ==============================
@@ -92,28 +69,26 @@ class ProcessProductImage implements ShouldQueue
             ============================== */
             else {
 
-                $localPath = public_path('product_images/' . $this->imageValue);
+                // ECOMAPI-13: confined to public/product_images (no ../).
+                $localPath = app(\App\Services\SafeImageFetcher::class)->localImagePath((string) $this->imageValue);
 
-                if (!file_exists($localPath)) {
+                if ($localPath === null) {
                     return;
                 }
 
-                $extension = pathinfo($this->imageValue, PATHINFO_EXTENSION) ?: 'jpg';
+                $extension = strtolower(pathinfo($localPath, PATHINFO_EXTENSION));
 
                 $slug = Str::slug($this->productSlug ?: $this->productName);
                 $slug = substr($slug, 0, 50);
 
                 $fileName = $slug . '-' . uniqid() . '.' . $extension;
 
-                $savedPath = "product_images/{$this->productId}/{$fileName}";
-
-                $uploaded = Storage::disk('s3')->put(
-                    $savedPath,
-                    fopen($localPath, 'r'),
-                    [
-                        'ContentType' => mime_content_type($localPath) ?: 'image/jpeg',
-                    ]
+                if (!$this->legacyStoreId) throw new \RuntimeException('Image job requires central legacy_store_id.');
+                $savedPath = app(\App\Services\StoreScopedMedia::class)->put(
+                    file_get_contents($localPath), 'product_images', $this->legacyStoreId, (int) $this->productId,
+                    $fileName, ['ContentType' => mime_content_type($localPath) ?: 'image/jpeg']
                 );
+                $uploaded = true;
             }
 
             /* ==============================
@@ -136,7 +111,10 @@ class ProcessProductImage implements ShouldQueue
             }
 
         } catch (\Throwable $e) {
-            // silent fail
+            // Fail visibly: report it and let the queue retry ($tries) and
+            // record the failure, instead of completing without an image.
+            report($e);
+            throw $e;
         }
     }
 }

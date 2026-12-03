@@ -21,6 +21,38 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 class Product extends Model
 {
     use HasFactory;
+    use \App\Models\Concerns\BumpsProductCache;
+
+    protected static function booted(): void
+    {
+        // product_images are removed by the tenant FK cascade, so capture
+        // their object keys before deleting the parent and dispatch cleanup
+        // only after the cascade has removed the references.
+        static::deleting(function (Product $product): void {
+            $pending = [];
+            foreach ($product->images()->get() as $image) {
+                foreach (['path', 'url'] as $attribute) {
+                    $stored = $image->getAttribute($attribute);
+                    if ($stored) $pending[] = $stored;
+                }
+            }
+            $product->setRelation('_pending_product_media_cleanup', $pending);
+        });
+
+        static::deleted(function (Product $product): void {
+            $legacyStoreId = function_exists('current_legacy_store_id') ? current_legacy_store_id() : null;
+            $storeHash = function_exists('current_store_hash') ? current_store_hash() : null;
+            if (!$legacyStoreId || !$storeHash) return;
+
+            foreach ($product->getRelation('_pending_product_media_cleanup') ?? [] as $stored) {
+                $key = app(\App\Services\StoreScopedMedia::class)->ownedKey($stored, $legacyStoreId);
+                if ($key && str_contains($key, '/product_images/')) {
+                    \App\Jobs\DeleteStoreMediaObject::dispatch($storeHash, $legacyStoreId, $key)->afterCommit();
+                }
+            }
+            $product->unsetRelation('_pending_product_media_cleanup');
+        });
+    }
 
     protected $connection = 'tenant';
     

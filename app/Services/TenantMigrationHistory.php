@@ -36,6 +36,19 @@ class TenantMigrationHistory
             });
         }
 
+        // Older provisioning wrote `.php` into one migration history value,
+        // although Laravel's repository uses the filename without it. Repair
+        // that compatibility row in place so it is not executed again.
+        foreach ($tenant->table(self::TABLE)->where('migration', 'like', '%.php')->get(['id', 'migration']) as $row) {
+            $normalized = preg_replace('/\.php$/i', '', (string) $row->migration);
+            if ($tenant->table(self::TABLE)->where('migration', $normalized)->exists()) {
+                // Both values identify the same migration; retain one record.
+                $tenant->table(self::TABLE)->where('id', $row->id)->delete();
+                continue;
+            }
+            $tenant->table(self::TABLE)->where('id', $row->id)->update(['migration' => $normalized]);
+        }
+
         // Existing installations may have tenant history in Laravel's default
         // `migrations` table. Copy only missing rows; retain the source table.
         if ($schema->hasTable('migrations')) {
@@ -43,12 +56,17 @@ class TenantMigrationHistory
             if ($schema->hasColumn('migrations', 'migration') && $schema->hasColumn('migrations', 'batch')) {
                 $source->orderBy('id')->chunk(500, function ($rows) use ($tenant) {
                     foreach ($rows as $row) {
+                        // Some legacy runners stored the filename extension
+                        // in the history value. Laravel's migration repository
+                        // stores the basename without `.php`; normalize while
+                        // preserving the old source table and batch.
+                        $migrationName = preg_replace('/\.php$/i', '', (string) $row->migration);
                         $exists = $tenant->table(self::TABLE)
-                            ->where('migration', $row->migration)
+                            ->where('migration', $migrationName)
                             ->exists();
                         if (!$exists) {
                             $tenant->table(self::TABLE)->insert([
-                                'migration' => $row->migration,
+                                'migration' => $migrationName,
                                 'batch' => $row->batch,
                             ]);
                         }

@@ -3,9 +3,13 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use App\Models\Concerns\QueuesStoreMediaCleanup;
 
 class RedirectActivityLog extends Model
 {
+    use QueuesStoreMediaCleanup;
+
+    protected array $storeMediaAttributes = ['s3_path' => 'redirect_exports'];
     protected $connection = 'tenant';
 
     protected $table = 'redirect_activity_logs';

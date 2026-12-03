@@ -93,6 +93,58 @@ class TenantCredentialResolver
     }
 
     /**
+     * Run $callback connected to one store's tenant database, for work that
+     * runs outside the request's tenant middleware: queued jobs, commands,
+     * after-response callbacks.
+     *
+     * The store's own registry credentials are used (never the shared
+     * application login). The tenant connection is the default connection
+     * while the callback runs. Afterwards the previous tenant configuration
+     * and default connection are restored, so this is safe both in a worker
+     * (no previous tenant) and nested inside a request.
+     *
+     * @template T
+     * @param  callable(object $store): T  $callback
+     * @return T
+     */
+    public function runForStoreHash(string $storeHash, callable $callback): mixed
+    {
+        $previousConfig = config('database.connections.tenant');
+        $previousDefault = DB::getDefaultConnection();
+
+        try {
+            $store = $this->connectByStoreHash($storeHash);
+            DB::setDefaultConnection('tenant');
+
+            return $callback($store);
+        } finally {
+            DB::setDefaultConnection($previousDefault);
+            DB::purge('tenant');
+            config(['database.connections.tenant' => $previousConfig]);
+        }
+    }
+
+    /**
+     * runForStoreHash() for an operational store ID (stores.legacy_store_id).
+     *
+     * @throws RuntimeException when no active store has that ID
+     */
+    public function runForStoreId(int $storeId, callable $callback): mixed
+    {
+        $storeHash = DB::connection('central')
+            ->table('stores')
+            ->where('legacy_store_id', $storeId)
+            ->where('provisioning_status', 'active')
+            ->value('store_hash');
+
+        if (!is_string($storeHash) || $storeHash === '') {
+            throw new RuntimeException('No active store has this store ID.');
+        }
+
+        return $this->runForStoreHash($storeHash, $callback);
+    }
+
+    /**
      * Disconnect tenant access and clear runtime credentials.
      */
     public function disconnect(): void

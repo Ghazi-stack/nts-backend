@@ -24,3 +24,8 @@ composer.lock
 /public/debug
 /database/migrations/tenant.zip
 /database/migrations.zip
+/public/blog_images/
+/public/logos/
+/public/category_images/
+/public/carousel_images/
+/public/test_images/

@@ -12,7 +12,20 @@ class SendAbandonedCartEmails extends Command
     protected $signature   = 'cart:send-abandoned-emails';
     protected $description = 'Send abandoned cart emails to users (1hr, 24hr, 48hr)';
 
-    public function handle(): void
+    public function handle(): int
+    {
+        // Retired: this command never connected to a store's tenant database
+        // (carts are tenant data), so it cannot run. It is not scheduled;
+        // cart:send-abandoned-reminders (scheduled every five minutes) loops
+        // the active stores, connects each tenant and sends these emails.
+        // The name is kept so an external caller fails visibly, not silently.
+        $this->error('cart:send-abandoned-emails is retired. Use cart:send-abandoned-reminders.');
+
+        return self::FAILURE;
+    }
+
+    /** Previous implementation, not reachable; kept for reference. */
+    private function legacyHandle(): void
     {
         $this->info('Checking abandoned cart emails...');
 

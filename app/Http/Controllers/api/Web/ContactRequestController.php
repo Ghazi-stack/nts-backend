@@ -78,8 +78,8 @@ class ContactRequestController extends Controller
             ]);
 
             // Send Email
-             $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
-            Mail::to($adminEmail)->send(new ContactRequestMail($contactRequest));
+             $adminEmail = config('mail.admin_notification_address');
+            if ($adminEmail) Mail::to($adminEmail)->send(new ContactRequestMail($contactRequest));
 
             return response()->json([
                 'status'  => true,
@@ -105,6 +105,11 @@ class ContactRequestController extends Controller
      */
     public function show(ContactRequest $contactRequest): JsonResponse
     {
+        // Route-model binding is not store-scoped: only this store's requests.
+        if ((int) $contactRequest->store_id !== (int) current_store_id()) {
+            return response()->json(['status' => false, 'message' => 'Not found.'], 404);
+        }
+
         return response()->json([
             'status' => true,
             'data'   => new ContactRequestResource($contactRequest)

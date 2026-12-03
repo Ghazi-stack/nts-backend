@@ -31,14 +31,17 @@ class StoreController extends Controller
     public function selectStore(Request $request)
     {
         $request->validate([
-            'storeId' => 'required|exists:stores,id',
+            // stores is central; the default connection here is the tenant.
+            'storeId' => 'required|integer|exists:central.stores,id',
         ]);
 
         $user = $request->user();
         $storeId = (int) $request->storeId;
 
         // ✅ Check if this store is assigned to the user
-        if (!$user->stores->contains($storeId)) {
+        // Owned by the user, or assigned to them (store_user).
+        $isOwner = Store::on('central')->where('id', $storeId)->where('user_id', $user->id)->exists();
+        if (!$isOwner && !$user->stores->contains($storeId)) {
             return response()->json([
                 'status' => false,
                 'message' => 'Unauthorized: Store not assigned to user.'

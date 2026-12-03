@@ -59,9 +59,8 @@ class CarouselController extends Controller
                 $imageUrl = null;
                 if ($request->hasFile("slides.$index.image")) {
                     $file = $request->file("slides.$index.image");
-                    $imageName = time().'_'.uniqid().'.'.$file->getClientOriginalExtension();
-                    $file->move(public_path('carousel_images'), $imageName);
-                    $imageUrl = url('carousel_images/'.$imageName);
+                    // Persistent storage (S3): public/ is replaced on every deployment.
+                    $imageUrl = app(\App\Services\PersistentMedia::class)->store($file, 'carousel_images', (int) $storeId);
                 }
 
                 $carousel = Carousel::create([
@@ -124,16 +123,11 @@ class CarouselController extends Controller
                 $imageUrl = null;
                 if ($request->hasFile("slides.$index.image")) {
                     $file = $request->file("slides.$index.image");
-                    $imageName = time().'_'.uniqid().'.'.$file->getClientOriginalExtension();
-                    $file->move(public_path('carousel_images'), $imageName);
-                    $imageUrl = url('carousel_images/'.$imageName);
+                    // Persistent storage (S3): public/ is replaced on every deployment.
+                    $imageUrl = app(\App\Services\PersistentMedia::class)->store($file, 'carousel_images', (int) $storeId);
                 }
 
                 if($carousel){
-                    if($imageUrl && $carousel->image_url){
-                        $oldFile = public_path('carousel_images/'.basename($carousel->image_url));
-                        if(file_exists($oldFile)) unlink($oldFile);
-                    }
                     $carousel->update([
                         'heading'=>$validated['heading'] ?? $carousel->heading,
                         'text'=>$validated['text'] ?? $carousel->text,
@@ -186,10 +180,6 @@ class CarouselController extends Controller
             if($carousels->isEmpty()) return response()->json(['status'=>false,'message'=>'No matching carousel items found'],404);
 
             foreach($carousels as $carousel){
-                if($carousel->image_url){
-                    $oldFile = public_path('carousel_images/'.basename($carousel->image_url));
-                    if(file_exists($oldFile)) unlink($oldFile);
-                }
                 $carousel->delete();
             }
 

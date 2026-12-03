@@ -18,6 +18,7 @@ class StripeWebhookEvent extends Model
         'stripe_account_id',
         'livemode',
         'source',
+        'claim_token',
         'processed_at',
     ];
 

@@ -114,6 +114,9 @@ class StripeConnectWebhookController extends Controller
                 return response()->json(['error' => 'Event is being processed.'], 409);
             }
             $claimedEventId = (string) $event->id;
+            if (!$ledger->ownsClaim($storeId, $claimedEventId)) {
+                return response()->json(['error' => 'Event claim ownership was lost.'], 409);
+            }
 
             if ($event->type === 'account.application.deauthorized') {
                 // The merchant revoked access in Stripe: close every local
@@ -141,6 +144,17 @@ class StripeConnectWebhookController extends Controller
             if (is_string($intentId) && str_starts_with($intentId, 'pi_')) {
                 $payment = Payment::where('stripe_session_id', $intentId)->first();
 
+                // The payment must belong to an order of this store.
+                if ($payment && $payment->order && (int) $payment->order->store_id !== (int) $storeId) {
+                    $payment = null;
+                }
+
+                // ECOMAPI-14: never apply an intent in a different currency.
+                if ($payment && ($object->object ?? null) === 'payment_intent'
+                    && !\App\Services\StripeWebhookPaymentGuard::intentMatchesPayment($payment, $object, (string) $event->id)) {
+                    $payment = null;
+                }
+
                 if ($payment) {
                     $expectedAccount = $payment->stripe_account_id ?: $store->stripe_account_id;
                     if (!$expectedAccount || !hash_equals((string) $expectedAccount, (string) $accountId)) {
@@ -149,7 +163,9 @@ class StripeConnectWebhookController extends Controller
                             'payment_id' => $payment->id,
                         ]);
                         // Deliberately ignored: record it so redelivery is a no-op.
-                        $ledger->markProcessed($storeId, $claimedEventId);
+                        if (!$ledger->markProcessed($storeId, $claimedEventId)) {
+                            return response()->json(['error' => 'Event claim ownership was lost.'], 409);
+                        }
                         $claimedEventId = null;
 
                         return response()->json(['received' => true]);
@@ -157,15 +173,17 @@ class StripeConnectWebhookController extends Controller
                     if ($event->type === 'charge.refunded') {
                         app(StripeRefundWebhookRecorder::class)->record($payment, $object, $storeId);
                     } elseif ($event->type === 'payment_intent.amount_capturable_updated') {
-                        if ($payment->payment_status !== 'completed') {
+                        if (\App\Services\StripeWebhookPaymentGuard::paymentIsOpen($payment)) {
                             $payment->update(['payment_status' => 'authorized']);
                         }
                     } elseif ($event->type === 'payment_intent.succeeded') {
-                        if ($payment->payment_status !== 'completed') {
+                        // ECOMAPI-14: a late success must not reopen a refunded
+                        // or cancelled payment or move a shipped order.
+                        if (\App\Services\StripeWebhookPaymentGuard::paymentIsOpen($payment)) {
                             $payment->update(['payment_status' => 'completed']);
                             $order = $payment->order;
 
-                            if ($order) {
+                            if (\App\Services\StripeWebhookPaymentGuard::orderAwaitsPayment($order)) {
                                 $previousStatus = $order->status;
                                 $order->update(['status' => 'Awaiting Fulfillment']);
 
@@ -207,13 +225,17 @@ class StripeConnectWebhookController extends Controller
                     } elseif ($event->type === 'payment_intent.canceled') {
                         if (in_array($payment->payment_status, ['pending', 'authorized'], true)) {
                             $payment->update(['payment_status' => 'expired']);
-                            $payment->order?->update(['status' => 'Payment Expired']);
+                            if (\App\Services\StripeWebhookPaymentGuard::orderAwaitsPayment($payment->order)) {
+                                $payment->order->update(['status' => 'Payment Expired']);
+                            }
                         }
                     } elseif ($event->type === 'payment_intent.payment_failed') {
-                        if ($payment->payment_status !== 'completed') {
+                        if (\App\Services\StripeWebhookPaymentGuard::paymentIsOpen($payment)) {
                             $alreadyFailed = $payment->payment_status === 'failed';
                             $payment->update(['payment_status' => 'failed']);
-                            $payment->order?->update(['status' => 'Payment Failed']);
+                            if (\App\Services\StripeWebhookPaymentGuard::orderAwaitsPayment($payment->order)) {
+                                $payment->order->update(['status' => 'Payment Failed']);
+                            }
 
                             // System log once (Stripe may retry the same event).
                             if (!$alreadyFailed) {
@@ -239,7 +261,9 @@ class StripeConnectWebhookController extends Controller
                 }
             }
 
-            $ledger->markProcessed($storeId, $claimedEventId);
+            if (!$ledger->markProcessed($storeId, $claimedEventId)) {
+                return response()->json(['error' => 'Event claim ownership was lost.'], 409);
+            }
             $claimedEventId = null;
 
             return response()->json(['received' => true]);
@@ -248,7 +272,14 @@ class StripeConnectWebhookController extends Controller
             if ($claimedEventId !== null && $storeId !== null) {
                 try {
                     $ledger->release($storeId, $claimedEventId);
-                } catch (\Throwable) {
+                } catch (\Throwable $releaseError) {
+                    // The event stays claimed: Stripe's redeliveries are then
+                    // refused as in progress. Make it visible for follow-up.
+                    report($releaseError);
+                    Log::critical('Stripe Connect webhook claim could not be released; redeliveries of this event are refused until the claim goes stale.', [
+                        'store_id' => $storeId,
+                        'event_id' => $claimedEventId,
+                    ]);
                 }
             }
 

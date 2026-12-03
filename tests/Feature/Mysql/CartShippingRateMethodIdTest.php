@@ -179,15 +179,50 @@ class CartShippingRateMethodIdTest extends MysqlIntegrationTestCase
         }
         $this->assertSame(0, DB::table('cart_shipping_rates')->count());
 
-        // Saved without a method (older clients): no id is invented.
+        // Without a method the server cannot price the rate: rejected, nothing saved.
         $saved = app(CartController::class)->saveShippingRate($this->request('POST', '/x', [
             'country' => 'US', 'state' => 'CA', 'zip' => '93313',
             'service_type' => 'flat_rate', 'method_type' => 'flat_rate', 'total_charge' => 12.5,
         ]));
-        $this->assertSame(201, $saved->status(), $saved->getContent());
+        $this->assertSame(422, $saved->status(), $saved->getContent());
+        $this->assertSame(0, DB::table('cart_shipping_rates')->count());
+
+        // A legacy row saved before methods were required: no id is invented.
+        $cartId = (int) DB::table('carts')->value('id');
+        DB::table('cart_shipping_rates')->insert([
+            'store_id' => self::STORE_ID, 'user_id' => $this->shopper->id, 'cart_ids' => json_encode([$cartId]),
+            'country' => 'US', 'state' => 'CA', 'zip' => '93313', 'service_type' => 'flat_rate',
+            'method_type' => 'flat_rate', 'total_charge' => 12.5, 'created_at' => now(), 'updated_at' => now(),
+        ]);
         $fetched = app(CartController::class)->getShippingRate($this->request('GET', '/x'))->getData(true)['data'];
         $this->assertNull($fetched['method_id']);
         $this->assertNull($fetched['rate']['method_id']);
+    }
+
+    public function test_camel_case_rate_from_the_checkout_rates_api_is_accepted(): void
+    {
+        Sanctum::actingAs($this->shopper);
+        DB::table('carts')->insert([
+            'store_id' => self::STORE_ID, 'user_id' => $this->shopper->id, 'product_id' => $this->productId,
+            'quantity' => 1, 'isdraftcart' => 0, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        // A rate object exactly as GET checkout rates returns it (camelCase).
+        $saved = app(CartController::class)->saveShippingRate($this->request('POST', '/x', [
+            'countryCode' => 'US', 'state' => 'CA', 'zip' => '93313',
+            'rate' => ['methodId' => self::METHOD_ID, 'serviceType' => 'flat_rate', 'methodType' => 'flat_rate', 'totalCharge' => 0.01],
+        ]));
+        $this->assertSame(201, $saved->status(), $saved->getContent());
+        $row = DB::table('cart_shipping_rates')->first();
+        $this->assertSame(self::METHOD_ID, (int) $row->shipping_method_id);
+        $this->assertEqualsWithDelta(12.5, (float) $row->total_charge, 0.001, 'The client total is ignored; the server quote is stored.');
+
+        // Top-level camelCase methodId; another store's method is still rejected.
+        $rejected = app(CartController::class)->saveShippingRate($this->request('POST', '/x', [
+            'countryCode' => 'US', 'methodId' => self::OTHER_METHOD_ID,
+        ]));
+        $this->assertSame(422, $rejected->status());
+        $this->assertSame(self::METHOD_ID, (int) DB::table('cart_shipping_rates')->value('shipping_method_id'));
     }
 
     private function assertOrderCalculateMatches(int $methodId): void

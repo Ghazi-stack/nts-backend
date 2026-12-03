@@ -302,7 +302,7 @@ class AuthController extends Controller
     //                     ];
     //                 })->values();
 
-    //             $token = $user->createToken('auth_token')->plainTextToken;
+    //             $token = $user->createToken('auth_token', ['*'], now()->addDay())->plainTextToken; // bounded like a login token
 
     //             $publicStore = [
     //                 'id'         => $registryStore->id,
@@ -473,7 +473,7 @@ class AuthController extends Controller
     //                 'hkinza575@gmail.com'
     //             );
 
-    //             Mail::to($adminEmail)->send(
+    //             if ($adminEmail) Mail::to($adminEmail)->send(
     //                 new UserRegistrationMail($user, $store->id)
     //             );
     //         } catch (\Throwable $mailError) {
@@ -483,7 +483,7 @@ class AuthController extends Controller
     //             ]);
     //         }
 
-    //         $token = $user->createToken('auth_token')->plainTextToken;
+    //         $token = $user->createToken('auth_token', ['*'], now()->addDay())->plainTextToken; // bounded like a login token
     //         $expireAt = Carbon::now()->addDays(1)->format('Y-m-d H:i:s');
 
     //         return response()->json([
@@ -541,12 +541,22 @@ class AuthController extends Controller
                 $this->applyRolePreset($request);
             }
 
+            // central users.phone_number is unique: a duplicate is a validation
+            // error, not a 500. An existing account (same email) being given
+            // access to a store keeps its own number.
+            $existingCentralUserId = is_string($request->input('email'))
+                ? CentralUser::on('central')->where('email', $request->input('email'))->value('id')
+                : null;
+
             $validator = Validator::make($request->all(), [
                 'role'         => ['nullable', 'string', Rule::in(Permission::ROLES)],
                 'firstName'    => 'required|string|max:100',
                 'lastName'     => 'nullable|string|max:100',
                 'email'        => 'required|email',
-                'phoneNumber'  => 'nullable|string|max:20',
+                'phoneNumber'  => [
+                    'nullable', 'string', 'max:20',
+                    Rule::unique('central.users', 'phone_number')->ignore($existingCentralUserId),
+                ],
                 'password'     => $userRole === 1
                     ? 'required|string|min:6'
                     : 'nullable|string|min:6',
@@ -644,7 +654,7 @@ class AuthController extends Controller
             if ($userRole !== 1) {
                 // BigCommerce: only the store owner or a user with Add Users
                 // can create store users.
-                if ($denied = $this->denyStaffCreationUnlessAllowed($registryStoreId)) {
+                if ($denied = $this->denyStaffCreationUnlessAllowed($registryStoreId, (array) $request->input('permissions', []))) {
                     return $denied;
                 }
 
@@ -767,7 +777,9 @@ class AuthController extends Controller
                         ];
                     })->values();
 
-                $token = $user->createToken('auth_token')->plainTextToken;
+                // The invited user signs in themselves (store access email). The
+                // inviter never receives a token for the account they added.
+                $token = null;
 
                 $publicStore = [
                     'id'         => $registryStore->id,
@@ -783,7 +795,7 @@ class AuthController extends Controller
                         ? 'Existing user added to store with permissions. Store access email sent.'
                         : 'Staff user registered successfully. Store access email sent.',
                     'token'       => $token,
-                    'expireAt'    => Carbon::now()->addDays(1)->format('Y-m-d H:i:s'),
+                    'expireAt'    => null,
                     'user'        => new UserResource($user),
                     'store'       => $publicStore,
                     'stores'      => [$publicStore],
@@ -935,12 +947,9 @@ class AuthController extends Controller
                     new UserRegistrationMail($user, $store->id)
                 );
 
-                $adminEmail = env(
-                    'MAIL_FROM_SB_ADMIN',
-                    'hkinza575@gmail.com'
-                );
+                $adminEmail = config('mail.admin_notification_address');
 
-                Mail::to($adminEmail)->send(
+                if ($adminEmail) Mail::to($adminEmail)->send(
                     new UserRegistrationMail($user, $store->id)
                 );
             } catch (\Throwable $mailError) {
@@ -950,7 +959,7 @@ class AuthController extends Controller
                 ]);
             }
 
-            $token = $user->createToken('auth_token')->plainTextToken;
+            $token = $user->createToken('auth_token', ['*'], now()->addDay())->plainTextToken; // bounded like a login token
             $expireAt = Carbon::now()->addDays(1)->format('Y-m-d H:i:s');
 
             return response()->json([
@@ -972,15 +981,21 @@ class AuthController extends Controller
                 $central->rollBack();
             }
 
+            // A concurrent duplicate (email / phone / membership) that passed
+            // validation: a controlled conflict, not a 500 with SQL details.
+            if ($duplicate = $this->duplicateRegistrationResponse($e)) {
+                return $duplicate;
+            }
+
             Log::error('Owner/staff registration failed', [
                 'error' => $e->getMessage(),
                 'line'  => $e->getLine(),
             ]);
+            report($e);
 
             return response()->json([
                 'status'  => false,
                 'message' => 'Something went wrong during registration.',
-                'error'   => $e->getMessage(),
             ], 500);
         }
     }
@@ -1104,7 +1119,7 @@ class AuthController extends Controller
     //                     'hkinza575@gmail.com'
     //                 );
 
-    //                 Mail::to($adminEmail)->send(
+    //                 if ($adminEmail) Mail::to($adminEmail)->send(
     //                     new UserRegistrationMail($existingUser, $store->id)
     //                 );
     //             } catch (\Exception $mailError) {
@@ -1209,7 +1224,7 @@ class AuthController extends Controller
     //                 'hkinza575@gmail.com'
     //             );
 
-    //             Mail::to($adminEmail)->send(
+    //             if ($adminEmail) Mail::to($adminEmail)->send(
     //                 new UserRegistrationMail($user, $store->id)
     //             );
     //         } catch (\Exception $mailError) {
@@ -1219,7 +1234,7 @@ class AuthController extends Controller
     //             ]);
     //         }
 
-    //         $token = $user->createToken('auth_token')->plainTextToken;
+    //         $token = $user->createToken('auth_token', ['*'], now()->addDay())->plainTextToken; // bounded like a login token
     //         $expireAt = Carbon::now()->addDays(1)->format('Y-m-d H:i:s');
 
     //         return response()->json([
@@ -1326,10 +1341,15 @@ class AuthController extends Controller
 
             $isStaffRegistration = $isSubUser || $isStaffUser;
 
+            // Expand the preset before the Add Users / grant-authority check.
+            if ($isStaffRegistration) {
+                $this->applyRolePreset($request);
+            }
+
             // BigCommerce: only the store owner or a user with Add Users can
             // create store users. Customer self-registration stays public.
             if ($isStaffRegistration) {
-                if ($denied = $this->denyStaffCreationUnlessAllowed($registryStoreId)) {
+                if ($denied = $this->denyStaffCreationUnlessAllowed($registryStoreId, (array) $request->input('permissions', []))) {
                     return $denied;
                 }
             }
@@ -1354,9 +1374,14 @@ class AuthController extends Controller
                     );
                 });
 
-            // BigCommerce role preset for staff; "custom" uses the list sent.
-            if ($isStaffRegistration) {
-                $this->applyRolePreset($request);
+            // Staff and owners are central users, whose phone_number is unique;
+            // the same person (same email) keeps their own number.
+            $phoneRules = ['nullable', 'string', 'max:20'];
+            if (!$isCustomer) {
+                $existingCentralUserId = is_string($request->input('email'))
+                    ? CentralUser::on('central')->where('email', $request->input('email'))->value('id')
+                    : null;
+                $phoneRules[] = Rule::unique('central.users', 'phone_number')->ignore($existingCentralUserId);
             }
 
             $validator = Validator::make($request->all(), [
@@ -1364,7 +1389,7 @@ class AuthController extends Controller
                 'firstName'     => 'required|string|max:100',
                 'lastName'      => 'nullable|string|max:100',
                 'email'         => $emailRules,
-                'phoneNumber'   => 'nullable|string|max:20',
+                'phoneNumber'   => $phoneRules,
 
                 'password'      => $isStaffRegistration
                     ? 'nullable|string|min:6'
@@ -1390,7 +1415,8 @@ class AuthController extends Controller
                     ? 'required|array|min:1'
                     : 'nullable',
 
-                'permissions.*' => 'exists:central.permissions,id',
+                // distinct: a repeated id would hit the unique index (500).
+                'permissions.*' => 'distinct|exists:central.permissions,id',
                 'base_url'      => 'nullable|string|max:255',
             ]);
 
@@ -1417,8 +1443,10 @@ class AuthController extends Controller
                     ->first();
 
                 if ($existingUser) {
+                    // Store access is central store_user membership (what
+                    // tenant.dashboard checks), not permission rows.
                     $alreadyInStore = DB::connection('central')
-                        ->table('user_permissions')
+                        ->table('store_user')
                         ->where('user_id', $existingUser->id)
                         ->where('store_id', $registryStoreId)
                         ->exists();
@@ -1434,7 +1462,7 @@ class AuthController extends Controller
 
                     $inserts = [];
 
-                    foreach ($request->permissions as $permissionId) {
+                    foreach (array_unique(array_map('intval', $request->permissions)) as $permissionId) {
                         $inserts[] = [
                             'user_id'       => $existingUser->id,
                             'permission_id' => $permissionId,
@@ -1445,6 +1473,11 @@ class AuthController extends Controller
                     }
 
                     $central->table('user_permissions')->insert($inserts);
+                    // Membership, so the dashboard admits this user to the store.
+                    $central->table('store_user')->insert([
+                        'user_id' => $existingUser->id, 'store_id' => $registryStoreId,
+                        'created_at' => now(), 'updated_at' => now(),
+                    ]);
 
                     $central->commit();
 
@@ -1502,12 +1535,10 @@ class AuthController extends Controller
 
                     $allStores = Store::on('central')->whereIn('id', $storeIds)->get();
 
-                    $token = $existingUser->createToken('auth_token')
-                        ->plainTextToken;
-
-                    $expireAt = Carbon::now()
-                        ->addDays(1)
-                        ->format('Y-m-d H:i:s');
+                    // Never a token for an existing account: the inviter would
+                    // be signed in as that person (on every store they belong to).
+                    $token = null;
+                    $expireAt = null;
 
                     return response()->json([
                         'status'      => true,
@@ -1532,7 +1563,7 @@ class AuthController extends Controller
 
                 $inserts = [];
 
-                foreach ($request->permissions as $permissionId) {
+                foreach (array_unique(array_map('intval', $request->permissions)) as $permissionId) {
                     $inserts[] = [
                         'user_id'       => $user->id,
                         'permission_id' => $permissionId,
@@ -1543,6 +1574,11 @@ class AuthController extends Controller
                 }
 
                 $central->table('user_permissions')->insert($inserts);
+                // Membership, so the dashboard admits this user to the store.
+                $central->table('store_user')->insert([
+                    'user_id' => $user->id, 'store_id' => $registryStoreId,
+                    'created_at' => now(), 'updated_at' => now(),
+                ]);
 
                 $central->commit();
 
@@ -1591,8 +1627,9 @@ class AuthController extends Controller
                         ];
                     })->values();
 
-                $token = $user->createToken('auth_token')->plainTextToken;
-                $expireAt = Carbon::now()->addDays(1)->format('Y-m-d H:i:s');
+                // The invited user signs in themselves; no token for the inviter.
+                $token = null;
+                $expireAt = null;
 
                 return response()->json([
                     'status'      => true,
@@ -1689,12 +1726,9 @@ class AuthController extends Controller
                     );
                 }
 
-                $adminEmail = env(
-                    'MAIL_FROM_SB_ADMIN',
-                    'hkinza575@gmail.com'
-                );
+                $adminEmail = config('mail.admin_notification_address');
 
-                Mail::to($adminEmail)->send(
+                if ($adminEmail) Mail::to($adminEmail)->send(
                     new UserRegistrationMail($user, $legacyStoreId)
                 );
             } catch (\Throwable $mailError) {
@@ -1704,7 +1738,7 @@ class AuthController extends Controller
                 ]);
             }
 
-            $token = $user->createToken('auth_token')->plainTextToken;
+            $token = $user->createToken('auth_token', ['*'], now()->addDay())->plainTextToken; // bounded like a login token
             $expireAt = Carbon::now()->addDays(1)->format('Y-m-d H:i:s');
 
             return response()->json([
@@ -1727,17 +1761,46 @@ class AuthController extends Controller
                 DB::connection('central')->rollBack();
             }
 
+            if ($duplicate = $this->duplicateRegistrationResponse($e)) {
+                return $duplicate;
+            }
+
             Log::error('Registration failed', [
                 'error' => $e->getMessage(),
                 'line'  => $e->getLine(),
             ]);
+            report($e);
 
             return response()->json([
                 'status'  => false,
                 'message' => 'Something went wrong during registration.',
-                'error'   => $e->getMessage(),
             ], 500);
         }
+    }
+
+    /**
+     * A unique-index violation during registration (two requests racing
+     * past validation): 422 naming the field, without SQL details.
+     */
+    private function duplicateRegistrationResponse(\Throwable $e): ?\Illuminate\Http\JsonResponse
+    {
+        if (!$e instanceof \Illuminate\Database\UniqueConstraintViolationException) {
+            return null;
+        }
+
+        $message = $e->getMessage();
+        [$field, $text] = match (true) {
+            str_contains($message, 'phone_number')     => ['phoneNumber', 'The phone number has already been taken.'],
+            str_contains($message, 'email')            => ['email', 'The email has already been taken.'],
+            str_contains($message, 'user_permissions') => ['permissions', 'These permissions are already assigned.'],
+            default                                    => ['email', 'This account already exists for this store.'],
+        };
+
+        return response()->json([
+            'status'  => false,
+            'message' => 'Validation errors',
+            'errors'  => [$field => [$text]],
+        ], 422);
     }
 
     // public function register(Request $request)
@@ -1870,8 +1933,8 @@ class AuthController extends Controller
 
     //                 try {
     //                     Mail::to($existingUser->email)->send(new UserRegistrationMail($existingUser, $store->id));
-    //                     $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
-    //                     Mail::to($adminEmail)->send(new UserRegistrationMail($existingUser, $store->id));
+    //                     $adminEmail = config('mail.admin_notification_address');
+    //                     if ($adminEmail) Mail::to($adminEmail)->send(new UserRegistrationMail($existingUser, $store->id));
     //                 } catch (\Exception $mailError) {
     //                     Log::error('REGISTRATION EMAIL FAILED', [
     //                         'error'      => $mailError->getMessage(),
@@ -1962,8 +2025,8 @@ class AuthController extends Controller
 
     //             try {
     //                 Mail::to($user->email)->send(new UserRegistrationMail($user, $store->id));
-    //                 $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
-    //                 Mail::to($adminEmail)->send(new UserRegistrationMail($user, $store->id));
+    //                 $adminEmail = config('mail.admin_notification_address');
+    //                 if ($adminEmail) Mail::to($adminEmail)->send(new UserRegistrationMail($user, $store->id));
     //             } catch (\Exception $mailError) {
     //                 Log::error('REGISTRATION EMAIL FAILED', [
     //                     'error'      => $mailError->getMessage(),
@@ -2152,7 +2215,7 @@ class AuthController extends Controller
     //                     ];
     //                 })->values();
 
-    //             $token = $user->createToken('auth_token')->plainTextToken;
+    //             $token = $user->createToken('auth_token', ['*'], now()->addDay())->plainTextToken; // bounded like a login token
     //             $expireAt = Carbon::now()->addDays(1)->format('Y-m-d H:i:s');
 
     //             return response()->json([
@@ -2240,8 +2303,8 @@ class AuthController extends Controller
     //         try {
     //             Mail::to($user->email)->send(new UserRegistrationMail($user, $storeId));
 
-    //             $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
-    //             Mail::to($adminEmail)->send(new UserRegistrationMail($user, $storeId));
+    //             $adminEmail = config('mail.admin_notification_address');
+    //             if ($adminEmail) Mail::to($adminEmail)->send(new UserRegistrationMail($user, $storeId));
     //         } catch (\Exception $mailError) {
     //             Log::error('REGISTRATION EMAIL FAILED', [
     //                 'error' => $mailError->getMessage(),
@@ -2249,7 +2312,7 @@ class AuthController extends Controller
     //             ]);
     //         }
 
-    //         $token = $user->createToken('auth_token')->plainTextToken;
+    //         $token = $user->createToken('auth_token', ['*'], now()->addDay())->plainTextToken; // bounded like a login token
     //         $expireAt = Carbon::now()->addDays(1)->format('Y-m-d H:i:s');
 
     //         return response()->json([
@@ -2646,9 +2709,11 @@ class AuthController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $tokenResult = $admin->createToken('adminToken');
-            $plainTextToken = $tokenResult->plainTextToken;
+            // ECOMAPI-32: expiry set at creation (the post-hoc update below
+            // depends on a lookup that can miss and leave it unbounded).
             $expireAt = now()->addHours(24);
+            $tokenResult = $admin->createToken('adminToken', ['*'], $expireAt);
+            $plainTextToken = $tokenResult->plainTextToken;
 
             $accessToken = PersonalAccessToken::findToken($plainTextToken);
 
@@ -2698,9 +2763,10 @@ class AuthController extends Controller
             |--------------------------------------------------------------------------
             */
 
+            // ECOMAPI-30: no email (PII) in application logs; the user id
+            // identifies the account.
             Log::info('Dashboard admin logged in successfully', [
                 'user_id' => $admin->id,
-                'email'   => $admin->email,
                 'ip'      => $request->ip(),
             ]);
 
@@ -3095,9 +3161,10 @@ class AuthController extends Controller
                     ->pluck('id')
                     ->toArray();
 
-                $tokenResult = $customer->createToken('customerToken');
-                $plainTextToken = $tokenResult->plainTextToken;
+                // ECOMAPI-32: expiry set at creation.
                 $expireAt = now()->addHours(24);
+                $tokenResult = $customer->createToken('customerToken', ['*'], $expireAt);
+                $plainTextToken = $tokenResult->plainTextToken;
 
                 // Sanctum stores the SHA-256 hash, not the plain-text token.
                 $accessToken = \App\Models\PersonalAccessToken::on('tenant')
@@ -3877,7 +3944,7 @@ class AuthController extends Controller
         }
     }
 
-    private function denyStaffCreationUnlessAllowed(?int $registryStoreId)
+    private function denyStaffCreationUnlessAllowed(?int $registryStoreId, array $permissionIds = [])
     {
         $caller = auth('sanctum')->user();
 
@@ -3892,6 +3959,14 @@ class AuthController extends Controller
             return response()->json([
                 'status'  => false,
                 'message' => 'You do not have permission to add users to this store.',
+            ], 403);
+        }
+
+        // No privilege escalation: only permissions the caller holds here.
+        if ($caller->ungrantablePermissionIds($permissionIds, $registryStoreId) !== []) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'You cannot grant permissions you do not have.',
             ], 403);
         }
 
@@ -4141,6 +4216,20 @@ class AuthController extends Controller
                     ];
                 })->values();
 
+            // Role is derived from this store's assigned IDs. Owners implicitly
+            // have the full permission catalogue.
+            if ($user->ownsStore((int) $storeId)) {
+                $userPermissions = Permission::allGrouped();
+                $role = 'store_owner';
+            } else {
+                $role = Permission::roleForIds($central->table('user_permissions')
+                    ->where('user_id', $user->id)
+                    ->where('store_id', $storeId)
+                    ->pluck('permission_id')
+                    ->map(fn ($permissionId) => (int) $permissionId)
+                    ->all());
+            }
+
             // Staff action log (BigCommerce: "Store user 123 viewed").
             \App\Services\StoreLogService::staffStoreUser(
                 (int) $user->id,
@@ -4361,11 +4450,11 @@ class AuthController extends Controller
                 ], 403);
             }
 
-            // BigCommerce role preset; "custom" uses the permissions list sent.
+            // Expand any preset before validating and checking grant authority.
             $this->applyRolePreset($request);
 
             $request->validate([
-                'role'      => ['nullable', 'string', \Illuminate\Validation\Rule::in(Permission::ROLES)],
+                'role'      => ['nullable', 'string', Rule::in(Permission::ROLES)],
                 'firstName' => 'nullable|string|max:100',
                 'lastName'  => 'nullable|string|max:100',
                 'email'     => [
@@ -4383,6 +4472,42 @@ class AuthController extends Controller
                     'exists:central.permissions,id',
                 ],
             ]);
+
+            // ECOMAPI-01: central.users is a global identity shared by every
+            // store the account belongs to. Another store's staff manager must
+            // not be able to change it (account takeover through the email /
+            // password-reset flow). Only the account itself may change its
+            // email, unless the account belongs to this store alone.
+            if (
+                $request->filled('email')
+                && strcasecmp((string) $request->email, (string) $user->email) !== 0
+                && (int) $user->id !== (int) $currentUser->id
+            ) {
+                $otherMemberships = $central->table('store_user')
+                    ->where('user_id', $user->id)
+                    ->where('store_id', '!=', $storeId)
+                    ->exists();
+                $ownsAnyStore = Store::on('central')->where('user_id', $user->id)->exists();
+
+                if ($otherMemberships || $ownsAnyStore) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'This account belongs to other stores; only the account holder can change its email.',
+                    ], 403);
+                }
+            }
+
+            // ECOMAPI-11: no privilege escalation through user management.
+            if (
+                $request->has('permissions')
+                && $currentUser instanceof CentralUser
+                && $currentUser->ungrantablePermissionIds((array) $request->input('permissions', []), (int) $storeId) !== []
+            ) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'You cannot grant permissions you do not have.',
+                ], 403);
+            }
 
             // Snapshot for the staff action log (taken before any change).
             $logUserBefore = ['name' => $user->name, 'email' => $user->email];
@@ -4827,11 +4952,13 @@ class AuthController extends Controller
                 ->where('userRole', 2)
                 ->first();
 
+            // ECOMAPI-18: identical response whether or not the account
+            // exists (no account enumeration).
             if (!$user) {
                 return response()->json([
-                    'status' => false,
-                    'message' => 'Unable to process the password reset request.',
-                ], 422);
+                    'status' => true,
+                    'message' => 'If an account exists for this email, a password reset link has been sent.',
+                ]);
             }
 
             // Use the configured password broker.
@@ -4841,10 +4968,11 @@ class AuthController extends Controller
             $repository = $broker->getRepository();
 
             if ($repository->recentlyCreatedToken($user)) {
+                // Same response as above: a 429 would confirm the account.
                 return response()->json([
-                    'status' => false,
-                    'message' => 'Please wait before requesting another reset link.',
-                ], 429);
+                    'status' => true,
+                    'message' => 'If an account exists for this email, a password reset link has been sent.',
+                ]);
             }
 
             // Create a token for this exact, tenant-scoped user.
@@ -4855,7 +4983,7 @@ class AuthController extends Controller
 
             return response()->json([
                 'status' => true,
-                'message' => 'Reset link sent to your email.',
+                'message' => 'If an account exists for this email, a password reset link has been sent.',
             ]);
         } catch (\Throwable $e) {
             Log::error('Forgot password failed', [
@@ -4887,11 +5015,12 @@ class AuthController extends Controller
 
             $user = CentralUser::where('email', $request->email)->first();
 
+            // ECOMAPI-18: identical response whether or not the account exists.
             if (!$user) {
                 return response()->json([
-                    'status' => false,
-                    'message' => 'User not found.'
-                ], 404);
+                    'status' => true,
+                    'message' => 'If an account exists for this email, a password reset link has been sent.'
+                ]);
             }
 
             $central = DB::connection('central');
@@ -4917,7 +5046,8 @@ class AuthController extends Controller
 
             if (!$storeId) {
                 $userStore = $user->stores()->orderBy('stores.id')->first();
-                $storeId = $userStore?->legacy_store_id ?? $userStore?->id;
+                // Legacy store ID only; never the registry ID (other ID space).
+                $storeId = $userStore?->legacy_store_id;
             }
 
             Mail::to($user->email)->send(
@@ -4931,7 +5061,7 @@ class AuthController extends Controller
 
             return response()->json([
                 'status' => true,
-                'message' => 'Password reset link sent successfully.'
+                'message' => 'If an account exists for this email, a password reset link has been sent.'
             ]);
         } catch (\Exception $e) {
 
@@ -5078,6 +5208,9 @@ class AuthController extends Controller
             $user->password = Hash::make($request->password);
             $user->save();
 
+            // ECOMAPI-32: a reset ends every existing session of the account.
+            $user->tokens()->delete();
+
             $central->table('password_reset_tokens')
                 ->where('email', $request->email)
                 ->delete();
@@ -5128,6 +5261,9 @@ class AuthController extends Controller
                     $user->forceFill([
                         'password' => Hash::make($password),
                     ])->save();
+
+                    // ECOMAPI-32: a reset ends every existing session.
+                    $user->tokens()->delete();
                 }
             );
 
@@ -5440,8 +5576,13 @@ class AuthController extends Controller
                 ], 400);
             }
 
-            $user = User::where('customer_id', $request->customer_id)
+            // ECOMAPI-12: shopper accounts and their storefront tokens live
+            // in the tenant database. On api/dashboard/* the User model
+            // defaults to central, so the connection is pinned explicitly.
+            $user = User::on('tenant')
+                ->where('customer_id', $request->customer_id)
                 ->where('store_id', $storeId)
+                ->where('userRole', 2)
                 ->first();
 
             if (!$user) {
@@ -5456,16 +5597,11 @@ class AuthController extends Controller
                 ->whereIn('name', ['customerToken', 'customer_login'])
                 ->delete();
 
-            $tokenResult    = $user->createToken('customer_login');
+            // Expiry is set on creation (the token row is on the tenant
+            // connection, which findToken() does not search on dashboard paths).
+            $expireAt       = now()->addHours(24);
+            $tokenResult    = $user->createToken('customer_login', ['*'], $expireAt);
             $plainTextToken = $tokenResult->plainTextToken;
-
-            $expireAt    = now()->addHours(24);
-            $accessToken = PersonalAccessToken::findToken($plainTextToken);
-
-            if ($accessToken) {
-                $accessToken->expires_at = $expireAt;
-                $accessToken->save();
-            }
 
             return response()->json([
                 'status'   => true,
@@ -5915,10 +6051,10 @@ class AuthController extends Controller
             ->whereIn('name', ['customerToken', 'customer_login'])
             ->delete();
 
-        $tokenResult = $user->createToken('customer_login');
-        $plainTextToken = $tokenResult->plainTextToken;
-
+        // ECOMAPI-32: expiry set at creation.
         $expireAt = now()->addHours(24);
+        $tokenResult = $user->createToken('customer_login', ['*'], $expireAt);
+        $plainTextToken = $tokenResult->plainTextToken;
 
         $accessToken = PersonalAccessToken::findToken(
             $plainTextToken

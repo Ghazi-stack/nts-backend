@@ -21,13 +21,13 @@ class ConnectTenantDatabase
 
     public function handle(Request $request, Closure $next): Response
     {
-        Log::info('ConnectTenantDatabase entered', [
+        Log::debug('ConnectTenantDatabase entered', [
             'path' => $request->path(),
             'store_hash_present' => $request->attributes->has('store_hash'),
             'resolved_store_present' => $request->attributes->has('resolved_store'),
         ]);
 
-        Log::info('Tenant middleware started', [
+        Log::debug('Tenant middleware started', [
             'path' => $request->path(),
             'method' => $request->method(),
             'store_hash_present' => is_string(
@@ -58,7 +58,7 @@ class ConnectTenantDatabase
         $cleanupScheduled = false;
 
         try {
-            Log::info('Tenant connection starting', [
+            Log::debug('Tenant connection starting', [
                 'path' => $request->path(),
             ]);
 
@@ -69,7 +69,7 @@ class ConnectTenantDatabase
 
             DB::setDefaultConnection('tenant');
 
-            Log::info('Tenant connection successful', [
+            Log::debug('Tenant connection successful', [
                 'path' => $request->path(),
                 'registry_id' => $store->id ?? null,
                 'legacy_store_id' => $store->legacy_store_id ?? null,
@@ -79,7 +79,7 @@ class ConnectTenantDatabase
 
             $response = $next($request);
 
-            Log::info('Tenant middleware downstream response', [
+            Log::debug('Tenant middleware downstream response', [
                 'path' => $request->path(),
                 'status' => $response->getStatusCode(),
                 'streamed' => $response instanceof StreamedResponse,
@@ -98,7 +98,7 @@ class ConnectTenantDatabase
                             $originalCallback();
                         }
                     } finally {
-                        Log::info('Tenant stream callback finished', [
+                        Log::debug('Tenant stream callback finished', [
                             'path' => $request->path(),
                         ]);
 
@@ -107,7 +107,7 @@ class ConnectTenantDatabase
                         try {
                             $this->resolver->disconnect();
 
-                            Log::info('Tenant stream cleanup completed', [
+                            Log::debug('Tenant stream cleanup completed', [
                                 'path' => $request->path(),
                             ]);
                         } catch (Throwable $cleanupError) {
@@ -175,7 +175,7 @@ class ConnectTenantDatabase
                 try {
                     $this->resolver->disconnect();
 
-                    Log::info('Tenant disconnection completed', [
+                    Log::debug('Tenant disconnection completed', [
                         'path' => $request->path(),
                     ]);
                 } catch (Throwable $cleanupError) {

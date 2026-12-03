@@ -105,24 +105,11 @@ class LogoController extends Controller
             /* ================= LOGO IMAGE ================= */
             if ($request->hasFile('image')) {
 
-                // delete old logo from S3 if exists
-                if ($logo && $logo->logo_url) {
-                    $oldPath = parse_url($logo->logo_url, PHP_URL_PATH);
-                    $oldPath = ltrim($oldPath, '/'); // remove leading slash
-                    Storage::disk('s3')->delete($oldPath);
-                }
-
                 $file = $request->file('image');
-
-                $name = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-
-                $path = Storage::disk('s3')->putFileAs(
-                    'logos',
-                    $file,
-                    $name
-                );
-
-                $logoUrl = Storage::disk('s3')->url($path);
+                $legacyStoreId = current_legacy_store_id();
+                if (!$legacyStoreId) return response()->json(['status' => false, 'message' => 'Store storage identity is unavailable.'], 422);
+                $path = app(\App\Services\StoreScopedMedia::class)->putFile($file, 'logos', $legacyStoreId);
+                $logoUrl = app(\App\Services\StoreScopedMedia::class)->url($path);
             } else {
                 $logoUrl = $logo->logo_url ?? null;
             }
@@ -131,24 +118,11 @@ class LogoController extends Controller
             /* ================= FAVICON IMAGE ================= */
             if ($request->hasFile('favicon')) {
 
-                // delete old favicon from S3 if exists
-                if ($logo && $logo->favicon_url) {
-                    $oldPath = parse_url($logo->favicon_url, PHP_URL_PATH);
-                    $oldPath = ltrim($oldPath, '/');
-                    Storage::disk('s3')->delete($oldPath);
-                }
-
                 $file = $request->file('favicon');
-
-                $name = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-
-                $path = Storage::disk('s3')->putFileAs(
-                    'logos',
-                    $file,
-                    $name
-                );
-
-                $faviconUrl = Storage::disk('s3')->url($path);
+                $legacyStoreId = current_legacy_store_id();
+                if (!$legacyStoreId) return response()->json(['status' => false, 'message' => 'Store storage identity is unavailable.'], 422);
+                $path = app(\App\Services\StoreScopedMedia::class)->putFile($file, 'logos', $legacyStoreId);
+                $faviconUrl = app(\App\Services\StoreScopedMedia::class)->url($path);
             } else {
                 $faviconUrl = $logo->favicon_url ?? null;
             }
@@ -234,45 +208,21 @@ class LogoController extends Controller
             /* ================= LOGO IMAGE (S3) ================= */
             if ($request->hasFile('image')) {
 
-                // delete old logo from S3
-                if ($logo->logo_url) {
-                    $oldPath = parse_url($logo->logo_url, PHP_URL_PATH);
-                    $oldPath = ltrim($oldPath, '/');
-                    Storage::disk('s3')->delete($oldPath);
-                }
-
                 $file = $request->file('image');
-                $name = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-
-                $path = Storage::disk('s3')->putFileAs(
-                    'logos',
-                    $file,
-                    $name
-                );
-
-                $updateData['logo_url'] = Storage::disk('s3')->url($path);
+                $legacyStoreId = current_legacy_store_id();
+                if (!$legacyStoreId) return response()->json(['status' => false, 'message' => 'Store storage identity is unavailable.'], 422);
+                $path = app(\App\Services\StoreScopedMedia::class)->putFile($file, 'logos', $legacyStoreId);
+                $updateData['logo_url'] = app(\App\Services\StoreScopedMedia::class)->url($path);
             }
 
             /* ================= FAVICON (S3) ================= */
             if ($request->hasFile('favicon')) {
 
-                // delete old favicon from S3
-                if ($logo->favicon_url) {
-                    $oldPath = parse_url($logo->favicon_url, PHP_URL_PATH);
-                    $oldPath = ltrim($oldPath, '/');
-                    Storage::disk('s3')->delete($oldPath);
-                }
-
                 $file = $request->file('favicon');
-                $name = time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-
-                $path = Storage::disk('s3')->putFileAs(
-                    'logos',
-                    $file,
-                    $name
-                );
-
-                $updateData['favicon_url'] = Storage::disk('s3')->url($path);
+                $legacyStoreId = current_legacy_store_id();
+                if (!$legacyStoreId) return response()->json(['status' => false, 'message' => 'Store storage identity is unavailable.'], 422);
+                $path = app(\App\Services\StoreScopedMedia::class)->putFile($file, 'logos', $legacyStoreId);
+                $updateData['favicon_url'] = app(\App\Services\StoreScopedMedia::class)->url($path);
             }
 
             $logo->update($updateData);
@@ -311,8 +261,6 @@ class LogoController extends Controller
             }
 
             foreach ($logos as $logo) {
-                if ($logo->logo_url && file_exists(public_path('logos/' . basename($logo->logo_url)))) unlink(public_path('logos/' . basename($logo->logo_url)));
-                if ($logo->favicon_url && file_exists(public_path('logos/' . basename($logo->favicon_url)))) unlink(public_path('logos/' . basename($logo->favicon_url)));
                 $logo->delete();
             }
 

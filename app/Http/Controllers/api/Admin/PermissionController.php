@@ -41,7 +41,14 @@ class PermissionController extends Controller
     public function getUserPermissions($userId)
     {
         // user_permissions is keyed by the central registry store ID (TEN-013).
-        $storeId = current_registry_store_id() ?? current_store_id();
+        // No fallback to current_store_id() (legacy ID space, ECOMAPI-11).
+        $storeId = current_registry_store_id();
+        if (!$storeId) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'A valid X-Store-Hash header is required.',
+            ], 400);
+        }
 
         // BigCommerce: viewing users requires Manage Users (or Edit Users).
         if ($denied = $this->denyUnlessCan(['manage_users', 'edit_users'], $storeId)) {
@@ -92,7 +99,15 @@ class PermissionController extends Controller
     public function assignPermissions(Request $request, $userId)
     {
         // user_permissions is keyed by the central registry store ID (TEN-013).
-        $storeId = current_registry_store_id() ?? current_store_id();
+        // No fallback to current_store_id(): that is the legacy store ID (or
+        // a raw header) and would mix the two ID spaces.
+        $storeId = current_registry_store_id();
+        if (!$storeId) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'A valid X-Store-Hash header is required.',
+            ], 400);
+        }
 
         // BigCommerce: changing a user's permissions requires Edit Users.
         if ($denied = $this->denyUnlessCan(['edit_users'], $storeId)) {
@@ -111,6 +126,17 @@ class PermissionController extends Controller
             'permissions'   => 'required|array',
             'permissions.*' => 'integer|distinct|exists:central.permissions,id',
         ]);
+
+        // No privilege escalation: a non-owner may only grant permissions
+        // they hold in this store themselves.
+        $caller = $request->user();
+        if ($caller instanceof CentralUser
+            && $caller->ungrantablePermissionIds((array) $request->input('permissions', []), (int) $storeId) !== []) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'You cannot grant permissions you do not have.',
+            ], 403);
+        }
 
         $user = CentralUser::findOrFail($userId);
 
@@ -149,25 +175,29 @@ class PermissionController extends Controller
             \Illuminate\Support\Facades\Log::warning('Permission log snapshot failed', ['error' => $e->getMessage()]);
         }
 
-        // Remove old permissions for this store
-        DB::connection('central')->table('user_permissions')
-            ->where('user_id', $user->id)
-            ->where('store_id', $storeId)
-            ->delete();
+        // Replace this store's permissions atomically: a failed insert must
+        // not leave the user with none. Ids are de-duplicated, so a
+        // repeated request writes the same rows (idempotent).
+        $permissionIds = array_values(array_unique(array_map('intval', $request->permissions)));
+        DB::connection('central')->transaction(function () use ($user, $storeId, $permissionIds) {
+            DB::connection('central')->table('user_permissions')
+                ->where('user_id', $user->id)
+                ->where('store_id', $storeId)
+                ->delete();
 
-        // Insert new permissions
-        $inserts = [];
-        foreach ($request->permissions as $permId) {
-            $inserts[] = [
-                'user_id'       => $user->id,
-                'permission_id' => $permId,
-                'store_id'      => $storeId,
-                'created_at'    => now(),
-                'updated_at'    => now(),
-            ];
-        }
+            $inserts = [];
+            foreach ($permissionIds as $permId) {
+                $inserts[] = [
+                    'user_id'       => $user->id,
+                    'permission_id' => $permId,
+                    'store_id'      => $storeId,
+                    'created_at'    => now(),
+                    'updated_at'    => now(),
+                ];
+            }
 
-        DB::connection('central')->table('user_permissions')->insert($inserts);
+            DB::connection('central')->table('user_permissions')->insert($inserts);
+        });
 
         $this->logPermissionsChanged($user, $logPermissionIdsBefore, array_map('intval', $request->permissions));
 
@@ -232,9 +262,15 @@ class PermissionController extends Controller
         // by the store.hash middleware.
         $store = $request->attributes->get('resolved_store');
 
-        $storeId = $store
-            ? (int) $store->id
-            : (int) current_store_id();
+        // No fallback to current_store_id(): that is the legacy store ID and
+        // would read another store's user_permissions rows (ECOMAPI-11).
+        $storeId = $store ? (int) $store->id : (int) current_registry_store_id();
+        if (!$storeId) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'A valid X-Store-Hash header is required.',
+            ], 400);
+        }
 
         // BigCommerce: the store owner implicitly has every permission,
         // including permissions added after the store was created.

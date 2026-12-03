@@ -111,6 +111,9 @@ class OrderController extends Controller
                 ->withExists('messages')   // <-- yeh line add karo
                 ->where('store_id', $storeId)
                 ->where('is_draft', 0)
+                // Storefront my-orders: only the signed-in shopper's orders
+                // (the same action lists every order on the dashboard).
+                ->when($request->is('api/web/*'), fn ($q) => $q->where('user_id', (int) optional(auth('sanctum')->user())->id))
                 ->when($status, function ($q) use ($status) {
                     if ($status === 'High Risk') {
                         $q->whereHas('payment', function ($p) {
@@ -484,7 +487,20 @@ class OrderController extends Controller
 
             $request->validate([
                 'orderId' => 'required|string',
+                'email'   => 'nullable|email',
             ]);
+
+            // Order numbers are sequential and guessable: a signed-in shopper
+            // sees only their own orders; anyone else must also give the
+            // email on the order (as track-order requires).
+            $shopper = auth('sanctum')->user();
+            $email = strtolower(trim((string) $request->input('email', '')));
+            if (!$shopper && $email === '') {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Order not found.',
+                ], 404);
+            }
 
             $storeId = current_store_id();
 
@@ -511,6 +527,8 @@ class OrderController extends Controller
                 ->where('store_id', $storeId)
                 ->where('is_draft', 0)
                 ->where('order_number', $request->orderId)
+                ->when($shopper, fn ($q) => $q->where('user_id', $shopper->id))
+                ->when(!$shopper, fn ($q) => $q->whereHas('billingInformation', fn ($b) => $b->whereRaw('LOWER(email) = ?', [$email])))
                 ->first();
 
             if (!$order) {
@@ -556,7 +574,7 @@ class OrderController extends Controller
                     'orderNumber' => $order->order_number,
                     'status' => $order->status,
                     'shippingCost' => $order->shipping_cost,
-                    'staffNotes' => $order->staff_notes,
+                    'staffNotes' => null, // internal merchant notes are not shown to shoppers
                     'trackingNumber' => $order->tracking_number,
                     'shippedAt' => $order->shipped_at,
                     'discountAmount' => $order->discountAmount,
@@ -672,9 +690,10 @@ class OrderController extends Controller
                 ->withCount('messages')
                 ->where('store_id', $storeId);
 
-            $isAdmin = $user && (int) ($user->userRole ?? 0) === 1;
-
-            if (!$isAdmin) {
+            // Storefront (/web): always the shopper's own orders, whatever
+            // their role. Dashboard: store membership + all_orders are
+            // enforced by the route middleware.
+            if ($request->is('api/web/*')) {
                 $orderQuery->when($user, fn($q) => $q->where('user_id', $user->id))
                     ->when(!$user, fn($q) => $q->where('session_id', $sessionId));
             }
@@ -3896,9 +3915,12 @@ class OrderController extends Controller
                 'selectedCurrency.exchangeRate' => 'required|numeric',
 
                 'method_id'         => 'nullable|integer',
+                'methodId'          => 'nullable|integer|min:1',
                 'service_type'      => 'nullable|string',
-                'destination'       => 'required_with:method_id|array',
-                'destination.country_code' => 'required_with:destination|string|size:2',
+                'serviceType'       => 'nullable|string|max:255',
+                'destination'       => 'required_with:method_id,methodId|array',
+                'destination.country_code' => 'nullable|string|size:2',
+                'destination.countryCode' => 'nullable|string|size:2',
                 'destination.state'        => 'nullable|string|max:255',
                 'destination.city'         => 'nullable|string|max:255',
                 'destination.postal_code'  => 'nullable|string|max:50',
@@ -3914,9 +3936,19 @@ class OrderController extends Controller
                 'destinations.*.state'          => 'required|string|max:100',
                 'destinations.*.zip'            => 'required|string|max:20',
                 'destinations.*.country'        => 'required|string|max:100',
-                'destinations.*.shippingMethod' => 'required',
-                'destinations.*.shippingCost'   => 'required|numeric',
+                'destinations.*.shippingMethod' => 'nullable',
+                'destinations.*.shippingCost'   => 'nullable|numeric|min:0',
                 'destinations.*.shippingData'   => 'nullable',
+                'destinations.*.methodId'      => 'nullable|integer|min:1',
+                'destinations.*.method_id'     => 'nullable|integer|min:1',
+                'destinations.*.serviceType'   => 'nullable|string|max:255',
+                'destinations.*.service_type'  => 'nullable|string|max:255',
+                'destinations.*.destination'   => 'nullable|array',
+                'destinations.*.destination.country_code' => 'nullable|string|size:2',
+                'destinations.*.destination.countryCode' => 'nullable|string|size:2',
+                'destinations.*.destination.state' => 'nullable|string|max:255',
+                'destinations.*.destination.city' => 'nullable|string|max:255',
+                'destinations.*.destination.postal_code' => 'nullable|string|max:50',
                 'destinations.*.products'       => 'required|array|min:1',
                 'destinations.*.products.*.product_id' => 'required|integer|exists:products,id',
                 'destinations.*.products.*.quantity'   => 'required|integer|min:1',
@@ -3924,6 +3956,12 @@ class OrderController extends Controller
                 'products.*.product_id' => 'required|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
             ]);
+
+            $validated['method_id'] = $validated['method_id'] ?? $validated['methodId'] ?? null;
+            $validated['service_type'] = $validated['service_type'] ?? $validated['serviceType'] ?? null;
+            if (!empty($validated['destination']['countryCode']) && empty($validated['destination']['country_code'])) {
+                $validated['destination']['country_code'] = $validated['destination']['countryCode'];
+            }
 
             $storeId = current_store_id();
             if (!$storeId) {
@@ -4074,193 +4112,9 @@ class OrderController extends Controller
             }
             } // end Stripe-only checks
 
-            // ===== COUPON FETCH =====
-            $discount = 0;
-            $couponCode = null;
-
-            if (!empty($validated['coupon'])) {
-                $coupon = \App\Models\CouponCode::where('store_id', $storeId)
-                    ->where('id', $validated['coupon']['id'])
-                    ->where('couponCode', $validated['coupon']['couponCode'])
-                    ->where('enabled', true)
-                    ->first();
-
-                if (!$coupon) {
-                    return response()->json(['status' => false, 'message' => 'Invalid coupon'], 404);
-                }
-
-                $discount = (float) $coupon->discountAmount;
-                $couponCode = $coupon->couponCode;
-            }
-
-            $manualDiscount = $validated['manualDiscount'] ?? 0;
-            $isMulti = $validated['isMultiAddress'];
-            $frontendAmount = (int) $request->input('amount', 0);
-
-            $calculatedTotal = 0;
-            $matchedRate = null;
-            $shippingCost = $validated['shippingCost'] ?? 0;
-            $shippingMethod = $validated['shippingMethod'] ?? null;
-            $shippingDataToSave = $validated['shippingData'] ?? null;
-            $ratesResponse = null;
-            $packageInfo = null;
-
-            // Coupon discount: calculated below by CouponDiscountCalculator
-            // once items and shipping are known.
-            $convertedDiscount = 0;
-            $couponLines = [];
-            $couponUser = auth('sanctum')->user();
-            $couponContext = [
-                'exchangeRate'       => $exchangeRate,
-                'decimals'           => $decimalPlaces,
-                'manualDiscount'     => (float) $manualDiscount,
-                'userId'             => $couponUser?->id,
-                'email'              => $validated['email'],
-                'requireDestination' => true,
-            ];
-
-            // ===== AMOUNT VERIFICATION =====
-            if (!$isMulti) {
-                $totalWeight = 0;
-                $itemCount = 0;
-                $baseOrderTotal = 0;
-
-                foreach ($validated['products'] as $item) {
-                    $product = Product::where('store_id', $storeId)->find($item['product_id']);
-                    if ($product) {
-                        $convertedPrice = round($product->price * $exchangeRate, $decimalPlaces);
-                        $calculatedTotal += $convertedPrice * $item['quantity'];
-                        $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $convertedPrice];
-
-                        $salePrice = $product->getAttribute('sale_price');
-                        $normalPrice = $product->getAttribute('price');
-                        $unitPrice = $salePrice !== null ? (float) $salePrice : (float) ($normalPrice ?? 0);
-                        $baseOrderTotal += $unitPrice * $item['quantity'];
-
-                        $productWeight = (float) ($product->getAttribute('weight') ?? 0);
-                        $dimensions = $product->dimensions;
-                        if (is_string($dimensions)) {
-                            $decoded = json_decode($dimensions, true);
-                            $dimensions = (json_last_error() === JSON_ERROR_NONE) ? $decoded : [];
-                        }
-                        if (!is_array($dimensions)) $dimensions = [];
-                        $dimensionWeight = (float) ($dimensions['weight'] ?? 0);
-                        $weightUsed = $productWeight > 0 ? $productWeight : $dimensionWeight;
-                        $totalWeight += $weightUsed * $item['quantity'];
-                        $itemCount += $item['quantity'];
-                    }
-                }
-
-                if (!empty($validated['method_id']) && !empty($validated['destination'])) {
-                    $packageInfo = [
-                        'total_weight'  => round($totalWeight, 2),
-                        'weight_unit'   => 'LB',
-                        'order_total'   => round($baseOrderTotal, 2),
-                        'item_count'    => $itemCount,
-                        'package_value' => 0,
-                    ];
-
-                    $shippingRateService = app(\App\Services\FedEx\ShippingRateService::class);
-                    $ratesResponse = $shippingRateService->getCheckoutShippingRates(
-                        $validated['destination'],
-                        $packageInfo,
-                        $storeId,
-                        null,
-                        $currency->code
-                    );
-
-                    $rates = $ratesResponse['rates'] ?? [];
-                    foreach ($rates as $rate) {
-                        if ((int) $rate['method_id'] === (int) $validated['method_id']) {
-                            if (!empty($validated['service_type'])) {
-                                if (($rate['service_type'] ?? '') === $validated['service_type']) {
-                                    $matchedRate = $rate;
-                                    break;
-                                }
-                            } else {
-                                $matchedRate = $rate;
-                                break;
-                            }
-                        }
-                    }
-
-                    if ($matchedRate) {
-                        $shippingCost = (float) $matchedRate['total_charge'];
-                        $shippingMethod = $matchedRate['service_type'] ?? $shippingMethod;
-                        $shippingDataToSave = $matchedRate['display_name'] ?? $shippingMethod;
-                    }
-                }
-
-                $calculatedTotal += $shippingCost;
-
-                if (!empty($coupon)) {
-                    $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $couponLines, $couponContext + [
-                        'shippingCost'     => (float) $shippingCost,
-                        'countryCode'      => $validated['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($validated['country'] ?? null),
-                        'state'            => $validated['destination']['state'] ?? ($validated['state'] ?? null),
-                        'postalCode'       => $validated['destination']['postal_code'] ?? ($validated['zip'] ?? null),
-                        'shippingMethodId' => $validated['method_id'] ?? null,
-                    ]);
-                    if (!$couponResult['valid']) {
-                        return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
-                    }
-                    $convertedDiscount = $couponResult['discount'];
-                }
-
-                $calculatedTotal -= $convertedDiscount;
-                $calculatedTotal -= round($manualDiscount * $exchangeRate, $decimalPlaces);
-            } else {
-                $multiShipping = 0;
-                foreach ($validated['destinations'] as $dest) {
-                    foreach ($dest['products'] as $item) {
-                        $product = Product::where('store_id', $storeId)->find($item['product_id']);
-                        if ($product) {
-                            $convertedPrice = round($product->price * $exchangeRate, $decimalPlaces);
-                            $calculatedTotal += $convertedPrice * $item['quantity'];
-                            $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $convertedPrice];
-                        }
-                    }
-                    $calculatedTotal += ($dest['shippingCost'] ?? 0);
-                    $multiShipping += (float) ($dest['shippingCost'] ?? 0);
-                }
-
-                if (!empty($coupon)) {
-                    // Location limit: every destination must be allowed.
-                    foreach ($validated['destinations'] as $dest) {
-                        $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $couponLines, $couponContext + [
-                            'shippingCost' => $multiShipping,
-                            'countryCode'  => \App\Services\CouponDiscountCalculator::countryCode($dest['country'] ?? null),
-                            'state'        => $dest['state'] ?? null,
-                            'postalCode'   => $dest['zip'] ?? null,
-                        ]);
-                        if (!$couponResult['valid']) {
-                            return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
-                        }
-                    }
-                    $convertedDiscount = $couponResult['discount'];
-                }
-
-                $calculatedTotal -= $convertedDiscount;
-                $calculatedTotal -= round($manualDiscount * $exchangeRate, $decimalPlaces);
-            }
-
-            if ($calculatedTotal < 0) $calculatedTotal = 0;
-
-            $calculatedCents = (int) round($calculatedTotal * 100);
-
-            if (abs($calculatedCents - $frontendAmount) > 1) {
-                return response()->json([
-                    'status'     => false,
-                    'message'    => 'Amount mismatch. Order cannot be placed.',
-                    'calculated' => $calculatedCents,
-                    'received'   => $frontendAmount,
-                ], 422);
-            }
-
-            $totalAmountFromPayload = $frontendAmount / 100;
-            // ===== AMOUNT VERIFICATION END =====
-
-            // ===== ORDER CREATE FIRST (to get order_number) =====
+            // ===== DRAFT CONTEXT =====
+            // Resolved before the amount check: a merchant-created draft is the
+            // only trusted source of a manual discount (ECOMAPI-05).
 
             $orderEmail = strtolower(trim($validated['email']));
             $currentUser = $request->user('sanctum') ?? auth('sanctum')->user();
@@ -4333,6 +4187,233 @@ class OrderController extends Controller
                 return (float) $fallbackPrice;
             };
 
+            // ===== COUPON FETCH =====
+            $discount = 0;
+            $couponCode = null;
+
+            if (!empty($validated['coupon'])) {
+                $coupon = \App\Models\CouponCode::where('store_id', $storeId)
+                    ->where('id', $validated['coupon']['id'])
+                    ->where('couponCode', $validated['coupon']['couponCode'])
+                    ->where('enabled', true)
+                    ->first();
+
+                if (!$coupon) {
+                    return response()->json(['status' => false, 'message' => 'Invalid coupon'], 404);
+                }
+
+                $discount = (float) $coupon->discountAmount;
+                $couponCode = $coupon->couponCode;
+            }
+
+            // ECOMAPI-05: the storefront cannot set its own discount. The
+            // manualDiscount request key is still accepted for compatibility
+            // but ignored; only the server-side draft's manual discount counts.
+            $manualDiscount = $existingDraft ? (float) ($existingDraft->manual_discount ?? 0) : 0.0;
+            $isMulti = $validated['isMultiAddress'];
+            $frontendAmount = (int) $request->input('amount', 0);
+
+            $calculatedTotal = 0;
+            $matchedRate = null;
+            $shippingCost = $validated['shippingCost'] ?? 0;
+            $shippingMethod = $validated['shippingMethod'] ?? null;
+            $shippingDataToSave = $validated['shippingData'] ?? null;
+            $ratesResponse = null;
+            $packageInfo = null;
+
+            if ($isMulti) {
+                try {
+                    [$validated['destinations'], $multiRates] = $this->resolveMultiDestinationQuotes(
+                        (int) $storeId,
+                        (string) $currencyCode,
+                        $validated['destinations']
+                    );
+                    $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
+                    $matchedRate = $multiRates;
+                } catch (\RuntimeException $e) {
+                    return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+                }
+            } elseif (empty($validated['method_id']) || empty($validated['destination'])) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'A valid server-quoted shipping method and destination are required.',
+                ], 422);
+            }
+
+            // Coupon discount: calculated below by CouponDiscountCalculator
+            // once items and shipping are known.
+            $convertedDiscount = 0;
+            $couponLines = [];
+            $couponUser = auth('sanctum')->user();
+            $couponContext = [
+                'exchangeRate'       => $exchangeRate,
+                'decimals'           => $decimalPlaces,
+                'manualDiscount'     => (float) $manualDiscount,
+                'userId'             => $couponUser?->id,
+                'email'              => $validated['email'],
+                'requireDestination' => true,
+            ];
+
+            // ===== AMOUNT VERIFICATION =====
+            if (!$isMulti) {
+                $totalWeight = 0;
+                $itemCount = 0;
+                $baseOrderTotal = 0;
+
+                foreach ($validated['products'] as $item) {
+                    $product = Product::where('store_id', $storeId)->find($item['product_id']);
+                    if (!$product) {
+                        return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
+                    }
+                    if ($product) {
+                        $salePrice = $product->getAttribute('sale_price');
+                        $unitPrice = $salePrice !== null ? (float) $salePrice : (float) $product->price;
+                        $convertedPrice = round($unitPrice * $exchangeRate, $decimalPlaces);
+                        $calculatedTotal += $convertedPrice * $item['quantity'];
+                        $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $convertedPrice];
+
+                        $baseOrderTotal += $unitPrice * $item['quantity'];
+
+                        $productWeight = (float) ($product->getAttribute('weight') ?? 0);
+                        $dimensions = $product->dimensions;
+                        if (is_string($dimensions)) {
+                            $decoded = json_decode($dimensions, true);
+                            $dimensions = (json_last_error() === JSON_ERROR_NONE) ? $decoded : [];
+                        }
+                        if (!is_array($dimensions)) $dimensions = [];
+                        $dimensionWeight = (float) ($dimensions['weight'] ?? 0);
+                        $weightUsed = $productWeight > 0 ? $productWeight : $dimensionWeight;
+                        $totalWeight += $weightUsed * $item['quantity'];
+                        $itemCount += $item['quantity'];
+                    }
+                }
+
+                if (!empty($validated['method_id']) && !empty($validated['destination'])) {
+                    $packageInfo = [
+                        'total_weight'  => round($totalWeight, 2),
+                        'weight_unit'   => 'LB',
+                        'order_total'   => round($baseOrderTotal, 2),
+                        'item_count'    => $itemCount,
+                        'package_value' => 0,
+                    ];
+
+                    $shippingRateService = app(\App\Services\FedEx\ShippingRateService::class);
+                    $ratesResponse = $shippingRateService->getCheckoutShippingRates(
+                        $validated['destination'],
+                        $packageInfo,
+                        $storeId,
+                        null,
+                        $currency->code
+                    );
+
+                    $rates = $ratesResponse['rates'] ?? [];
+                    foreach ($rates as $rate) {
+                        if ((int) $rate['method_id'] === (int) $validated['method_id']) {
+                            if (!empty($validated['service_type'])) {
+                                if (($rate['service_type'] ?? '') === $validated['service_type']) {
+                                    $matchedRate = $rate;
+                                    break;
+                                }
+                            } else {
+                                $matchedRate = $rate;
+                                break;
+                            }
+                        }
+                    }
+
+                    // A shipping method the server cannot quote must not fall
+                    // back to the client's shippingCost (ECOMAPI-05).
+                    if (!$matchedRate) {
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'The selected shipping method is not available for this destination.',
+                        ], 422);
+                    }
+
+                    if ($matchedRate) {
+                        $shippingCost = (float) $matchedRate['total_charge'];
+                        $shippingMethod = $matchedRate['service_type'] ?? $shippingMethod;
+                        $shippingDataToSave = $matchedRate['display_name'] ?? $shippingMethod;
+                    }
+                }
+
+                $calculatedTotal += $shippingCost;
+
+                if (!empty($coupon)) {
+                    $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $couponLines, $couponContext + [
+                        'shippingCost'     => (float) $shippingCost,
+                        'countryCode'      => $validated['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($validated['country'] ?? null),
+                        'state'            => $validated['destination']['state'] ?? ($validated['state'] ?? null),
+                        'postalCode'       => $validated['destination']['postal_code'] ?? ($validated['zip'] ?? null),
+                        'shippingMethodId' => $validated['method_id'] ?? null,
+                    ]);
+                    if (!$couponResult['valid']) {
+                        return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
+                    }
+                    $convertedDiscount = $couponResult['discount'];
+                }
+
+                $calculatedTotal -= $convertedDiscount;
+                $calculatedTotal -= round($manualDiscount * $exchangeRate, $decimalPlaces);
+            } else {
+                $multiShipping = 0;
+                foreach ($validated['destinations'] as $dest) {
+                    foreach ($dest['products'] as $item) {
+                        $product = Product::where('store_id', $storeId)->find($item['product_id']);
+                        if (!$product) {
+                            return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
+                        }
+                        if ($product) {
+                            $salePrice = $product->getAttribute('sale_price');
+                            $unitPrice = $salePrice !== null ? (float) $salePrice : (float) $product->price;
+                            $convertedPrice = round($unitPrice * $exchangeRate, $decimalPlaces);
+                            $calculatedTotal += $convertedPrice * $item['quantity'];
+                            $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $convertedPrice];
+                        }
+                    }
+                    $calculatedTotal += ($dest['shippingCost'] ?? 0);
+                    $multiShipping += (float) ($dest['shippingCost'] ?? 0);
+                }
+
+                if (!empty($coupon)) {
+                    // Location limit: every destination must be allowed.
+                    foreach ($validated['destinations'] as $dest) {
+                        $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $couponLines, $couponContext + [
+                            'shippingCost' => $multiShipping,
+                            'countryCode'  => \App\Services\CouponDiscountCalculator::countryCode($dest['country'] ?? null),
+                            'state'        => $dest['state'] ?? null,
+                            'postalCode'   => $dest['zip'] ?? null,
+                        ]);
+                        if (!$couponResult['valid']) {
+                            return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
+                        }
+                    }
+                    $convertedDiscount = $couponResult['discount'];
+                }
+
+                $calculatedTotal -= $convertedDiscount;
+                $calculatedTotal -= round($manualDiscount * $exchangeRate, $decimalPlaces);
+            }
+
+            if ($calculatedTotal < 0) $calculatedTotal = 0;
+
+            $calculatedCents = (int) round($calculatedTotal * 100);
+
+            if (abs($calculatedCents - $frontendAmount) > 1) {
+                return response()->json([
+                    'status'     => false,
+                    'message'    => 'Amount mismatch. Order cannot be placed.',
+                    'calculated' => $calculatedCents,
+                    'received'   => $frontendAmount,
+                ], 422);
+            }
+
+            // Charge and record the server-calculated amount, never the
+            // client's (ECOMAPI-05); the check above only rejects a client
+            // that displayed a different total.
+            $totalAmountFromPayload = $calculatedCents / 100;
+            // ===== AMOUNT VERIFICATION END =====
+
             // Every write from here until the payment is verified is atomic:
             // a declined card, 3D Secure step or any error rolls back the
             // customer, coupon usage, orders, items, stock and payment rows.
@@ -4340,6 +4421,17 @@ class OrderController extends Controller
             DB::connection('tenant')->beginTransaction();
             $checkoutTransactionOpen = true;
             $sendGuestAccountEmail = false;
+
+            // ECOMAPI-23: re-check the coupon's usage limits under a row
+            // lock, so concurrent checkouts cannot both take its last use.
+            if (!empty($coupon)) {
+                $lockedCouponError = app(\App\Services\CouponDiscountCalculator::class)
+                    ->lockedUsageLimitError($coupon, $couponContext);
+                if ($lockedCouponError !== null) {
+                    // The finally block rolls the transaction back.
+                    return response()->json(['status' => false, 'message' => $lockedCouponError], 422);
+                }
+            }
 
             $user = auth('sanctum')->user();
             $customer = null;
@@ -4388,13 +4480,19 @@ class OrderController extends Controller
             $userId     = $user?->id;
 
             if ($orderEmail) {
-                CouponUsage::where('store_id', $storeId)
-                    ->whereRaw('LOWER(email) = ?', [$orderEmail])
-                    ->where(function ($q) use ($userId, $sessionId) {
-                        if ($userId) $q->orWhere('user_id', $userId);
-                        if ($sessionId) $q->orWhere('session_id', $sessionId);
-                    })
-                    ->update(['user_used' => 1]);
+                // ECOMAPI-23: only the coupon used by this order is marked
+                // used (previously every coupon of this shopper was), and
+                // only when a coupon was applied at all.
+                if (!empty($coupon)) {
+                    CouponUsage::where('store_id', $storeId)
+                        ->where('coupon_id', $coupon->id)
+                        ->whereRaw('LOWER(email) = ?', [$orderEmail])
+                        ->where(function ($q) use ($userId, $sessionId) {
+                            if ($userId) $q->orWhere('user_id', $userId);
+                            if ($sessionId) $q->orWhere('session_id', $sessionId);
+                        })
+                        ->update(['user_used' => 1]);
+                }
             }
 
             // Sent only after the payment is verified and committed.
@@ -4485,15 +4583,22 @@ class OrderController extends Controller
                 $order->refresh();
 
                 foreach ($validated['products'] as $item) {
-                    $product = Product::find($item['product_id']);
+                    $product = Product::where('store_id', $storeId)->find($item['product_id']);
                     if ($product) {
                         $order->items()->create([
                             'store_id'   => $storeId,
                             'product_id' => $product->id,
                             'quantity'   => $item['quantity'],
-                            'price'      => round($resolvePrice($product->id, $product->price) * $exchangeRate, $decimalPlaces),
+                            'price'      => round($resolvePrice($product->id, $product->getAttribute('sale_price') ?? $product->price) * $exchangeRate, $decimalPlaces),
                         ]);
-                        $product->decrement('current_stock', $item['quantity']);
+                        if (!$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
+                            // The finally block rolls the checkout transaction back.
+                            return response()->json([
+                                'status'    => false,
+                                'message'   => "Insufficient stock for {$product->name}.",
+                                'productId' => (int) $product->id,
+                            ], 422);
+                        }
                     }
                 }
 
@@ -4563,15 +4668,22 @@ class OrderController extends Controller
                     $order->refresh();
 
                     foreach ($dest['products'] as $item) {
-                        $product = Product::find($item['product_id']);
+                        $product = Product::where('store_id', $storeId)->find($item['product_id']);
                         if ($product) {
                             $order->items()->create([
                                 'store_id'   => $storeId,
                                 'product_id' => $product->id,
                                 'quantity'   => $item['quantity'],
-                                'price'      => round($resolvePrice($product->id, $product->price) * $exchangeRate, $decimalPlaces),
+                                'price'      => round($resolvePrice($product->id, $product->getAttribute('sale_price') ?? $product->price) * $exchangeRate, $decimalPlaces),
                             ]);
-                            $product->decrement('current_stock', $item['quantity']);
+                            if (!$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
+                                // The finally block rolls the checkout transaction back.
+                                return response()->json([
+                                    'status'    => false,
+                                    'message'   => "Insufficient stock for {$product->name}.",
+                                    'productId' => (int) $product->id,
+                                ], 422);
+                            }
                         }
                     }
 
@@ -4592,7 +4704,7 @@ class OrderController extends Controller
                 // the same account instead of creating a second charge.
                 try {
                     $intent = $connectedStripe->resumePaymentIntent($validated['paymentIntentId'], [
-                        'amount' => $frontendAmount,
+                        'amount' => $calculatedCents,
                         'currency' => $currencyCode,
                         'paymentMethodId' => $validated['paymentMethodId'],
                         'storeId' => $storeId,
@@ -4605,7 +4717,7 @@ class OrderController extends Controller
                 }
             } else {
             $intent = $connectedStripe->createPaymentIntent([
-                'amount' => $frontendAmount,
+                'amount' => $calculatedCents,
                 'currency' => strtolower($currencyCode),
                 'payment_method' => $validated['paymentMethodId'],
                 'confirmation_method' => 'manual',
@@ -4630,7 +4742,14 @@ class OrderController extends Controller
                     'store_id'     => $storeId,
                 ],
             ], array_merge($stripeOptions, [
-                'idempotency_key' => 'payment_' . (string) ($request->header('Idempotency-Key') ?: ($request->input('checkout_id') ?: Str::uuid()))
+                // ECOMAPI-20: scoped to store + shopper; no random fallback.
+                'idempotency_key' => $this->scopedIdempotencyKey(
+                    'payment_',
+                    (int) $storeId,
+                    $user?->id ? 'u' . $user->id : 'e' . $orderEmail,
+                    $request,
+                    [$validated['paymentMethodId'] ?? null, $calculatedCents, strtolower((string) $currencyCode)]
+                ),
             ]));
             }
 
@@ -4642,7 +4761,23 @@ class OrderController extends Controller
                 $checkoutTransactionOpen = false;
                 $recordedOrders = Order::with('items.product.images', 'billingInformation', 'customer')
                     ->where('id', $alreadyRecorded->order_id)
+                    ->where('store_id', $storeId)
                     ->get();
+
+                // ECOMAPI-20: only the shopper who placed that order may see
+                // it again (same account, or same email for a guest).
+                $recordedOrder = $recordedOrders->first();
+                $recordedOwnerMatches = $recordedOrder && (
+                    $user?->id
+                        ? (int) $recordedOrder->user_id === (int) $user->id
+                        : strcasecmp((string) optional($recordedOrder->billingInformation)->email, (string) $orderEmail) === 0
+                );
+                if (!$recordedOwnerMatches) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'This payment was already used for another order.',
+                    ], 409);
+                }
 
                 return response()->json([
                     'status'            => true,
@@ -4900,7 +5035,7 @@ class OrderController extends Controller
 
                     $cartItemsForLog = [];
                     foreach ($validated['products'] as $item) {
-                        $product = Product::find($item['product_id']);
+                        $product = Product::where('store_id', $storeId)->find($item['product_id']);
                         if ($product) {
                             $cartItemsForLog[] = [
                                 'product_id' => $product->id,
@@ -5323,6 +5458,126 @@ class OrderController extends Controller
         ], $lines);
     }
 
+    /**
+     * Manual discount of the authenticated shopper's current draft order
+     * (merchant-created quote), or 0. Never read from the request.
+     */
+    private function trustedDraftManualDiscount(int $storeId, $user): float
+    {
+        if (!$user) {
+            return 0.0;
+        }
+
+        try {
+            $sessionId = null;
+            $quoteToken = $this->cartContext->getCurrentQuoteToken($storeId, $user, $sessionId);
+            if (!$quoteToken) {
+                return 0.0;
+            }
+
+            $payload = $this->draftQuote->decode($quoteToken);
+            if ((int) ($payload['store_id'] ?? 0) !== $storeId
+                || (int) ($payload['user_id'] ?? 0) !== (int) $user->id
+                || (int) ($payload['order_id'] ?? 0) <= 0) {
+                return 0.0;
+            }
+
+            $draft = Order::query()
+                ->where('id', (int) $payload['order_id'])
+                ->where('store_id', $storeId)
+                ->where('user_id', $user->id)
+                ->where('is_draft', 1)
+                ->first();
+
+            return $draft ? (float) ($draft->manual_discount ?? 0) : 0.0;
+        } catch (\Throwable $e) {
+            return 0.0;
+        }
+    }
+
+    /**
+     * ECOMAPI-08: take stock for one checkout line. For a product that tracks
+     * inventory the decrement is a single conditional UPDATE, so two
+     * concurrent checkouts cannot both take the last unit. Untracked
+     * products keep the previous unconditional decrement.
+     */
+    private function reserveCheckoutStock(Product $product, int $quantity): bool
+    {
+        if (!$product->track_inventory) {
+            $product->decrement('current_stock', $quantity);
+            return true;
+        }
+
+        $affected = Product::query()
+            ->whereKey($product->id)
+            ->where('store_id', $product->store_id)
+            ->where('current_stock', '>=', $quantity)
+            ->decrement('current_stock', $quantity);
+
+        if ($affected > 0) {
+            // Query-builder update: no model event, so retire cached stock.
+            \App\Services\ProductCache::bump($product->store_id);
+        }
+
+        return $affected > 0;
+    }
+
+   /** Resolve every multi-destination quote from active server-side rates. */
+   private function resolveMultiDestinationQuotes(int $storeId, string $currency, array $destinations): array
+   {
+       $resolved = [];
+       $rates = [];
+       $quoteService = app(\App\Services\CheckoutShippingQuoteService::class);
+
+       foreach ($destinations as $destinationIndex => $destinationRow) {
+           $shippingData = $destinationRow['shippingData'] ?? [];
+           if (!is_array($shippingData)) $shippingData = [];
+           $to = $destinationRow['destination']
+               ?? data_get($shippingData, 'destination')
+               ?? [
+                   'country_code' => $destinationRow['countryCode'] ?? (strlen((string) ($destinationRow['country'] ?? '')) === 2 ? $destinationRow['country'] : null),
+                   'state' => $destinationRow['state'] ?? null,
+                   'city' => $destinationRow['city'] ?? null,
+                   'postal_code' => $destinationRow['zip'] ?? null,
+               ];
+           if (!is_array($to)) $to = [];
+
+           $methodId = $destinationRow['methodId']
+               ?? $destinationRow['method_id']
+               ?? data_get($shippingData, 'methodId')
+               ?? data_get($shippingData, 'method_id')
+               ?? (is_numeric($destinationRow['shippingMethod'] ?? null) ? $destinationRow['shippingMethod'] : null);
+           $serviceType = $destinationRow['serviceType']
+               ?? $destinationRow['service_type']
+               ?? data_get($shippingData, 'serviceType')
+               ?? data_get($shippingData, 'service_type');
+
+           try {
+               $rate = $quoteService->quote(
+                   $storeId,
+                   $currency,
+                   $destinationRow['products'] ?? [],
+                   $to,
+                   $methodId,
+                   is_string($serviceType) ? $serviceType : null
+               );
+           } catch (\RuntimeException $e) {
+               throw new \RuntimeException('Destination ' . ($destinationIndex + 1) . ': ' . $e->getMessage());
+           }
+
+           $destinationRow['destination'] = $to;
+           $destinationRow['methodId'] = (int) $rate['method_id'];
+           $destinationRow['serviceType'] = $rate['service_type'] ?? null;
+           $destinationRow['shippingMethod'] = $rate['display_name'] ?? $rate['service_type'] ?? 'Shipping';
+           $destinationRow['shippingCost'] = (float) $rate['total_charge'];
+           $destinationRow['shippingData'] = $rate;
+           $resolved[] = $destinationRow;
+           $rates[] = $rate;
+       }
+
+       return [$resolved, $rates];
+   }
+
    public function calculate(Request $request)
     {
         try {
@@ -5339,15 +5594,26 @@ class OrderController extends Controller
                 'coupon.couponCode' => 'required_with:coupon|string',
 
                 'method_id'        => 'nullable|integer',
+                'methodId'         => 'nullable|integer|min:1',
                 'service_type'     => 'nullable|string',
-                'destination'      => 'required_with:method_id|array',
-                'destination.country_code' => 'required_with:destination|string|size:2',
+                'serviceType'      => 'nullable|string|max:255',
+                'destination'      => 'required_with:method_id,methodId|array',
+                'destination.country_code' => 'nullable|string|size:2',
+                'destination.countryCode' => 'nullable|string|size:2',
                 'destination.state'        => 'nullable|string|max:255',
                 'destination.city'         => 'nullable|string|max:255',
                 'destination.postal_code'  => 'nullable|string|max:50',
 
                 'destinations'     => 'required_if:isMultiAddress,true|array|min:1',
-                'destinations.*.shippingCost'   => 'required|numeric',
+                'destinations.*.shippingCost'   => 'nullable|numeric|min:0',
+                'destinations.*.shippingMethod' => 'nullable',
+                'destinations.*.shippingData' => 'nullable',
+                'destinations.*.methodId' => 'nullable|integer|min:1',
+                'destinations.*.method_id' => 'nullable|integer|min:1',
+                'destinations.*.serviceType' => 'nullable|string|max:255',
+                'destinations.*.service_type' => 'nullable|string|max:255',
+                'destinations.*.destination' => 'nullable|array',
+                'destinations.*.destination.country_code' => 'required_with:destinations.*.destination|string|size:2',
                 'destinations.*.products'       => 'required|array|min:1',
                 'destinations.*.products.*.product_id' => 'required|integer|exists:products,id',
                 'destinations.*.products.*.quantity'   => 'required|integer|min:1',
@@ -5358,6 +5624,12 @@ class OrderController extends Controller
                 // Optional orderId
                 'orderId'          => 'nullable|integer',
             ]);
+
+            $validated['method_id'] = $validated['method_id'] ?? $validated['methodId'] ?? null;
+            $validated['service_type'] = $validated['service_type'] ?? $validated['serviceType'] ?? null;
+            if (!empty($validated['destination']['countryCode']) && empty($validated['destination']['country_code'])) {
+                $validated['destination']['country_code'] = $validated['destination']['countryCode'];
+            }
 
             $storeId = current_store_id();
             if (!$storeId) {
@@ -5436,13 +5708,46 @@ class OrderController extends Controller
             $coupon = $coupon ?? null;
             $couponUser = auth('sanctum')->user();
 
-            $manualDiscount = $validated['manualDiscount'] ?? 0;
+            // ECOMAPI-05: same rule as store(): the client's manualDiscount
+            // is ignored; only the shopper's server-side draft supplies one.
+            $manualDiscount = $this->trustedDraftManualDiscount((int) $storeId, $couponUser);
             $isMulti        = $validated['isMultiAddress'];
 
             $calculatedTotal = 0;
             $items = [];
             $matchedRate = null;
             $shippingCost = $validated['shippingCost'] ?? 0;
+
+            if ($isMulti) {
+                try {
+                    [$validated['destinations'], $multiRates] = $this->resolveMultiDestinationQuotes(
+                        (int) $storeId,
+                        (string) $currency->code,
+                        $validated['destinations']
+                    );
+                    $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
+                    $matchedRate = $multiRates;
+                } catch (\RuntimeException $e) {
+                    return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+                }
+            } elseif (!empty($validated['method_id']) && !empty($validated['destination'])) {
+                // Pre-selection previews may have zero shipping. Non-zero
+                // amounts and final order placement always need a verified
+                // rate, so the client never supplies an authoritative fee.
+                $shippingCost = 0;
+            } elseif (!empty($validated['method_id']) || !empty($validated['destination'])) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Both a shipping method and destination are required to quote shipping.',
+                ], 422);
+            } elseif ((float) ($validated['shippingCost'] ?? 0) !== 0.0) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'A server-quoted shipping method and destination are required for non-zero shipping.',
+                ], 422);
+            } else {
+                $shippingCost = 0;
+            }
 
             // ===== SINGLE ADDRESS =====
             if (!$isMulti) {
@@ -5453,9 +5758,12 @@ class OrderController extends Controller
                 foreach ($validated['products'] as $item) {
                     $product = Product::where('store_id', $storeId)->find($item['product_id']);
                     if ($product) {
-                       $convertedPrice = round($product->price * $exchangeRate, $decimalPlaces);
+                       $salePrice = $product->getAttribute('sale_price');
+                       $unitPrice = $salePrice !== null ? (float) $salePrice : (float) $product->price;
+                       $convertedPrice = round($unitPrice * $exchangeRate, $decimalPlaces);
                        $lineTotal = round($convertedPrice * $item['quantity'], $decimalPlaces);
                         $calculatedTotal += $lineTotal;
+                        $baseOrderTotal += $unitPrice * $item['quantity'];
 
                         $items[] = [
                             'productId'      => $product->id,
@@ -5530,6 +5838,15 @@ class OrderController extends Controller
                         }
                     }
 
+                    if (!$matchedRate) {
+                        return response()->json([
+                            'status' => false,
+                            'message' => ($ratesResponse['code'] ?? null) === 'SHIPPING_CURRENCY_CONVERSION_FAILED'
+                                ? 'Shipping rates could not be converted to the selected currency.'
+                                : 'The selected shipping method is not available for this destination.',
+                        ], 422);
+                    }
+
                     if ($matchedRate) {
                         $shippingCost = (float) $matchedRate['total_charge'];
                     }
@@ -5566,7 +5883,9 @@ class OrderController extends Controller
                     foreach ($dest['products'] as $item) {
                         $product = Product::where('store_id', $storeId)->find($item['product_id']);
                         if ($product) {
-                            $convertedPrice = round($product->price * $exchangeRate, $decimalPlaces);
+                            $salePrice = $product->getAttribute('sale_price');
+                            $unitPrice = $salePrice !== null ? (float) $salePrice : (float) $product->price;
+                            $convertedPrice = round($unitPrice * $exchangeRate, $decimalPlaces);
                             $lineTotal = round($convertedPrice * $item['quantity'], $decimalPlaces);
                             $calculatedTotal += $lineTotal;
 
@@ -6641,8 +6960,10 @@ class OrderController extends Controller
 
     public function deleteDraftOrder($id)
     {
+        // Storefront route: only the signed-in shopper's own draft.
         $order = Order::where('store_id', current_store_id())
             ->where('is_draft', true)
+            ->where('user_id', (int) optional(auth('sanctum')->user())->id)
             ->findOrFail($id);
 
         $order->delete();
@@ -6666,8 +6987,10 @@ class OrderController extends Controller
             'isSubmit'      => 'nullable|boolean',
         ]);
 
+        // Only the signed-in shopper's own order.
         $order = Order::whereOrderNumber($request->input('orderId'))
             ->where('store_id', current_store_id())
+            ->where('user_id', (int) $user->id)
             ->first();
 
         if (!$order) {
@@ -6861,7 +7184,10 @@ class OrderController extends Controller
         ]);
 
         // Order number, or a draft's internal id (?isDraft=1|0 selects).
-        $order = $this->findSharedOrder($request, Order::where('store_id', current_store_id()), $orderId);
+        // From the storefront only the shopper's own orders can get notes.
+        $orderQuery = Order::where('store_id', current_store_id())
+            ->when($request->is('api/web/*'), fn ($q) => $q->where('user_id', (int) optional($user)->id));
+        $order = $this->findSharedOrder($request, $orderQuery, $orderId);
         if ($order instanceof \Illuminate\Http\JsonResponse) {
             return $order;
         }
@@ -7726,7 +8052,7 @@ class OrderController extends Controller
                 $alreadyRecorded = Payment::where('stripe_session_id', $intent->id)->first();
                 if ($this->isRecordedDashboardPayment($alreadyRecorded)) {
                     DB::rollBack();
-                    $order = Order::with('items.product.images', 'billingInformation', 'customer')->find($alreadyRecorded->order_id);
+                    $order = Order::with('items.product.images', 'billingInformation', 'customer')->where('store_id', $storeId)->find($alreadyRecorded->order_id);
                     return response()->json(['status' => true, 'message' => 'Order already placed successfully.', 'data' => new OrderResource($order)]);
                 }
                 if ($intent->status !== 'requires_capture') {
@@ -7894,8 +8220,14 @@ class OrderController extends Controller
                     'quantity'   => $item['quantity'],
                     'price'      => $item['price'],
                 ]);
-                if (!$isDraft) {
-                    $product->decrement('current_stock', $item['quantity']);
+                if (!$isDraft && !$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
+                    // ECOMAPI-08: tracked inventory cannot go negative.
+                    DB::rollBack();
+                    return response()->json([
+                        'status'    => false,
+                        'message'   => "Insufficient stock for {$product->name}.",
+                        'productId' => (int) $product->id,
+                    ], 422);
                 }
             }
 
@@ -8867,7 +9199,19 @@ class OrderController extends Controller
         }
 
         return $payments->createPaymentIntent($createParameters, array_merge($stripeOptions, [
-            'idempotency_key' => $idempotencyPrefix . (string) ($request->header('Idempotency-Key') ?: ($request->input('checkout_id') ?: \Illuminate\Support\Str::uuid())),
+            // ECOMAPI-20: scoped to store + staff user; no random fallback.
+            'idempotency_key' => $this->scopedIdempotencyKey(
+                $idempotencyPrefix,
+                (int) ($createParameters['metadata']['store_id'] ?? current_store_id()),
+                's' . (string) optional(auth('sanctum')->user())->id,
+                $request,
+                [
+                    $createParameters['payment_method'] ?? null,
+                    $createParameters['amount'] ?? null,
+                    strtolower((string) ($createParameters['currency'] ?? '')),
+                    $createParameters['customer'] ?? null,
+                ]
+            ),
         ]));
     }
 
@@ -9528,8 +9872,6 @@ class OrderController extends Controller
             return response()->json([
                 'status'  => false,
                 'message' => 'Order update failed.',
-                'error'   => $e->getMessage(),
-                'line'    => $e->getLine(),
             ], 500);
         }
     }
@@ -10997,6 +11339,7 @@ class OrderController extends Controller
 
                             if ($this->isRecordedDashboardPayment($existingPayment)) {
                                 $existingOrder = Order::with('items.product.images', 'billingInformation', 'customer')
+                                    ->where('store_id', $storeId)
                                     ->find($existingPayment->order_id);
 
                                 return response()->json([
@@ -11200,8 +11543,16 @@ class OrderController extends Controller
                     ]);
 
                     if (!$isDraft) {
+                        // ECOMAPI-08: tracked inventory cannot go negative.
+                        if (!$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
+                            DB::rollBack();
+                            return response()->json([
+                                'status'    => false,
+                                'message'   => "Insufficient stock for {$product->name}.",
+                                'productId' => (int) $product->id,
+                            ], 422);
+                        }
                         $product->increment('sold_count', $item['quantity']);
-                        $product->decrement('current_stock', $item['quantity']);
                     }
                 }
 
@@ -12432,20 +12783,12 @@ class OrderController extends Controller
                 // Legacy platform-level payment: refund on the platform
                 // account without a connected-account context.
                 app(\App\Services\StripeConnectAccountResolver::class)->platformOptions();
-                \Stripe\Refund::create(
-                    ['payment_intent' => $payment->stripe_session_id],
-                    ['idempotency_key' => 'order_refund_' . $order->id]
-                );
-                $payment->update(['payment_status' => 'refunded']);
+                $this->refundOrVoidStripePayment($payment, $order, []);
             } elseif ($payment && \App\Services\StripeConnectAccountResolver::isSandboxPlatformPayment($payment)) {
                 // Created by the sandbox platform fallback: refund on the same
                 // platform TEST account, without a connected-account context.
                 app(\App\Services\StripeConnectAccountResolver::class)->sandboxPlatformOptions();
-                \Stripe\Refund::create(
-                    ['payment_intent' => $payment->stripe_session_id],
-                    ['idempotency_key' => 'order_refund_' . $order->id]
-                );
-                $payment->update(['payment_status' => 'refunded']);
+                $this->refundOrVoidStripePayment($payment, $order, []);
             } elseif ($payment) {
                 $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolveForPayment($payment);
                 if (!$connection) {
@@ -12456,14 +12799,7 @@ class OrderController extends Controller
                     return response()->json(['status' => false, 'message' => 'Stripe platform configuration is unavailable.'], 422);
                 }
                 \Stripe\Stripe::setApiKey($platformSecret);
-                \Stripe\Refund::create(
-                    ['payment_intent' => $payment->stripe_session_id],
-                    [
-                        'stripe_account' => $connection['stripeAccountId'],
-                        'idempotency_key' => 'order_refund_' . $order->id,
-                    ]
-                );
-                $payment->update(['payment_status' => 'refunded']);
+                $this->refundOrVoidStripePayment($payment, $order, ['stripe_account' => $connection['stripeAccountId']]);
             }
 
             $previousStatus = $order->status;
@@ -12493,6 +12829,50 @@ class OrderController extends Controller
                 'error'   => $e->getMessage()
             ], 500);
         }
+    }
+
+    /**
+     * ECOMAPI-20: Stripe idempotency key scoped to the store and the actor,
+     * so two shoppers (or staff users) sending the same client key never
+     * share a PaymentIntent. Without a client key the key is derived from the
+     * request itself (single-use PaymentMethod, amount, currency), so a
+     * network retry of the same checkout is still recognised.
+     */
+    private function scopedIdempotencyKey(string $prefix, int $storeId, string $owner, Request $request, array $fallbackParts): string
+    {
+        $clientKey = (string) ($request->header('Idempotency-Key') ?: $request->input('checkout_id', ''));
+
+        return $prefix . 's' . $storeId . '_' . hash('sha256', json_encode([
+            'owner' => $owner,
+            'client' => $clientKey !== '' ? $clientKey : null,
+            'request' => $clientKey !== '' ? null : $fallbackParts,
+        ]));
+    }
+
+    /**
+     * Refunds a captured Stripe payment, or (ECOMAPI-19) cancels the
+     * authorization of a payment that was never captured: Stripe cannot
+     * refund an uncaptured PaymentIntent, and cancelling releases the hold.
+     * $accountOptions carries the connected account, if any.
+     */
+    private function refundOrVoidStripePayment(Payment $payment, Order $order, array $accountOptions): void
+    {
+        if ($payment->payment_status === 'authorized') {
+            $intent = \Stripe\PaymentIntent::retrieve($payment->stripe_session_id, $accountOptions ?: null);
+
+            if ($intent->status === 'requires_capture') {
+                $intent->cancel([], $accountOptions + ['idempotency_key' => 'order_void_' . $order->id]);
+                $payment->update(['payment_status' => 'cancelled']);
+
+                return;
+            }
+        }
+
+        \Stripe\Refund::create(
+            ['payment_intent' => $payment->stripe_session_id],
+            $accountOptions + ['idempotency_key' => 'order_refund_' . $order->id]
+        );
+        $payment->update(['payment_status' => 'refunded']);
     }
 
     private function saveBillingInformation(array $data, $user = null, $customer = null)

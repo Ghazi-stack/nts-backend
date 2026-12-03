@@ -252,6 +252,16 @@ class HomeController extends Controller
     }
     public function track(Request $request)
     {
+        // The visits_site table this wrote to exists in no central or tenant
+        // schema, so every call failed with 500. Visitor analytics are
+        // recorded through visitor sessions (VisitorSessionController).
+        // Kept as a controlled response until all callers are confirmed
+        // gone; the route can then be removed.
+        return response()->json([
+            'status'  => false,
+            'message' => 'Visit tracking has moved to visitor sessions.',
+        ], 410);
+
         $today = now()->toDateString();
         $storeId = current_store_id();
 

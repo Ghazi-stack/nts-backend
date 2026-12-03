@@ -63,9 +63,10 @@ class CustomerMessageController extends Controller
             ]);
 
             try {
-                $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
+                $adminEmail = config('mail.admin_notification_address');
                 $storeName = app(\App\Services\StoreIdentity::class)->storeForStoreId((int) $storeId)?->name ?? 'Store';
-                Mail::raw(
+                // No admin address configured: skip the staff copy.
+                if ($adminEmail) Mail::raw(
                     "New Customer Message\n\nCustomer: " . ($customer ? $customer->first_name . ' ' . $customer->last_name : $user->name) .
                         "\nEmail: " . $user->email .
                         "\nOrder: #" . $order->order_number .

@@ -6,10 +6,14 @@ use App\Models\Store;
 use App\Models\Product;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use App\Models\Concerns\QueuesStoreMediaCleanup;
 
 class Category extends Model
 {
     use HasFactory;
+    use QueuesStoreMediaCleanup;
+
+    protected array $storeMediaAttributes = ['image' => 'category_images'];
 
     protected $connection = 'tenant';
 

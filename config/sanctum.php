@@ -46,7 +46,9 @@ return [
     |
     */
 
-    'expiration' => null,
+    // ECOMAPI-32: global ceiling in minutes (login tokens already expire
+    // after 24 hours; this bounds any token created without an expiry).
+    'expiration' => env('SANCTUM_EXPIRATION', 1440),
 
     /*
     |--------------------------------------------------------------------------
