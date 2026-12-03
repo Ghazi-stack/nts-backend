@@ -25,32 +25,36 @@ class Product extends Model
 
     protected static function booted(): void
     {
-        // product_images are removed by the tenant FK cascade, so capture
-        // their object keys before deleting the parent and dispatch cleanup
-        // only after the cascade has removed the references.
+        // The tenant schema has NO foreign key from product_images to
+        // products (only an index), so nothing removes a deleted product's
+        // image rows. Left behind, they keep "referencing" the S3 objects and
+        // DeleteStoreMediaObject correctly refuses to delete referenced
+        // objects: the images were never cleaned up. The product's image rows
+        // are therefore removed here, in the same transaction as the product,
+        // and cleanup of their objects is queued after commit (nothing on
+        // rollback). Products have no soft deletes: deletion is permanent.
         static::deleting(function (Product $product): void {
             $pending = [];
-            foreach ($product->images()->get() as $image) {
-                foreach (['path', 'url'] as $attribute) {
-                    $stored = $image->getAttribute($attribute);
-                    if ($stored) $pending[] = $stored;
-                }
+            foreach ($product->images()->get(['id', 'path', 'url']) as $image) {
+                $pending[] = $image->getAttribute('path');
+                $pending[] = $image->getAttribute('url');
             }
             $product->setRelation('_pending_product_media_cleanup', $pending);
         });
 
         static::deleted(function (Product $product): void {
-            $legacyStoreId = function_exists('current_legacy_store_id') ? current_legacy_store_id() : null;
-            $storeHash = function_exists('current_store_hash') ? current_store_hash() : null;
-            if (!$legacyStoreId || !$storeHash) return;
-
-            foreach ($product->getRelation('_pending_product_media_cleanup') ?? [] as $stored) {
-                $key = app(\App\Services\StoreScopedMedia::class)->ownedKey($stored, $legacyStoreId);
-                if ($key && str_contains($key, '/product_images/')) {
-                    \App\Jobs\DeleteStoreMediaObject::dispatch($storeHash, $legacyStoreId, $key)->afterCommit();
-                }
-            }
+            $pending = $product->getRelation('_pending_product_media_cleanup') ?? [];
             $product->unsetRelation('_pending_product_media_cleanup');
+
+            // Query delete: no per-image events (cleanup is queued once below).
+            ProductImage::query()->where('product_id', $product->getKey())->delete();
+
+            app(\App\Services\ProductMediaCleanup::class)->queue(
+                $pending,
+                function_exists('current_legacy_store_id') ? current_legacy_store_id() : null,
+                function_exists('current_store_hash') ? current_store_hash() : null,
+                ['product_id' => (int) $product->getKey(), 'store_id' => $product->getAttribute('store_id'), 'source' => 'product_delete']
+            );
         });
     }
 

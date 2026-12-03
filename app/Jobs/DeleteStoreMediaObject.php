@@ -25,12 +25,28 @@ class DeleteStoreMediaObject implements ShouldQueue
     public int $timeout = 60;
     public array $backoff = [30, 120, 600, 1800];
 
+    /**
+     * Extra log context (e.g. product_id, source). A plain property with a
+     * default, so jobs already queued before it existed still unserialize.
+     *
+     * @var array<string, scalar|null>
+     */
+    public array $logContext = [];
+
     public function __construct(
         public string $storeHash,
         public int $legacyStoreId,
         public string $key,
     ) {
         $this->onQueue('imports');
+    }
+
+    /** Adds log context (product id, source, ...); never credentials. */
+    public function withLogContext(array $context): static
+    {
+        $this->logContext = array_filter($context, fn ($value) => is_scalar($value) || $value === null);
+
+        return $this;
     }
 
     public function middleware(): array
@@ -49,7 +65,7 @@ class DeleteStoreMediaObject implements ShouldQueue
 
         $ownedKey = $media->ownedKey($this->key, $this->legacyStoreId);
         if ($ownedKey !== $this->key) {
-            Log::warning('Skipped deletion of unscoped or foreign media object', [
+            Log::warning('Skipped deletion of unscoped or foreign media object', $this->logContext + [
                 'store_hash' => $this->storeHash,
                 'legacy_store_id' => $this->legacyStoreId,
                 'key_hash' => substr(hash('sha256', $this->key), 0, 12),
@@ -67,7 +83,7 @@ class DeleteStoreMediaObject implements ShouldQueue
                 throw new RuntimeException('S3 did not confirm media object deletion.');
             }
         } catch (Throwable $e) {
-            Log::error('Store media cleanup failed and may be retried', [
+            Log::error('Store media cleanup failed and may be retried', $this->logContext + [
                 'store_hash' => $this->storeHash,
                 'legacy_store_id' => $this->legacyStoreId,
                 'key' => $ownedKey,
@@ -80,7 +96,7 @@ class DeleteStoreMediaObject implements ShouldQueue
 
     public function failed(Throwable $exception): void
     {
-        Log::critical('Store media cleanup exhausted its retries', [
+        Log::critical('Store media cleanup exhausted its retries', $this->logContext + [
             'store_hash' => $this->storeHash,
             'legacy_store_id' => $this->legacyStoreId,
             'key' => $this->key,

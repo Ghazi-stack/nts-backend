@@ -2844,6 +2844,23 @@ class ProductController extends Controller
         }
     }
 
+    /**
+     * Deletes one product with its SEO row and (Product::deleted) its image
+     * rows in a single tenant transaction. Cleanup of the image objects in
+     * S3 is queued only after this transaction commits; on failure nothing
+     * is deleted from the database or from S3.
+     */
+    private function deleteProductRecords(Product $product, $storeId): void
+    {
+        DB::connection($product->getConnectionName())->transaction(function () use ($product, $storeId) {
+            ProductSeo::where('store_id', $storeId)
+                ->where('product_id', $product->id)
+                ->delete();
+
+            $product->delete();
+        });
+    }
+
     private function logProductDeleted(Product $product, int $storeId): void
     {
         \App\Services\StoreLogService::staffAction(
@@ -2880,11 +2897,7 @@ class ProductController extends Controller
                     ], 404);
                 }
 
-                ProductSeo::where('store_id', $storeId)
-                    ->where('product_id', $product->id)
-                    ->delete();
-
-                $product->delete();
+                $this->deleteProductRecords($product, $storeId);
 
                 $this->logProductDeleted($product, (int) $storeId);
 
@@ -2916,11 +2929,7 @@ class ProductController extends Controller
                 }
 
                 try {
-                    ProductSeo::where('store_id', $storeId)
-                        ->where('product_id', $product->id)
-                        ->delete();
-
-                    $product->delete();
+                    $this->deleteProductRecords($product, $storeId);
                     $deleted[] = $prodId;
 
                     $this->logProductDeleted($product, (int) $storeId);
