@@ -99,6 +99,57 @@ class DraftQuoteUrlFlowTest extends MysqlIntegrationTestCase
         $this->assertSame((int) $draft->id, $payload['order_id']);
     }
 
+    public function test_update_order_draft_save_finds_the_tenant_cart_user_and_writes_the_store_url(): void
+    {
+        $productId = DB::table('products')->insertGetId([
+            'store_id' => self::STORE_ID, 'name' => 'Widget', 'price' => 25, 'current_stock' => 10,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $customerId = DB::table('customers')->insertGetId([
+            'store_id' => self::STORE_ID, 'first_name' => 'Ada', 'last_name' => 'Lovelace',
+            'email' => 'ada@example.test', 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        // The customer's storefront user (tenant users table, with store_id).
+        $shopperId = DB::table('users')->insertGetId([
+            'store_id' => self::STORE_ID, 'customer_id' => $customerId, 'name' => 'Ada Lovelace',
+            'email' => 'ada@example.test', 'password' => bcrypt('secret123'), 'userRole' => 2,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('orders')->insert([
+            'id' => 3, 'store_id' => self::STORE_ID, 'order_number' => null, 'is_draft' => true,
+            'status' => 'Draft', 'customer_id' => $customerId, 'total_amount' => 25, 'shipping_cost' => 0,
+            'currency_code' => 'USD', 'currency_symbol' => '$', 'exchange_rate' => 1,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('order_items')->insert([
+            'store_id' => self::STORE_ID, 'order_id' => 3, 'product_id' => $productId, 'quantity' => 1,
+            'price' => 25, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        // A dashboard route: User defaults to the central connection, whose
+        // users table has no store_id. This request used to fail with 500.
+        $request = Request::create('/api/dashboard/orders/update-order/3?isDraft=1', 'PUT', [
+            'isDraft' => true,
+            'comments' => 'Quote',
+            'products' => [['product_id' => $productId, 'quantity' => 2]],
+        ]);
+        $request->attributes->set('resolved_store', DB::connection('central')->table('stores')->where('id', 1)->first());
+        $this->app->instance('request', $request);
+
+        $response = app(OrderController::class)->updateFromDashboard($request, '3');
+
+        $this->assertSame(200, $response->status(), $response->getContent());
+        $url = (string) DB::table('orders')->where('id', 3)->value('isdrafturl');
+        $prefix = 'smartdeals.local/cart?action=loadSavedQuote&quoteToken=';
+        $this->assertStringStartsWith($prefix, $url);
+        $payload = app(DraftQuoteService::class)->decode(substr($url, strlen($prefix)));
+        $this->assertSame(self::STORE_ID, $payload['store_id']);
+        $this->assertSame(3, $payload['order_id']);
+        $this->assertSame($shopperId, $payload['user_id'], 'The tenant cart user is found.');
+        // The draft cart is written for that tenant user.
+        $this->assertSame(2, (int) DB::table('carts')->where('user_id', $shopperId)->where('product_id', $productId)->value('quantity'));
+    }
+
     public function test_a_store_whose_tenant_database_is_not_connected_is_never_used(): void
     {
         $service = app(DraftQuoteService::class);

@@ -9058,7 +9058,7 @@ class OrderController extends Controller
                 ], 400);
             }
 
-            $store = Store::select('id', 'name')->find($storeId);
+            $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId); // by stores.legacy_store_id
 
             $channelName = $store?->name;
 
@@ -9383,12 +9383,19 @@ class OrderController extends Controller
             }
 
             if ($isDraft) {
-                $cartUser = User::where('store_id', $storeId)
-                    ->where('customer_id', $customer->id)
-                    ->first();
+                // The storefront user linked to this customer lives in the
+                // tenant users table. On dashboard routes User defaults to
+                // the central connection (no store_id column), so use the
+                // tenant relationship, as storeFromDashboard does, and keep
+                // the store check.
+                $cartUser = $customer->user;
+                if ($cartUser && (int) $cartUser->store_id !== (int) $storeId) {
+                    $cartUser = null;
+                }
 
                 if (!$cartUser && !empty($customer->user_id)) {
-                    $cartUser = User::where('store_id', $storeId)
+                    $cartUser = User::on('tenant')
+                        ->where('store_id', $storeId)
                         ->where('id', $customer->user_id)
                         ->first();
                 }
@@ -12077,7 +12084,7 @@ class OrderController extends Controller
             ], 422);
         }
 
-        $store = Store::find($storeId);
+        $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId); // by stores.legacy_store_id
 
         // Dynamic logo from Logo table
         $logo = Logo::where('store_id', $storeId)->first();
@@ -12153,7 +12160,7 @@ class OrderController extends Controller
             ], 422);
         }
 
-        $store = Store::find($storeId);
+        $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId); // by stores.legacy_store_id
 
         $logo = Logo::where('store_id', $storeId)->first();
         $logoBase64 = null;
@@ -12216,7 +12223,7 @@ class OrderController extends Controller
             ->whereOrderNumber($orderId)
             ->firstOrFail();
 
-        $store = Store::find($storeId);
+        $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId); // by stores.legacy_store_id
 
         // Dynamic logo from Logo table
         $logo = Logo::where('store_id', $storeId)->first();

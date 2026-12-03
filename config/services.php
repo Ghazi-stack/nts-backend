@@ -80,6 +80,15 @@ return [
         ],
     ],
 
+    // Draft quote links (/cart?action=loadSavedQuote&quoteToken=...) use the
+    // owning store's storefront URL (central stores.base_url). Only when that
+    // cannot be resolved is this fallback used. Unset in production means no
+    // link is generated rather than one on another domain; outside
+    // production the previous staging default is kept.
+    'draft_quote' => [
+        'fallback_url' => env('DRAFT_QUOTE_FALLBACK_URL'),
+    ],
+
     // Default FedEx account used only by ShippingSeeder (tenants:seed-shipping)
     // when creating a store's default FedEx method. Leave empty to create the
     // method disabled so each store connects its own account.

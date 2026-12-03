@@ -539,7 +539,8 @@ class ShipmentController extends Controller
             return $temp;
         })->values();
 
-        $store = Store::find($storeId);
+        // $storeId is the operational store ID (stores.legacy_store_id).
+        $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId);
 
         // Dynamic logo from Logo table
         $logo = Logo::where('store_id', $storeId)->first();

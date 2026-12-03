@@ -64,7 +64,7 @@ class CustomerMessageController extends Controller
 
             try {
                 $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
-                $storeName = Store::find($storeId)?->name ?? 'Store';
+                $storeName = app(\App\Services\StoreIdentity::class)->storeForStoreId((int) $storeId)?->name ?? 'Store';
                 Mail::raw(
                     "New Customer Message\n\nCustomer: " . ($customer ? $customer->first_name . ' ' . $customer->last_name : $user->name) .
                         "\nEmail: " . $user->email .
@@ -132,7 +132,7 @@ class CustomerMessageController extends Controller
                 ->orderBy('created_at', 'desc')
                 ->get();
 
-            $storeName = Store::find($storeId)?->name ?? 'Store';
+            $storeName = app(\App\Services\StoreIdentity::class)->storeForStoreId((int) $storeId)?->name ?? 'Store';
 
             return response()->json([
                 'status' => true,
@@ -226,7 +226,7 @@ class CustomerMessageController extends Controller
                         storeId: (int) $storeId
                     ));
                 } elseif ($customerEmail) {
-                    $storeName = Store::find($storeId)?->name ?? 'Store';
+                    $storeName = app(\App\Services\StoreIdentity::class)->storeForStoreId((int) $storeId)?->name ?? 'Store';
                     Mail::raw(
                         "Hello " . ($order->customer->first_name ?? '') . ",\n\n" .
                             $storeName . " replied to your message regarding Order #" . $order->order_number . ":\n\n" .
@@ -312,7 +312,7 @@ class CustomerMessageController extends Controller
             $messages = $query->orderBy('created_at', 'desc')
                 ->paginate($perPage);
 
-            $storeName = Store::find($storeId)?->name ?? 'Store';
+            $storeName = app(\App\Services\StoreIdentity::class)->storeForStoreId((int) $storeId)?->name ?? 'Store';
 
             $totalMessages = $messages->total();
             $unreadCount = CustomerMessage::where('store_id', $storeId)
@@ -378,7 +378,7 @@ class CustomerMessageController extends Controller
                 ], 404);
             }
 
-            $storeName = Store::find($storeId)?->name ?? 'Store';
+            $storeName = app(\App\Services\StoreIdentity::class)->storeForStoreId((int) $storeId)?->name ?? 'Store';
 
             return response()->json([
                 'status' => true,

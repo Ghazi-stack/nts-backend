@@ -69,6 +69,31 @@ class DraftQuoteUrlTest extends TestCase
         $this->assertSame('https://staging.sparemicro.com', $service->storeFrontBaseUrl(21));
     }
 
+    public function test_production_never_falls_back_to_the_staging_domain(): void
+    {
+        $this->app->detectEnvironment(fn () => 'production');
+        config(['services.draft_quote.fallback_url' => null]);
+        $service = app(DraftQuoteService::class);
+        $order = new Order();
+        $order->id = 77;
+
+        // Unresolvable store: no link at all, never another domain.
+        $this->assertNull($service->storeFrontBaseUrl(1));
+        $this->assertNull($service->storeFrontBaseUrl(21), 'Store without a URL.');
+        $this->assertNull($service->makeDraftQuoteUrl($order, null, 1));
+
+        // A resolvable store is unaffected in production.
+        $this->assertStringStartsWith(
+            'https://beta.example/cart?action=loadSavedQuote&quoteToken=',
+            (string) $service->makeDraftQuoteUrl($order, null, 9)
+        );
+
+        // An explicitly configured fallback is used, normalized.
+        config(['services.draft_quote.fallback_url' => 'https://shop.example.com/']);
+        $this->assertSame('https://shop.example.com', $service->storeFrontBaseUrl(1));
+        $this->assertSame('https://beta.example', $service->storeFrontBaseUrl(9), 'Own URL wins over the fallback.');
+    }
+
     public function test_draft_quote_url_and_token_belong_to_the_owning_store(): void
     {
         $service = app(DraftQuoteService::class);

@@ -158,8 +158,10 @@ class SendAbandonedCartEmails extends Command
     // ─────────────────────────────────────────────────────────────
     private function getCheckoutLink(int $storeId): string
     {
-        $store = \App\Models\Store::find($storeId);
-        $baseUrl = $store?->base_url ?? config('app.frontend_url');
+        // carts.store_id is the operational store ID (stores.legacy_store_id),
+        // the same store AbandonedCartEmail resolves for the email itself.
+        $store = app(\App\Services\StoreIdentity::class)->storeForStoreId($storeId);
+        $baseUrl = $store?->base_url ?: config('app.frontend_url');
         return rtrim($baseUrl, '/') . '/checkout';
     }
 
