@@ -317,7 +317,7 @@ class ShippingRateService
         if (!$rules['has_chargeable']) {
             // Nothing for the method to charge for; its availability
             // conditions (free-shipping minimum) still apply.
-            if (!in_array($method->method_type, ['free_shipping', 'flat_rate', 'flat_rate_weight', 'custom_label'], true)) {
+            if (!in_array($method->method_type, ['free_shipping', 'flat_rate', 'flat_rate_weight', 'custom_label', 'pickup_in_store'], true)) {
                 return null;
             }
             if ($method->method_type === 'free_shipping'
@@ -351,6 +351,25 @@ class ShippingRateService
      * included in shipping_charge and handling_fee is 0. breakdown keeps the
      * actual components for order records.
      */
+    /** Rate keys added for order records; not part of the existing API responses. */
+    public const RECORD_ONLY_KEYS = ['shipping_charge', 'handling_fee', 'show_handling_fee_separately', 'breakdown'];
+
+    /**
+     * A rate (or a list of rates) in the established API response shape:
+     * without RECORD_ONLY_KEYS. total_charge already includes every part.
+     */
+    public static function responseRate(mixed $rate): mixed
+    {
+        if (!is_array($rate)) {
+            return $rate;
+        }
+        if (array_is_list($rate)) {
+            return array_map(fn ($item) => self::responseRate($item), $rate);
+        }
+
+        return array_diff_key($rate, array_flip(self::RECORD_ONLY_KEYS));
+    }
+
     protected function withCharges(array $rate, float $total, float $fixedCharge, float $handlingFee, bool $separate): array
     {
         $total = round($total, 2);

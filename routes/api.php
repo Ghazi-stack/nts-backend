@@ -878,6 +878,7 @@ Route::prefix('dashboard')->middleware([
             Route::put('/update-method/{id}', 'update');
             Route::delete('/delete-method/{id}', 'destroy');
             Route::patch('/toggle-method/{id}', 'toggle');
+            Route::post('/duplicate-method/{id}', 'duplicate');
         });
 
         // FedEx Configuration

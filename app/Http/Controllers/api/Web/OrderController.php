@@ -6075,7 +6075,8 @@ class OrderController extends Controller
                     'manualDiscount'          => $manualDiscount,
                     'convertedCouponDiscount' => $convertedCouponDiscount ?? 0,
                     'shippingCost'            => round($shippingCost, $decimalPlaces),
-                    'matchedRate'             => $matchedRate,
+                    // Established response shape; the full rate is kept in order_calculations.
+                    'matchedRate'             => \App\Services\FedEx\ShippingRateService::responseRate($matchedRate),
                     'items'                   => $items,
                 ],
             ]);

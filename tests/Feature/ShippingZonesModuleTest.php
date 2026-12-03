@@ -162,6 +162,229 @@ class ShippingZonesModuleTest extends TestCase
         ]);
     }
 
+    // ------------------------------------------- method management rules
+
+    private const DEFAULT_TYPES = ['fedex_realtime', 'flat_rate', 'flat_rate_weight', 'free_shipping', 'pickup_in_store'];
+
+    public function test_a_new_zone_gets_its_default_methods_once_and_disabled(): void
+    {
+        $zone = $this->dashboard()->postJson('/api/dashboard/shipping-zones/add-zone', [
+            'name' => 'France', 'zoneType' => 'country', 'countries' => ['FR'],
+        ], $this->headers())->assertCreated()
+            ->assertJsonPath('data.methodsCount', 5)->assertJsonPath('data.activeMethodsCount', 0)->json('data');
+
+        $methods = ShippingMethod::where('shipping_zone_id', $zone['id'])->get();
+        $types = $methods->pluck('method_type')->sort()->values()->all();
+        $this->assertSame(self::DEFAULT_TYPES, $types);
+        $this->assertTrue($methods->every(fn ($m) => $m->is_active === false && (int) $m->store_id === self::STORE_ID));
+        // FedEx is a separate, unconnected real-time option: no credentials are created.
+        $this->assertSame(0, DB::connection('tenant')->table('fedex_configurations')->count());
+        $this->assertSame(['Free shipping', 'Flat rate', 'Ship by weight or order total', 'Pickup in store', 'FedEx'],
+            $methods->sortBy('sort_order')->pluck('display_name')->values()->all());
+
+        // Retrying initialization, listing and showing never duplicate defaults.
+        $manager = app(\App\Services\Shipping\ShippingMethodManager::class);
+        $this->assertSame(0, $manager->ensureDefaults(ShippingZone::find($zone['id'])));
+        $this->dashboard()->getJson("/api/dashboard/shipping-methods/get-methods/{$zone['id']}", $this->headers())->assertOk()->assertJsonCount(5, 'data');
+        $this->dashboard()->getJson("/api/dashboard/shipping-zones/get-zone/{$zone['id']}", $this->headers())->assertOk()->assertJsonPath('data.methodsCount', 5);
+        $this->assertSame(5, ShippingMethod::where('shipping_zone_id', $zone['id'])->count());
+
+        // Another tenant's zone gets its own records.
+        $other = $this->dashboard()->postJson('/api/dashboard/shipping-zones/add-zone', [
+            'name' => 'France', 'zoneType' => 'country', 'countries' => ['FR'],
+        ], $this->headers(self::OTHER_STORE_ID))->assertCreated()->json('data');
+        $this->assertSame(5, ShippingMethod::where('shipping_zone_id', $other['id'])->where('store_id', self::OTHER_STORE_ID)->count());
+        $this->assertSame(5, ShippingMethod::where('shipping_zone_id', $zone['id'])->count());
+    }
+
+    public function test_missing_defaults_of_an_existing_zone_are_restored_without_duplicates(): void
+    {
+        $zone = $this->zone(['name' => 'Germany', 'zone_type' => 'country', 'countries' => ['DE']]);
+        $this->flat($zone, 'DE Standard', 8);
+
+        $listed = $this->dashboard()->getJson("/api/dashboard/shipping-methods/get-methods/{$zone->id}", $this->headers())
+            ->assertOk()->assertJsonCount(5, 'data')->json('data');
+        $this->assertSame(1, ShippingMethod::where('shipping_zone_id', $zone->id)->where('method_type', 'flat_rate')->count());
+        $this->assertContains('DE Standard', array_column($listed, 'displayName'));
+        // Existing active method untouched; added defaults disabled.
+        $this->assertSame(1, ShippingMethod::where('shipping_zone_id', $zone->id)->where('is_active', true)->count());
+    }
+
+    public function test_free_shipping_is_one_per_zone(): void
+    {
+        $zone = $this->newZone();
+        $this->dashboard()->postJson("/api/dashboard/shipping-methods/add-method/{$zone}", [
+            'methodType' => 'free_shipping', 'displayName' => 'Second free',
+        ], $this->headers())->assertStatus(422)->assertJsonPath('success', false)
+            ->assertJsonPath('message', 'This zone already has a free shipping method. Edit or enable the existing one.');
+        $this->assertSame(1, ShippingMethod::where('shipping_zone_id', $zone)->where('method_type', 'free_shipping')->count());
+
+        // Other types can still be added, including pickup in store.
+        $this->dashboard()->postJson("/api/dashboard/shipping-methods/add-method/{$zone}", [
+            'methodType' => 'pickup_in_store', 'displayName' => 'Warehouse pickup',
+        ], $this->headers())->assertCreated()->assertJsonPath('data.methodType', 'pickup_in_store');
+    }
+
+    public function test_supported_methods_duplicate_into_independent_copies(): void
+    {
+        $zone = $this->newZone();
+        $flat = $this->methodOf($zone, 'flat_rate');
+        $this->dashboard()->putJson("/api/dashboard/shipping-methods/update-method/{$flat->id}", [
+            'displayName' => 'Standard', 'flatRateAmount' => 6, 'flatRateType' => 'per_item', 'isActive' => true,
+        ], $this->headers())->assertOk();
+
+        $copy = $this->dashboard()->postJson("/api/dashboard/shipping-methods/duplicate-method/{$flat->id}", [], $this->headers())
+            ->assertCreated()->assertJsonPath('success', true)->assertJsonPath('message', 'Shipping method duplicated successfully.')
+            ->assertJsonPath('data.displayName', 'Copy of Standard')->assertJsonPath('data.methodType', 'flat_rate')
+            ->assertJsonPath('data.isActive', true)->assertJsonPath('data.flatRateType', 'per_item')
+            ->assertJsonPath('data.shippingZoneId', $zone)->json('data');
+        $this->assertNotSame($flat->id, $copy['id']);
+        $this->assertEquals(6, $copy['flatRateAmount']);
+
+        // Editing the copy never changes the original.
+        $this->dashboard()->putJson("/api/dashboard/shipping-methods/update-method/{$copy['id']}", ['flatRateAmount' => 9, 'isActive' => false], $this->headers())->assertOk();
+        $this->assertEquals(6, (float) $flat->fresh()->flat_rate_amount);
+        $this->assertTrue($flat->fresh()->is_active);
+
+        // Ship by weight keeps its ranges, independently.
+        $weight = $this->methodOf($zone, 'flat_rate_weight');
+        $this->dashboard()->putJson("/api/dashboard/shipping-methods/update-method/{$weight->id}", [
+            'chargeShippingBy' => 'by_order_total', 'ranges' => [['from' => 0, 'upTo' => 50, 'cost' => 5]],
+        ], $this->headers())->assertOk();
+        $weightCopy = $this->dashboard()->postJson("/api/dashboard/shipping-methods/duplicate-method/{$weight->id}", [], $this->headers())
+            ->assertCreated()->assertJsonPath('data.chargeShippingBy', 'by_order_total')
+            ->assertJsonPath('data.ranges', [['from' => 0, 'upTo' => 50, 'cost' => 5]])->json('data');
+        $this->dashboard()->putJson("/api/dashboard/shipping-methods/update-method/{$weightCopy['id']}", [
+            'ranges' => [['from' => 0, 'upTo' => 10, 'cost' => 1]],
+        ], $this->headers())->assertOk();
+        $this->assertSame([['from' => 0, 'up_to' => 50, 'cost' => 5]], $weight->fresh()->ranges);
+
+        $this->dashboard()->postJson("/api/dashboard/shipping-methods/duplicate-method/{$this->methodOf($zone, 'pickup_in_store')->id}", [], $this->headers())
+            ->assertCreated()->assertJsonPath('data.displayName', 'Copy of Pickup in store')->assertJsonPath('data.isActive', false);
+    }
+
+    public function test_free_shipping_and_fedex_cannot_be_duplicated_and_credentials_are_never_copied(): void
+    {
+        $zone = $this->newZone();
+        $this->dashboard()->postJson("/api/dashboard/shipping-methods/duplicate-method/{$this->methodOf($zone, 'free_shipping')->id}", [], $this->headers())
+            ->assertStatus(422)->assertJsonPath('success', false)->assertJsonPath('message', 'Free shipping methods cannot be duplicated.');
+
+        $fedex = $this->methodOf($zone, 'fedex_realtime');
+        DB::connection('tenant')->table('fedex_configurations')->insert([
+            'shipping_method_id' => $fedex->id, 'client_id' => 'cid', 'client_secret' => 'secret', 'account_number' => '123',
+            'api_base_url' => 'https://apis-sandbox.fedex.com', 'is_connected' => true,
+        ]);
+        $this->dashboard()->postJson("/api/dashboard/shipping-methods/duplicate-method/{$fedex->id}", [], $this->headers())
+            ->assertStatus(422)->assertJsonPath('message', 'FedEx methods cannot be duplicated.');
+        $this->assertSame(1, DB::connection('tenant')->table('fedex_configurations')->count());
+        $this->assertSame(5, ShippingMethod::where('shipping_zone_id', $zone)->count());
+    }
+
+    public function test_each_required_type_keeps_at_least_one_method_in_its_zone(): void
+    {
+        $zone = $this->newZone();
+        $delete = fn (int $id, int $storeId = self::STORE_ID) => $this->dashboard()
+            ->deleteJson("/api/dashboard/shipping-methods/delete-method/{$id}", [], $this->headers($storeId));
+
+        // The last (disabled) method of each required type cannot be deleted.
+        foreach (['free_shipping' => 'free shipping', 'flat_rate' => 'flat rate', 'flat_rate_weight' => 'ship by weight or order total', 'pickup_in_store' => 'pickup in store'] as $type => $label) {
+            $method = $this->methodOf($zone, $type);
+            $this->assertFalse($method->is_active);
+            $delete($method->id)->assertStatus(422)->assertJsonPath('success', false)
+                ->assertJsonPath('message', "Each shipping zone must keep at least one {$label} method. Disable it instead, or add another {$label} method first.");
+            $this->assertNotNull($method->fresh(), $type);
+        }
+
+        // With a second method of the type, the original can be deleted ...
+        $original = $this->methodOf($zone, 'flat_rate');
+        $copy = $this->dashboard()->postJson("/api/dashboard/shipping-methods/duplicate-method/{$original->id}", [], $this->headers())->json('data');
+        $delete($original->id)->assertOk()->assertJsonPath('success', true)->assertJsonPath('message', 'Shipping method deleted successfully.');
+        // ... and then the remaining copy is the protected last one.
+        $delete($copy['id'])->assertStatus(422);
+
+        // Three pickups: deletable down to one.
+        $pickup = $this->methodOf($zone, 'pickup_in_store');
+        $p2 = $this->dashboard()->postJson("/api/dashboard/shipping-methods/duplicate-method/{$pickup->id}", [], $this->headers())->json('data.id');
+        $p3 = $this->dashboard()->postJson("/api/dashboard/shipping-methods/duplicate-method/{$pickup->id}", [], $this->headers())->json('data.id');
+        $delete($p2)->assertOk();
+        $delete($pickup->id)->assertOk();
+        $delete($p3)->assertStatus(422);
+
+        // Another tenant can neither see nor delete this zone's methods.
+        $flatTwo = $this->dashboard()->postJson("/api/dashboard/shipping-methods/duplicate-method/{$copy['id']}", [], $this->headers())->json('data.id');
+        $delete($flatTwo, self::OTHER_STORE_ID)->assertNotFound();
+        $this->assertNotNull(ShippingMethod::find($flatTwo));
+
+        // FedEx is not a required type: it can be removed with its configuration.
+        $fedex = $this->methodOf($zone, 'fedex_realtime');
+        DB::connection('tenant')->table('fedex_configurations')->insert([
+            'shipping_method_id' => $fedex->id, 'client_id' => 'cid', 'client_secret' => 'secret', 'account_number' => '123',
+            'api_base_url' => 'https://apis-sandbox.fedex.com', 'is_connected' => true,
+        ]);
+        $delete($fedex->id)->assertOk();
+        $this->assertSame(0, DB::connection('tenant')->table('fedex_configurations')->count());
+
+        // Toggling keeps the record.
+        $free = $this->methodOf($zone, 'free_shipping');
+        $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$free->id}", [], $this->headers())
+            ->assertOk()->assertJsonPath('data.isActive', true);
+        $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$free->id}", [], $this->headers())
+            ->assertOk()->assertJsonPath('data.isActive', false);
+        $this->assertNotNull($free->fresh());
+    }
+
+    public function test_method_states_drive_checkout_quotes(): void
+    {
+        $zone = $this->newZone('JP');
+        $rates = fn () => collect($this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->json('data.rates.rates') ?? []);
+
+        // Only disabled defaults: shipping is blocked, as for any zone without active methods.
+        $this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->assertStatus(422)->assertJsonPath('errorCode', 'SHIPPING_NOT_AVAILABLE');
+
+        // An enabled flat rate without an amount is not offered (never a silent free rate).
+        $flat = $this->methodOf($zone, 'flat_rate');
+        $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$flat->id}", [], $this->headers())->assertOk();
+        $this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
+
+        $this->dashboard()->putJson("/api/dashboard/shipping-methods/update-method/{$flat->id}", ['flatRateAmount' => 5], $this->headers())->assertOk();
+        $copy = $this->dashboard()->postJson("/api/dashboard/shipping-methods/duplicate-method/{$flat->id}", [], $this->headers())->json('data.id');
+        $this->dashboard()->putJson("/api/dashboard/shipping-methods/update-method/{$copy}", ['flatRateAmount' => 9, 'displayName' => 'Express'], $this->headers())->assertOk();
+
+        // Duplicates calculate independently.
+        $this->assertEquals([$flat->id => 5, $copy => 9], $rates()->pluck('total_charge', 'method_id')->all());
+
+        // Disabled methods are not quoted; deleted ones cannot be selected.
+        $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$flat->id}", [], $this->headers())->assertOk();
+        $this->assertEquals([$copy => 9], $rates()->pluck('total_charge', 'method_id')->all());
+        $this->dashboard()->deleteJson("/api/dashboard/shipping-methods/delete-method/{$flat->id}", [], $this->headers())->assertOk();
+        $this->assertNull(\App\Models\ShippingMethod::idForStore($flat->id, self::STORE_ID));
+
+        // Pickup in store is quoted at no shipping cost once enabled.
+        $pickup = $this->methodOf($zone, 'pickup_in_store');
+        $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$pickup->id}", [], $this->headers())->assertOk();
+        $pickupRate = $rates()->firstWhere('method_id', $pickup->id);
+        $this->assertSame('pickup_in_store', $pickupRate['method_type']);
+        $this->assertEquals(0, $pickupRate['total_charge']);
+
+        // FedEx without a connection never quotes.
+        $fedex = $this->methodOf($zone, 'fedex_realtime');
+        $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$fedex->id}", [], $this->headers())->assertOk();
+        $this->assertNull($rates()->firstWhere('method_id', $fedex->id));
+    }
+
+    /** Zone created through the dashboard API (with its defaults); returns its id. */
+    private function newZone(string $country = 'FR'): int
+    {
+        return (int) $this->dashboard()->postJson('/api/dashboard/shipping-zones/add-zone', [
+            'name' => "Zone {$country}", 'zoneType' => 'country', 'countries' => [$country],
+        ], $this->headers())->assertCreated()->json('data.id');
+    }
+
+    private function methodOf(int $zoneId, string $type): ShippingMethod
+    {
+        return ShippingMethod::where('shipping_zone_id', $zoneId)->where('method_type', $type)->orderBy('id')->firstOrFail();
+    }
+
     private function headers(int $storeId = self::STORE_ID): array
     {
         return ['storeId' => (string) $storeId];
@@ -565,9 +788,12 @@ class ShippingZonesModuleTest extends TestCase
         $this->dashboard()->patchJson("/api/dashboard/shipping-zones/toggle-zone/{$z['la']->id}", ['isActive' => true], $this->headers())
             ->assertOk()->assertJsonPath('data.isActive', true);
 
-        $this->dashboard()->getJson("/api/dashboard/shipping-zones/get-zone/{$z['la']->id}", $this->headers())
-            ->assertOk()->assertJsonPath('data.matchType', 'zip')->assertJsonPath('data.methodsCount', 1)
-            ->assertJsonPath('data.activeMethodsCount', 1)->assertJsonPath('data.shippingMethods.0.displayName', 'LA Courier');
+        // An older zone gets its missing default methods (disabled) when shown:
+        // its flat rate exists, so free shipping, ship by weight, pickup and FedEx are added.
+        $shown = $this->dashboard()->getJson("/api/dashboard/shipping-zones/get-zone/{$z['la']->id}", $this->headers())
+            ->assertOk()->assertJsonPath('data.matchType', 'zip')->assertJsonPath('data.methodsCount', 5)
+            ->assertJsonPath('data.activeMethodsCount', 1)->json('data.shippingMethods');
+        $this->assertContains('LA Courier', array_column($shown, 'displayName'));
 
         $blocked = $this->zone(['name' => 'Alaska', 'zone_type' => 'state', 'countries' => ['US'], 'states' => ['AK']]);
         $this->dashboard()->getJson('/api/dashboard/shipping-zones/match-zone?countryCode=US&stateCode=AK', $this->headers())
@@ -776,34 +1002,65 @@ class ShippingZonesModuleTest extends TestCase
             ->assertOk()->assertJsonPath('data.isActive', true)->assertJsonMissingPath('data.is_active');
     }
 
-    public function test_checkout_rates_use_camel_case_and_accept_legacy_keys(): void
+    /**
+     * The frontend-integrated contract of get-shipping-rates (before the
+     * camelCase refactor of 57e6af5): snake_case keys, the service result
+     * under data.rates, the package summary under data.package.
+     */
+    public function test_checkout_rates_keep_the_established_snake_case_response(): void
     {
         $this->standardZones();
+        $rateKeys = ['currency', 'delivery_date', 'display_name', 'is_fedex', 'method_id', 'method_type', 'service_type', 'total_charge', 'transit_days'];
 
-        $ok = $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'])->assertOk()
-            ->assertJsonPath('data.rates.rates.0.methodType', 'flat_rate')
-            ->assertJsonPath('data.rates.rates.0.serviceType', 'flat_rate')
-            ->assertJsonPath('data.rates.rates.0.isFedex', false)
-            ->assertJsonPath('data.package.totalWeight', 2)
-            ->assertJsonPath('data.package.weightUnit', 'LB')
-            ->json();
-        $this->assertIsInt($ok['data']['rates']['rates'][0]['methodId']);
-        $this->assertArrayHasKey('postalCode', $ok['data']['rates']['origin']);
-        $this->assertNoSnakeKeys($ok);
+        foreach ([
+            'snake_case request' => ['destination' => ['country_code' => 'US', 'state' => 'CA', 'postal_code' => '90210'],
+                'package' => ['total_weight' => 2, 'item_count' => 1, 'order_total' => 50]],
+            'camelCase request' => ['destination' => ['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'],
+                'package' => ['totalWeight' => 2, 'itemCount' => 1, 'orderTotal' => 50]],
+        ] as $label => $payload) {
+            $json = $this->dashboard()->postJson('/api/dashboard/checkout/get-shipping-rates', $payload + ['currency' => 'USD'], $this->headers())
+                ->assertOk()->json();
 
-        $this->assertNoSnakeKeys($this->rates(['countryCode' => 'FR', 'postalCode' => '75001'], self::OTHER_STORE_ID)->assertStatus(422)->json());
+            $this->assertSame(['status', 'message', 'data'], array_keys($json), $label);
+            $this->assertTrue($json['status']);
+            $this->assertSame('Shipping rates retrieved successfully.', $json['message']);
+            $this->assertSame(['rates', 'package'], array_keys($json['data']), $label);
+            $this->assertSame(['success', 'zone', 'origin', 'rates'], array_keys($json['data']['rates']), $label);
+            $this->assertTrue($json['data']['rates']['success']);
+            $this->assertSame(['id', 'name', 'type'], array_keys($json['data']['rates']['zone']));
+            $this->assertSame(['postal_code', 'country_code', 'state', 'city'], array_keys($json['data']['rates']['origin']));
+            $this->assertSame(['total_weight' => 2, 'weight_unit' => 'LB', 'item_count' => 1], $json['data']['package'], $label);
 
-        // Legacy snake_case request (destination and package) gives the same result.
-        $this->dashboard()->postJson('/api/dashboard/checkout/get-shipping-rates', [
-            'destination' => ['country_code' => 'US', 'state' => 'CA', 'postal_code' => '90210'],
-            'currency'    => 'USD',
-            'package'     => ['total_weight' => 2, 'item_count' => 1, 'order_total' => 50],
-        ], $this->headers())->assertOk()
-            ->assertJsonPath('data.rates.zone.name', 'LA')
-            ->assertJsonPath('data.rates.rates.0.totalCharge', $ok['data']['rates']['rates'][0]['totalCharge']);
+            $rate = $json['data']['rates']['rates'][0];
+            $keys = array_keys($rate);
+            sort($keys);
+            $this->assertSame($rateKeys, $keys, "{$label}: no charge-breakdown or camelCase keys in the rate");
+            $this->assertIsInt($rate['method_id']);
+            $this->assertSame('flat_rate', $rate['method_type']);
+            $this->assertSame('flat_rate', $rate['service_type']);
+            $this->assertSame('LA Courier', $rate['display_name']);
+            $this->assertEquals(3, $rate['total_charge']);
+            $this->assertSame('USD', $rate['currency']);
+            $this->assertNull($rate['transit_days']);
+            $this->assertNull($rate['delivery_date']);
+            $this->assertFalse($rate['is_fedex']);
+        }
 
-        $this->dashboard()->postJson('/api/dashboard/checkout/get-shipping-rates', ['destination' => ['state' => 'CA']], $this->headers())
-            ->assertStatus(422)->assertJsonValidationErrors('destination.countryCode');
+        // Failure: same envelope with status false, errorCode and the snake_case data.
+        $fail = $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'], self::OTHER_STORE_ID)->assertStatus(422)->json();
+        $this->assertSame(['status', 'message', 'errorCode', 'data'], array_keys($fail));
+        $this->assertFalse($fail['status']);
+        $this->assertSame('NO_SHIPPING_ZONE', $fail['errorCode']);
+        $this->assertSame(['success', 'code', 'error', 'rates'], array_keys($fail['data']['rates']));
+        $this->assertSame([], $fail['data']['rates']['rates']);
+        $this->assertSame(['total_weight', 'weight_unit', 'item_count'], array_keys($fail['data']['package']));
+
+        // Validation errors are keyed in snake_case, with the old envelope.
+        $invalid = $this->dashboard()->postJson('/api/dashboard/checkout/get-shipping-rates', ['destination' => ['state' => 'CA']], $this->headers())
+            ->assertStatus(422)->json();
+        $this->assertSame(['status', 'message', 'errors'], array_keys($invalid));
+        $this->assertSame('Validation failed.', $invalid['message']);
+        $this->assertArrayHasKey('destination.country_code', $invalid['errors']);
     }
 
     public function test_origin_address_api_uses_camel_case_and_existing_columns(): void

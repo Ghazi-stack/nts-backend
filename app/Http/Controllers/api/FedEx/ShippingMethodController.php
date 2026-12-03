@@ -5,6 +5,8 @@ namespace App\Http\Controllers\API\FedEx;
 use App\Http\Controllers\Controller;
 use App\Models\ShippingMethod;
 use App\Models\ShippingZone;
+use App\Services\Shipping\ShippingMethodManager;
+use App\Services\Shipping\ShippingMethodRuleException;
 use App\Support\ApiCase;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
@@ -13,9 +15,20 @@ use Illuminate\Http\JsonResponse;
  * Dashboard shipping methods. The API uses camelCase keys (methodType,
  * displayName, flatRateAmount, ranges[].upTo, ...); legacy snake_case
  * request keys are still accepted. Columns stay snake_case.
+ *
+ * Zone rules (ShippingMethodManager): every zone has its default methods
+ * (created on zone creation, or when an older zone's methods are listed),
+ * one free shipping method per zone, duplication of flat rate /
+ * ship-by-weight / pickup methods only, and deletion only while another
+ * method of the same type remains. Rule violations return
+ * {"success": false, "message": ...} with status 422.
  */
 class ShippingMethodController extends Controller
 {
+    public function __construct(private ShippingMethodManager $manager)
+    {
+    }
+
     /** camelCase API field => shipping_methods column (methodType is create-only). */
     private const FIELDS = [
         'methodType'                   => 'method_type',
@@ -50,6 +63,9 @@ class ShippingMethodController extends Controller
         if (!$zone) {
             return response()->json(['success' => false, 'message' => 'Shipping zone not found.'], 404);
         }
+
+        // Zones created before default initialization get their missing defaults.
+        $this->manager->ensureDefaults($zone);
 
         $methods = $zone->shippingMethods()
             ->where('store_id', $storeId)
@@ -97,14 +113,15 @@ class ShippingMethodController extends Controller
         }
 
         $validated = validator(ApiCase::camelInput($request->all()), [
-            'methodType' => 'required|string|in:free_shipping,flat_rate,flat_rate_weight,fedex_realtime,custom_label',
+            'methodType' => 'required|string|in:free_shipping,flat_rate,flat_rate_weight,fedex_realtime,custom_label,pickup_in_store',
             'displayName' => 'required|string|max:255',
         ] + $this->sharedRules())->validate();
 
-        $attributes = $this->columns($validated);
-        $attributes['shipping_zone_id'] = $zone->id;
-        $attributes['store_id'] = $storeId;
-        $method = ShippingMethod::create($attributes);
+        try {
+            $method = $this->manager->create($zone, $this->columns($validated));
+        } catch (ShippingMethodRuleException $e) {
+            return $this->ruleError($e);
+        }
         return response()->json(['success' => true, 'message' => 'Shipping method added successfully.', 'data' => ApiCase::toCamel($method)], 201);
     }
 
@@ -147,8 +164,44 @@ class ShippingMethodController extends Controller
         if (!$method) {
             return response()->json(['success' => false, 'message' => 'Shipping method not found.'], 404);
         }
-        $method->delete();
+        try {
+            $this->manager->delete($method);
+        } catch (ShippingMethodRuleException $e) {
+            return $this->ruleError($e);
+        }
         return response()->json(['success' => true, 'message' => 'Shipping method deleted successfully.']);
+    }
+
+    /**
+     * POST /duplicate-method/{id}: independent copy of a flat rate,
+     * ship-by-weight or pickup-in-store method in the same zone.
+     */
+    public function duplicate(int $id): JsonResponse
+    {
+        $storeId = current_store_id();
+        if (!$storeId) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Store not selected or token invalid.'
+            ], 400);
+        }
+
+        $method = ShippingMethod::where('id', $id)->where('store_id', $storeId)->first();
+        if (!$method) {
+            return response()->json(['success' => false, 'message' => 'Shipping method not found.'], 404);
+        }
+
+        try {
+            $copy = $this->manager->duplicate($method);
+        } catch (ShippingMethodRuleException $e) {
+            return $this->ruleError($e);
+        }
+        return response()->json(['success' => true, 'message' => 'Shipping method duplicated successfully.', 'data' => ApiCase::toCamel($copy->load('fedexConfiguration'))], 201);
+    }
+
+    private function ruleError(ShippingMethodRuleException $e): JsonResponse
+    {
+        return response()->json(['success' => false, 'message' => $e->getMessage()], $e->status());
     }
 
     public function toggle(int $id): JsonResponse

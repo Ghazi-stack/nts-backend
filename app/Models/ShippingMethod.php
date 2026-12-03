@@ -93,6 +93,8 @@ class ShippingMethod extends Model
                 return 0.00;
 
             case 'flat_rate':
+                // No amount configured: not offered (never a silent free rate).
+                if ($this->flat_rate_amount === null) return null;
                 return $this->flat_rate_type === 'per_item' ? $this->flat_rate_amount * $itemCount : $this->flat_rate_amount;
 
             case 'flat_rate_weight':
@@ -123,6 +125,8 @@ class ShippingMethod extends Model
                 return $this->weight_rate_amount !== null ? (float) $this->weight_rate_amount : null;
 
             case 'custom_label':
+            case 'pickup_in_store':
+                // No carrier charge (customer label / collection in store).
                 return 0.00;
 
             default:

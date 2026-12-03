@@ -7,14 +7,21 @@ This document describes the endpoints exactly as implemented in `routes/api.php`
 `ShippingZoneController`, `ShippingMethodController`, `StoreShippingAddressController`,
 `FedexConfigurationController` and `CheckoutShippingController`.
 
-**Naming convention: camelCase.** Every shipping request and response uses
-camelCase keys at every depth (`zoneType`, `displayName`, `countryCode`,
-`totalCharge`, `createdAt`, ...). Database columns stay snake_case; the backend
-maps between them. For backward compatibility, requests may still send the old
-snake_case keys (`zone_type`, `display_name`, `destination.country_code`, ...):
-they are converted to camelCase before validation, and the camelCase key wins
-if both are sent. Responses contain camelCase keys only. Validation errors are
-keyed by the camelCase field (`displayName`, `destination.countryCode`).
+**Naming convention.** The dashboard endpoints (zones, methods, origin
+address, FedEx configuration) use camelCase keys at every depth (`zoneType`,
+`displayName`, `countryCode`, `createdAt`, ...). Database columns stay
+snake_case; the backend maps between them. For backward compatibility, their
+requests may still send the old snake_case keys (`zone_type`, `display_name`,
+...): they are converted to camelCase before validation, and the camelCase key
+wins if both are sent. Their responses contain camelCase keys only and their
+validation errors are keyed by the camelCase field (`displayName`).
+
+**Exception: checkout shipping rates** (`/web/checkout/get-shipping-rates`
+and `/dashboard/checkout/get-shipping-rates`, section 3) keep their established
+snake_case response (`total_charge`, `method_id`, `total_weight`, ...) and
+snake_case validation error keys (`destination.country_code`). Their requests
+accept both spellings.
+
 Enum **values** are unchanged (`flat_rate`, `per_order`, `rest_of_world`,
 `zip_range`, FedEx codes such as `FEDEX_GROUND`).
 
@@ -186,7 +193,7 @@ The list is sorted by `sortOrder`, then `id`. Each zone includes `shippingMethod
 Response `201`:
 
 ```json
-{ "success": true, "message": "Shipping zone created successfully.", "data": { "...zone object...", "shippingMethods": [] } }
+{ "success": true, "message": "Shipping zone created successfully.", "data": { "...zone object...", "shippingMethods": [ "...the five default methods, disabled (section 2.10)..." ], "methodsCount": 5, "activeMethodsCount": 0 } }
 ```
 
 Validation and conflict example, `422`:
@@ -273,12 +280,13 @@ Methods belong to one zone (`shippingZoneId`). Configure them per zone:
 | PUT | `/api/dashboard/shipping-methods/update-method/{id}` |
 | DELETE | `/api/dashboard/shipping-methods/delete-method/{id}` |
 | PATCH | `/api/dashboard/shipping-methods/toggle-method/{id}` |
+| POST | `/api/dashboard/shipping-methods/duplicate-method/{id}` (new) |
 
 Request fields (`add-method`; `update-method` takes the same fields except `methodType`, all optional):
 
 | Field | Legacy key | Type / values |
 | --- | --- | --- |
-| `methodType` | `method_type` | `free_shipping` \| `flat_rate` \| `flat_rate_weight` \| `fedex_realtime` \| `custom_label`. Required on create; cannot be changed |
+| `methodType` | `method_type` | `free_shipping` \| `flat_rate` \| `flat_rate_weight` \| `pickup_in_store` \| `fedex_realtime` \| `custom_label`. Required on create; cannot be changed |
 | `displayName` | `display_name` | string ≤255. Required on create |
 | `isActive` | `is_active` | boolean |
 | `sortOrder` | `sort_order` | integer |
@@ -317,7 +325,60 @@ Method object (response):
 }
 ```
 
-`fedexConfiguration` is included by `get-methods`, `get-method` and `update-method`. `toggle-method` returns `{ "id": 31, "isActive": false }`.
+`fedexConfiguration` is included by `get-methods`, `get-method`, `update-method` and `duplicate-method`. `toggle-method` returns `{ "id": 31, "isActive": false }`.
+
+#### Default methods of a zone
+
+Every zone has these methods, BigCommerce-style. Static methods:
+
+| `methodType` | Default `displayName` | Notes |
+| --- | --- | --- |
+| `free_shipping` | Free shipping | One per zone. `freeShippingMinOrder` empty (no minimum). |
+| `flat_rate` | Flat rate | `flatRateAmount` empty: not offered at checkout until an amount is set. |
+| `flat_rate_weight` | Ship by weight or order total | `chargeShippingBy: by_weight`, no ranges: not offered until ranges (or a weight rate) are set. |
+| `pickup_in_store` | Pickup in store | No shipping charge. |
+
+Real-time carrier: one `fedex_realtime` method, **FedEx**, with `fedexConfiguration: null` (not connected). It returns rates only after it is connected through the FedEx configuration endpoints (section 2.12) and enabled. No credentials are ever created by default.
+
+- All defaults are created **disabled** (`isActive: false`), so a new zone offers no shipping until the merchant enables a method, as before.
+- They are created with the zone, in the same transaction (`add-zone`'s `data.shippingMethods` lists them).
+- Zones created earlier get their missing defaults (disabled) when they are listed or opened (`get-zones`, `get-zone`, `get-methods`) or when `php artisan tenants:seed-shipping` runs. Only missing types are added; existing methods are never changed or duplicated.
+- `custom_label` methods are unchanged and are not part of the defaults.
+
+#### Duplicate a method
+
+`POST /api/dashboard/shipping-methods/duplicate-method/{id}` (no body). Supported for `flat_rate`, `flat_rate_weight` and `pickup_in_store`.
+
+The copy is an independent method in the same zone: same settings (amounts, ranges, conditions, description) and same enabled state, a new `id`, `displayName` "Copy of {name}", placed last (`sortOrder`). Editing either one never changes the other, and both are quoted separately at checkout.
+
+`201`:
+
+```json
+{ "success": true, "message": "Shipping method duplicated successfully.", "data": { "id": 58, "displayName": "Copy of Standard", "methodType": "flat_rate", "isActive": true, "...": "method object", "fedexConfiguration": null } }
+```
+
+`422` for `free_shipping` ("Free shipping methods cannot be duplicated.") and `fedex_realtime` ("FedEx methods cannot be duplicated."; FedEx credentials are never copied). `404` for a method of another store.
+
+#### Delete a method
+
+`DELETE /api/dashboard/shipping-methods/delete-method/{id}` (unchanged endpoint and success response). A zone must always keep **at least one method of each type** `free_shipping`, `flat_rate`, `flat_rate_weight` and `pickup_in_store`:
+
+- Any method (original default or copy) can be deleted while another method of the same type remains in its zone.
+- The last method of a type cannot be deleted. Disabled methods count. Disable it instead (`toggle-method` / `isActive: false`).
+- `fedex_realtime` and `custom_label` methods can always be deleted (a FedEx method's configuration is deleted with it).
+- Concurrent deletions are serialized per zone, so two requests can never remove the last two methods of a type.
+
+`422`:
+
+```json
+{ "success": false, "message": "Each shipping zone must keep at least one flat rate method. Disable it instead, or add another flat rate method first." }
+```
+
+#### Add a method
+
+`add-method` with `methodType: free_shipping` in a zone that already has one returns `422` `{ "success": false, "message": "This zone already has a free shipping method. Edit or enable the existing one." }`. Other types can be added freely (`pickup_in_store` included).
+
+Disabled methods are never quoted at checkout; deleted methods are no longer quoted, and storefront orders reject their `method_id` (dashboard orders treat an unmatched method as custom shipping, as before). Orders already placed keep their own shipping amount and breakdown (section 3.6).
 
 ### 2.11 Shipping origin address
 
@@ -370,22 +431,24 @@ Each returned rate has `serviceType`, `serviceName`, `displayName`, `totalCharge
 
 ```json
 {
-  "destination": { "countryCode": "US", "state": "CA", "city": "Los Angeles", "postalCode": "90210" },
+  "destination": { "country_code": "US", "state": "CA", "city": "Los Angeles", "postal_code": "90210" },
   "currency": "USD",
   "couponCode": "SAVE10",
-  "package": { "totalWeight": 2.5, "weightUnit": "LB", "orderTotal": 80, "itemCount": 2, "packageValue": 80 }
+  "package": { "total_weight": 2.5, "weight_unit": "LB", "order_total": 80, "item_count": 2, "package_value": 80 }
 }
 ```
 
-- Legacy keys still accepted: `destination.country_code`, `destination.postal_code`, `package.total_weight`, `package.weight_unit`, `package.order_total`, `package.item_count`, `package.package_value`.
+- The snake_case keys above are the established contract. The camelCase spellings (`destination.countryCode`, `destination.postalCode`, `package.totalWeight`, `package.weightUnit`, `package.orderTotal`, `package.itemCount`, `package.packageValue`) are also accepted; when both are sent, the snake_case key wins. Validation errors are always keyed in snake_case (`destination.country_code`).
 - `destination.state` should be the **state/province code** (`CA` or `US-CA`), not the full name, for state zones to match.
-- `destination.postalCode` is needed for ZIP zones (and for FedEx). Without it, ZIP zones don't match and the next level is used.
+- `destination.postal_code` is needed for ZIP zones (and for FedEx). Without it, ZIP zones don't match and the next level is used.
 - `package` is used by the dashboard only. The storefront computes the package from the cart. A dashboard-supplied package has no product details, so product rules (free-shipping / fixed-shipping-cost products) are not applied to that estimate; the order itself is always re-quoted from its products.
-- `couponCode` (optional) is the coupon the shopper entered. Methods that evaluate the **discounted subtotal** then see the coupon's item discount in this estimate. An unknown or invalid code is ignored here (the order rejects it later).
+- `couponCode` (optional, request only) is the coupon the shopper entered. Methods that evaluate the **discounted subtotal** then see the coupon's item discount in this estimate. An unknown or invalid code is ignored here (the order rejects it later).
 - The storefront estimate uses the shopper's **current cart** only: the active draft quote's items when a draft is open, otherwise the normal cart (the same cart the Cart API shows). When a signed-in customer has an active draft with a merchant manual discount, that discount is included in the discounted subtotal, as at order placement.
 - The estimate does not know the coupon's location or shipping-method restrictions; the order applies them. A coupon limited to another destination or method can therefore make a discounted-subtotal method quote differently at placement. The order always charges its own re-quote.
 
 ### 3.2 Success: `200`
+
+The response is **snake_case** (the established storefront contract; it was not converted to camelCase).
 
 ```json
 {
@@ -395,33 +458,23 @@ Each returned rate has `serviceType`, `serviceName`, `displayName`, `totalCharge
     "rates": {
       "success": true,
       "zone": { "id": 14, "name": "LA", "type": "zip" },
-      "origin": { "postalCode": "91723", "countryCode": "US", "state": "CA", "city": "Covina" },
+      "origin": { "postal_code": "91723", "country_code": "US", "state": "CA", "city": "Covina" },
       "rates": [
         {
-          "methodId": 33, "methodType": "flat_rate", "displayName": "LA Courier",
-          "totalCharge": 8, "currency": "USD", "transitDays": null, "deliveryDate": null,
-          "serviceType": "flat_rate", "isFedex": false,
-          "shippingCharge": 6, "handlingFee": 2, "showHandlingFeeSeparately": true,
-          "breakdown": { "methodCharge": 3, "fixedProductCharge": 3, "handlingFee": 2 }
+          "method_id": 33, "method_type": "flat_rate", "display_name": "LA Courier",
+          "total_charge": 8, "currency": "USD", "transit_days": null, "delivery_date": null,
+          "service_type": "flat_rate", "is_fedex": false
         }
       ]
     },
-    "package": { "totalWeight": 2.5, "weightUnit": "LB", "itemCount": 2 }
+    "package": { "total_weight": 2.5, "weight_unit": "LB", "item_count": 2 }
   }
 }
 ```
 
-Charge fields of every rate (static and FedEx):
+`total_charge` is the amount checkout charges for the rate. It already includes fixed product shipping charges and the zone handling fee (section 3.4). The charge breakdown is not part of this response; it is stored with the order (section 3.6).
 
-| Field | Meaning |
-| --- | --- |
-| `totalCharge` | **The amount checkout charges for this rate.** It already includes fixed product shipping charges and the zone handling fee. Never add `handlingFee` or `breakdown` values to it. |
-| `shippingCharge` | Shipping line to display. With `showHandlingFeeSeparately: true` it is `totalCharge - handlingFee`; otherwise it equals `totalCharge` (the fee is included). |
-| `handlingFee` | Handling line to display: the zone fee when `showHandlingFeeSeparately` is `true`, else `0`. |
-| `showHandlingFeeSeparately` | The zone setting. `true`: show "Shipping" and "Handling" lines. `false`: show one shipping amount. |
-| `breakdown` | Actual components for records and support: `methodCharge` (the method's own charge), `fixedProductCharge` (products with a fixed shipping cost) and `handlingFee`. They add up to `totalCharge`. Informational only. |
-
-`data.rates.zone.type` is `zip` | `state` | `country` | `rest_of_world`. FedEx rates also carry `serviceName`, `deliveryDay`, `surcharges` and `rateType`. For a display-only currency, rates also carry `chargeTotal` and `chargeCurrency`, and `data.rates.isDisplayOnlyCurrency` is `true`.
+`data.rates.zone.type` is `zip` | `state` | `country` | `rest_of_world`. FedEx rates also carry `service_name`, `delivery_day`, `surcharges` and `rate_type`. For a display-only currency, rates also carry `chargeTotal` and `chargeCurrency`, and `data.rates.isDisplayOnlyCurrency` is `true` (these three keys were camelCase in the established contract too).
 
 ### 3.3 No shipping available: `422` (changed)
 
@@ -440,7 +493,7 @@ Before this change, "no zone" came back as HTTP 200 with `status: true` and `dat
       "zone": { "id": 20, "name": "Hawaii (no shipping)", "type": "state" },
       "rates": []
     },
-    "package": { "totalWeight": 2.5, "weightUnit": "LB", "itemCount": 2 }
+    "package": { "total_weight": 2.5, "weight_unit": "LB", "item_count": 2 }
   }
 }
 ```
@@ -453,13 +506,14 @@ Before this change, "no zone" came back as HTTP 200 with `status: true` and `dat
 
 Other existing errors are unchanged:
 
-- `422` "Cart is empty.", "X-Session-ID header required for guest users.", or validation errors.
+- `422` "Cart is empty.", "X-Session-ID header required for guest users.", or validation errors (`{"status": false, "message": "Validation failed.", "errors": {"destination.country_code": [...]}}`).
+- `422` `{"status": false, "message": ..., "data": {"rates": []}}` when a cart line's product is not one of this store's products.
 - `400` store not resolved.
 - `500` unexpected failure.
 
 ### 3.4 How a rate is calculated
 
-Every flow (checkout rates, saving the cart rate, order calculate, order placement, express checkout, multi-destination orders, dashboard orders) builds the package from **this store's products** and calls the same `ShippingRateService`. Amounts sent by the client (`totalCharge`, `shippingCost`, handling fees) are never used for the charge.
+Every flow (checkout rates, saving the cart rate, order calculate, order placement, express checkout, multi-destination orders, dashboard orders) builds the package from **this store's products** and calls the same `ShippingRateService`. Amounts sent by the client (`total_charge` / `totalCharge`, `shippingCost`, handling fees) are never used for the charge.
 
 Product settings (Products API `freeShipping`, `fixedShippingCost`):
 
@@ -492,7 +546,7 @@ Zone handling fee (zone settings):
 
 The fee is added once per shipment (per destination for multi-address orders), to every method including free shipping. A missing, zero or invalid configuration adds nothing. There is one fee amount per zone; per-method amounts are not stored.
 
-Currency: configured amounts (method, fixed product, fixed handling fee) are in the store's base currency (USD) and are converted to the checkout currency; FedEx rates come in the checkout currency. A conversion failure returns `SHIPPING_CURRENCY_CONVERSION_FAILED` with no rates. Amounts are rounded to 2 decimals, and the parts always add up to `totalCharge`.
+Currency: configured amounts (method, fixed product, fixed handling fee) are in the store's base currency (USD) and are converted to the checkout currency; FedEx rates come in the checkout currency. A conversion failure returns `SHIPPING_CURRENCY_CONVERSION_FAILED` with no rates. Amounts are rounded to 2 decimals, and the parts always add up to `total_charge`.
 
 ### 3.5 Saving the selected rate (storefront cart)
 
@@ -532,14 +586,14 @@ The whole rate object from 3.2 may be sent as `rate`. Response `201` (existing C
 
 ### 3.6 Order placement
 
-Order calculation and order placement (`/web/orders/order-calculate`, `/web/orders/place-order`, dashboard order creation) re-quote shipping through the same service with the order's own products, coupon and manual discount. Send the selected rate's `methodId` as `method_id` (or `methodId`) and its `serviceType` as `service_type` (or `serviceType`). The rate must be one of those returned for the **same destination**. Multi-address orders send `methodId` / `serviceType` / `destination` per destination; each destination is quoted as its own shipment and the merchandise discount is split across them by subtotal. The charged shipping is `totalCharge`.
+Order calculation and order placement (`/web/orders/order-calculate`, `/web/orders/place-order`, dashboard order creation) re-quote shipping through the same service with the order's own products, coupon and manual discount. Send the selected rate's `methodId` as `method_id` (or `methodId`) and its `serviceType` as `service_type` (or `serviceType`). The rate must be one of those returned for the **same destination**. Multi-address orders send `methodId` / `serviceType` / `destination` per destination; each destination is quoted as its own shipment and the merchandise discount is split across them by subtotal. The charged shipping is the rate's `total_charge`. The order-calculate response returns the matched rate as `matchedRate` in the same shape as the checkout rates (section 3.2), without the breakdown.
 
 What the order keeps (historical record):
 
 | Record | Content |
 | --- | --- |
-| `orders.shipping_cost` | The charged shipping (`totalCharge`, handling fee included), in the order currency. |
-| `billing_information.shipping_data` | Snapshot of the matched rate when placed: `display_name`, `label`, `data`, `method_id`, `method_type`, `service_type`, `currency`, `total_charge`, `shipping_charge`, `handling_fee`, `show_handling_fee_separately`, `breakdown` (`method_charge`, `fixed_product_charge`, `handling_fee`) and `quoted_at`. Multi-address orders keep each destination's full rate on that destination's billing record. Dashboard orders with a custom amount (no server rate matched) keep only the label keys. |
+| `orders.shipping_cost` | The charged shipping (`total_charge`, handling fee included), in the order currency. |
+| `billing_information.shipping_data` | Snapshot of the matched rate when placed (stored only; order API responses still return the label string): `display_name`, `label`, `data`, `method_id`, `method_type`, `service_type`, `currency`, `total_charge`, `shipping_charge`, `handling_fee`, `show_handling_fee_separately`, `breakdown` (`method_charge`, `fixed_product_charge`, `handling_fee`) and `quoted_at`. Multi-address orders keep each destination's full rate on that destination's billing record. Dashboard orders with a custom amount (no server rate matched) keep only the label keys. |
 
 The snapshot is written once, at placement. Later changes to shipping settings, product shipping fields or FedEx rates do not change it, and no order path recalculates shipping from current settings; only an explicit dashboard edit of the shipping amount changes `shipping_cost`. Order API responses are unchanged: `billingInformation.shippingData` is still the display label string.
 
@@ -617,10 +671,10 @@ async function loadShippingRates(address: { countryCode: string; stateCode?: str
     },
     body: JSON.stringify({
       destination: {
-        countryCode: address.countryCode,
+        country_code: address.countryCode,
         state: address.stateCode,          // code, e.g. "CA"
         city: address.city,
-        postalCode: address.postalCode,
+        postal_code: address.postalCode,
       },
       currency: selectedCurrency,
     }),
@@ -631,6 +685,7 @@ async function loadShippingRates(address: { countryCode: string; stateCode?: str
     // NO_SHIPPING_ZONE | SHIPPING_NOT_AVAILABLE | NO_ELIGIBLE_RATES, or a cart/validation error
     return { rates: [], error: body.message, errorCode: body.errorCode ?? null };
   }
+  // Each rate: { method_id, method_type, display_name, total_charge, currency, service_type, is_fedex, ... }
   return { rates: body.data.rates.rates, zone: body.data.rates.zone, error: null };
 }
 ```
@@ -645,10 +700,10 @@ Re-request rates whenever the country, state or postcode changes. A different po
   - `countries: ["*"]` is read as Rest of World.
   - A zone with `states` is read as a state zone.
   - `zone_type: "zip_range"` with `zip_ranges` is read as a ZIP zone.
-- **camelCase API (breaking for response readers):** every shipping response now has camelCase keys only. That covers zones, methods, the origin address, FedEx configuration and checkout rates. The old snake_case response keys (`zone_type`, `is_active`, `shipping_methods`, `display_name`, `total_charge`, `method_id`, `created_at`, ...) are no longer returned. Zone `zip_ranges` is now returned as `zipCodes`. Clients must read the camelCase keys. Old snake_case request keys are still accepted.
+- **camelCase API (breaking for response readers):** the dashboard shipping responses have camelCase keys only. That covers zones, methods, the origin address and FedEx configuration. **Checkout rates were restored to their established snake_case response** (section 3.2); only their requests also accept camelCase. The old snake_case response keys (`zone_type`, `is_active`, `shipping_methods`, `display_name`, `total_charge`, `method_id`, `created_at`, ...) are no longer returned. Zone `zip_ranges` is now returned as `zipCodes`. Clients must read the camelCase keys. Old snake_case request keys are still accepted.
 - **Not changed:** database columns, stored enum values, endpoints, and the Orders and Cart API **responses** (`/web/orders/*`, `/web/cart/*shipping-by-rate`). Those still use their existing keys. The cart save-rate request also accepts the camelCase rate keys (section 3.5).
-- **Shipping settings now affect the charge** (section 3.4): `useDiscountedSubtotal`, `excludeFixedShippingProducts`, `defaultShippingCost` / `rateDisplayType`, the zone handling-fee settings, and the product `freeShipping` / `fixedShippingCost` fields. Stores that configured these values will see different quotes. Rates gained `shippingCharge`, `handlingFee`, `showHandlingFeeSeparately` and `breakdown`; `totalCharge` remains the amount charged.
-- **Validation errors:** keyed by the camelCase field (`zoneType`, `zipCodes`, `displayName`, `ranges.0.upTo`, `destination.countryCode`, `addressLine1`, …) even when legacy snake_case keys were sent.
+- **Shipping settings now affect the charge** (section 3.4): `useDiscountedSubtotal`, `excludeFixedShippingProducts`, `defaultShippingCost` / `rateDisplayType`, the zone handling-fee settings, and the product `freeShipping` / `fixedShippingCost` fields. Stores that configured these values will see different quotes. The rate response shape did not change: `total_charge` is the amount charged and includes every part; the breakdown is stored with the order (section 3.6).
+- **Validation errors:** dashboard endpoints key them by the camelCase field (`zoneType`, `zipCodes`, `displayName`, `ranges.0.upTo`, `addressLine1`, …) even when legacy snake_case keys were sent. Checkout rates key them in snake_case (`destination.country_code`).
 - **Checkout when no shipping is available:** now HTTP 422 with `status: false` and `errorCode`, instead of HTTP 200 with `status: true` and `data.rates.success: false`. Success responses also gained `data.rates.zone.type`.
 - **Matching:**
   - ZIP zones now actually match on the destination `postalCode`. Before, postcodes were ignored.

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\API\FedEx;
 
 use App\Http\Controllers\Controller;
 use App\Models\ShippingZone;
+use App\Services\Shipping\ShippingMethodManager;
 use App\Services\Shipping\ShippingZoneMatcher;
 use App\Services\Shipping\ShippingZoneService;
 use App\Support\ApiCase;
@@ -18,7 +19,7 @@ use Illuminate\Http\JsonResponse;
  */
 class ShippingZoneController extends Controller
 {
-    public function __construct(private ShippingZoneService $zones)
+    public function __construct(private ShippingZoneService $zones, private ShippingMethodManager $methods)
     {
     }
 
@@ -31,6 +32,11 @@ class ShippingZoneController extends Controller
 
         $status = $request->query('status');
         $type   = $request->query('type');
+
+        // Zones created before default initialization get their missing defaults.
+        foreach (ShippingZone::where('store_id', $storeId)->get() as $zone) {
+            $this->methods->ensureDefaults($zone);
+        }
 
         $zones = ShippingZone::where('store_id', $storeId)
             ->with(['shippingMethods.fedexConfiguration'])
@@ -56,7 +62,13 @@ class ShippingZoneController extends Controller
         $attributes = $this->zones->validatedAttributes($request->all(), $storeId);
         $attributes['store_id'] = $storeId;
 
-        $zone = ShippingZone::create($attributes);
+        // The zone and its default methods are created together.
+        $zone = \Illuminate\Support\Facades\DB::connection((new ShippingZone())->getConnectionName())->transaction(function () use ($attributes) {
+            $zone = ShippingZone::create($attributes);
+            $this->methods->ensureDefaults($zone);
+
+            return $zone;
+        });
 
         return response()->json([
             'success' => true,
@@ -72,15 +84,17 @@ class ShippingZoneController extends Controller
             return $this->storeMissing();
         }
 
-        $zone = ShippingZone::with(['shippingMethods.fedexConfiguration'])
-            ->where('id', $id)
+        $zone = ShippingZone::where('id', $id)
             ->where('store_id', $storeId)
             ->first();
 
         if (!$zone) {
             return $this->notFound();
         }
-        return response()->json(['success' => true, 'data' => $zone->toApiArray()]);
+        // Zones created before default initialization get their missing defaults.
+        $this->methods->ensureDefaults($zone);
+
+        return response()->json(['success' => true, 'data' => $zone->load('shippingMethods.fedexConfiguration')->toApiArray()]);
     }
 
     public function update(Request $request, int $id): JsonResponse

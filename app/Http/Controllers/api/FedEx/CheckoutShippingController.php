@@ -1447,11 +1447,7 @@ class CheckoutShippingController extends Controller
         if (!is_array($rates) || !isset($rates['rates']) || !is_array($rates['rates'])) {
             return $rates;
         }
-        $hidden = array_flip(['shipping_charge', 'handling_fee', 'show_handling_fee_separately', 'breakdown']);
-        $rates['rates'] = array_map(
-            fn ($rate) => is_array($rate) ? array_diff_key($rate, $hidden) : $rate,
-            $rates['rates']
-        );
+        $rates['rates'] = ShippingRateService::responseRate($rates['rates']);
 
         return $rates;
     }

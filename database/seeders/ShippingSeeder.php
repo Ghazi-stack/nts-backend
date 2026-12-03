@@ -15,7 +15,8 @@ use App\Models\FedexConfiguration;
  *
  * Runs against the current `tenant` connection and must receive the tenant
  * store ID (stores.legacy_store_id). Safe to run repeatedly: a store that
- * already has shipping zones keeps its own data.
+ * already has shipping zones keeps its own data; only missing default
+ * methods (disabled) are added to its zones.
  *
  * FedEx credentials come from config('services.fedex') (FEDEX_* env values).
  * Without them the FedEx method is created disabled and unconnected, so the
@@ -38,8 +39,20 @@ class ShippingSeeder extends Seeder
         }
 
         $result = DB::connection('tenant')->transaction(function () use ($storeId) {
+            $zonesCreated = $this->seedZones($storeId);
+
+            // Every zone of the store (seeded now or created before default
+            // initialization existed) gets its missing default methods,
+            // disabled; existing methods are never changed.
+            $manager = app(\App\Services\Shipping\ShippingMethodManager::class);
+            $defaultMethods = 0;
+            foreach (ShippingZone::where('store_id', $storeId)->orderBy('id')->get() as $zone) {
+                $defaultMethods += $manager->ensureDefaults($zone);
+            }
+
             return [
-                'zones' => $this->seedZones($storeId),
+                'zones' => $zonesCreated,
+                'default_methods' => $defaultMethods,
                 'fedex' => $this->fedexCredentials() !== null,
                 // Zones without store_id (seeded by the earlier version of this
                 // seeder) are invisible to the dashboard and checkout. Reported
@@ -49,9 +62,10 @@ class ShippingSeeder extends Seeder
         });
 
         $this->command?->info(sprintf(
-            'Shipping seed for store %d: zones %s.',
+            'Shipping seed for store %d: zones %s, %d default method(s) added.',
             $storeId,
-            $result['zones'] ? 'created' : 'already present (skipped)'
+            $result['zones'] ? 'created' : 'already present (skipped)',
+            $result['default_methods']
         ));
 
         return $result;
