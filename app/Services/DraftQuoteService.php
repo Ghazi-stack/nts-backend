@@ -3,23 +3,41 @@
 namespace App\Services;
 
 use App\Models\Order;
-use App\Models\Store;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Str;
 
 class DraftQuoteService
 {
+    /**
+     * Storefront base URL of a store. $storeId is the operational store ID
+     * (central stores.legacy_store_id, as current_store_id() returns), so
+     * the store is resolved by legacy_store_id, never by central stores.id:
+     * the two differ, and stores.id of one store can be another store's
+     * legacy_store_id.
+     */
     public function storeFrontBaseUrl(int $storeId): string
     {
-        $store = Store::find($storeId);
+        $store = app(StoreIdentity::class)->storeForStoreId($storeId);
+        $baseUrl = is_object($store) ? trim((string) ($store->base_url ?? '')) : '';
 
-        return rtrim($store?->base_url ?? 'https://staging.sparemicro.com', '/');
+        if ($baseUrl === '') {
+            // Existing default kept for stores without a configured URL.
+            \Illuminate\Support\Facades\Log::warning('Draft quote URL: store has no storefront base URL; using the default.', [
+                'store_id' => $storeId,
+            ]);
+
+            return 'https://staging.sparemicro.com';
+        }
+
+        return rtrim($baseUrl, '/');
     }
 
     public function makeDraftQuoteUrl(Order $order, $user, int $storeId): string
     {
+        $baseUrl = $this->storeFrontBaseUrl($storeId);
+
         $payload = [
-            'iss'      => $this->storeFrontBaseUrl($storeId),
+            'iss'      => $baseUrl,
             'iat'      => time(),
             'exp'      => time() + (60 * 60 * 24 * 30),
             'jti'      => (string) Str::uuid(),
@@ -36,7 +54,7 @@ class DraftQuoteService
 
         $token = rtrim(strtr(base64_encode(Crypt::encryptString(json_encode($payload))), '+/', '-_'), '=');
 
-        return $this->storeFrontBaseUrl($storeId)
+        return $baseUrl
             . '/cart?action=loadSavedQuote&quoteToken='
             . $token;
     }
