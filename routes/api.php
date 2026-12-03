@@ -667,6 +667,7 @@ Route::prefix('dashboard')->middleware([
         Route::get('/get-couponcode/{id}', 'show');
         // Store's shipping methods for the coupon "Limit by shipping" list
         Route::get('/shipping-methods', 'shippingMethods');
+        Route::get('/basic-coupon-product', 'getBasic');
     });
 
     Route::prefix('coupons')->middleware(['store.hash', 'tenant.dashboard', 'permission:coupon_codes'])->controller(CouponCodeController::class)->group(function () {

@@ -13,6 +13,7 @@ use Illuminate\Validation\ValidationException;
 use App\Services\CartContextService;
 use App\Services\DraftQuoteService;
 use App\Models\Order;
+use App\Models\Product;
 
 class CouponCodeController extends Controller
 {
@@ -25,7 +26,7 @@ class CouponCodeController extends Controller
         $this->cartContext = $cartContext;
         $this->draftQuote = $draftQuote;
     }
-    
+
     private function getStoreId()
     {
         $storeId = current_store_id();
@@ -1020,7 +1021,7 @@ class CouponCodeController extends Controller
 
                 $productCategoryIds = collect($pivotCategoryIds)
                     ->merge($productTableCategoryIds)
-                    ->map(fn ($id) => (int) $id)
+                    ->map(fn($id) => (int) $id)
                     ->filter()
                     ->unique()
                     ->values()
@@ -1114,7 +1115,6 @@ class CouponCodeController extends Controller
                     ->where('is_delete', 0)
                     ->orderBy('id', 'desc')
                     ->first();
-
             } elseif ($user) {
 
                 $userEmail = strtolower(
@@ -1143,7 +1143,6 @@ class CouponCodeController extends Controller
                 $existingUsage = $existingUsageQuery
                     ->orderBy('id', 'desc')
                     ->first();
-
             } elseif ($sessionId) {
 
                 $existingUsage = CouponUsage::where(
@@ -1156,7 +1155,6 @@ class CouponCodeController extends Controller
                     ->where('is_delete', 0)
                     ->orderBy('id', 'desc')
                     ->first();
-
             } else {
 
                 return response()->json([
@@ -1255,7 +1253,6 @@ class CouponCodeController extends Controller
                 'message' => 'Coupon is valid.',
                 'data'    => $coupon,
             ]);
-
         } catch (\Exception $e) {
 
             return response()->json([
@@ -2087,7 +2084,6 @@ class CouponCodeController extends Controller
                             );
                         }
                     }
-
                 } catch (\Throwable $e) {
 
                     $manualDiscount = 0;
@@ -2145,11 +2141,9 @@ class CouponCodeController extends Controller
                         );
                     }
                 });
-
             } elseif ($sessionId) {
 
                 $query->where('session_id', $sessionId);
-
             } else {
 
                 return response()->json([
@@ -2169,7 +2163,6 @@ class CouponCodeController extends Controller
                 'data'           => $usage,
                 'manualDiscount' => $manualDiscount,
             ]);
-
         } catch (\Throwable $e) {
 
             return response()->json([
@@ -2308,7 +2301,6 @@ class CouponCodeController extends Controller
                 $query
                     ->where('is_draft', 1)
                     ->where('draft_token', $draftToken);
-
             } elseif ($user) {
 
                 $userId = $user->id;
@@ -2327,13 +2319,11 @@ class CouponCodeController extends Controller
                 });
 
                 $query->where('is_draft', 0);
-
             } elseif ($sessionId) {
 
                 $query
                     ->where('session_id', $sessionId)
                     ->where('is_draft', 0);
-
             } else {
 
                 return response()->json([
@@ -2400,7 +2390,6 @@ class CouponCodeController extends Controller
                 'message'    => 'Coupon usage deleted successfully',
                 'deletedIds' => $updatedIds,
             ]);
-
         } catch (\Throwable $e) {
 
             return response()->json([
@@ -2596,14 +2585,12 @@ class CouponCodeController extends Controller
                 'message' => 'Coupon usage updated successfully',
                 'data'    => $usage,
             ]);
-
         } catch (\Illuminate\Validation\ValidationException $e) {
             return response()->json([
                 'status'  => false,
                 'message' => 'Validation failed',
                 'errors'  => $e->errors(),
             ], 422);
-
         } catch (\Exception $e) {
             return response()->json([
                 'status'  => false,
@@ -2906,6 +2893,60 @@ class CouponCodeController extends Controller
                 'status'  => false,
                 'message' => 'Something went wrong',
                 'error'   => $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    public function getBasic(Request $request)
+    {
+        try {
+            // id ya ids dono accept karega
+            $ids = $request->input('ids', $request->input('id'));
+
+            if (empty($ids)) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Product id or ids required.'
+                ], 200);
+            }
+
+            // Agar string aaye to array bana do (1,2,3)
+            if (!is_array($ids)) {
+                $ids = explode(',', $ids);
+            }
+
+            // Clean + unique + integer
+            $ids = array_values(array_unique(array_filter(array_map('intval', $ids))));
+
+            if (empty($ids)) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Invalid product ids.'
+                ], 200);
+            }
+
+            $products = Product::where('store_id', current_store_id())
+                ->whereIn('id', $ids)
+                ->select('id', 'name', 'sku')
+                ->get();
+
+            if ($products->isEmpty()) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Product not found.'
+                ], 200);
+            }
+
+            return response()->json([
+                'status'  => true,
+                'message' => 'Product(s) fetched successfully.',
+                'data'    => $products
+            ]);
+        } catch (Exception $e) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Something went wrong.',
+                'error'   => $e->getMessage()
             ], 500);
         }
     }
