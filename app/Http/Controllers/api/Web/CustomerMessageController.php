@@ -32,13 +32,14 @@ class CustomerMessageController extends Controller
                 ], 400);
             }
 
+            // order_id is the order number of a placed order.
             $validated = $request->validate([
-                'order_id' => 'required|integer',
+                'order_id' => 'required',
                 'subject'  => 'required|string|max:255',
                 'message'  => 'required|string',
             ]);
 
-            $order = Order::where('id', $validated['order_id'])
+            $order = Order::whereOrderNumber($validated['order_id'])
                 ->where('store_id', $storeId)
                 ->first();
 
@@ -63,7 +64,7 @@ class CustomerMessageController extends Controller
 
             try {
                 $adminEmail = env('MAIL_FROM_SB_ADMIN', 'hkinza575@gmail.com');
-                $storeName = Store::find($storeId)?->name ?? 'Store';
+                $storeName = app(\App\Services\StoreIdentity::class)->storeForStoreId((int) $storeId)?->name ?? 'Store';
                 Mail::raw(
                     "New Customer Message\n\nCustomer: " . ($customer ? $customer->first_name . ' ' . $customer->last_name : $user->name) .
                         "\nEmail: " . $user->email .
@@ -131,7 +132,7 @@ class CustomerMessageController extends Controller
                 ->orderBy('created_at', 'desc')
                 ->get();
 
-            $storeName = Store::find($storeId)?->name ?? 'Store';
+            $storeName = app(\App\Services\StoreIdentity::class)->storeForStoreId((int) $storeId)?->name ?? 'Store';
 
             return response()->json([
                 'status' => true,
@@ -160,13 +161,14 @@ class CustomerMessageController extends Controller
                 ], 400);
             }
 
+            // order_id is the order number of a placed order.
             $validated = $request->validate([
-                'order_id' => 'required|integer',
+                'order_id' => 'required',
                 'subject'  => 'required|string|max:255',
                 'message'  => 'required|string',
             ]);
 
-            $order = Order::where('id', $validated['order_id'])
+            $order = Order::whereOrderNumber($validated['order_id'])
                 ->where('store_id', $storeId)
                 ->first();
 
@@ -224,7 +226,7 @@ class CustomerMessageController extends Controller
                         storeId: (int) $storeId
                     ));
                 } elseif ($customerEmail) {
-                    $storeName = Store::find($storeId)?->name ?? 'Store';
+                    $storeName = app(\App\Services\StoreIdentity::class)->storeForStoreId((int) $storeId)?->name ?? 'Store';
                     Mail::raw(
                         "Hello " . ($order->customer->first_name ?? '') . ",\n\n" .
                             $storeName . " replied to your message regarding Order #" . $order->order_number . ":\n\n" .
@@ -273,7 +275,14 @@ class CustomerMessageController extends Controller
                 ], 400);
             }
 
-            $orderId = $request->query('order_id');
+            // ?order_id= is the order number; messages reference orders.id.
+            $orderNumberFilter = $request->query('order_id');
+            $orderId = null;
+            if ($orderNumberFilter !== null && $orderNumberFilter !== '') {
+                $orderId = Order::whereOrderNumber($orderNumberFilter)
+                    ->where('store_id', $storeId)
+                    ->value('id') ?? -1; // unknown number: no messages
+            }
             $perPage = $request->query('perPage', 20);
             $keyword = $request->query('keyword');
 
@@ -303,7 +312,7 @@ class CustomerMessageController extends Controller
             $messages = $query->orderBy('created_at', 'desc')
                 ->paginate($perPage);
 
-            $storeName = Store::find($storeId)?->name ?? 'Store';
+            $storeName = app(\App\Services\StoreIdentity::class)->storeForStoreId((int) $storeId)?->name ?? 'Store';
 
             $totalMessages = $messages->total();
             $unreadCount = CustomerMessage::where('store_id', $storeId)
@@ -369,7 +378,7 @@ class CustomerMessageController extends Controller
                 ], 404);
             }
 
-            $storeName = Store::find($storeId)?->name ?? 'Store';
+            $storeName = app(\App\Services\StoreIdentity::class)->storeForStoreId((int) $storeId)?->name ?? 'Store';
 
             return response()->json([
                 'status' => true,
@@ -465,11 +474,11 @@ class CustomerMessageController extends Controller
                 'message'     => 'nullable|string',
                 'is_read'     => 'nullable|boolean',
                 'sender_type' => 'nullable|string|in:customer,admin',
-                'order_id'    => 'nullable|integer',
+                'order_id'    => 'nullable', // order number of a placed order
             ]);
 
             if (isset($validated['order_id'])) {
-                $order = Order::where('id', $validated['order_id'])
+                $order = Order::whereOrderNumber($validated['order_id'])
                     ->where('store_id', $storeId)
                     ->first();
 
@@ -576,7 +585,8 @@ class CustomerMessageController extends Controller
     {
         return [
             'id'          => $msg->id,
-            'orderId'     => $msg->order_id,
+            // Public order id (order number); customer_messages.order_id stays internal.
+            'orderId'     => $msg->order?->public_id,
             'orderNumber' => $msg->order_number,
             'senderType'  => $msg->sender_type,
             'subject'     => $msg->subject,
@@ -606,7 +616,7 @@ class CustomerMessageController extends Controller
 
         return [
             'id'             => $msg->id,
-            'orderId'        => $msg->order_id,
+            'orderId'        => $msg->order?->public_id,
             'orderNumber'    => $msg->order?->order_number ?? $msg->order_number, // order table se prefer
             'senderType'     => $msg->sender_type,
             'senderLabel'    => $senderLabel,

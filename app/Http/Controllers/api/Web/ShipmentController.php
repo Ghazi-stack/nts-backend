@@ -60,13 +60,13 @@ class ShipmentController extends Controller
 
         if ($keyword !== null && $keyword !== '') {
             $query->where(function ($q) use ($keyword) {
+                // Orders are matched by order number only, never orders.id
+                // (an order number can equal another order's internal id).
                 if (is_numeric($keyword)) {
                     $q->where('id', $keyword)
                         ->orWhere('tracking_number', $keyword)
-                        ->orWhere('order_id', $keyword)
                         ->orWhereHas('order', function ($order) use ($keyword) {
-                            $order->where('id', (int) $keyword)
-                                ->orWhere('order_number', $keyword);
+                            $order->where('order_number', (string) $keyword);
                         });
                 } else {
                     $q->where('shipped_by', 'like', "%{$keyword}%")
@@ -74,8 +74,7 @@ class ShipmentController extends Controller
                         ->orWhere('tracking_number', 'like', "%{$keyword}%")
                         ->orWhere('shipping_method', 'like', "%{$keyword}%")
                         ->orWhereHas('order', function ($order) use ($keyword) {
-                            $order->where('order_number', 'like', "%{$keyword}%")
-                                ->orWhere('id', 'like', "%{$keyword}%");
+                            $order->where('order_number', 'like', "%{$keyword}%");
                         });
                 }
             });
@@ -89,13 +88,8 @@ class ShipmentController extends Controller
             $query->where('id', '<=', $request->shipmentIdTo);
         }
 
-        if ($request->filled('orderIdFrom') && $request->orderIdFrom != 0) {
-            $query->where('order_id', '>=', $request->orderIdFrom);
-        }
-
-        if ($request->filled('orderIdTo') && $request->orderIdTo != 0) {
-            $query->where('order_id', '<=', $request->orderIdTo);
-        }
+        // orderIdFrom / orderIdTo: an order-number range.
+        $this->whereOrderNumberRange($query, $request->input('orderIdFrom'), $request->input('orderIdTo'));
 
         if ($request->filled('shippingDate')) {
             $query->whereDate('date_shipped', $request->shippingDate);
@@ -109,9 +103,9 @@ class ShipmentController extends Controller
 
         $sortMap = [
             'id'           => 'id',
-            'orderid'      => 'order_id',
-            'order_id'     => 'order_id',
-            'order_number' => 'order_id',
+            'orderid'      => 'order_number',
+            'order_id'     => 'order_number',
+            'order_number' => 'order_number',
             'total'        => 'total',
             'total_amount' => 'total',
             'ordertotal'   => 'total',
@@ -186,6 +180,16 @@ class ShipmentController extends Controller
                 LIMIT 1
             ) {$sortDirection}
         ")->orderBy('shipments.id', 'desc');
+        } elseif ($sortColumn === 'order_number') {
+            // Numeric order of the public order number.
+            $query->orderByRaw("
+            (
+                SELECT CAST(order_number AS DECIMAL(30,0))
+                FROM orders
+                WHERE orders.id = shipments.order_id
+                LIMIT 1
+            ) {$sortDirection}
+        ")->orderBy('shipments.id', 'desc');
         } elseif ($sortColumn === 'updated_at') {
             $query->orderBy('shipments.updated_at', $sortDirection)
                 ->orderBy('shipments.id', 'desc');
@@ -231,16 +235,21 @@ class ShipmentController extends Controller
     {
         $storeId = current_store_id();
 
+        // order_id is the order number (placed orders).
         $request->validate([
-            'order_id' => 'required|exists:tenant.orders,id',
+            'order_id' => 'required',
         ]);
 
-        $shipment = Shipment::with([
+        $order = Order::where('store_id', $storeId)
+            ->whereOrderNumber($request->input('order_id'))
+            ->first();
+
+        $shipment = $order ? Shipment::with([
             'order.items.product.seo'
         ])
             ->where('store_id', $storeId)
-            ->where('order_id', $request->order_id)
-            ->first();
+            ->where('order_id', $order->id)
+            ->first() : null;
 
         if (!$shipment) {
             return response()->json([
@@ -262,7 +271,8 @@ class ShipmentController extends Controller
     public function store(Request $request)
     {
         $validated = $request->validate([
-            'orderId' => 'required|exists:orders,id',
+            // The order number of a placed order.
+            'orderId' => 'required',
             'shippedTo' => 'nullable|string|max:255',
             'shippingMethod' => 'nullable|string|max:255',
             'trackingCarrier' => 'nullable|string|max:255',
@@ -275,7 +285,8 @@ class ShipmentController extends Controller
         $storeId = current_store_id();
         $order = Order::with('customer') // ⬅️ make sure customer is eager-loaded
             ->where('store_id', $storeId)
-            ->findOrFail($validated['orderId']);
+            ->whereOrderNumber($validated['orderId'])
+            ->firstOrFail();
 
         $existing = Shipment::where('store_id', $storeId)
             ->where('order_id', $order->id)
@@ -480,7 +491,11 @@ class ShipmentController extends Controller
     {
         $storeId = current_store_id();
 
-        $idList = array_values(array_unique(array_filter(array_map('intval', explode(',', (string) $ids)))));
+        // {ids}: comma-separated order numbers (placed orders).
+        $idList = array_values(array_unique(array_filter(
+            array_map([Order::class, 'normalizeOrderNumber'], explode(',', (string) $ids)),
+            fn ($number) => $number !== null
+        )));
 
         if (empty($idList)) {
             return response()->json([
@@ -491,7 +506,8 @@ class ShipmentController extends Controller
 
         $orders = Order::with(['items.product.identifiers', 'billingInformation', 'shipments'])
             ->where('store_id', $storeId)
-            ->whereIn('id', $idList)
+            ->where('is_draft', false)
+            ->whereIn('order_number', $idList)
             ->latest()
             ->get()
             ->unique('id')
@@ -523,7 +539,8 @@ class ShipmentController extends Controller
             return $temp;
         })->values();
 
-        $store = Store::find($storeId);
+        // $storeId is the operational store ID (stores.legacy_store_id).
+        $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId);
 
         // Dynamic logo from Logo table
         $logo = Logo::where('store_id', $storeId)->first();
@@ -562,7 +579,8 @@ class ShipmentController extends Controller
         ]);
 
         if ($shipments->count() === 1) {
-            return $pdf->download('packing-slip-' . $shipments->first()->id . '.pdf');
+            // Named after the order number (the order may have no shipment).
+            return $pdf->download('packing-slip-' . $shipments->first()->order->order_number . '.pdf');
         }
 
         return $pdf->download('packing-slips-' . now()->format('Ymd-His') . '.pdf');
@@ -668,9 +686,10 @@ class ShipmentController extends Controller
 
                     $mainQuery->where(function ($q) use ($keyword) {
                         if (is_numeric($keyword)) {
+                            // Orders by order number only, never orders.id.
                             $q->where('id', $keyword)
                                 ->orWhere('tracking_number', $keyword)
-                                ->orWhere('order_id', $keyword);
+                                ->orWhereHas('order', fn ($order) => $order->where('order_number', (string) $keyword));
                         } else {
                             $q->where('shipped_by', 'like', "%{$keyword}%")
                                 ->orWhere('shipped_to', 'like', "%{$keyword}%")
@@ -692,15 +711,9 @@ class ShipmentController extends Controller
                     $mainQuery->where('id', '<=', $request->shipmentIdTo);
                 }
 
-                // Order ID Range
-                if ($request->filled('orderIdFrom') && $request->orderIdFrom != 0) {
+                // Order ID range: an order-number range.
+                if ($this->whereOrderNumberRange($mainQuery, $request->input('orderIdFrom'), $request->input('orderIdTo'))) {
                     $filtersApplied = true;
-                    $mainQuery->where('order_id', '>=', $request->orderIdFrom);
-                }
-
-                if ($request->filled('orderIdTo') && $request->orderIdTo != 0) {
-                    $filtersApplied = true;
-                    $mainQuery->where('order_id', '<=', $request->orderIdTo);
                 }
 
                 // Shipping Date
@@ -739,5 +752,32 @@ class ShipmentController extends Controller
                 'lastPage' => $shipments->lastPage()
             ]
         ]);
+    }
+
+    /**
+     * Shipments whose order number lies in [from, to] (numeric comparison;
+     * order numbers are digit strings). 0 or empty means "no bound", as
+     * the UI sends. Returns whether a bound was applied.
+     */
+    private function whereOrderNumberRange($query, $from, $to): bool
+    {
+        $bound = fn ($value) => (is_numeric($value) && (float) $value != 0) ? (string) $value : null;
+        $from = $bound($from);
+        $to = $bound($to);
+        if ($from === null && $to === null) {
+            return false;
+        }
+
+        $query->whereHas('order', function ($order) use ($from, $to) {
+            $order->where('is_draft', false);
+            if ($from !== null) {
+                $order->whereRaw('CAST(order_number AS DECIMAL(30,0)) >= ?', [$from]);
+            }
+            if ($to !== null) {
+                $order->whereRaw('CAST(order_number AS DECIMAL(30,0)) <= ?', [$to]);
+            }
+        });
+
+        return true;
     }
 }

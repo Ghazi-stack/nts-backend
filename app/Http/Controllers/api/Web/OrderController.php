@@ -552,7 +552,7 @@ class OrderController extends Controller
                 'message' => 'Order retrieved successfully.',
                 'data' => [
 
-                    'id' => $order->id,
+                    'id' => $order->public_id,
                     'orderNumber' => $order->order_number,
                     'status' => $order->status,
                     'shippingCost' => $order->shipping_cost,
@@ -670,7 +670,6 @@ class OrderController extends Controller
                     'manualDiscounts:id,order_id,discount_amount',
                 ])
                 ->withCount('messages')
-                ->where('id', $id)
                 ->where('store_id', $storeId);
 
             $isAdmin = $user && (int) ($user->userRole ?? 0) === 1;
@@ -680,7 +679,11 @@ class OrderController extends Controller
                     ->when(!$user, fn($q) => $q->where('session_id', $sessionId));
             }
 
-            $order = $orderQuery->firstOrFail();
+            // Shared by drafts (internal id) and placed orders (order number).
+            $order = $this->findSharedOrder($request, $orderQuery, $id);
+            if ($order instanceof \Illuminate\Http\JsonResponse) {
+                return $order;
+            }
 
             return response()->json([
                 'status'  => true,
@@ -855,7 +858,7 @@ class OrderController extends Controller
             $orders = Order::where('user_id', $user->id)
                 ->where('store_id', $storeId)
                 ->where('is_draft', 0)
-                ->select('id', 'store_id', 'order_number', 'created_at', 'total_amount', 'currency_code', 'currency_symbol')
+                ->select('id', 'store_id', 'is_draft', 'order_number', 'created_at', 'total_amount', 'currency_code', 'currency_symbol')
                 ->latest()
                 ->get();
 
@@ -868,7 +871,7 @@ class OrderController extends Controller
                     $formats[$fmtKey] ??= \App\Services\TransactionalEmailContext::currencyFormat($order);
 
                     return [
-                        'id'           => $order->id,
+                        'id'           => $order->public_id,
                         'orderNumber'  => $order->order_number,
                         'createdAt'    => $order->created_at?->format('M d, Y'),
                         'totalAmount'  => $order->total_amount,
@@ -5216,6 +5219,30 @@ class OrderController extends Controller
     }
 
     /**
+     * Order for an endpoint shared by drafts and placed orders. The optional
+     * ?isDraft=1|0 query parameter selects the lookup (draft: internal id;
+     * placed: order number). Without it the identifier must match exactly
+     * one order. Throws ModelNotFoundException when nothing matches; returns
+     * a 409/422 response for an ambiguous identifier or an invalid hint.
+     *
+     * @return Order|\Illuminate\Http\JsonResponse
+     */
+    private function findSharedOrder(Request $request, $query, $identifier)
+    {
+        try {
+            $hint = Order::draftHint($request->query('isDraft'));
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+        }
+
+        try {
+            return Order::findByPublicIdOrFail($query, $identifier, $hint);
+        } catch (\App\Exceptions\AmbiguousOrderIdentifierException $e) {
+            return response()->json(['status' => false, 'message' => $e->getMessage()], 409);
+        }
+    }
+
+    /**
      * The paymentMethodCode when it names an offline method in the payment
      * catalog (config/payment_methods.php), otherwise null. Online methods,
      * wallets, unknown codes and a missing code are not offline.
@@ -6114,7 +6141,8 @@ class OrderController extends Controller
         $request->validate(['status' => 'required|string']);
 
         try {
-            $order = Order::where('id', $id)
+            // {id} is the order number (placed orders only).
+            $order = Order::whereOrderNumber($id)
                 ->where('store_id', current_store_id())
                 ->firstOrFail();
 
@@ -6412,10 +6440,11 @@ class OrderController extends Controller
                 ], 422);
             }
 
+            // order_ids holds order numbers (the public order id).
             $orderIds = array_values(array_unique(
                 array_filter(
-                    array_map('intval', $orderIds),
-                    fn($id) => $id > 0
+                    array_map([Order::class, 'normalizeOrderNumber'], $orderIds),
+                    fn($number) => $number !== null
                 )
             ));
 
@@ -6423,7 +6452,7 @@ class OrderController extends Controller
                 ->where('is_draft', 0);
 
             if (!empty($orderIds)) {
-                $query->whereIn('id', $orderIds);
+                $query->whereIn('order_number', $orderIds);
             }
 
             $total = $query->count();
@@ -6478,7 +6507,7 @@ class OrderController extends Controller
                 ->orderBy('id');
 
             if (!empty($orderIds)) {
-                $exportQuery->whereIn('id', $orderIds);
+                $exportQuery->whereIn('order_number', $orderIds);
             }
 
             // All database queries run before the controller returns.
@@ -6628,15 +6657,16 @@ class OrderController extends Controller
     {
         $user = auth('sanctum')->user();
 
+        // orderId is the order number of a placed order.
         $request->validate([
-            'orderId'       => 'required|exists:orders,id|unique:return_requests,order_id',
+            'orderId'       => 'required',
             'reason'        => 'nullable|string|max:500',
             'returnAction'  => 'nullable|string|max:500',
             'comments'      => 'nullable|string|max:500',
             'isSubmit'      => 'nullable|boolean',
         ]);
 
-        $order = Order::where('id', $request->orderId)
+        $order = Order::whereOrderNumber($request->input('orderId'))
             ->where('store_id', current_store_id())
             ->first();
 
@@ -6645,6 +6675,15 @@ class OrderController extends Controller
                 'status' => false,
                 'message' => 'Order not found.'
             ], 404);
+        }
+
+        // One return request per order (return_requests.order_id is orders.id).
+        if (ReturnRequest::where('order_id', $order->id)->exists()) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'The order id has already been taken.',
+                'errors'  => ['orderId' => ['The order id has already been taken.']],
+            ], 422);
         }
 
         $returnRequest = ReturnRequest::create([
@@ -6821,9 +6860,11 @@ class OrderController extends Controller
             'note' => 'required|string|max:1000',
         ]);
 
-        $order = Order::where('store_id', current_store_id())
-            ->where('id', $orderId)
-            ->firstOrFail();
+        // Order number, or a draft's internal id (?isDraft=1|0 selects).
+        $order = $this->findSharedOrder($request, Order::where('store_id', current_store_id()), $orderId);
+        if ($order instanceof \Illuminate\Http\JsonResponse) {
+            return $order;
+        }
 
         $note = OrderNote::create([
             'order_id' => $order->id,
@@ -6838,11 +6879,13 @@ class OrderController extends Controller
         ]);
     }
 
-    public function getOrderNotes($orderId)
+    public function getOrderNotes(Request $request, $orderId)
     {
-        $order = Order::where('store_id', current_store_id())
-            ->where('id', $orderId)
-            ->firstOrFail();
+        // Order number, or a draft's internal id (?isDraft=1|0 selects).
+        $order = $this->findSharedOrder($request, Order::where('store_id', current_store_id()), $orderId);
+        if ($order instanceof \Illuminate\Http\JsonResponse) {
+            return $order;
+        }
 
         $notes = $order->notes()->with('user')->latest()->get();
 
@@ -9015,7 +9058,7 @@ class OrderController extends Controller
                 ], 400);
             }
 
-            $store = Store::select('id', 'name')->find($storeId);
+            $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId); // by stores.legacy_store_id
 
             $channelName = $store?->name;
 
@@ -9177,7 +9220,14 @@ class OrderController extends Controller
             DB::beginTransaction();
 
             $user  = auth('sanctum')->user();
-            $order = Order::where('store_id', $storeId)->findOrFail($orderId);
+            // Order number, or a draft's internal id. The lookup hint is the
+            // ?isDraft=1|0 query parameter; the body field isDraft keeps its
+            // meaning (the draft state to save, e.g. false to place a draft).
+            $order = $this->findSharedOrder($request, Order::where('store_id', $storeId), $orderId);
+            if ($order instanceof \Illuminate\Http\JsonResponse) {
+                DB::rollBack();
+                return $order;
+            }
 
             // Snapshot for the staff action log (order edit).
             $logOrderBefore = $order->getAttributes();
@@ -9325,13 +9375,27 @@ class OrderController extends Controller
                 'isdrafturl'        => $isDraft ? $order->isdrafturl : null,
             ]);
 
+            // A draft placed from the dashboard becomes a placed order and is
+            // identified by its order number from now on, as orders created
+            // by storeFromDashboard are. Existing numbers are never changed.
+            if ($wasDraft && !$isDraft) {
+                app(\App\Services\OrderNumberGenerator::class)->assign($order, (int) $storeId);
+            }
+
             if ($isDraft) {
-                $cartUser = User::where('store_id', $storeId)
-                    ->where('customer_id', $customer->id)
-                    ->first();
+                // The storefront user linked to this customer lives in the
+                // tenant users table. On dashboard routes User defaults to
+                // the central connection (no store_id column), so use the
+                // tenant relationship, as storeFromDashboard does, and keep
+                // the store check.
+                $cartUser = $customer->user;
+                if ($cartUser && (int) $cartUser->store_id !== (int) $storeId) {
+                    $cartUser = null;
+                }
 
                 if (!$cartUser && !empty($customer->user_id)) {
-                    $cartUser = User::where('store_id', $storeId)
+                    $cartUser = User::on('tenant')
+                        ->where('store_id', $storeId)
                         ->where('id', $customer->user_id)
                         ->first();
                 }
@@ -12007,7 +12071,11 @@ class OrderController extends Controller
     {
         $storeId = current_store_id();
 
-        $idList = array_values(array_unique(array_filter(array_map('intval', explode(',', (string) $ids)))));
+        // {ids}: comma-separated order numbers (placed orders).
+        $idList = array_values(array_unique(array_filter(
+            array_map([Order::class, 'normalizeOrderNumber'], explode(',', (string) $ids)),
+            fn ($number) => $number !== null
+        )));
 
         if (empty($idList)) {
             return response()->json([
@@ -12016,7 +12084,7 @@ class OrderController extends Controller
             ], 422);
         }
 
-        $store = Store::find($storeId);
+        $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId); // by stores.legacy_store_id
 
         // Dynamic logo from Logo table
         $logo = Logo::where('store_id', $storeId)->first();
@@ -12044,7 +12112,8 @@ class OrderController extends Controller
 
         $orders = Order::with(['items.product.images', 'billingInformation', 'customer', 'payment'])
             ->where('store_id', $storeId)
-            ->whereIn('id', $idList)
+            ->where('is_draft', false)
+            ->whereIn('order_number', $idList)
             ->get();
 
         if ($orders->isEmpty()) {
@@ -12078,7 +12147,11 @@ class OrderController extends Controller
 
         $storeId = current_store_id();
 
-        $idList = array_values(array_unique(array_filter(array_map('intval', explode(',', (string) $ids)))));
+        // {ids}: comma-separated order numbers (placed orders).
+        $idList = array_values(array_unique(array_filter(
+            array_map([Order::class, 'normalizeOrderNumber'], explode(',', (string) $ids)),
+            fn ($number) => $number !== null
+        )));
 
         if (empty($idList)) {
             return response()->json([
@@ -12087,7 +12160,7 @@ class OrderController extends Controller
             ], 422);
         }
 
-        $store = Store::find($storeId);
+        $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId); // by stores.legacy_store_id
 
         $logo = Logo::where('store_id', $storeId)->first();
         $logoBase64 = null;
@@ -12114,7 +12187,8 @@ class OrderController extends Controller
 
         $orders = Order::with(['items.product.images', 'billingInformation', 'customer', 'payment'])
             ->where('store_id', $storeId)
-            ->whereIn('id', $idList)
+            ->where('is_draft', false)
+            ->whereIn('order_number', $idList)
             ->where('user_id', $user->id)
             ->get();
 
@@ -12143,10 +12217,13 @@ class OrderController extends Controller
     {
         $storeId = current_store_id();
 
+        // {id} is the order number (placed orders only).
         $order = Order::with(['items.product.images', 'billingInformation', 'customer', 'payment'])
-            ->findOrFail($orderId);
+            ->where('store_id', $storeId)
+            ->whereOrderNumber($orderId)
+            ->firstOrFail();
 
-        $store = Store::find($storeId);
+        $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId); // by stores.legacy_store_id
 
         // Dynamic logo from Logo table
         $logo = Logo::where('store_id', $storeId)->first();
@@ -12198,9 +12275,11 @@ class OrderController extends Controller
         try {
             $storeId = current_store_id();
 
+            // {id} is the order number (placed orders only).
             $order = Order::with(['items.product.images', 'billingInformation'])
                 ->where('store_id', $storeId)
-                ->findOrFail($id);
+                ->whereOrderNumber($id)
+                ->firstOrFail();
 
             // Dynamic logo from Logo table
             $logo = Logo::where('store_id', $storeId)->first();
@@ -12261,14 +12340,19 @@ class OrderController extends Controller
         }
     }
 
-    public function getOrderTimeline($id)
+    public function getOrderTimeline(Request $request, $id)
     {
         try {
             $storeId = current_store_id();
 
-            $order = Order::where('store_id', $storeId)->findOrFail($id);
+            // Order number, or a draft's internal id (?isDraft=1|0 selects).
+            $order = $this->findSharedOrder($request, Order::where('store_id', $storeId), $id);
+            if ($order instanceof \Illuminate\Http\JsonResponse) {
+                return $order;
+            }
 
-            $timelines = OrderTimeline::where('order_id', $id)
+            // order_timelines.order_id is the internal orders.id.
+            $timelines = OrderTimeline::where('order_id', $order->id)
                 ->where('store_id', $storeId)
                 ->orderBy('created_at', 'asc')
                 ->get()
@@ -12288,7 +12372,7 @@ class OrderController extends Controller
             return response()->json([
                 'status' => true,
                 'data'   => [
-                    'order_id'     => $order->id,
+                    'order_id'     => $order->public_id,
                     'order_number' => $order->order_number,
                     'timeline'     => $timelines,
                 ],
@@ -12315,7 +12399,9 @@ class OrderController extends Controller
     public function refund($id)
     {
         try {
-            $order = Order::where('id', $id)
+            // {id} is the order number (placed orders only). The Stripe
+            // idempotency key below keeps using the internal orders.id.
+            $order = Order::whereOrderNumber($id)
                 ->where('store_id', current_store_id())
                 ->firstOrFail();
 
@@ -12416,7 +12502,7 @@ class OrderController extends Controller
         ]);
     }
 
-    public function getCustomerByOrder($orderId)
+    public function getCustomerByOrder(Request $request, $orderId)
     {
         try {
             $storeId = current_store_id();
@@ -12427,9 +12513,15 @@ class OrderController extends Controller
                 ], 400);
             }
 
-            $order = Order::where('id', $orderId)
-                ->where('store_id', $storeId)
-                ->first();
+            // Order number, or a draft's internal id (?isDraft=1|0 selects).
+            try {
+                $order = $this->findSharedOrder($request, Order::where('store_id', $storeId), $orderId);
+            } catch (ModelNotFoundException $e) {
+                $order = null;
+            }
+            if ($order instanceof \Illuminate\Http\JsonResponse) {
+                return $order;
+            }
 
             if (!$order) {
                 return response()->json([

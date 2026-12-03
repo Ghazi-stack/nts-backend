@@ -605,7 +605,8 @@ class StripePaymentController extends Controller
 
                     $results[] = [
                         'payment_intent_id' => $intentId,
-                        'order_id' => $payment->order_id,
+                        // Public order id (order number); payments.order_id stays internal.
+                        'order_id' => $payment->order?->public_id,
                         'status' => false,
                         'message' => 'Payment already captured.',
                     ];
@@ -625,7 +626,7 @@ class StripePaymentController extends Controller
 
                     $results[] = [
                         'payment_intent_id' => $intentId,
-                        'order_id' => $payment->order_id,
+                        'order_id' => $payment->order?->public_id,
                         'status' => false,
                         'message' => 'Payment cannot be captured. Current status: ' . $intent->status,
                     ];
@@ -739,7 +740,7 @@ class StripePaymentController extends Controller
 
                 $results[] = [
                     'payment_intent_id' => $intentId,
-                    'order_id' => $payment->order_id,
+                    'order_id' => $payment->order?->public_id,
                     'status' => true,
                     'message' => 'Payment captured successfully.',
                     'amount_captured' => $captured->amount_received,

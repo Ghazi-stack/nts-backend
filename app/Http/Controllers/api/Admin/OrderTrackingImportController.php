@@ -60,9 +60,14 @@ class OrderTrackingImportController extends Controller
     }
 
     // POST /api/admin/orders/{order}/tracking  (single order update)
-    public function setSingle(Request $request, Order $order)
+    public function setSingle(Request $request, $order)
     {
-        abort_unless($order->store_id === current_store_id(), 403, 'Order not in current store.');
+        // {order} is the order number of a placed order in the current store
+        // (no implicit binding: that would resolve orders.id in any store).
+        $order = Order::where('store_id', current_store_id())
+            ->whereOrderNumber($order)
+            ->first();
+        abort_unless($order !== null, 404, 'Order not found.');
 
         $data = $request->validate([
             'trackingNumber'   => 'required|string',

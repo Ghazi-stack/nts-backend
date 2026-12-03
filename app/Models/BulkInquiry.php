@@ -19,6 +19,7 @@ class BulkInquiry extends Model
     ];
      public function store()
      {
-        return $this->belongsTo(Store::class);
+        // store_id is the operational store ID (stores.legacy_store_id), as in Order::store().
+        return $this->belongsTo(Store::class, 'store_id', 'legacy_store_id');
      }
 }

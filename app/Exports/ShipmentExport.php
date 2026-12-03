@@ -73,7 +73,8 @@ class ShipmentExport
         return [
             $shipment->id,
             $this->prettyDate($shipment->date_shipped),
-            $shipment->order_id ?? $order?->id ?? '',
+            // "ORDER ID" is the public order id (the order number).
+            $order?->public_id ?? '',
             $this->prettyDate($order?->created_at),
             $this->str($shipment->tracking_number ?? ''),
             $method,

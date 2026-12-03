@@ -12,10 +12,16 @@ use App\Http\Resources\OrderItemResource;
 
 class OrderItemController extends Controller
 {
-      public function index($orderId)
+      public function index(Request $request, $orderId)
     {
+        // {orderId}: order number, or a draft's internal id (?isDraft=1|0).
+        $order = $this->resolveOrder($request, $orderId);
+        if ($order instanceof \Illuminate\Http\JsonResponse) {
+            return $order;
+        }
+
         $items = OrderItem::with('product')
-            ->where('order_id', $orderId)
+            ->where('order_id', $order->id)
             ->get();
 
         return response()->json([
@@ -31,17 +37,23 @@ class OrderItemController extends Controller
             'quantity'   => 'required|integer|min:1',
         ]);
 
+        // {orderId}: order number, or a draft's internal id (?isDraft=1|0).
+        $order = $this->resolveOrder($request, $orderId);
+        if ($order instanceof \Illuminate\Http\JsonResponse) {
+            return $order;
+        }
+
         $product = Product::findOrFail($request->product_id);
 
         $item = OrderItem::create([
             'store_id'   => current_store_id(),
-            'order_id'   => $orderId,
+            'order_id'   => $order->id,
             'product_id' => $product->id,
             'quantity'   => $request->quantity,
             'price'      => $product->price,
         ]);
 
-        $this->recalculateOrderTotal($orderId);
+        $this->recalculateOrderTotal($order->id);
 
         return response()->json([
             'status' => true,
@@ -91,6 +103,31 @@ class OrderItemController extends Controller
         ]);
     }
 
+    /**
+     * Order in the current store from its public id: the order number, or
+     * a draft's internal id. ?isDraft=1|0 selects the lookup; without it
+     * the value must match exactly one order (never guessed).
+     *
+     * @return Order|\Illuminate\Http\JsonResponse
+     */
+    private function resolveOrder(Request $request, $identifier)
+    {
+        try {
+            return Order::findByPublicIdOrFail(
+                Order::where('store_id', current_store_id()),
+                $identifier,
+                Order::draftHint($request->query('isDraft'))
+            );
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+        } catch (\App\Exceptions\AmbiguousOrderIdentifierException $e) {
+            return response()->json(['status' => false, 'message' => $e->getMessage()], 409);
+        } catch (ModelNotFoundException $e) {
+            return response()->json(['status' => false, 'message' => 'Order not found.'], 404);
+        }
+    }
+
+    // $orderId: internal orders.id.
     protected function recalculateOrderTotal($orderId)
     {
         $order = Order::find($orderId);

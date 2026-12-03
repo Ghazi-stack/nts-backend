@@ -11,6 +11,7 @@ use App\Models\OrderItem;
 use App\Models\OrderNote;
 use App\Models\BillingInformation;
 use App\Models\ShippingDestination;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\SoftDeletes;
@@ -92,6 +93,133 @@ class Order extends Model
             ? null
             : (string) $value;
     }
+
+    // ------------------------------------------------------------------
+    // Public order identifier
+    //
+    // Placed orders are identified externally by order_number (unique per
+    // store: orders_store_order_number_unique). Draft orders have no number
+    // and are identified by the internal id. The two lookups are never
+    // mixed and never fall back to each other: an order number can equal
+    // another order's internal id. orders.id stays the primary key for
+    // every relation.
+    // ------------------------------------------------------------------
+
+    /** The identifier an API returns as the order's id. */
+    public function getPublicIdAttribute(): int|string|null
+    {
+        return $this->is_draft ? $this->getKey() : $this->order_number;
+    }
+
+    /** Placed (non-draft) order with this order number. */
+    public function scopeWhereOrderNumber(Builder $query, mixed $orderNumber): Builder
+    {
+        $number = self::normalizeOrderNumber($orderNumber);
+        if ($number === null) {
+            return $query->whereRaw('1 = 0');
+        }
+
+        return $query->where($this->qualifyColumn('is_draft'), false)
+            ->where($this->qualifyColumn('order_number'), $number);
+    }
+
+    /** Draft order with this internal id. */
+    public function scopeWhereDraftId(Builder $query, mixed $draftId): Builder
+    {
+        $id = self::normalizeDraftId($draftId);
+        if ($id === null) {
+            return $query->whereRaw('1 = 0');
+        }
+
+        return $query->where($this->qualifyColumn('is_draft'), true)
+            ->where($this->getQualifiedKeyName(), $id);
+    }
+
+    /**
+     * Order numbers are compared as stored strings (leading zeros kept);
+     * integers are accepted for clients that send them as numbers.
+     */
+    public static function normalizeOrderNumber(mixed $value): ?string
+    {
+        if (is_int($value)) {
+            return $value > 0 ? (string) $value : null;
+        }
+        if (!is_string($value)) {
+            return null;
+        }
+        $value = trim($value);
+
+        return ($value === '' || strlen($value) > 255) ? null : $value;
+    }
+
+    public static function normalizeDraftId(mixed $value): ?int
+    {
+        if (is_int($value)) {
+            return $value > 0 ? $value : null;
+        }
+        if (!is_string($value)) {
+            return null;
+        }
+        $value = trim($value);
+
+        return ($value !== '' && strlen($value) <= 18 && ctype_digit($value) && (int) $value > 0)
+            ? (int) $value
+            : null;
+    }
+
+    /**
+     * The isDraft lookup hint of an endpoint shared by drafts and placed
+     * orders: true, false, or null when absent.
+     *
+     * @throws \InvalidArgumentException when present but not a boolean
+     */
+    public static function draftHint(mixed $raw): ?bool
+    {
+        if ($raw === null || $raw === '') {
+            return null;
+        }
+        $hint = filter_var($raw, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+        if ($hint === null) {
+            throw new \InvalidArgumentException('isDraft must be 1 or 0.');
+        }
+
+        return $hint;
+    }
+
+    /**
+     * Resolve an order on an endpoint shared by drafts and placed orders.
+     * With a hint only that lookup runs. Without one, the identifier must
+     * match exactly one order; a draft id that equals a placed order's
+     * number is refused rather than guessed.
+     *
+     * @param  Builder  $query  already scoped (store, owner, ...)
+     * @throws \Illuminate\Database\Eloquent\ModelNotFoundException
+     * @throws \App\Exceptions\AmbiguousOrderIdentifierException
+     */
+    public static function findByPublicIdOrFail(Builder $query, mixed $identifier, ?bool $isDraft): self
+    {
+        if ($isDraft !== null) {
+            return (clone $query)
+                ->when($isDraft,
+                    fn (Builder $q) => $q->whereDraftId($identifier),
+                    fn (Builder $q) => $q->whereOrderNumber($identifier))
+                ->firstOrFail();
+        }
+
+        $placed = (clone $query)->whereOrderNumber($identifier)->first();
+        $draft = (clone $query)->whereDraftId($identifier)->first();
+
+        if ($placed && $draft) {
+            throw new \App\Exceptions\AmbiguousOrderIdentifierException();
+        }
+        $order = $placed ?? $draft;
+        if (!$order) {
+            throw (new \Illuminate\Database\Eloquent\ModelNotFoundException())->setModel(self::class, [$identifier]);
+        }
+
+        return $order;
+    }
+
     public function items()
     {
         return $this->hasMany(OrderItem::class)->with('product');

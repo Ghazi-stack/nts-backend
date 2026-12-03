@@ -3,23 +3,77 @@
 namespace App\Services;
 
 use App\Models\Order;
-use App\Models\Store;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Str;
 
 class DraftQuoteService
 {
-    public function storeFrontBaseUrl(int $storeId): string
-    {
-        $store = Store::find($storeId);
+    /**
+     * Storefront base URL of a store. $storeId is the operational store ID
+     * (central stores.legacy_store_id, as current_store_id() returns), so
+     * the store is resolved by legacy_store_id, never by central stores.id:
+     * the two differ, and stores.id of one store can be another store's
+     * legacy_store_id.
+     */
+    /** Previous default, kept outside production only. */
+    private const NON_PRODUCTION_DEFAULT_URL = 'https://staging.sparemicro.com';
 
-        return rtrim($store?->base_url ?? 'https://staging.sparemicro.com', '/');
+    /**
+     * Storefront base URL of a store. $storeId is the operational store ID
+     * (central stores.legacy_store_id, as current_store_id() returns), so
+     * the store is resolved by legacy_store_id, never by central stores.id:
+     * the two differ, and stores.id of one store can be another store's
+     * legacy_store_id.
+     *
+     * When the store's own URL cannot be resolved: the configured
+     * services.draft_quote.fallback_url (DRAFT_QUOTE_FALLBACK_URL); else, in
+     * production, null (no link rather than one on a foreign domain); else
+     * the previous staging default.
+     */
+    public function storeFrontBaseUrl(int $storeId): ?string
+    {
+        $store = app(StoreIdentity::class)->storeForStoreId($storeId);
+        $baseUrl = is_object($store) ? trim((string) ($store->base_url ?? '')) : '';
+
+        if ($baseUrl !== '') {
+            return rtrim($baseUrl, '/');
+        }
+
+        $fallback = trim((string) config('services.draft_quote.fallback_url', ''));
+        if ($fallback === '' && !app()->environment('production')) {
+            $fallback = self::NON_PRODUCTION_DEFAULT_URL;
+        }
+
+        if ($fallback === '') {
+            \Illuminate\Support\Facades\Log::error('Draft quote URL: the store\'s storefront URL could not be resolved and no fallback is configured; no link generated.', [
+                'store_id' => $storeId,
+            ]);
+
+            return null;
+        }
+
+        \Illuminate\Support\Facades\Log::warning('Draft quote URL: the store\'s storefront URL could not be resolved; using the fallback URL.', [
+            'store_id' => $storeId,
+            'fallback' => $fallback,
+        ]);
+
+        return rtrim($fallback, '/');
     }
 
-    public function makeDraftQuoteUrl(Order $order, $user, int $storeId): string
+    /**
+     * The draft's saved-quote link, or null when no storefront URL can be
+     * resolved for the store (see storeFrontBaseUrl()). The token format and
+     * encryption are unchanged.
+     */
+    public function makeDraftQuoteUrl(Order $order, $user, int $storeId): ?string
     {
+        $baseUrl = $this->storeFrontBaseUrl($storeId);
+        if ($baseUrl === null) {
+            return null;
+        }
+
         $payload = [
-            'iss'      => $this->storeFrontBaseUrl($storeId),
+            'iss'      => $baseUrl,
             'iat'      => time(),
             'exp'      => time() + (60 * 60 * 24 * 30),
             'jti'      => (string) Str::uuid(),
@@ -36,7 +90,7 @@ class DraftQuoteService
 
         $token = rtrim(strtr(base64_encode(Crypt::encryptString(json_encode($payload))), '+/', '-_'), '=');
 
-        return $this->storeFrontBaseUrl($storeId)
+        return $baseUrl
             . '/cart?action=loadSavedQuote&quoteToken='
             . $token;
     }

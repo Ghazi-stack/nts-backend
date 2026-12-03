@@ -10,7 +10,8 @@ class ReturnRequestResource extends JsonResource
     {
         return [
             'id'           => $this->id,
-            'orderId'      => $this->order_id,
+            // Public order id (order number); return_requests.order_id stays internal.
+            'orderId'      => $this->order?->public_id,
             'orderNumber'  => optional($this->order)->order_number,
             'customerId'   => optional($this->order?->customer)->id,
             'customerName' => optional($this->order?->customer)->name

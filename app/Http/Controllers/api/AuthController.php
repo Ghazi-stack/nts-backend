@@ -5440,7 +5440,8 @@ class AuthController extends Controller
             }
 
             $storeId = current_store_id();
-            $store = Store::find($storeId);
+            // current_store_id() is stores.legacy_store_id, not stores.id.
+            $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId);
             $customer = $user->customer;
 
             // Current token ka expiry nikalo
@@ -5678,7 +5679,8 @@ class AuthController extends Controller
 
         $storeId = current_store_id();
 
-        if (!$storeId || !Store::where('id', $storeId)->exists()) {
+        // current_store_id() is stores.legacy_store_id, not stores.id.
+        if (!$storeId || !app(\App\Services\StoreIdentity::class)->storeForStoreId((int) $storeId)) {
             return response()->json([
                 'status' => false,
                 'message' => 'Invalid or missing store.',
@@ -5785,7 +5787,8 @@ class AuthController extends Controller
 
         $storeId = (int) $storeId;
 
-        if (!Store::where('id', $storeId)->exists()) {
+        // current_store_id() is stores.legacy_store_id, not stores.id.
+        if (!app(\App\Services\StoreIdentity::class)->storeForStoreId($storeId)) {
             return response()->json([
                 'status' => false,
                 'message' => 'Invalid store.',
@@ -5836,7 +5839,7 @@ class AuthController extends Controller
             ], 403);
         }
 
-        $store = Store::find($storeId);
+        $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId($storeId);
 
         if (!$store) {
             return response()->json([

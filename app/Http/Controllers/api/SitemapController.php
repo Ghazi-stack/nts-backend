@@ -22,7 +22,8 @@ class SitemapController extends Controller
     {
         $storeId = $this->getStoreId();
 
-        $store = Store::find($storeId);
+        // $storeId is the operational store ID (stores.legacy_store_id).
+        $store = app(\App\Services\StoreIdentity::class)->storeForStoreId($storeId);
 
         if (!$store || empty($store->base_url)) {
             throw new \Exception('Store URL not found.');

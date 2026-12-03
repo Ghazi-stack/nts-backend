@@ -194,9 +194,12 @@ class StaffLogController extends Controller
             $query->where('type', $request->type);
         }
 
-        // Order ID filter
+        // Order ID filter: the order number (system_logs.order_id holds orders.id).
         if ($request->filled('order_id')) {
-            $query->where('order_id', $request->order_id);
+            $internalOrderId = \App\Models\Order::where('store_id', $storeId)
+                ->whereOrderNumber($request->input('order_id'))
+                ->value('id');
+            $query->where('order_id', $internalOrderId ?? -1);
         }
 
         // Email filter

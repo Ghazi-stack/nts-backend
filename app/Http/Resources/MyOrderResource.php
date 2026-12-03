@@ -10,7 +10,8 @@ class MyOrderResource extends JsonResource
     public function toArray(Request $request): array
     {
         return [
-            'id' => $this->id,
+            // Public order id: order number, or the internal id for drafts.
+            'id' => $this->public_id,
             'order_number' => $this->order_number,
             'status' => $this->status,
             'total_amount' => $this->total_amount,

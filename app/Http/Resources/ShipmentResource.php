@@ -10,7 +10,8 @@ class ShipmentResource extends JsonResource
     {
         return [
             'id'               => $this->id,
-            'orderId'          => $this->order_id,
+            // Public order id (order number); shipments.order_id stays internal.
+            'orderId'          => $this->order?->public_id,
             'shippedTo'        => $this->shipped_to,
             'dateShipped'      => $this->date_shipped,
             'shippingMethod'   => $this->shipping_method,

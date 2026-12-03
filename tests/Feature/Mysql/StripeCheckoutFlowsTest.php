@@ -168,8 +168,9 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         DB::connection('central')->table('stripe_currency_accounts')->update(['is_active' => false]);
         $this->stripeApi->requests = [];
         $this->stripeApi->on('POST', '/v1/refunds', ['id' => 're_1', 'object' => 'refund', 'status' => 'succeeded']);
-        $orderId = (int) DB::table('orders')->value('id');
-        $refund = app(OrderController::class)->refund($orderId);
+        // The refund endpoint takes the public order id (the order number).
+        $orderNumber = (string) DB::table('orders')->value('order_number');
+        $refund = app(OrderController::class)->refund($orderNumber);
 
         $this->assertSame(200, $refund->status(), $refund->getContent());
         $this->assertSame('refunded', DB::table('payments')->value('payment_status'));

@@ -66,6 +66,18 @@ class StoreIdentity
         return $store;
     }
 
+    /**
+     * The same store as storeForStoreId(), as a central Store model, for
+     * callers that need the model (resources, views, updates). Never a
+     * lookup by central stores.id from an operational store ID.
+     */
+    public function storeModelForStoreId(int $storeId): ?\App\Models\Store
+    {
+        $store = $this->storeForStoreId($storeId);
+
+        return $store ? \App\Models\Store::on('central')->find($store->id) : null;
+    }
+
     /** Operational store ID of a central store row, or null if it has none. */
     public function storeId(?object $store): ?int
     {

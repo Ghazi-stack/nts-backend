@@ -25,7 +25,8 @@ class StoreProfileController extends Controller
             ], 422);
         }
 
-        $store = Store::find($storeId);
+        // current_store_id() is stores.legacy_store_id, not stores.id.
+        $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId);
 
         if (!$store) {
             return response()->json([
@@ -68,7 +69,9 @@ class StoreProfileController extends Controller
             ], 422);
         }
 
-        $store = Store::find($storeId);
+        // current_store_id() is stores.legacy_store_id, not stores.id: the
+        // update must never be written to another store's profile.
+        $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId);
 
         if (!$store) {
             return response()->json([

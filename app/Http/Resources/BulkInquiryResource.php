@@ -25,7 +25,9 @@ class BulkInquiryResource extends JsonResource
                     ->where('store_id', $this->store_id)
                     ->first();
 
-                $store = Store::find($this->store_id);
+                // bulk_inquiries.store_id is the operational store ID
+                // (stores.legacy_store_id), not central stores.id.
+                $store = app(\App\Services\StoreIdentity::class)->storeForStoreId((int) $this->store_id);
 
                 $baseUrl = ($store && $store->base_url)
                     ? rtrim($store->base_url, '/')
