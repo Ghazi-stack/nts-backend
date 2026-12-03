@@ -62,9 +62,8 @@ class PermissionController extends Controller
         if ($user->ownsStore((int) $storeId)) {
             return response()->json([
                 'status' => true,
-                'data'   => $this->groupPermissions(
-                    Permission::orderBy('group')->orderBy('sort_order')->get()
-                ),
+                'data'   => Permission::allGrouped(),
+                'role'   => 'store_owner',
             ]);
         }
 
@@ -75,29 +74,17 @@ class PermissionController extends Controller
             ], 404);
         }
 
-        $userPermissions = $user->permissions()
+        $assigned = $user->permissions()
             ->where('user_permissions.store_id', $storeId)
             ->orderBy('group')
             ->orderBy('sort_order')
-            ->get()
-            ->groupBy('group')
-            ->map(function ($items, $group) {
-                return [
-                    'group' => $group,
-                    'permissions' => $items->map(function ($p) {
-                        return [
-                            'id'    => $p->id,
-                            'name'  => $p->name,
-                            'label' => $p->label,
-                            'slug'  => $p->slug,
-                        ];
-                    })->values(),
-                ];
-            })->values();
+            ->get();
 
         return response()->json([
             'status' => true,
-            'data'   => $userPermissions,
+            'data'   => $this->groupPermissions($assigned),
+            // BigCommerce role that matches these permissions, else "custom".
+            'role'   => Permission::roleForIds($assigned->pluck('id')->all()),
         ]);
     }
 
@@ -112,8 +99,15 @@ class PermissionController extends Controller
             return $denied;
         }
 
+        // BigCommerce role preset (Sales Staff / Sales Manager / Store
+        // Administrator) fills the permissions; "custom" uses the list sent.
+        if (($presetIds = Permission::idsForRole($request->input('role'))) !== null) {
+            $request->merge(['permissions' => $presetIds]);
+        }
+
         // Permissions live in the central database.
         $request->validate([
+            'role'          => ['nullable', 'string', \Illuminate\Validation\Rule::in(Permission::ROLES)],
             'permissions'   => 'required|array',
             'permissions.*' => 'integer|distinct|exists:central.permissions,id',
         ]);
@@ -247,36 +241,22 @@ class PermissionController extends Controller
         if ($user instanceof CentralUser && $user->ownsStore($storeId)) {
             return response()->json([
                 'status' => true,
-                'data' => $this->groupPermissions(
-                    Permission::orderBy('group')->orderBy('sort_order')->get()
-                ),
+                'data' => Permission::allGrouped(),
+                'role' => 'store_owner',
             ]);
         }
 
         // Permissions are stored in the central database.
-        $permissions = $user->permissions()
+        $assigned = $user->permissions()
             ->wherePivot('store_id', $storeId)
             ->orderBy('group')
             ->orderBy('sort_order')
-            ->get()
-            ->groupBy('group')
-            ->map(function ($items, $group) {
-                return [
-                    'group' => $group,
-                    'permissions' => $items->map(function ($p) {
-                        return [
-                            'id' => $p->id,
-                            'name' => $p->name,
-                            'label' => $p->label,
-                            'slug' => $p->slug,
-                        ];
-                    })->values(),
-                ];
-            })->values();
+            ->get();
 
         return response()->json([
             'status' => true,
-            'data' => $permissions,
+            'data' => $this->groupPermissions($assigned),
+            'role' => Permission::roleForIds($assigned->pluck('id')->all()),
         ]);
     }
 

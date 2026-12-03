@@ -535,7 +535,14 @@ class AuthController extends Controller
                 ], 422);
             }
 
+            // BigCommerce role preset (Sales Staff / Sales Manager / Store
+            // Administrator) fills the permissions; "custom" uses the list sent.
+            if ($userRole !== 1) {
+                $this->applyRolePreset($request);
+            }
+
             $validator = Validator::make($request->all(), [
+                'role'         => ['nullable', 'string', Rule::in(Permission::ROLES)],
                 'firstName'    => 'required|string|max:100',
                 'lastName'     => 'nullable|string|max:100',
                 'email'        => 'required|email',
@@ -1347,7 +1354,13 @@ class AuthController extends Controller
                     );
                 });
 
+            // BigCommerce role preset for staff; "custom" uses the list sent.
+            if ($isStaffRegistration) {
+                $this->applyRolePreset($request);
+            }
+
             $validator = Validator::make($request->all(), [
+                'role'          => ['nullable', 'string', Rule::in(Permission::ROLES)],
                 'firstName'     => 'required|string|max:100',
                 'lastName'      => 'nullable|string|max:100',
                 'email'         => $emailRules,
@@ -2620,7 +2633,12 @@ class AuthController extends Controller
             */
 
             $selectedStore = null;
-            $adminPermissions = collect();
+
+            // BigCommerce: a store owner has every permission, so the
+            // dashboard can show the full menu right after login. Staff
+            // permissions depend on the store and come from /permissions/my
+            // once a store is selected.
+            $adminPermissions = $isOwner ? Permission::allGrouped() : collect();
 
             /*
             |--------------------------------------------------------------------------
@@ -3844,6 +3862,21 @@ class AuthController extends Controller
      * by a user holding Add Users for that store. $registryStoreId is central
      * stores.id. Returns a JSON error response, or null when allowed.
      */
+    /**
+     * BigCommerce user roles: when `role` is Sales Staff, Sales Manager or
+     * Store Administrator, the request's `permissions` become that role's
+     * permissions. "custom" (or no role) keeps the permissions sent.
+     * An unknown role is left for validation to reject.
+     */
+    private function applyRolePreset(Request $request): void
+    {
+        $ids = Permission::idsForRole($request->input('role'));
+
+        if ($ids !== null) {
+            $request->merge(['permissions' => $ids]);
+        }
+    }
+
     private function denyStaffCreationUnlessAllowed(?int $registryStoreId)
     {
         $caller = auth('sanctum')->user();
@@ -4117,11 +4150,27 @@ class AuthController extends Controller
                 ['email' => $user->email]
             );
 
+            // BigCommerce role shown in the user form. The store owner always
+            // has every permission.
+            if ($user->ownsStore((int) $storeId)) {
+                $userPermissions = Permission::allGrouped();
+                $role = 'store_owner';
+            } else {
+                $role = Permission::roleForIds(
+                    $central->table('user_permissions')
+                        ->where('user_id', $user->id)
+                        ->where('store_id', $storeId)
+                        ->pluck('permission_id')
+                        ->all()
+                );
+            }
+
             return response()->json([
                 'status'      => true,
                 'message'     => 'Admin user fetched successfully.',
                 'data'        => new UserResource($user),
                 'permissions' => $userPermissions,
+                'role'        => $role,
             ]);
         } catch (ModelNotFoundException $e) {
             return response()->json([
@@ -4312,7 +4361,11 @@ class AuthController extends Controller
                 ], 403);
             }
 
+            // BigCommerce role preset; "custom" uses the permissions list sent.
+            $this->applyRolePreset($request);
+
             $request->validate([
+                'role'      => ['nullable', 'string', \Illuminate\Validation\Rule::in(Permission::ROLES)],
                 'firstName' => 'nullable|string|max:100',
                 'lastName'  => 'nullable|string|max:100',
                 'email'     => [

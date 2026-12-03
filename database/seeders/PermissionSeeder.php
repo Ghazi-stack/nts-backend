@@ -14,7 +14,8 @@ use App\Models\Permission;
  * Per-store assignments live in central `user_permissions` (user_id, permission_id, store_id).
  *
  * Safe to re-run: rows are upserted by `name`. Assignments of kept permissions
- * are not touched.
+ * are not touched. Every store owner is given any permission they are missing
+ * for the stores they own (rows are only added).
  *
  * Run: php artisan db:seed --class=PermissionSeeder
  *
@@ -208,7 +209,53 @@ class PermissionSeeder extends Seeder
 
                 Permission::whereIn('id', $removedIds)->delete();
             }
+
+            $this->grantAllToStoreOwners();
         });
+    }
+
+    /**
+     * BigCommerce: the store owner has every permission. New owners get every
+     * permission at registration; this gives existing owners any they are
+     * missing for each store they own. Only adds rows, never removes any.
+     */
+    private function grantAllToStoreOwners(): void
+    {
+        $central = DB::connection('central');
+
+        if (!$central->getSchemaBuilder()->hasTable('stores')) {
+            return;
+        }
+
+        $allIds = Permission::pluck('id')->map(fn ($id) => (int) $id)->all();
+
+        $stores = $central->table('stores')
+            ->whereNotNull('user_id')
+            ->get(['id', 'user_id']);
+
+        foreach ($stores as $store) {
+            $existing = $central->table('user_permissions')
+                ->where('user_id', $store->user_id)
+                ->where('store_id', $store->id)
+                ->pluck('permission_id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+
+            $rows = [];
+            foreach (array_diff($allIds, $existing) as $permissionId) {
+                $rows[] = [
+                    'user_id'       => $store->user_id,
+                    'permission_id' => $permissionId,
+                    'store_id'      => $store->id,
+                    'created_at'    => now(),
+                    'updated_at'    => now(),
+                ];
+            }
+
+            if ($rows) {
+                $central->table('user_permissions')->insert($rows);
+            }
+        }
     }
 
     /**

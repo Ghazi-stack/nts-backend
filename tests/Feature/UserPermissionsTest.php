@@ -50,9 +50,36 @@ class UserPermissionsTest extends TestCase
             $table->string('email')->unique();
             $table->string('phone_number')->nullable();
             $table->integer('userRole')->default(3);
+            $table->boolean('two_factor_enabled')->default(false);
+            $table->string('two_factor_type')->nullable();
             $table->string('password');
             $table->rememberToken();
             $table->timestamps();
+        });
+
+        $schema->create('roles', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('slug');
+            $table->unsignedBigInteger('user_role_id');
+            $table->timestamps();
+        });
+
+        $schema->create('personal_access_tokens', function (Blueprint $table) {
+            $table->id();
+            $table->morphs('tokenable');
+            $table->string('name');
+            $table->string('token', 64)->unique();
+            $table->text('abilities')->nullable();
+            $table->timestamp('last_used_at')->nullable();
+            $table->timestamp('expires_at')->nullable();
+            $table->timestamps();
+        });
+
+        $schema->create('password_reset_tokens', function (Blueprint $table) {
+            $table->string('email')->primary();
+            $table->string('token');
+            $table->timestamp('created_at')->nullable();
         });
 
         $schema->create('stores', function (Blueprint $table) {
@@ -111,6 +138,110 @@ class UserPermissionsTest extends TestCase
                 'store_id' => self::STORE_ID,
             ]);
         }
+
+        foreach ([1 => 'Owner', 3 => 'Staff'] as $roleId => $roleName) {
+            DB::connection('central')->table('roles')->insert([
+                'name' => $roleName, 'slug' => strtolower($roleName), 'user_role_id' => $roleId,
+            ]);
+        }
+    }
+
+    private function storeUserPermissionIds(CentralUser $user): array
+    {
+        return DB::connection('central')->table('user_permissions')
+            ->where('user_id', $user->id)->where('store_id', self::STORE_ID)
+            ->orderBy('permission_id')->pluck('permission_id')->map(fn ($id) => (int) $id)->all();
+    }
+
+    // ------------------------------------------------------------------ roles
+
+    public function test_role_presets_match_the_bigcommerce_groups(): void
+    {
+        $this->assertCount(30, \App\Models\Permission::idsForRole('sales_staff'));
+        $this->assertCount(84, \App\Models\Permission::idsForRole('sales_manager'));
+        $this->assertCount(124, \App\Models\Permission::idsForRole('store_administrator'));
+        $this->assertNull(\App\Models\Permission::idsForRole('custom'));
+    }
+
+    public function test_assigning_a_role_gives_its_permissions_and_reports_the_role(): void
+    {
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+
+        $this->dashboard()->postJson('/api/dashboard/permissions/assign/' . $this->other->id, [
+            'role' => 'sales_manager',
+        ], $this->headers())->assertOk();
+
+        $this->assertSame(\App\Models\Permission::idsForRole('sales_manager'), $this->storeUserPermissionIds($this->other));
+
+        $this->dashboard()->getJson('/api/dashboard/permissions/user/' . $this->other->id, $this->headers())
+            ->assertOk()
+            ->assertJsonPath('role', 'sales_manager');
+    }
+
+    public function test_custom_permissions_report_the_custom_role(): void
+    {
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+
+        $this->dashboard()->postJson('/api/dashboard/permissions/assign/' . $this->other->id, [
+            'role' => 'custom',
+            'permissions' => [$this->permissionId('all_orders'), $this->permissionId('edit_orders')],
+        ], $this->headers())->assertOk();
+
+        $this->dashboard()->getJson('/api/dashboard/permissions/user/' . $this->other->id, $this->headers())
+            ->assertOk()
+            ->assertJsonPath('role', 'custom');
+    }
+
+    public function test_unknown_role_is_rejected(): void
+    {
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+
+        $this->dashboard()->postJson('/api/dashboard/permissions/assign/' . $this->other->id, [
+            'role' => 'super_admin',
+            'permissions' => [$this->permissionId('all_orders')],
+        ], $this->headers())->assertStatus(422);
+    }
+
+    public function test_owner_creates_staff_with_a_role(): void
+    {
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+
+        $this->dashboard()->postJson('/api/dashboard/user/register', [
+            'firstName' => 'Sara',
+            'email' => 'sara@example.com',
+            'userRole' => 3,
+            'role' => 'sales_staff',
+        ], $this->headers())->assertStatus(201);
+
+        $sara = CentralUser::on('central')->where('email', 'sara@example.com')->firstOrFail();
+        $this->assertSame(\App\Models\Permission::idsForRole('sales_staff'), $this->storeUserPermissionIds($sara));
+    }
+
+    // ------------------------------------------------------------ store owner
+
+    public function test_seeder_gives_existing_owners_every_permission(): void
+    {
+        (new PermissionSeeder())->run();
+
+        $this->assertCount(124, $this->storeUserPermissionIds($this->owner));
+    }
+
+    public function test_owner_login_returns_every_permission(): void
+    {
+        $groups = $this->postJson('/api/user/login', [
+            'email' => 'owner@example.com',
+            'password' => 'secret123',
+        ])->assertOk()->assertJsonPath('isOwner', true)->json('permissions');
+
+        $this->assertSame(124, collect($groups)->sum(fn ($g) => count($g['permissions'])));
+    }
+
+    public function test_staff_login_still_returns_no_permissions_until_a_store_is_selected(): void
+    {
+        $this->postJson('/api/user/login', [
+            'email' => 'staff@example.com',
+            'password' => 'secret123',
+        ])->assertOk()->assertJsonPath('permissions', []);
     }
 
     // ---------------------------------------------------------------- helpers
