@@ -43,7 +43,18 @@ class CheckoutShippingQuoteServiceTest extends TestCase
             ->once()
             ->with(
                 ['country_code' => 'US', 'postal_code' => null],
-                ['total_weight' => 5.0, 'weight_unit' => 'LB', 'order_total' => 40.0, 'item_count' => 2, 'package_value' => 40.0],
+                Mockery::on(function (array $package) {
+                    // Unchanged aggregate package, plus the product shipping
+                    // rules (items) and the discounted subtotal (no discount).
+                    $aggregate = ['total_weight' => 5.0, 'weight_unit' => 'LB', 'order_total' => 40.0, 'item_count' => 2, 'package_value' => 40.0];
+
+                    return array_intersect_key($package, $aggregate) === $aggregate
+                        && $package['discounted_order_total'] === 40.0
+                        && $package['items'] === [[
+                            'product_id' => 8, 'quantity' => 2, 'unit_price' => 20.0, 'line_total' => 40.0,
+                            'weight' => 5.0, 'free_shipping' => false, 'fixed_shipping_cost' => 0.0,
+                        ]];
+                }),
                 70,
                 null,
                 'GBP'

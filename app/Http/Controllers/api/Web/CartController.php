@@ -2508,6 +2508,8 @@ class CartController extends Controller
                 'rate.method_type' => 'nullable|string',
                 'rate.total_charge' => 'nullable|numeric',
                 'rate.method_id' => 'required_without:method_id|integer|min:1',
+                // Optional, for methods that use the discounted subtotal.
+                'couponCode' => 'nullable|string|max:255',
             ]);
 
             // The method must be one of this store's shipping methods.
@@ -2600,7 +2602,15 @@ class CartController extends Controller
                     $cartItemsForQuote,
                     $destination,
                     $shippingMethodId,
-                    $serviceType
+                    $serviceType,
+                    app(\App\Services\Shipping\ShippingPackageBuilder::class)->estimateCouponItemDiscount(
+                        (int) $storeId,
+                        $validated['couponCode'] ?? null,
+                        $cartItemsForQuote,
+                        $user
+                    )
+                    // The active draft's manual discount, as order placement applies it.
+                    + app(\App\Services\Shipping\ShippingPackageBuilder::class)->activeDraftManualDiscount((int) $storeId, $user)
                 );
             } catch (\RuntimeException $e) {
                 return response()->json(['status' => false, 'message' => $e->getMessage()], 422);

@@ -1,0 +1,220 @@
+<?php
+
+namespace App\Services\Shipping;
+
+use App\Models\Product;
+use RuntimeException;
+
+/**
+ * Builds the shipping package that ShippingRateService quotes, from this
+ * store's products only (never from client-supplied weights or prices).
+ *
+ * Amounts are in the store's base currency (the currency of product prices
+ * and of configured shipping amounts). The result keeps the existing
+ * aggregate keys (total_weight, order_total, item_count, ...) and adds:
+ *   - discounted_order_total: order_total minus the merchandise discount
+ *     (coupon item discount + manual discount), used by methods with
+ *     use_discounted_subtotal;
+ *   - items: one entry per line with the product shipping rules
+ *     (free_shipping, fixed_shipping_cost) that ShippingRateService applies.
+ */
+class ShippingPackageBuilder
+{
+    /**
+     * @param array<int, array{product_id?: int, productId?: int, quantity: int, unit_price?: float|null}> $items
+     *        unit_price (base currency) overrides the catalog price
+     *        (sale_price, else price), for callers whose line prices differ.
+     * @param float $discount merchandise discount in base currency
+     * @param bool $listPrice use products.price instead of the checkout
+     *        price (the dashboard order paths quote on the list price)
+     *
+     * @throws RuntimeException for unknown products or invalid quantities
+     */
+    public function build(int $storeId, array $items, float $discount = 0.0, bool $listPrice = false): array
+    {
+        $productIds = [];
+        foreach ($items as $item) {
+            $productIds[] = (int) ($item['product_id'] ?? $item['productId'] ?? 0);
+        }
+        $products = Product::query()
+            ->where('store_id', $storeId)
+            ->whereIn('id', array_unique(array_filter($productIds)))
+            ->get()
+            ->keyBy('id');
+
+        $lines = [];
+        $weight = 0.0;
+        $subtotal = 0.0;
+        $count = 0;
+
+        foreach ($items as $item) {
+            $productId = (int) ($item['product_id'] ?? $item['productId'] ?? 0);
+            $quantity = (int) ($item['quantity'] ?? 0);
+            if ($productId < 1 || $quantity < 1) {
+                throw new RuntimeException('Invalid product allocation for shipping quote.');
+            }
+            $product = $products->get($productId);
+            if (!$product) {
+                throw new RuntimeException('A checkout product is unavailable for shipping quote.');
+            }
+
+            $unitPrice = isset($item['unit_price']) && is_numeric($item['unit_price'])
+                ? (float) $item['unit_price']
+                : ($listPrice ? (float) ($product->getAttribute('price') ?? 0) : self::catalogPrice($product));
+            $unitWeight = self::unitWeight($product);
+            $fixed = (float) ($product->getAttribute('fixed_shipping_cost') ?? 0);
+
+            $lines[] = [
+                'product_id'          => $productId,
+                'quantity'            => $quantity,
+                'unit_price'          => $unitPrice,
+                'line_total'          => round($unitPrice * $quantity, 2),
+                'weight'              => round($unitWeight * $quantity, 4),
+                'free_shipping'       => (bool) $product->getAttribute('free_shipping'),
+                'fixed_shipping_cost' => $fixed > 0 ? round($fixed, 2) : 0.0,
+            ];
+            $weight += $unitWeight * $quantity;
+            $subtotal += $unitPrice * $quantity;
+            $count += $quantity;
+        }
+
+        $subtotal = round($subtotal, 2);
+
+        return [
+            'total_weight'           => round($weight, 2),
+            'weight_unit'            => 'LB',
+            'order_total'            => $subtotal,
+            'item_count'             => $count,
+            'package_value'          => $subtotal,
+            'discounted_order_total' => round(max(0.0, $subtotal - max(0.0, $discount)), 2),
+            'items'                  => $lines,
+        ];
+    }
+
+    /**
+     * Base-currency item discount of an enabled coupon of this store for
+     * these items, for shipping estimates (rates, saved cart rate). Never
+     * the coupon's shipping discount. 0 for a missing, unknown, disabled or
+     * invalid coupon; order placement re-quotes with the order's own
+     * validated coupon.
+     */
+    public function estimateCouponItemDiscount(int $storeId, mixed $couponCode, array $items, ?object $user = null): float
+    {
+        if (!is_string($couponCode) || trim($couponCode) === '' || $items === []) {
+            return 0.0;
+        }
+
+        $coupon = \App\Models\CouponCode::query()
+            ->where('store_id', $storeId)
+            ->where('couponCode', trim($couponCode))
+            ->where('enabled', true)
+            ->first();
+        if (!$coupon) {
+            return 0.0;
+        }
+
+        $products = Product::query()
+            ->where('store_id', $storeId)
+            ->whereIn('id', array_map(fn ($item) => (int) ($item['product_id'] ?? $item['productId'] ?? 0), $items))
+            ->get()
+            ->keyBy('id');
+        $lines = [];
+        foreach ($items as $item) {
+            $product = $products->get((int) ($item['product_id'] ?? $item['productId'] ?? 0));
+            if ($product && (int) ($item['quantity'] ?? 0) > 0) {
+                $lines[] = ['product_id' => $product->id, 'quantity' => (int) $item['quantity'], 'price' => self::catalogPrice($product)];
+            }
+        }
+
+        $result = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $lines, [
+            'shippingCost' => 0.0,
+            'exchangeRate' => 1.0,
+            'userId'       => $user->id ?? null,
+            'email'        => $user->email ?? null,
+        ]);
+
+        return $result['valid'] ? (float) $result['itemDiscount'] : 0.0;
+    }
+
+    /**
+     * Manual discount (base currency) of the signed-in customer's active
+     * draft order: the only trusted manual discount, the same one order
+     * placement applies. 0 without an active, valid draft of this user and
+     * store. Guests never have a draft.
+     */
+    public function activeDraftManualDiscount(int $storeId, ?object $user): float
+    {
+        $token = $this->currentQuoteToken($storeId, $user, null);
+        if (!$user || !$token) {
+            return 0.0;
+        }
+
+        try {
+            $payload = app(\App\Services\DraftQuoteService::class)->decode($token);
+        } catch (\Throwable) {
+            return 0.0;
+        }
+
+        $orderId = (int) ($payload['order_id'] ?? 0);
+        if ((int) ($payload['store_id'] ?? 0) !== $storeId || (int) ($payload['user_id'] ?? 0) !== (int) $user->id || $orderId < 1) {
+            return 0.0;
+        }
+
+        $draft = \App\Models\Order::query()
+            ->where('id', $orderId)
+            ->where('store_id', $storeId)
+            ->where('user_id', $user->id)
+            ->where('is_draft', 1)
+            ->first();
+
+        return $draft ? max(0.0, (float) ($draft->manual_discount ?? 0)) : 0.0;
+    }
+
+    /** Current draft quote token of this identity (null: normal cart). */
+    public function currentQuoteToken(int $storeId, ?object $user, ?string $sessionId): ?string
+    {
+        $token = app(\App\Services\CartContextService::class)->getCurrentQuoteToken($storeId, $user, $user ? null : $sessionId);
+
+        return is_string($token) && $token !== '' ? $token : null;
+    }
+
+    /**
+     * Limit a Cart query to the identity's current cart: the active draft's
+     * rows, else the normal cart (same rule as the Cart API), so estimates
+     * never mix a draft quote with the normal cart.
+     */
+    public function applyCurrentCartContext($query, ?string $quoteToken)
+    {
+        if ($quoteToken) {
+            return $query->where('quote_token', $quoteToken)->where('isdraftcart', 1);
+        }
+
+        return $query
+            ->where(fn ($q) => $q->whereNull('quote_token')->orWhere('quote_token', ''))
+            ->where(fn ($q) => $q->where('isdraftcart', 0)->orWhereNull('isdraftcart'));
+    }
+
+    /** Catalog unit price used by checkout: sale_price when set, else price. */
+    public static function catalogPrice(Product $product): float
+    {
+        $sale = $product->getAttribute('sale_price');
+
+        return $sale !== null ? (float) $sale : (float) ($product->getAttribute('price') ?? 0);
+    }
+
+    /** products.weight, else dimensions.weight (existing checkout rule). */
+    public static function unitWeight(Product $product): float
+    {
+        $weight = (float) ($product->getAttribute('weight') ?? 0);
+        if ($weight > 0) {
+            return $weight;
+        }
+
+        $dimensions = $product->dimensions;
+        if (is_string($dimensions)) {
+            $dimensions = json_decode($dimensions, true);
+        }
+
+        return is_array($dimensions) ? max(0.0, (float) ($dimensions['weight'] ?? 0)) : 0.0;
+    }
+}

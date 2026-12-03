@@ -55,6 +55,41 @@ class ShippingZone extends Model
         return $query->where('store_id', $storeId);
     }
 
+    /**
+     * Zone handling fee for one shipment, in the base currency of the
+     * configured amounts. Added once to each method's quote:
+     *  - none (or missing/invalid configuration, or amount <= 0): 0;
+     *  - single: one fee for every method of the zone; "percentage" is a
+     *    percentage of the shipment's merchandise subtotal, so it is the
+     *    same whichever method is chosen;
+     *  - per_method: the fee follows each method; "percentage" is a
+     *    percentage of that method's own shipping charge.
+     * "fixed" (or no amount type) is the amount itself.
+     */
+    public function handlingFee(float $methodShippingCharge, float $merchandiseSubtotal): float
+    {
+        $type = (string) ($this->getAttribute('handling_fee_type') ?? 'none');
+        $amount = $this->getAttribute('handling_fee_amount');
+        if (!in_array($type, ['single', 'per_method'], true) || !is_numeric($amount) || (float) $amount <= 0) {
+            return 0.0;
+        }
+        $amount = (float) $amount;
+
+        if ($this->getAttribute('handling_fee_amount_type') !== 'percentage') {
+            return round($amount, 2);
+        }
+
+        $base = $type === 'single' ? $merchandiseSubtotal : $methodShippingCharge;
+
+        return round(max(0.0, $base) * $amount / 100, 2);
+    }
+
+    /** Whether the storefront shows the handling fee as its own line. */
+    public function showsHandlingFeeSeparately(): bool
+    {
+        return (bool) $this->getAttribute('show_handling_fee_separately');
+    }
+
     public function matchesDestination(string $countryCode, ?string $stateCode = null): bool
     {
         $countries = $this->countries ?? [];

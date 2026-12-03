@@ -2,6 +2,7 @@
 
 namespace App\Services\FedEx;
 
+use App\Models\ShippingMethod;
 use App\Models\ShippingZone;
 use App\Models\StoreShippingAddress;
 use Illuminate\Support\Facades\Log;
@@ -11,6 +12,8 @@ use App\Services\Shipping\ShippingZoneMatcher;
 class ShippingRateService
 {
     protected FedExRateService $fedexRateService;
+
+    protected CurrencyConversionService $currencyConversionService;
 
     protected ?ShippingZoneMatcher $zoneMatcher = null;
 
@@ -87,49 +90,51 @@ class ShippingRateService
             ];
         }
 
-        foreach ($methods as $method) {
-            // Static methods
-            if (!$method->isFedexRealtime()) {
-                $staticRate = $method->calculateStaticRate(
-                    (float) ($packageInfo['order_total'] ?? 0),
-                    (float) ($packageInfo['total_weight'] ?? 0),
-                    (int) ($packageInfo['item_count'] ?? 1)
-                );
+        // Product rules (free shipping / fixed shipping cost) and the
+        // subtotals every method evaluates its conditions on.
+        $rules = $this->packageRules($packageInfo);
+        $targetCurrency = strtoupper($currency ?: 'USD');
+        $subtotal = (float) ($packageInfo['order_total'] ?? 0);
+        $discountedSubtotal = (float) ($packageInfo['discounted_order_total'] ?? $subtotal);
+        $separateHandling = $zone->showsHandlingFeeSeparately();
+        $conversionFailed = fn () => [
+            'success' => false,
+            'code' => 'SHIPPING_CURRENCY_CONVERSION_FAILED',
+            'error' => 'Shipping rates could not be converted to the selected currency.',
+            'zone' => $zoneSummary,
+            'origin' => $origin,
+            'rates' => [],
+        ];
 
-                if ($staticRate !== null) {
-                    $targetCurrency = strtoupper($currency ?: 'USD');
-                    // $allRates[] = [
-                    //     'method_id'     => $method->id,
-                    //     'method_type'   => $method->method_type,
-                    //     'display_name'  => $method->display_name,
-                    //     'total_charge'  => round($staticRate, 2),
-                    //     'currency'      => 'USD',
-                    //     'transit_days'  => null,
-                    //     'delivery_date' => null,
-                    //     'service_type'  => $method->method_type,
-                    //     'is_fedex'      => false,
-                    // ];
+        foreach ($methods as $method) {
+            $conditionSubtotal = $method->conditionSubtotal($subtotal, $discountedSubtotal, $rules['fixed_value']);
+
+            // Static methods, and carrier methods when no product needs a
+            // carrier shipment (every product ships free or at its fixed cost).
+            if (!$method->isFedexRealtime() || !$rules['has_chargeable']) {
+                if ($method->isFedexRealtime()) {
+                    $fedexConfig = $method->fedexConfiguration;
+                    if (!$fedexConfig || !$fedexConfig->is_connected) {
+                        continue;
+                    }
+                    $methodCharge = 0.0;
+                } else {
+                    $methodCharge = $this->staticMethodCharge($method, $conditionSubtotal, $rules);
+                }
+
+                if ($methodCharge !== null) {
+                    $shippingBase = round($methodCharge + $rules['fixed_charge'], 2);
+                    $feeBase = $zone->handlingFee($shippingBase, $subtotal);
+                    $totalBase = round($shippingBase + $feeBase, 2);
 
                     try {
                         $convertedRate = $this->currencyConversionService->convert(
-                            (float) $staticRate,
+                            (float) $totalBase,
                             'USD', // Base currency of your configured shipping prices
                             $targetCurrency
                         );
-
-                        $allRates[] = [
-                            'method_id'     => $method->id,
-                            'method_type'   => $method->method_type,
-                            'display_name'  => $method->display_name,
-                            'total_charge'  => $convertedRate,
-                            'currency'      => $targetCurrency,
-                            'transit_days'  => null,
-                            'delivery_date' => null,
-                            'service_type'  => $method->method_type,
-                            'is_fedex'      => false,
-                        ];
                     } catch (\Throwable $e) {
-                        \Illuminate\Support\Facades\Log::error(
+                        Log::error(
                             'Static shipping currency conversion failed',
                             [
                                 'method_id' => $method->id,
@@ -141,15 +146,24 @@ class ShippingRateService
                         // when currency conversion fails. Do not return a
                         // partial list that could make checkout use a stale or
                         // client-supplied amount for this method.
-                        return [
-                            'success' => false,
-                            'code' => 'SHIPPING_CURRENCY_CONVERSION_FAILED',
-                            'error' => 'Shipping rates could not be converted to the selected currency.',
-                            'zone' => $zoneSummary,
-                            'origin' => $origin,
-                            'rates' => [],
-                        ];
+                        return $conversionFailed();
                     }
+
+                    // Split the converted total in the same proportions, so
+                    // the parts always add up to the charged total.
+                    $fee = $totalBase > 0 ? round($convertedRate * $feeBase / $totalBase, 2) : 0.0;
+                    $fixed = $totalBase > 0 ? round($convertedRate * $rules['fixed_charge'] / $totalBase, 2) : 0.0;
+
+                    $allRates[] = $this->withCharges([
+                        'method_id'     => $method->id,
+                        'method_type'   => $method->method_type,
+                        'display_name'  => $method->display_name,
+                        'currency'      => $targetCurrency,
+                        'transit_days'  => null,
+                        'delivery_date' => null,
+                        'service_type'  => $method->method_type,
+                        'is_fedex'      => $method->isFedexRealtime(),
+                    ], (float) $convertedRate, $fixed, $fee, $separateHandling);
                 }
                 continue;
             }
@@ -170,7 +184,8 @@ class ShippingRateService
                 'destination_country_code' => $destination['country_code'],
                 'destination_state'        => $destination['state'] ?? null,
                 'destination_city'         => $destination['city'] ?? null,
-                'total_weight'             => $packageInfo['total_weight'] ?? 1.0,
+                // Only products the carrier ships (not free / fixed-cost ones).
+                'total_weight'             => $rules['weight'] > 0 ? $rules['weight'] : ($packageInfo['total_weight'] ?? 1.0),
                 'weight_unit'              => $packageInfo['weight_unit'] ?? 'LB',
                 'package_length'           => $packageInfo['package_length'] ?? null,
                 'package_width'            => $packageInfo['package_width'] ?? null,
@@ -178,17 +193,36 @@ class ShippingRateService
                 'dimension_unit'           => $packageInfo['dimension_unit'] ?? 'IN',
                 'package_value'            => $packageInfo['package_value'] ?? $packageInfo['order_total'] ?? null,
             ];
-            
+
 
             $fedexResult = $this->fedexRateService->getRates($fedexConfig, $shipmentData, $currency);
 
             if ($fedexResult['success']) {
+                // Base-currency extras (fixed product charges, a fixed or
+                // subtotal-based handling fee) converted once per method.
+                $relativeFee = $zone->getAttribute('handling_fee_type') === 'per_method'
+                    && $zone->getAttribute('handling_fee_amount_type') === 'percentage';
+                try {
+                    $fixed = $this->convertExtra($rules['fixed_charge'], $targetCurrency);
+                    $absoluteFee = $relativeFee ? 0.0 : $this->convertExtra($zone->handlingFee(0.0, $subtotal), $targetCurrency);
+                } catch (\Throwable $e) {
+                    Log::error('Shipping extras currency conversion failed', [
+                        'method_id' => $method->id,
+                        'currency' => $targetCurrency,
+                        'error' => $e->getMessage(),
+                    ]);
+                    return $conversionFailed();
+                }
+
                 foreach ($fedexResult['rates'] as $rate) {
-                    $allRates[] = array_merge($rate, [
+                    $carrierCharge = (float) ($rate['total_charge'] ?? 0);
+                    $fee = $relativeFee ? $zone->handlingFee($carrierCharge + $fixed, $subtotal) : $absoluteFee;
+
+                    $allRates[] = $this->withCharges(array_merge($rate, [
                         'method_id'   => $method->id,
                         'method_type' => 'fedex_realtime',
                         'is_fedex'    => true,
-                    ]);
+                    ]), round($carrierCharge + $fixed + $fee, 2), $fixed, $fee, $separateHandling);
                 }
             } else {
                 Log::warning('FedEx rate fetch failed', ['method_id' => $method->id, 'error' => $fedexResult['error']]);
@@ -223,5 +257,115 @@ class ShippingRateService
     protected function findMatchingZone(string $countryCode, ?string $stateCode = null, ?int $storeId = null, ?string $postalCode = null): ?ShippingZone
     {
         return $this->zoneMatcher->match($storeId, $countryCode, $stateCode, $postalCode);
+    }
+
+    /**
+     * Product shipping rules of the package:
+     *  - free_shipping products ship free: no weight, count or charge for
+     *    any method (their value still counts in the order subtotal);
+     *  - products with a fixed_shipping_cost are charged that cost x
+     *    quantity on every method, and the method itself does not charge
+     *    for them (no weight or count);
+     *  - every other product is charged by the method.
+     * Without item details (a dashboard-supplied package), the aggregate
+     * values are used as before.
+     *
+     * @return array{weight: float, count: int, fixed_charge: float, fixed_value: float, has_chargeable: bool}
+     */
+    protected function packageRules(array $packageInfo): array
+    {
+        $items = $packageInfo['items'] ?? null;
+        if (!is_array($items) || $items === []) {
+            return [
+                'weight'         => (float) ($packageInfo['total_weight'] ?? 0),
+                'count'          => (int) ($packageInfo['item_count'] ?? 1),
+                'fixed_charge'   => 0.0,
+                'fixed_value'    => 0.0,
+                'has_chargeable' => true,
+            ];
+        }
+
+        $rules = ['weight' => 0.0, 'count' => 0, 'fixed_charge' => 0.0, 'fixed_value' => 0.0, 'has_chargeable' => false];
+        foreach ($items as $item) {
+            $quantity = max(0, (int) ($item['quantity'] ?? 0));
+            if ($quantity === 0 || !empty($item['free_shipping'])) {
+                continue;
+            }
+            $fixed = (float) ($item['fixed_shipping_cost'] ?? 0);
+            if ($fixed > 0) {
+                $rules['fixed_charge'] += $fixed * $quantity;
+                $rules['fixed_value'] += (float) ($item['line_total'] ?? 0);
+                continue;
+            }
+            $rules['weight'] += (float) ($item['weight'] ?? 0);
+            $rules['count'] += $quantity;
+            $rules['has_chargeable'] = true;
+        }
+        $rules['weight'] = round($rules['weight'], 2);
+        $rules['fixed_charge'] = round($rules['fixed_charge'], 2);
+        $rules['fixed_value'] = round($rules['fixed_value'], 2);
+
+        return $rules;
+    }
+
+    /**
+     * The static method's own charge (base currency), or null when the
+     * method is not offered for this package.
+     */
+    protected function staticMethodCharge(ShippingMethod $method, float $conditionSubtotal, array $rules): ?float
+    {
+        if (!$rules['has_chargeable']) {
+            // Nothing for the method to charge for; its availability
+            // conditions (free-shipping minimum) still apply.
+            if (!in_array($method->method_type, ['free_shipping', 'flat_rate', 'flat_rate_weight', 'custom_label'], true)) {
+                return null;
+            }
+            if ($method->method_type === 'free_shipping'
+                && $method->calculateStaticRate($conditionSubtotal, 0.0, 0) === null) {
+                return null;
+            }
+
+            return 0.0;
+        }
+
+        $charge = $method->calculateStaticRate($conditionSubtotal, $rules['weight'], max(1, $rules['count']));
+
+        return $charge === null ? null : max(0.0, (float) $charge);
+    }
+
+    /** Base-currency amount in the target currency (no call for zero). */
+    protected function convertExtra(float $amount, string $targetCurrency): float
+    {
+        if ($amount <= 0) {
+            return 0.0;
+        }
+
+        return round((float) $this->currencyConversionService->convert($amount, 'USD', $targetCurrency), 2);
+    }
+
+    /**
+     * total_charge is the only amount checkout charges; it already contains
+     * the fixed product charges and the handling fee, which are never added
+     * again. With show_handling_fee_separately the fee is reported as its own
+     * line (shipping_charge + handling_fee = total_charge); otherwise it is
+     * included in shipping_charge and handling_fee is 0. breakdown keeps the
+     * actual components for order records.
+     */
+    protected function withCharges(array $rate, float $total, float $fixedCharge, float $handlingFee, bool $separate): array
+    {
+        $total = round($total, 2);
+        $handlingFee = round(min($handlingFee, $total), 2);
+
+        return array_merge($rate, [
+            'total_charge'                 => $total,
+            'shipping_charge'              => $separate ? round($total - $handlingFee, 2) : $total,
+            'handling_fee'                 => $separate ? $handlingFee : 0.0,
+            'show_handling_fee_separately' => $separate,
+            'breakdown'                    => [
+                'method_charge'        => round($total - $handlingFee - $fixedCharge, 2),
+                'fixed_product_charge' => round($fixedCharge, 2),
+                'handling_fee'         => $handlingFee,
+            ],
+        ]);
     }
 }

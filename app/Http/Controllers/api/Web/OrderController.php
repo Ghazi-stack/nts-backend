@@ -4226,7 +4226,14 @@ class OrderController extends Controller
                     [$validated['destinations'], $multiRates] = $this->resolveMultiDestinationQuotes(
                         (int) $storeId,
                         (string) $currencyCode,
-                        $validated['destinations']
+                        $validated['destinations'],
+                        $this->shippingMerchandiseDiscount(
+                            $coupon ?? null,
+                            $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces),
+                            ['exchangeRate' => $exchangeRate, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => auth('sanctum')->user()?->id, 'email' => $validated['email'] ?? null],
+                            (float) $exchangeRate,
+                            (float) $manualDiscount
+                        )
                     );
                     $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
                     $matchedRate = $multiRates;
@@ -4289,13 +4296,17 @@ class OrderController extends Controller
                 }
 
                 if (!empty($validated['method_id']) && !empty($validated['destination'])) {
-                    $packageInfo = [
-                        'total_weight'  => round($totalWeight, 2),
-                        'weight_unit'   => 'LB',
-                        'order_total'   => round($baseOrderTotal, 2),
-                        'item_count'    => $itemCount,
-                        'package_value' => 0,
-                    ];
+                    // Server-side package (store products, product shipping rules,
+                    // merchandise discount for use_discounted_subtotal methods).
+                    try {
+                        $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
+                            (int) $storeId,
+                            $validated['products'],
+                            $this->shippingMerchandiseDiscount($coupon ?? null, $couponLines, $couponContext + ['countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscount)
+                        );
+                    } catch (\RuntimeException $e) {
+                        return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+                    }
 
                     $shippingRateService = app(\App\Services\FedEx\ShippingRateService::class);
                     $ratesResponse = $shippingRateService->getCheckoutShippingRates(
@@ -4333,7 +4344,9 @@ class OrderController extends Controller
                     if ($matchedRate) {
                         $shippingCost = (float) $matchedRate['total_charge'];
                         $shippingMethod = $matchedRate['service_type'] ?? $shippingMethod;
-                        $shippingDataToSave = $matchedRate['display_name'] ?? $shippingMethod;
+                        // Keep the quoted charge and its breakdown with the order
+                        // (readers show display_name, as for the plain label before).
+                        $shippingDataToSave = $this->shippingRateSnapshot($matchedRate);
                     }
                 }
 
@@ -5522,12 +5535,91 @@ class OrderController extends Controller
         return $affected > 0;
     }
 
+    /**
+     * Snapshot of the server-quoted rate kept in billing_information.shipping_data,
+     * so the order keeps the charge, handling fee and breakdown it was placed
+     * with even if shipping settings change later. Same keys as the rate (and
+     * as multi-destination orders, which store the whole rate); the label keys
+     * display_name / label / data are what existing readers show.
+     */
+    private function shippingRateSnapshot(array $rate, array $labels = []): array
+    {
+        $name = $rate['display_name'] ?? $rate['service_type'] ?? null;
+
+        return array_merge(
+            ['display_name' => $name, 'label' => $name, 'data' => $name],
+            array_filter($labels, fn ($value) => $value !== null && $value !== ''),
+            array_intersect_key($rate, array_flip([
+                'method_id', 'method_type', 'service_type', 'is_fedex', 'currency',
+                'transit_days', 'delivery_date', 'total_charge', 'shipping_charge',
+                'handling_fee', 'show_handling_fee_separately', 'breakdown',
+            ])),
+            ['quoted_at' => now()->toIso8601String()]
+        );
+    }
+
    /** Resolve every multi-destination quote from active server-side rates. */
-   private function resolveMultiDestinationQuotes(int $storeId, string $currency, array $destinations): array
+    /**
+     * Merchandise discount (base currency) that shipping methods with
+     * use_discounted_subtotal evaluate: the coupon's item discount (never its
+     * shipping discount, which depends on the quote) plus the manual
+     * discount. An invalid coupon adds nothing here; the order's own coupon
+     * validation still rejects it afterwards.
+     */
+    private function shippingMerchandiseDiscount($coupon, array $couponLines, array $context, float $exchangeRate, float $manualDiscountBase): float
+    {
+        $discount = max(0.0, $manualDiscountBase);
+        if ($coupon instanceof \App\Models\CouponCode && $couponLines !== []) {
+            $result = app(\App\Services\CouponDiscountCalculator::class)
+                ->calculate($coupon, $couponLines, array_merge($context, ['shippingCost' => 0.0]));
+            if ($result['valid']) {
+                $discount += (float) $result['itemDiscount'] / ($exchangeRate > 0 ? $exchangeRate : 1.0);
+            }
+        }
+
+        return round($discount, 2);
+    }
+
+    /** Coupon lines (order-currency catalog unit prices) for this store's products. */
+    private function couponLinesFor(int $storeId, array $products, float $exchangeRate, int $decimals): array
+    {
+        $lines = [];
+        foreach ($products as $item) {
+            $product = Product::where('store_id', $storeId)->find((int) ($item['product_id'] ?? $item['productId'] ?? 0));
+            if ($product) {
+                $lines[] = [
+                    'product_id' => $product->id,
+                    'quantity'   => (int) ($item['quantity'] ?? 0),
+                    'price'      => round(\App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product) * $exchangeRate, $decimals),
+                ];
+            }
+        }
+
+        return $lines;
+    }
+
+   /**
+    * $merchandiseDiscount (base currency) is split across the destinations
+    * in proportion to their merchandise subtotals.
+    */
+   private function resolveMultiDestinationQuotes(int $storeId, string $currency, array $destinations, float $merchandiseDiscount = 0.0): array
    {
        $resolved = [];
        $rates = [];
        $quoteService = app(\App\Services\CheckoutShippingQuoteService::class);
+
+       $subtotals = [];
+       if ($merchandiseDiscount > 0) {
+           $builder = app(\App\Services\Shipping\ShippingPackageBuilder::class);
+           foreach ($destinations as $index => $row) {
+               try {
+                   $subtotals[$index] = (float) $builder->build($storeId, $row['products'] ?? [])['order_total'];
+               } catch (\RuntimeException) {
+                   $subtotals[$index] = 0.0;
+               }
+           }
+       }
+       $allSubtotals = array_sum($subtotals);
 
        foreach ($destinations as $destinationIndex => $destinationRow) {
            $shippingData = $destinationRow['shippingData'] ?? [];
@@ -5559,7 +5651,8 @@ class OrderController extends Controller
                    $destinationRow['products'] ?? [],
                    $to,
                    $methodId,
-                   is_string($serviceType) ? $serviceType : null
+                   is_string($serviceType) ? $serviceType : null,
+                   $allSubtotals > 0 ? round($merchandiseDiscount * ($subtotals[$destinationIndex] ?? 0) / $allSubtotals, 2) : 0.0
                );
            } catch (\RuntimeException $e) {
                throw new \RuntimeException('Destination ' . ($destinationIndex + 1) . ': ' . $e->getMessage());
@@ -5723,7 +5816,14 @@ class OrderController extends Controller
                     [$validated['destinations'], $multiRates] = $this->resolveMultiDestinationQuotes(
                         (int) $storeId,
                         (string) $currency->code,
-                        $validated['destinations']
+                        $validated['destinations'],
+                        $this->shippingMerchandiseDiscount(
+                            $coupon ?? null,
+                            $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces),
+                            ['exchangeRate' => $exchangeRate, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email],
+                            (float) $exchangeRate,
+                            (float) $manualDiscount
+                        )
                     );
                     $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
                     $matchedRate = $multiRates;
@@ -5804,13 +5904,17 @@ class OrderController extends Controller
                 // ===== METHOD_ID MATCHING =====
                 if (!empty($validated['method_id']) && !empty($validated['destination'])) {
 
-                    $packageInfo = [
-                        'total_weight'  => round($totalWeight, 2),
-                        'weight_unit'   => 'LB',
-                        'order_total'   => round($baseOrderTotal, 2),
-                        'item_count'    => $itemCount,
-                        'package_value' => 0,
-                    ];
+                    // Server-side package (store products, product shipping rules,
+                    // merchandise discount for use_discounted_subtotal methods).
+                    try {
+                        $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
+                            (int) $storeId,
+                            $validated['products'],
+                            $this->shippingMerchandiseDiscount($coupon ?? null, $this->couponItems($items), ['exchangeRate' => $exchangeRate, 'decimals' => $decimalPlaces, 'manualDiscount' => $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscount)
+                        );
+                    } catch (\RuntimeException $e) {
+                        return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+                    }
 
                     $shippingRateService = app(\App\Services\FedEx\ShippingRateService::class);
 
@@ -7888,32 +7992,26 @@ class OrderController extends Controller
             $shippingData = null;
 
             if (!empty($validated['method_id']) && !empty($validated['destination'])) {
-                $totalWeight = 0;
-                $itemCount = 0;
-                $baseOrderTotal = 0;
-                foreach ($products as $item) {
-                    $product = Product::where('store_id', $storeId)->find($item['product_id']);
-                    if ($product) {
-                        $baseOrderTotal += (float) $product->price * $item['quantity'];
-                        $productWeight = (float) ($product->getAttribute('weight') ?? 0);
-                        $dimensions = $product->dimensions ?? [];
-                        if (is_string($dimensions)) {
-                            $decoded = json_decode($dimensions, true);
-                            $dimensions = json_last_error() === JSON_ERROR_NONE ? $decoded : [];
-                        }
-                        $dimensionWeight = (float) ($dimensions['weight'] ?? 0);
-                        $weightUsed = $productWeight > 0 ? $productWeight : $dimensionWeight;
-                        $totalWeight += $weightUsed * $item['quantity'];
-                        $itemCount += $item['quantity'];
-                    }
+                // Server-side package with the product shipping rules; the dashboard
+                // quotes on the list price, as before. The merchandise discount is the
+                // coupon item discount plus the manual discount (order currency).
+                try {
+                    $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
+                        (int) $storeId,
+                        $products,
+                        $this->shippingMerchandiseDiscount(
+                            $coupon ?? null,
+                            $this->couponItems($products),
+                            ['exchangeRate' => $exchangeRate, 'manualDiscount' => (float) $manualDiscount, 'userId' => $customerUser->id, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null],
+                            (float) $exchangeRate,
+                            (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0)
+                        ),
+                        true
+                    );
+                } catch (\RuntimeException $e) {
+                    DB::rollBack();
+                    return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
                 }
-                $packageInfo = [
-                    'total_weight'  => round($totalWeight, 2),
-                    'weight_unit'   => 'LB',
-                    'order_total'   => round($baseOrderTotal, 2),
-                    'item_count'    => $itemCount,
-                    'package_value' => 0,
-                ];
                 $shippingRateService = app(\App\Services\FedEx\ShippingRateService::class);
                 $ratesResponse = $shippingRateService->getCheckoutShippingRates(
                     $validated['destination'],
@@ -7939,7 +8037,9 @@ class OrderController extends Controller
                 }
             }
 
-            if ($shippingCost == 0) {
+            // The client's shippingMethod cost is used only when no server rate
+            // was matched; a matched free (0) quote is kept.
+            if (empty($matchedRate) && $shippingCost == 0) {
                 $shippingCost = (float) ($shippingMethod['cost'] ?? $shippingMethod['total_charge'] ?? 0);
                 $shippingProvider = $shippingMethod['provider'] ?? $shippingMethod['method'] ?? $shippingMethod['display_name'] ?? null;
                 $shippingData = $shippingMethod['data'] ?? $shippingMethod['display_name'] ?? $shippingMethod['method'] ?? $shippingProvider;
@@ -8123,11 +8223,17 @@ class OrderController extends Controller
                 'country'         => $shippingInfo['country'],
                 'payment_method'  => $displayPaymentMethod,
                 'shipping_method' => $shippingProvider,
-                'shipping_data'   => [
-                    'display_name' => $shippingMethod['display_name'] ?? $shippingData,
-                    'label'        => $shippingData,
-                    'data'         => $shippingMethod['data'] ?? $shippingData,
-                ],
+                'shipping_data'   => !empty($matchedRate)
+                    ? $this->shippingRateSnapshot($matchedRate, [
+                        'display_name' => $shippingMethod['display_name'] ?? $shippingData,
+                        'label'        => $shippingData,
+                        'data'         => $shippingMethod['data'] ?? $shippingData,
+                    ])
+                    : [
+                        'display_name' => $shippingMethod['display_name'] ?? $shippingData,
+                        'label'        => $shippingData,
+                        'data'         => $shippingMethod['data'] ?? $shippingData,
+                    ],
             ]);
 
             $addressName = $billingInfo['name'] ?? trim(($billingInfo['firstName'] ?? '') . ' ' . ($billingInfo['lastName'] ?? ''));
@@ -10992,36 +11098,26 @@ class OrderController extends Controller
             $shippingData = null;
 
             if (!empty($validated['method_id']) && !empty($validated['destination'])) {
-                $totalWeight = 0;
-                $itemCount = 0;
-                $baseOrderTotal = 0;
-
-                foreach ($validated['products'] as $raw) {
-                    $productId = $raw['product_id'] ?? $raw['productId'];
-                    $product = Product::where('store_id', $storeId)->find($productId);
-                    if ($product) {
-                        $qty = (int) $raw['quantity'];
-                        $baseOrderTotal += (float) $product->price * $qty;
-                        $productWeight = (float) ($product->getAttribute('weight') ?? 0);
-                        $dimensions = $product->dimensions ?? [];
-                        if (is_string($dimensions)) {
-                            $decoded = json_decode($dimensions, true);
-                            $dimensions = json_last_error() === JSON_ERROR_NONE ? $decoded : [];
-                        }
-                        $dimensionWeight = (float) ($dimensions['weight'] ?? 0);
-                        $weightUsed = $productWeight > 0 ? $productWeight : $dimensionWeight;
-                        $totalWeight += $weightUsed * $qty;
-                        $itemCount += $qty;
-                    }
+                // Server-side package with the product shipping rules; the dashboard
+                // quotes on the list price, as before. The merchandise discount is the
+                // coupon item discount plus the manual discount (order currency).
+                try {
+                    $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
+                        (int) $storeId,
+                        $validated['products'],
+                        $this->shippingMerchandiseDiscount(
+                            $coupon ?? null,
+                            $this->couponLinesFor((int) $storeId, $validated['products'], (float) $exchangeRate, 2),
+                            ['exchangeRate' => $exchangeRate, 'manualDiscount' => (float) $manualDiscount, 'userId' => null, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null],
+                            (float) $exchangeRate,
+                            (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0)
+                        ),
+                        true
+                    );
+                } catch (\RuntimeException $e) {
+                    DB::rollBack();
+                    return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
                 }
-
-                $packageInfo = [
-                    'total_weight'  => round($totalWeight, 2),
-                    'weight_unit'   => 'LB',
-                    'order_total'   => round($baseOrderTotal, 2),
-                    'item_count'    => $itemCount,
-                    'package_value' => 0,
-                ];
 
                 $shippingRateService = app(\App\Services\FedEx\ShippingRateService::class);
                 $ratesResponse = $shippingRateService->getCheckoutShippingRates(
@@ -11050,8 +11146,9 @@ class OrderController extends Controller
                 }
             }
 
-            // Fallback to old shippingMethod
-            if ($shippingCost == 0) {
+            // Fallback to old shippingMethod, only when no server rate was
+            // matched; a matched free (0) quote is kept.
+            if (empty($matchedRate) && $shippingCost == 0) {
                 $shippingCost = (float) (
                     $shippingMethod['cost']
                     ?? $shippingMethod['total_charge']
@@ -11201,11 +11298,17 @@ class OrderController extends Controller
                     'country'         => $shippingAddress['country'] ?? null,
                     'payment_method'  => $displayPaymentMethod,
                     'shipping_method' => $shippingProvider ?? $shippingAddress['shippingMethod'] ?? null,
-                    'shipping_data'   => [
-                        'display_name' => $shippingLabel,
-                        'label'        => $shippingLabel,
-                        'data'         => $shippingMethod['data'] ?? $shippingLabel,
-                    ],
+                    'shipping_data'   => !empty($matchedRate)
+                        ? $this->shippingRateSnapshot($matchedRate, [
+                            'display_name' => $shippingLabel,
+                            'label'        => $shippingLabel,
+                            'data'         => $shippingMethod['data'] ?? $shippingLabel,
+                        ])
+                        : [
+                            'display_name' => $shippingLabel,
+                            'label'        => $shippingLabel,
+                            'data'         => $shippingMethod['data'] ?? $shippingLabel,
+                        ],
                 ]);
 
                 $billFirst = $formAddress['firstName'] ?? $validated['firstName'] ?? $customer->first_name;

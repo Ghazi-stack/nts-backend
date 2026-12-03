@@ -4,6 +4,7 @@ namespace App\Http\Controllers\API\FedEx;
 
 use App\Http\Controllers\Controller;
 use App\Services\FedEx\ShippingRateService;
+use App\Services\Shipping\ShippingPackageBuilder;
 use App\Support\ApiCase;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
@@ -11,13 +12,16 @@ use App\Models\Cart;
 use Illuminate\Support\Facades\Log;
 
 /**
- * Checkout shipping rates. The API uses camelCase keys
- * (destination.countryCode, package.totalWeight, rates[].totalCharge, ...);
- * legacy snake_case request keys are still accepted.
+ * Checkout shipping rates.
  *
- * ShippingRateService keeps its snake_case array shape because order
- * placement (OrderController) reads it; keys are converted only at this
- * HTTP boundary.
+ * Response contract (frontend-integrated, unchanged): snake_case keys,
+ * data.rates = the ShippingRateService result (success, zone, origin,
+ * rates[] with method_id, total_charge, ...), data.package = total_weight,
+ * weight_unit, item_count. Validation errors are keyed in snake_case.
+ *
+ * Requests may use snake_case (destination.country_code, package.total_weight)
+ * or camelCase (destination.countryCode, package.totalWeight); camelCase keys
+ * are mapped to the snake_case ones before validation.
  */
 class CheckoutShippingController extends Controller
 {
@@ -795,14 +799,17 @@ class CheckoutShippingController extends Controller
             | Validate request
             |--------------------------------------------------------------------------
             */
-            $validated = validator(ApiCase::camelInput($request->all()), [
+            $validated = validator($this->legacyRateInput($request->all()), [
                 'destination' => 'required|array',
 
-                'destination.countryCode' => 'required|string|size:2',
-                'destination.state'       => 'nullable|string|max:255',
-                'destination.city'        => 'nullable|string|max:255',
-                'destination.postalCode'  => 'nullable|string|max:50',
+                'destination.country_code' => 'required|string|size:2',
+                'destination.state'        => 'nullable|string|max:255',
+                'destination.city'         => 'nullable|string|max:255',
+                'destination.postal_code'  => 'nullable|string|max:50',
                 'currency' => 'nullable|string|size:3',
+                // Optional (request only): lets methods that use the discounted
+                // subtotal see the coupon's item discount in this estimate.
+                'couponCode' => 'nullable|string|max:255',
 
                 /*
                 * Dashboard can provide the already-prepared package.
@@ -810,15 +817,14 @@ class CheckoutShippingController extends Controller
                 * Website does not need to send this.
                 */
                 'package' => 'nullable|array',
-                'package.totalWeight'  => 'nullable|numeric|min:0.01',
-                'package.weightUnit'   => 'nullable|string|max:10',
-                'package.orderTotal'   => 'nullable|numeric|min:0',
-                'package.itemCount'    => 'nullable|integer|min:1',
-                'package.packageValue' => 'nullable|numeric|min:0',
+                'package.total_weight'  => 'nullable|numeric|min:0.01',
+                'package.weight_unit'   => 'nullable|string|max:10',
+                'package.order_total'   => 'nullable|numeric|min:0',
+                'package.item_count'    => 'nullable|integer|min:1',
+                'package.package_value' => 'nullable|numeric|min:0',
             ])->validate();
 
-            // camelCase API fields => the snake_case keys ShippingRateService reads.
-            $destination = ApiCase::toColumns($validated['destination'], self::DESTINATION_FIELDS);
+            $destination = array_intersect_key($validated['destination'], array_flip(self::DESTINATION_FIELDS));
             $currency = strtoupper($validated['currency'] ?? 'USD');
 
             // Display-only currency (BigCommerce): rates are quoted in the
@@ -840,7 +846,7 @@ class CheckoutShippingController extends Controller
             |
             */
             $packageFromRequest = isset($validated['package']) && is_array($validated['package'])
-                ? ApiCase::toColumns($validated['package'], self::PACKAGE_FIELDS)
+                ? array_intersect_key($validated['package'], array_flip(self::PACKAGE_FIELDS))
                 : null;
 
             $hasPackageFromRequest = is_array($packageFromRequest)
@@ -950,6 +956,14 @@ class CheckoutShippingController extends Controller
                         ->where('session_id', $sessionId)
                         ->whereNull('user_id');
                 }
+
+                // Only the current cart (active draft quote, else the normal
+                // cart), as the Cart API and order placement use it.
+                $cartPackageBuilder = app(ShippingPackageBuilder::class);
+                $cartPackageBuilder->applyCurrentCartContext(
+                    $cartQuery,
+                    $cartPackageBuilder->currentQuoteToken((int) $storeId, $user, $sessionId)
+                );
 
                 $cartItems = $cartQuery->get();
 
@@ -1209,13 +1223,29 @@ class CheckoutShippingController extends Controller
                 | Build server-side package
                 |--------------------------------------------------------------------------
                 */
-                $packageInfo = [
-                    'total_weight'  => round($totalWeight, 2),
-                    'weight_unit'   => 'LB',
-                    'order_total'   => round($orderTotal, 2),
-                    'item_count'    => $itemCount,
-                    'package_value' => round($orderTotal, 2),
-                ];
+                // Same package as order placement: this store's products, the
+                // product shipping rules and, with couponCode, the coupon's
+                // item discount for discounted-subtotal methods.
+                $packageLines = $cartItems
+                    ->filter(fn ($cartItem) => $cartItem->product && (int) $cartItem->quantity > 0)
+                    ->map(fn ($cartItem) => ['product_id' => (int) $cartItem->product_id, 'quantity' => (int) $cartItem->quantity])
+                    ->values()
+                    ->all();
+                $packageBuilder = app(ShippingPackageBuilder::class);
+                try {
+                    $packageInfo = $packageBuilder->build(
+                        (int) $storeId,
+                        $packageLines,
+                        $packageBuilder->estimateCouponItemDiscount((int) $storeId, $validated['couponCode'] ?? null, $packageLines, $user)
+                            + $packageBuilder->activeDraftManualDiscount((int) $storeId, $user)
+                    );
+                } catch (\RuntimeException $e) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => $e->getMessage(),
+                        'data'    => ['rates' => []],
+                    ], 422);
+                }
             }
 
             /*
@@ -1316,12 +1346,12 @@ class CheckoutShippingController extends Controller
                     'message'   => $rates['error'] ?? 'No shipping methods are available for this address.',
                     'errorCode' => $rates['code'] ?? 'NO_ELIGIBLE_RATES',
                     'data'      => [
-                        'rates' => ApiCase::toCamel($rates),
+                        'rates' => $this->legacyRatesResponse($rates),
 
                         'package' => [
-                            'totalWeight' => $packageInfo['total_weight'],
-                            'weightUnit'  => $packageInfo['weight_unit'],
-                            'itemCount'   => $packageInfo['item_count'],
+                            'total_weight' => $packageInfo['total_weight'],
+                            'weight_unit'  => $packageInfo['weight_unit'],
+                            'item_count'   => $packageInfo['item_count'],
                         ],
                     ],
                 ], 422);
@@ -1339,12 +1369,12 @@ class CheckoutShippingController extends Controller
                 'status'  => true,
                 'message' => 'Shipping rates retrieved successfully.',
                 'data'    => [
-                    'rates' => ApiCase::toCamel($rates),
+                    'rates' => $this->legacyRatesResponse($rates),
 
                     'package' => [
-                        'totalWeight' => $packageInfo['total_weight'],
-                        'weightUnit'  => $packageInfo['weight_unit'],
-                        'itemCount'   => $packageInfo['item_count'],
+                        'total_weight' => $packageInfo['total_weight'],
+                        'weight_unit'  => $packageInfo['weight_unit'],
+                        'item_count'   => $packageInfo['item_count'],
                     ],
                 ],
             ], 200);
@@ -1377,6 +1407,53 @@ class CheckoutShippingController extends Controller
                 'error'   => $e->getMessage(),
             ], 500);
         }
+    }
+
+    /**
+     * Request keys for validation: camelCase destination / package keys are
+     * copied to their snake_case names (the validated contract) unless the
+     * snake_case key is already sent.
+     */
+    private function legacyRateInput(array $input): array
+    {
+        foreach (['destination' => self::DESTINATION_FIELDS, 'package' => self::PACKAGE_FIELDS] as $group => $fields) {
+            if (!isset($input[$group]) || !is_array($input[$group])) {
+                continue;
+            }
+            foreach ($fields as $camel => $snake) {
+                if (array_key_exists($camel, $input[$group]) && !array_key_exists($snake, $input[$group])) {
+                    $input[$group][$snake] = $input[$group][$camel];
+                }
+                if ($camel !== $snake) {
+                    unset($input[$group][$camel]);
+                }
+            }
+        }
+        if (!array_key_exists('couponCode', $input) && array_key_exists('coupon_code', $input)) {
+            $input['couponCode'] = $input['coupon_code'];
+        }
+
+        return $input;
+    }
+
+    /**
+     * data.rates in the established response shape. The charge breakdown
+     * the service adds for order records (shipping_charge, handling_fee,
+     * show_handling_fee_separately, breakdown) is not part of this
+     * contract; total_charge already includes every part.
+     */
+    private function legacyRatesResponse(mixed $rates): mixed
+    {
+        if (!is_array($rates) || !isset($rates['rates']) || !is_array($rates['rates'])) {
+            return $rates;
+        }
+        $hidden = array_flip(['shipping_charge', 'handling_fee', 'show_handling_fee_separately', 'breakdown']);
+        $rates['rates'] = array_map(
+            fn ($rate) => is_array($rate) ? array_diff_key($rate, $hidden) : $rate,
+            $rates['rates']
+        );
+
+        return $rates;
     }
 
     /**

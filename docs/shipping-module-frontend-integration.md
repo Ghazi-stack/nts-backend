@@ -372,6 +372,7 @@ Each returned rate has `serviceType`, `serviceName`, `displayName`, `totalCharge
 {
   "destination": { "countryCode": "US", "state": "CA", "city": "Los Angeles", "postalCode": "90210" },
   "currency": "USD",
+  "couponCode": "SAVE10",
   "package": { "totalWeight": 2.5, "weightUnit": "LB", "orderTotal": 80, "itemCount": 2, "packageValue": 80 }
 }
 ```
@@ -379,7 +380,10 @@ Each returned rate has `serviceType`, `serviceName`, `displayName`, `totalCharge
 - Legacy keys still accepted: `destination.country_code`, `destination.postal_code`, `package.total_weight`, `package.weight_unit`, `package.order_total`, `package.item_count`, `package.package_value`.
 - `destination.state` should be the **state/province code** (`CA` or `US-CA`), not the full name, for state zones to match.
 - `destination.postalCode` is needed for ZIP zones (and for FedEx). Without it, ZIP zones don't match and the next level is used.
-- `package` is used by the dashboard only. The storefront computes the package from the cart.
+- `package` is used by the dashboard only. The storefront computes the package from the cart. A dashboard-supplied package has no product details, so product rules (free-shipping / fixed-shipping-cost products) are not applied to that estimate; the order itself is always re-quoted from its products.
+- `couponCode` (optional) is the coupon the shopper entered. Methods that evaluate the **discounted subtotal** then see the coupon's item discount in this estimate. An unknown or invalid code is ignored here (the order rejects it later).
+- The storefront estimate uses the shopper's **current cart** only: the active draft quote's items when a draft is open, otherwise the normal cart (the same cart the Cart API shows). When a signed-in customer has an active draft with a merchant manual discount, that discount is included in the discounted subtotal, as at order placement.
+- The estimate does not know the coupon's location or shipping-method restrictions; the order applies them. A coupon limited to another destination or method can therefore make a discounted-subtotal method quote differently at placement. The order always charges its own re-quote.
 
 ### 3.2 Success: `200`
 
@@ -395,8 +399,10 @@ Each returned rate has `serviceType`, `serviceName`, `displayName`, `totalCharge
       "rates": [
         {
           "methodId": 33, "methodType": "flat_rate", "displayName": "LA Courier",
-          "totalCharge": 3, "currency": "USD", "transitDays": null, "deliveryDate": null,
-          "serviceType": "flat_rate", "isFedex": false
+          "totalCharge": 8, "currency": "USD", "transitDays": null, "deliveryDate": null,
+          "serviceType": "flat_rate", "isFedex": false,
+          "shippingCharge": 6, "handlingFee": 2, "showHandlingFeeSeparately": true,
+          "breakdown": { "methodCharge": 3, "fixedProductCharge": 3, "handlingFee": 2 }
         }
       ]
     },
@@ -404,6 +410,16 @@ Each returned rate has `serviceType`, `serviceName`, `displayName`, `totalCharge
   }
 }
 ```
+
+Charge fields of every rate (static and FedEx):
+
+| Field | Meaning |
+| --- | --- |
+| `totalCharge` | **The amount checkout charges for this rate.** It already includes fixed product shipping charges and the zone handling fee. Never add `handlingFee` or `breakdown` values to it. |
+| `shippingCharge` | Shipping line to display. With `showHandlingFeeSeparately: true` it is `totalCharge - handlingFee`; otherwise it equals `totalCharge` (the fee is included). |
+| `handlingFee` | Handling line to display: the zone fee when `showHandlingFeeSeparately` is `true`, else `0`. |
+| `showHandlingFeeSeparately` | The zone setting. `true`: show "Shipping" and "Handling" lines. `false`: show one shipping amount. |
+| `breakdown` | Actual components for records and support: `methodCharge` (the method's own charge), `fixedProductCharge` (products with a fixed shipping cost) and `handlingFee`. They add up to `totalCharge`. Informational only. |
 
 `data.rates.zone.type` is `zip` | `state` | `country` | `rest_of_world`. FedEx rates also carry `serviceName`, `deliveryDay`, `surcharges` and `rateType`. For a display-only currency, rates also carry `chargeTotal` and `chargeCurrency`, and `data.rates.isDisplayOnlyCurrency` is `true`.
 
@@ -441,9 +457,93 @@ Other existing errors are unchanged:
 - `400` store not resolved.
 - `500` unexpected failure.
 
-### 3.4 Order placement
+### 3.4 How a rate is calculated
 
-Order calculation and order placement (`/web/orders/order-calculate`, `/web/orders/place-order`, dashboard order creation) recalculate shipping through the same `ShippingRateService`. These endpoints belong to the Orders module and were **not** changed: they still take the snake_case keys `method_id` and `service_type`. Send the selected rate's `methodId` as `method_id` and its `serviceType` as `service_type`. The rate must be one of those returned for the **same destination**.
+Every flow (checkout rates, saving the cart rate, order calculate, order placement, express checkout, multi-destination orders, dashboard orders) builds the package from **this store's products** and calls the same `ShippingRateService`. Amounts sent by the client (`totalCharge`, `shippingCost`, handling fees) are never used for the charge.
+
+Product settings (Products API `freeShipping`, `fixedShippingCost`):
+
+| Product | Effect |
+| --- | --- |
+| `freeShipping: true` | Ships free: adds no weight, item count or charge to any method. Its price still counts in the order subtotal. |
+| `fixedShippingCost > 0` | Charged `fixedShippingCost x quantity` on every method (the `fixedProductCharge`). The method itself does not charge for it (no weight or item count). |
+| Other products | Charged by the method. |
+
+If every product is free-shipping or fixed-cost, methods add no charge of their own (`methodCharge: 0`); a free-shipping minimum still applies. FedEx is then not called, and each connected FedEx method returns one rate with `serviceType: "fedex_realtime"`.
+
+Method settings:
+
+| Setting | Effect |
+| --- | --- |
+| `freeShippingMinOrder` | Free shipping is offered only when the order subtotal (see below) reaches it. |
+| `flatRateType` | `per_order`: charged once; `per_item`: multiplied by the number of method-charged items. |
+| `chargeShippingBy` + `ranges` | Range matched on the method-charged weight (`by_weight`) or the order subtotal (`by_order_total`). |
+| `defaultShippingCost` + `rateDisplayType` | Used when no range matches: a fixed amount, or with `rateDisplayType: "percentage"` that percentage of the order subtotal. Without it the method is not offered when no range matches. |
+| `useDiscountedSubtotal` | The order subtotal used above is after the merchandise discount (coupon item discount and manual discount; never a shipping discount). |
+| `excludeFixedShippingProducts` | The order subtotal used above leaves out fixed-shipping-cost products (with their share of the discount). Their fixed charges are still added. |
+
+Zone handling fee (zone settings):
+
+| `handlingFeeType` | `handlingFeeAmountType: fixed` | `handlingFeeAmountType: percentage` |
+| --- | --- | --- |
+| `none` | no fee | no fee |
+| `single` | the amount, on every method | that % of the shipment's merchandise subtotal, the same on every method |
+| `per_method` | the amount, on every method | that % of each method's shipping charge (method + fixed product charges) |
+
+The fee is added once per shipment (per destination for multi-address orders), to every method including free shipping. A missing, zero or invalid configuration adds nothing. There is one fee amount per zone; per-method amounts are not stored.
+
+Currency: configured amounts (method, fixed product, fixed handling fee) are in the store's base currency (USD) and are converted to the checkout currency; FedEx rates come in the checkout currency. A conversion failure returns `SHIPPING_CURRENCY_CONVERSION_FAILED` with no rates. Amounts are rounded to 2 decimals, and the parts always add up to `totalCharge`.
+
+### 3.5 Saving the selected rate (storefront cart)
+
+`POST /api/web/cart/add/shipping-by-rate` (customer token or `X-Session-ID`, plus `X-Store-Hash`). The server re-quotes the selected method for the current cart and stores **its** total.
+
+```json
+{
+  "countryCode": "US", "state": "CA", "city": "Los Angeles", "zip": "90210",
+  "rate": { "methodId": 33, "serviceType": "flat_rate" },
+  "couponCode": "SAVE10"
+}
+```
+
+| Field | Notes |
+| --- | --- |
+| `countryCode` | Required, ISO-2. Older clients may send only `country` as an ISO-2 code. |
+| `methodId` or `rate.methodId` | Required: the rate's `methodId`. Legacy `method_id` / `rate.method_id` accepted. Another store's method is rejected (422). |
+| `serviceType` / `rate.serviceType` | Needed for FedEx (several services per method). Legacy `service_type` accepted. |
+| `methodType`, `totalCharge` | Accepted for compatibility but ignored: the charge is the server quote. |
+| `couponCode` | Optional, as in 3.1. |
+
+The whole rate object from 3.2 may be sent as `rate`. Response `201` (existing Cart API keys, unchanged):
+
+```json
+{
+  "status": true,
+  "message": "Shipping rate saved successfully.",
+  "data": {
+    "id": 296, "storeId": 4, "cartIds": [10, 11], "method_id": 33,
+    "country": "US", "state": "CA", "city": "Los Angeles", "zip": "90210",
+    "rate": { "method_id": 33, "service_type": "flat_rate", "method_type": "flat_rate", "total_charge": "8.00" }
+  }
+}
+```
+
+`GET /api/web/cart/get/shipping-by-rate` returns the same `data`. `rate.total_charge` is the full charge (handling fee included). Errors: `422` (validation, unavailable method, conversion failure) and `404` "Cart not found.".
+
+### 3.6 Order placement
+
+Order calculation and order placement (`/web/orders/order-calculate`, `/web/orders/place-order`, dashboard order creation) re-quote shipping through the same service with the order's own products, coupon and manual discount. Send the selected rate's `methodId` as `method_id` (or `methodId`) and its `serviceType` as `service_type` (or `serviceType`). The rate must be one of those returned for the **same destination**. Multi-address orders send `methodId` / `serviceType` / `destination` per destination; each destination is quoted as its own shipment and the merchandise discount is split across them by subtotal. The charged shipping is `totalCharge`.
+
+What the order keeps (historical record):
+
+| Record | Content |
+| --- | --- |
+| `orders.shipping_cost` | The charged shipping (`totalCharge`, handling fee included), in the order currency. |
+| `billing_information.shipping_data` | Snapshot of the matched rate when placed: `display_name`, `label`, `data`, `method_id`, `method_type`, `service_type`, `currency`, `total_charge`, `shipping_charge`, `handling_fee`, `show_handling_fee_separately`, `breakdown` (`method_charge`, `fixed_product_charge`, `handling_fee`) and `quoted_at`. Multi-address orders keep each destination's full rate on that destination's billing record. Dashboard orders with a custom amount (no server rate matched) keep only the label keys. |
+
+The snapshot is written once, at placement. Later changes to shipping settings, product shipping fields or FedEx rates do not change it, and no order path recalculates shipping from current settings; only an explicit dashboard edit of the shipping amount changes `shipping_cost`. Order API responses are unchanged: `billingInformation.shippingData` is still the display label string.
+
+Dashboard order creation: when a method is selected and the server quotes it, the server quote is charged, including a free (0) quote. The `shippingMethod.cost` sent by the dashboard is used only when no server rate matches (custom shipping).
 
 ---
 
@@ -546,7 +646,8 @@ Re-request rates whenever the country, state or postcode changes. A different po
   - A zone with `states` is read as a state zone.
   - `zone_type: "zip_range"` with `zip_ranges` is read as a ZIP zone.
 - **camelCase API (breaking for response readers):** every shipping response now has camelCase keys only. That covers zones, methods, the origin address, FedEx configuration and checkout rates. The old snake_case response keys (`zone_type`, `is_active`, `shipping_methods`, `display_name`, `total_charge`, `method_id`, `created_at`, ...) are no longer returned. Zone `zip_ranges` is now returned as `zipCodes`. Clients must read the camelCase keys. Old snake_case request keys are still accepted.
-- **Not changed:** database columns, stored enum values, endpoints, and the Orders and Cart APIs (`/web/orders/*`, `/web/cart/*shipping-rate*`). Those still use their existing keys.
+- **Not changed:** database columns, stored enum values, endpoints, and the Orders and Cart API **responses** (`/web/orders/*`, `/web/cart/*shipping-by-rate`). Those still use their existing keys. The cart save-rate request also accepts the camelCase rate keys (section 3.5).
+- **Shipping settings now affect the charge** (section 3.4): `useDiscountedSubtotal`, `excludeFixedShippingProducts`, `defaultShippingCost` / `rateDisplayType`, the zone handling-fee settings, and the product `freeShipping` / `fixedShippingCost` fields. Stores that configured these values will see different quotes. Rates gained `shippingCharge`, `handlingFee`, `showHandlingFeeSeparately` and `breakdown`; `totalCharge` remains the amount charged.
 - **Validation errors:** keyed by the camelCase field (`zoneType`, `zipCodes`, `displayName`, `ranges.0.upTo`, `destination.countryCode`, `addressLine1`, …) even when legacy snake_case keys were sent.
 - **Checkout when no shipping is available:** now HTTP 422 with `status: false` and `errorCode`, instead of HTTP 200 with `status: true` and `data.rates.success: false`. Success responses also gained `data.rates.zone.type`.
 - **Matching:**

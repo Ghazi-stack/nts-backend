@@ -4,12 +4,17 @@ namespace App\Services;
 
 use App\Models\Product;
 use App\Services\FedEx\ShippingRateService;
+use App\Services\Shipping\ShippingPackageBuilder;
 use RuntimeException;
 
 /** Recomputes a selected checkout shipping rate from tenant products and active server rates. */
 class CheckoutShippingQuoteService
 {
-    public function quote(int $storeId, string $currency, array $items, array $destination, mixed $methodId, ?string $serviceType = null): array
+    /**
+     * @param float $discount merchandise discount (base currency) for methods
+     *        that evaluate the discounted subtotal; 0 when there is none.
+     */
+    public function quote(int $storeId, string $currency, array $items, array $destination, mixed $methodId, ?string $serviceType = null, float $discount = 0.0): array
     {
         $destination['country_code'] = $destination['country_code'] ?? $destination['countryCode'] ?? null;
         $destination['postal_code'] = $destination['postal_code'] ?? $destination['postalCode'] ?? null;
@@ -21,35 +26,8 @@ class CheckoutShippingQuoteService
             throw new RuntimeException('A destination country is required to verify shipping.');
         }
 
-        $weight = 0.0;
-        $subtotal = 0.0;
-        $count = 0;
-        foreach ($items as $item) {
-            $productId = (int) ($item['product_id'] ?? 0);
-            $quantity = (int) ($item['quantity'] ?? 0);
-            if ($productId < 1 || $quantity < 1) {
-                throw new RuntimeException('Invalid product allocation for shipping quote.');
-            }
-            $product = Product::query()->where('store_id', $storeId)->find($productId);
-            if (!$product) throw new RuntimeException('A checkout product is unavailable for shipping quote.');
-
-            $price = $product->getAttribute('sale_price');
-            $subtotal += (float) ($price !== null ? $price : $product->getAttribute('price')) * $quantity;
-            $dimensions = $product->dimensions;
-            if (is_string($dimensions)) $dimensions = json_decode($dimensions, true) ?: [];
-            if (!is_array($dimensions)) $dimensions = [];
-            $productWeight = (float) ($product->getAttribute('weight') ?: ($dimensions['weight'] ?? 0));
-            $weight += $productWeight * $quantity;
-            $count += $quantity;
-        }
-
-        $package = [
-            'total_weight' => round($weight, 2),
-            'weight_unit' => 'LB',
-            'order_total' => round($subtotal, 2),
-            'item_count' => $count,
-            'package_value' => round($subtotal, 2),
-        ];
+        // Same package rules as every checkout path (store products only).
+        $package = app(ShippingPackageBuilder::class)->build($storeId, $items, $discount);
 
         $response = app(ShippingRateService::class)->getCheckoutShippingRates(
             $destination,

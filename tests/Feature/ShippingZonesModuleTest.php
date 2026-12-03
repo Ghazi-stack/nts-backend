@@ -128,8 +128,19 @@ class ShippingZonesModuleTest extends TestCase
             $table->unsignedBigInteger('product_id');
             $table->integer('quantity')->default(1);
             $table->boolean('isdraftcart')->default(false);
+            $table->text('quote_token')->nullable();
             $table->timestamps();
             $table->softDeletes();
+        });
+
+        // Current cart context (normal cart vs. active draft), as in the tenant schema.
+        $schema->create('user_cart_contexts', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('store_id');
+            $table->unsignedBigInteger('user_id')->nullable();
+            $table->string('session_id')->nullable();
+            $table->text('quote_token')->nullable();
+            $table->timestamps();
         });
 
         // Prices are configured and requested in USD: no conversion call.
@@ -283,19 +294,19 @@ class ShippingZonesModuleTest extends TestCase
             ->assertJsonPath('data.rates.success', true)
             ->assertJsonPath('data.rates.zone.name', 'LA')
             ->assertJsonPath('data.rates.zone.type', 'zip');
-        $names = collect($response->json('data.rates.rates'))->pluck('displayName')->all();
+        $names = collect($response->json('data.rates.rates'))->pluck('display_name')->all();
         $this->assertSame(['LA Courier'], $names, 'Methods must not be inherited from broader zones.');
-        $this->assertEquals(3, $response->json('data.rates.rates.0.totalCharge'));
+        $this->assertEquals(3, $response->json('data.rates.rates.0.total_charge'));
 
         $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '94105'])->assertOk()
             ->assertJsonPath('data.rates.zone.type', 'state')
-            ->assertJsonPath('data.rates.rates.0.displayName', 'California Standard');
+            ->assertJsonPath('data.rates.rates.0.display_name', 'California Standard');
         $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk()
             ->assertJsonPath('data.rates.zone.type', 'country')
-            ->assertJsonPath('data.rates.rates.0.displayName', 'US Standard');
+            ->assertJsonPath('data.rates.rates.0.display_name', 'US Standard');
         $this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->assertOk()
             ->assertJsonPath('data.rates.zone.type', 'rest_of_world')
-            ->assertJsonPath('data.rates.rates.0.displayName', 'International');
+            ->assertJsonPath('data.rates.rates.0.display_name', 'International');
     }
 
     public function test_zone_without_active_methods_blocks_shipping(): void
@@ -334,7 +345,7 @@ class ShippingZonesModuleTest extends TestCase
             ->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
 
         $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'], self::STORE_ID, ['orderTotal' => 150])
-            ->assertOk()->assertJsonPath('data.rates.rates.0.totalCharge', 0);
+            ->assertOk()->assertJsonPath('data.rates.rates.0.total_charge', 0);
     }
 
     public function test_storefront_cart_checkout_uses_zone_rates(): void
@@ -353,8 +364,8 @@ class ShippingZonesModuleTest extends TestCase
         ], $this->headers() + ['X-Session-ID' => 'guest-1'])
             ->assertOk()
             ->assertJsonPath('data.rates.zone.name', 'California')
-            ->assertJsonPath('data.rates.rates.0.displayName', 'California Standard')
-            ->assertJsonPath('data.package.itemCount', 2);
+            ->assertJsonPath('data.rates.rates.0.display_name', 'California Standard')
+            ->assertJsonPath('data.package.item_count', 2);
     }
 
     public function test_shipping_rate_service_used_by_order_creation_matches_zone(): void
@@ -404,7 +415,7 @@ class ShippingZonesModuleTest extends TestCase
         // Store 10 never matches store 11's zone (falls to its own ROW).
         $this->assertSame('Rest of World', $this->matcher()->match(self::STORE_ID, 'FR')->name);
         $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'])->assertOk()
-            ->assertJsonPath('data.rates.rates.0.displayName', 'International');
+            ->assertJsonPath('data.rates.rates.0.display_name', 'International');
         // Store 11 only sees its own zone.
         $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'], self::OTHER_STORE_ID)
             ->assertStatus(422)->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE');

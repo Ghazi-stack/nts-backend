@@ -110,8 +110,9 @@ class ShippingMethod extends Model
                             return (float) $range['cost'];
                         }
                     }
-                    // Koi range match NAHI hui => method SHOW nahi hoga
-                    return null;
+                    // No range matched: the default shipping cost applies
+                    // when configured, otherwise the method is not offered.
+                    return $this->defaultShippingCost($orderTotal);
                 }
 
                 // ── Ranges nahi hain to single weight_threshold logic ──
@@ -127,5 +128,44 @@ class ShippingMethod extends Model
             default:
                 return null;
         }
+    }
+
+    /**
+     * Ranges method fallback when no range matches: default_shipping_cost,
+     * as a fixed amount or (rate_display_type "percentage") as that
+     * percentage of the order total basis. Null when not configured.
+     */
+    public function defaultShippingCost(float $orderTotal): ?float
+    {
+        $default = $this->getAttribute('default_shipping_cost');
+        if ($default === null || $default === '' || !is_numeric($default) || (float) $default < 0) {
+            return null;
+        }
+
+        return $this->getAttribute('rate_display_type') === 'percentage'
+            ? round(max(0.0, $orderTotal) * (float) $default / 100, 2)
+            : (float) $default;
+    }
+
+    /**
+     * Subtotal this method evaluates its conditions on (free-shipping
+     * minimum, order-total ranges, percentage default cost):
+     *  - use_discounted_subtotal: after the merchandise discount;
+     *  - exclude_fixed_shipping_products: without the value of products
+     *    that carry their own fixed shipping cost (their discount share is
+     *    removed too when the discounted subtotal is used).
+     */
+    public function conditionSubtotal(float $subtotal, float $discountedSubtotal, float $fixedProductsValue): float
+    {
+        $subtotal = max(0.0, $subtotal);
+        $discountedSubtotal = min($subtotal, max(0.0, $discountedSubtotal));
+        $basis = $this->use_discounted_subtotal ? $discountedSubtotal : $subtotal;
+
+        if ($this->exclude_fixed_shipping_products && $fixedProductsValue > 0 && $subtotal > 0) {
+            $share = min(1.0, $fixedProductsValue / $subtotal);
+            $basis -= $this->use_discounted_subtotal ? $discountedSubtotal * $share : min($fixedProductsValue, $subtotal);
+        }
+
+        return round(max(0.0, $basis), 2);
     }
 }
