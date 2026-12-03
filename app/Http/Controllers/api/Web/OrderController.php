@@ -7993,6 +7993,11 @@ class OrderController extends Controller
                     'session_id' => null,
                     'quote_token' => $quoteToken,
                     'cart_ids' => $cartIds,
+                    // The selected shipping method (order-calculate's method_id).
+                    'shipping_method_id' => \App\Models\ShippingMethod::idForStore(
+                        $validated['method_id'] ?? $shippingMethod['method_id'] ?? null,
+                        (int) $storeId
+                    ),
                     'country' => $shippingFormData['country'] ?? null,
                     'state' => $shippingFormData['state'] ?? null,
                     'city' => $shippingFormData['city'] ?? null,
@@ -9458,6 +9463,11 @@ class OrderController extends Controller
                         'session_id'   => $sessionId,
                         'quote_token' => $quoteToken,
                         'cart_ids'     => $cartIds,
+                        // The selected shipping method (order-calculate's method_id).
+                        'shipping_method_id' => \App\Models\ShippingMethod::idForStore(
+                            $shippingMethod['method_id'] ?? $shippingMethodId,
+                            (int) $storeId
+                        ),
                         'country'      => $billingInput['country'] ?? null,
                         'state'        => $billingInput['state'] ?? null,
                         'city'         => $billingInput['city'] ?? null,
@@ -11328,6 +11338,11 @@ class OrderController extends Controller
                         'session_id'   => $sessionId,
                         'quote_token'  => $quoteToken,
                         'cart_ids'     => $cartIds,
+                        // The selected shipping method (order-calculate's method_id).
+                        'shipping_method_id' => \App\Models\ShippingMethod::idForStore(
+                            $validated['method_id'] ?? $shippingMethod['method_id'] ?? $shippingMethodId,
+                            (int) $storeId
+                        ),
                         'country'      => $shippingAddress['country'] ?? $billingInput['country'] ?? null,
                         'state'        => $shippingAddress['state'] ?? $billingInput['state'] ?? null,
                         'city'         => $shippingAddress['city'] ?? $billingInput['city'] ?? null,

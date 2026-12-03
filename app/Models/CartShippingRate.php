@@ -13,6 +13,9 @@ class CartShippingRate extends Model
         'session_id',
         'quote_token',
         'cart_ids',
+        // shipping_methods.id the rate was chosen from (the method_id that
+        // order-calculate expects). Null for rows saved before it existed.
+        'shipping_method_id',
         'country',
         'state',
         'city',
@@ -24,6 +27,7 @@ class CartShippingRate extends Model
 
     protected $casts = [
         'cart_ids'     => 'array',
+        'shipping_method_id' => 'integer',
         'total_charge' => 'float',
     ];
 }

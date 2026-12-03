@@ -26,6 +26,27 @@ class ShippingMethod extends Model
     {
         return $query->where('is_active', true);
     }
+    /**
+     * The id when it is one of this store's shipping methods, else null.
+     * Used to accept a client-supplied method_id without trusting it.
+     */
+    public static function idForStore(mixed $methodId, int $storeId): ?int
+    {
+        if (is_string($methodId)) {
+            $methodId = trim($methodId);
+        }
+        if ($methodId === null || $methodId === '' || !is_numeric($methodId) || (int) $methodId < 1) {
+            return null;
+        }
+
+        $id = static::query()
+            ->where('store_id', $storeId)
+            ->whereKey((int) $methodId)
+            ->value('id');
+
+        return $id !== null ? (int) $id : null;
+    }
+
     public function isFedexRealtime(): bool
     {
         return $this->method_type === 'fedex_realtime';

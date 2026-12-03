@@ -2469,12 +2469,30 @@ class CartController extends Controller
                 'service_type' => 'nullable|string',
                 'method_type' => 'nullable|string',
                 'total_charge' => 'nullable|numeric',
+                // shipping_methods.id of the chosen rate (rates' method_id).
+                'method_id' => 'nullable|integer',
 
                 'rate' => 'nullable|array',
                 'rate.service_type' => 'nullable|string',
                 'rate.method_type' => 'nullable|string',
                 'rate.total_charge' => 'nullable|numeric',
+                'rate.method_id' => 'nullable|integer',
             ]);
+
+            // The method must be one of this store's shipping methods.
+            $requestedMethodId = $validated['method_id']
+                ?? data_get($validated, 'rate.method_id');
+            $shippingMethodId = null;
+            if ($requestedMethodId !== null) {
+                $shippingMethodId = \App\Models\ShippingMethod::idForStore($requestedMethodId, (int) $storeId);
+                if ($shippingMethodId === null) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'Validation failed',
+                        'errors'  => ['method_id' => ['The selected shipping method is not available for this store.']],
+                    ], 422);
+                }
+            }
 
             $serviceType = $validated['service_type']
                 ?? data_get($validated, 'rate.service_type');
@@ -2577,6 +2595,8 @@ class CartController extends Controller
                 'session_id'   => $sessionId,
                 'quote_token'  => $quoteToken,
                 'cart_ids'     => $cartIds,
+                // A new rate replaces the previous one, method included.
+                'shipping_method_id' => $shippingMethodId,
                 'country'      => $validated['country'] ?? null,
                 'state'        => $validated['state'] ?? null,
                 'city'         => $validated['city'] ?? null,
@@ -2610,20 +2630,7 @@ class CartController extends Controller
             return response()->json([
                 'status'  => true,
                 'message' => 'Shipping rate saved successfully.',
-                'data'    => [
-                    'id'      => $shippingRate->id,
-                    'storeId' => $shippingRate->store_id,
-                    'cartIds' => $shippingRate->cart_ids,
-                    'country' => $shippingRate->country,
-                    'state'   => $shippingRate->state,
-                    'city'    => $shippingRate->city,
-                    'zip'     => $shippingRate->zip,
-                    'rate'    => [
-                        'service_type' => $shippingRate->service_type,
-                        'method_type'  => $shippingRate->method_type,
-                        'total_charge' => $shippingRate->total_charge,
-                    ],
-                ],
+                'data'    => $this->shippingRateData($shippingRate),
             ], 201);
         } catch (ValidationException $e) {
 
@@ -2804,20 +2811,7 @@ class CartController extends Controller
             return response()->json([
                 'status'  => true,
                 'message' => 'Shipping rate fetched successfully.',
-                'data'    => [
-                    'id'      => $shippingRate->id,
-                    'storeId' => $shippingRate->store_id,
-                    'cartIds' => $shippingRate->cart_ids,
-                    'country' => $shippingRate->country,
-                    'state'   => $shippingRate->state,
-                    'city'    => $shippingRate->city,
-                    'zip'     => $shippingRate->zip,
-                    'rate'    => [
-                        'service_type' => $shippingRate->service_type,
-                        'method_type'  => $shippingRate->method_type,
-                        'total_charge' => $shippingRate->total_charge,
-                    ],
-                ],
+                'data'    => $this->shippingRateData($shippingRate),
             ], 200);
         } catch (\Exception $e) {
 
@@ -2827,6 +2821,35 @@ class CartController extends Controller
                 'error'   => $e->getMessage(),
             ], 500);
         }
+    }
+
+    /**
+     * Saved shipping rate in the existing response shape, plus method_id:
+     * the shipping_methods.id the rate was chosen from, which order-calculate
+     * expects as its method_id (not this record's id). Returned both at the
+     * top level and inside rate, like the rates list. Null for rates saved
+     * before the method was recorded.
+     */
+    private function shippingRateData(CartShippingRate $shippingRate): array
+    {
+        $methodId = $shippingRate->shipping_method_id;
+
+        return [
+            'id'        => $shippingRate->id,
+            'storeId'   => $shippingRate->store_id,
+            'cartIds'   => $shippingRate->cart_ids,
+            'method_id' => $methodId,
+            'country'   => $shippingRate->country,
+            'state'     => $shippingRate->state,
+            'city'      => $shippingRate->city,
+            'zip'       => $shippingRate->zip,
+            'rate'      => [
+                'method_id'    => $methodId,
+                'service_type' => $shippingRate->service_type,
+                'method_type'  => $shippingRate->method_type,
+                'total_charge' => $shippingRate->total_charge,
+            ],
+        ];
     }
 
 
