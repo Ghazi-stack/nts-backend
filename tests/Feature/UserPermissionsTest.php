@@ -1,0 +1,411 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Http\Middleware\CheckPermission;
+use App\Models\CentralUser;
+use Database\Seeders\PermissionSeeder;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Laravel\Sanctum\Sanctum;
+use Tests\TestCase;
+
+/**
+ * BigCommerce-style user permissions: the store owner implicitly has every
+ * permission, granular permissions (Edit / Delete ...) are enforced on top of
+ * the "Manage" permission, user management requires the Users permissions,
+ * and staff accounts can no longer be created anonymously.
+ *
+ * sqlite in-memory central database only. No real database is touched.
+ */
+class UserPermissionsTest extends TestCase
+{
+    private const STORE_ID = 1;
+    private const STORE_HASH = 'store-abc123def456';
+
+    private CentralUser $owner;
+    private CentralUser $staff;
+    private CentralUser $other;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // Both connections are in-memory, so nothing (including the staff log
+        // written on the tenant connection) can reach a real database.
+        config([
+            'database.connections.central' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
+            'database.connections.tenant'  => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
+        ]);
+        DB::purge('central');
+        DB::purge('tenant');
+
+        $schema = Schema::connection('central');
+
+        $schema->create('users', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('email')->unique();
+            $table->string('phone_number')->nullable();
+            $table->integer('userRole')->default(3);
+            $table->string('password');
+            $table->rememberToken();
+            $table->timestamps();
+        });
+
+        $schema->create('stores', function (Blueprint $table) {
+            $table->id();
+            $table->string('name')->nullable();
+            $table->unsignedBigInteger('user_id');
+            $table->string('store_hash');
+            $table->unsignedBigInteger('legacy_store_id')->nullable();
+            $table->string('provisioning_status')->default('active');
+            $table->timestamps();
+        });
+
+        $schema->create('store_user', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('user_id');
+            $table->unsignedBigInteger('store_id');
+            $table->timestamps();
+        });
+
+        $schema->create('permissions', function (Blueprint $table) {
+            $table->id();
+            $table->string('group');
+            $table->string('name');
+            $table->string('label');
+            $table->string('slug')->unique();
+            $table->integer('sort_order')->default(0);
+            $table->timestamps();
+        });
+
+        $schema->create('user_permissions', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('user_id');
+            $table->unsignedBigInteger('permission_id');
+            $table->unsignedBigInteger('store_id');
+            $table->timestamps();
+        });
+
+        (new PermissionSeeder())->run();
+
+        $this->owner = $this->user('owner@example.com', 1);
+        $this->staff = $this->user('staff@example.com', 3);
+        $this->other = $this->user('other@example.com', 3);
+
+        DB::connection('central')->table('stores')->insert([
+            'id' => self::STORE_ID,
+            'name' => 'Store',
+            'user_id' => $this->owner->id,
+            'store_hash' => self::STORE_HASH,
+            'legacy_store_id' => 100,
+            'provisioning_status' => 'active',
+        ]);
+
+        foreach ([$this->staff, $this->other] as $member) {
+            DB::connection('central')->table('store_user')->insert([
+                'user_id' => $member->id,
+                'store_id' => self::STORE_ID,
+            ]);
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private function user(string $email, int $role): CentralUser
+    {
+        return CentralUser::on('central')->create([
+            'name' => $email,
+            'email' => $email,
+            'password' => 'secret123',
+            'userRole' => $role,
+        ]);
+    }
+
+    private function grant(CentralUser $user, array $names): void
+    {
+        $ids = DB::connection('central')->table('permissions')->whereIn('name', $names)->pluck('id');
+
+        foreach ($ids as $id) {
+            DB::connection('central')->table('user_permissions')->insert([
+                'user_id' => $user->id,
+                'permission_id' => $id,
+                'store_id' => self::STORE_ID,
+            ]);
+        }
+    }
+
+    private function permissionId(string $name): int
+    {
+        return (int) DB::connection('central')->table('permissions')->where('name', $name)->value('id');
+    }
+
+    /** Runs CheckPermission with the given names and returns the status code. */
+    private function middleware(CentralUser $user, string ...$names): int
+    {
+        Sanctum::actingAs($user, ['*'], 'sanctum');
+
+        $request = Request::create('/test', 'GET');
+        $request->attributes->set('tenant_store', (object) ['id' => self::STORE_ID, 'user_id' => $this->owner->id]);
+
+        $response = (new CheckPermission())->handle($request, fn () => response()->json(['ok' => true]), ...$names);
+
+        return $response->getStatusCode();
+    }
+
+    private function headers(): array
+    {
+        return ['x-store-hash' => self::STORE_HASH];
+    }
+
+    // Real store.hash resolution; only the tenant database connection is skipped.
+    private function dashboard(): self
+    {
+        return $this->withoutMiddleware([\App\Http\Middleware\ConnectTenantDatabase::class]);
+    }
+
+    // ------------------------------------------------------------------ seeder
+
+    public function test_seeder_names_and_slugs_are_unique_and_rerunnable(): void
+    {
+        $central = DB::connection('central');
+        $count = $central->table('permissions')->count();
+
+        (new PermissionSeeder())->run();
+
+        $this->assertSame($count, $central->table('permissions')->count());
+        $this->assertSame($count, $central->table('permissions')->distinct()->count('name'));
+        $this->assertSame('Manage Products', $central->table('permissions')->where('name', 'all_products')->value('label'));
+    }
+
+    public function test_seeder_keeps_only_bigcommerce_permissions_and_removes_old_extras(): void
+    {
+        $central = DB::connection('central');
+
+        // An old non-BigCommerce permission, assigned to a staff member.
+        $oldId = $central->table('permissions')->insertGetId([
+            'group' => 'orders', 'name' => 'shipments', 'label' => 'Shipments',
+            'slug' => '/manage/orders/shipments', 'sort_order' => 6,
+        ]);
+        $this->grant($this->staff, ['shipments', 'all_orders']);
+
+        (new PermissionSeeder())->run();
+
+        $this->assertSame(124, $central->table('permissions')->count());
+        $this->assertFalse($central->table('permissions')->where('id', $oldId)->exists());
+        $this->assertFalse($central->table('user_permissions')->where('permission_id', $oldId)->exists());
+        // Assignments of kept permissions stay.
+        $this->assertTrue($central->table('user_permissions')
+            ->where('user_id', $this->staff->id)
+            ->where('permission_id', $this->permissionId('all_orders'))
+            ->exists());
+    }
+
+    public function test_seeder_uses_the_three_bigcommerce_role_groups(): void
+    {
+        $central = DB::connection('central');
+
+        $this->assertSame(30, $central->table('permissions')->where('group', 'sales_staff')->count());
+        $this->assertSame(54, $central->table('permissions')->where('group', 'sales_manager')->count());
+        $this->assertSame(40, $central->table('permissions')->where('group', 'system_admin')->count());
+
+        $this->assertSame(
+            ['sales_manager', 'sales_staff', 'system_admin'],
+            $central->table('permissions')->distinct()->orderBy('group')->pluck('group')->all()
+        );
+        $this->assertSame('sales_staff', $central->table('permissions')->where('name', 'all_orders')->value('group'));
+        $this->assertSame('sales_manager', $central->table('permissions')->where('name', 'all_products')->value('group'));
+        $this->assertSame('system_admin', $central->table('permissions')->where('name', 'manage_users')->value('group'));
+        $this->assertSame('Approve Selected', $central->table('permissions')->where('name', 'approve_reviews')->value('label'));
+    }
+
+    // ----------------------------------------------------------- store profile
+
+    public function test_store_profile_uses_the_central_store_not_the_legacy_id(): void
+    {
+        // Store 2's legacy ID equals store 1's central ID: the old lookup
+        // (Store::find(legacy ID)) returned store 1 for a store 2 request.
+        DB::connection('central')->table('stores')->insert([
+            'id' => 2,
+            'name' => 'Second Store',
+            'user_id' => $this->owner->id,
+            'store_hash' => 'store-second000001',
+            'legacy_store_id' => self::STORE_ID,
+            'provisioning_status' => 'active',
+        ]);
+        $this->addStoreProfileColumns();
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+
+        $this->withoutMiddleware([
+            \App\Http\Middleware\ConnectTenantDatabase::class,
+            \App\Http\Middleware\ResolveDashboardTenant::class,
+        ])->getJson('/api/dashboard/settings/store-profile', ['x-store-hash' => 'store-second000001'])
+            ->assertOk()
+            ->assertJsonPath('data.id', 2)
+            ->assertJsonPath('data.store_name', 'Second Store');
+    }
+
+    private function addStoreProfileColumns(): void
+    {
+        Schema::connection('central')->table('stores', function (Blueprint $table) {
+            $table->string('base_url')->nullable();
+            $table->text('store_address')->nullable();
+            $table->text('store_address_full')->nullable();
+            $table->string('address_type')->nullable();
+            $table->string('email')->nullable();
+            $table->string('phone')->nullable();
+        });
+    }
+
+    // -------------------------------------------------------------- middleware
+
+    public function test_store_owner_has_every_permission_without_assignments(): void
+    {
+        $this->assertSame(200, $this->middleware($this->owner, 'edit_products'));
+        $this->assertSame(200, $this->middleware($this->owner, 'delete_users'));
+    }
+
+    public function test_manage_permission_alone_does_not_allow_edit_or_delete(): void
+    {
+        $this->grant($this->staff, ['all_products']);
+
+        $this->assertSame(200, $this->middleware($this->staff, 'all_products'));
+        $this->assertSame(403, $this->middleware($this->staff, 'edit_products'));
+        $this->assertSame(403, $this->middleware($this->staff, 'delete_products'));
+    }
+
+    public function test_granular_permission_allows_its_action(): void
+    {
+        $this->grant($this->staff, ['all_products', 'edit_products']);
+
+        $this->assertSame(200, $this->middleware($this->staff, 'edit_products'));
+        $this->assertSame(403, $this->middleware($this->staff, 'delete_products'));
+    }
+
+    public function test_approve_selected_allows_review_approval_route_permissions(): void
+    {
+        $this->grant($this->staff, ['reviews', 'approve_reviews']);
+
+        $this->assertSame(200, $this->middleware($this->staff, 'edit_reviews', 'approve_reviews'));
+        $this->assertSame(403, $this->middleware($this->staff, 'edit_reviews'));
+    }
+
+    public function test_several_names_mean_any_of_them(): void
+    {
+        $this->grant($this->staff, ['all_products']);
+
+        $this->assertSame(200, $this->middleware($this->staff, 'all_orders', 'all_products'));
+    }
+
+    public function test_customers_are_always_denied(): void
+    {
+        $customer = $this->user('customer@example.com', 2);
+
+        $this->assertSame(403, $this->middleware($customer, 'all_products'));
+    }
+
+    // ------------------------------------------------------- user permissions
+
+    public function test_assigning_permissions_requires_edit_users(): void
+    {
+        Sanctum::actingAs($this->staff, ['*'], 'sanctum');
+
+        $this->dashboard()->postJson('/api/dashboard/permissions/assign/' . $this->other->id, [
+            'permissions' => [$this->permissionId('all_orders')],
+        ], $this->headers())->assertStatus(403);
+    }
+
+    public function test_user_with_edit_users_can_assign_new_central_permissions(): void
+    {
+        $this->grant($this->staff, ['edit_users']);
+        Sanctum::actingAs($this->staff, ['*'], 'sanctum');
+
+        $ids = [$this->permissionId('all_orders'), $this->permissionId('refund_orders')];
+
+        $this->dashboard()->postJson('/api/dashboard/permissions/assign/' . $this->other->id, [
+            'permissions' => $ids,
+        ], $this->headers())->assertOk()->assertJson(['status' => true]);
+
+        $this->assertSame(
+            $ids,
+            DB::connection('central')->table('user_permissions')
+                ->where('user_id', $this->other->id)->where('store_id', self::STORE_ID)
+                ->orderBy('permission_id')->pluck('permission_id')->map(fn ($id) => (int) $id)->all()
+        );
+    }
+
+    public function test_store_owner_permissions_cannot_be_changed(): void
+    {
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+
+        $this->dashboard()->postJson('/api/dashboard/permissions/assign/' . $this->owner->id, [
+            'permissions' => [$this->permissionId('all_orders')],
+        ], $this->headers())->assertStatus(422);
+    }
+
+    public function test_cannot_assign_permissions_to_a_user_outside_the_store(): void
+    {
+        $outsider = $this->user('outsider@example.com', 3);
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+
+        $this->dashboard()->postJson('/api/dashboard/permissions/assign/' . $outsider->id, [
+            'permissions' => [$this->permissionId('all_orders')],
+        ], $this->headers())->assertStatus(404);
+    }
+
+    public function test_viewing_a_users_permissions_requires_manage_users(): void
+    {
+        Sanctum::actingAs($this->staff, ['*'], 'sanctum');
+        $this->dashboard()->getJson('/api/dashboard/permissions/user/' . $this->other->id, $this->headers())->assertStatus(403);
+
+        $this->grant($this->staff, ['manage_users']);
+        $this->dashboard()->getJson('/api/dashboard/permissions/user/' . $this->other->id, $this->headers())->assertOk();
+    }
+
+    public function test_my_permissions_returns_every_permission_for_the_owner(): void
+    {
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+
+        $groups = $this->dashboard()->getJson('/api/dashboard/permissions/my', $this->headers())
+            ->assertOk()
+            ->json('data');
+
+        $total = collect($groups)->sum(fn ($g) => count($g['permissions']));
+
+        $this->assertSame(DB::connection('central')->table('permissions')->count(), $total);
+    }
+
+    // ----------------------------------------------------- staff registration
+
+    private function staffPayload(): array
+    {
+        return [
+            'firstName' => 'New',
+            'email' => 'new.staff@example.com',
+            'userRole' => 3,
+            'permissions' => [$this->permissionId('all_orders')],
+        ];
+    }
+
+    public function test_anonymous_caller_cannot_create_staff(): void
+    {
+        $this->dashboard()->postJson('/api/dashboard/user/register', $this->staffPayload(), ['x-store-hash' => self::STORE_HASH])
+            ->assertStatus(401);
+
+        $this->assertFalse(DB::connection('central')->table('users')->where('email', 'new.staff@example.com')->exists());
+    }
+
+    public function test_staff_without_add_users_cannot_create_staff(): void
+    {
+        $this->grant($this->staff, ['all_orders']);
+        Sanctum::actingAs($this->staff, ['*'], 'sanctum');
+
+        $this->dashboard()->postJson('/api/dashboard/user/register', $this->staffPayload(), ['x-store-hash' => self::STORE_HASH])
+            ->assertStatus(403);
+
+        $this->assertFalse(DB::connection('central')->table('users')->where('email', 'new.staff@example.com')->exists());
+    }
+}

@@ -294,30 +294,30 @@ Route::prefix('dashboard')->middleware([
     // Route::get('/staff-logs', [StaffLogController::class, 'index']);
 
     Route::get('/staff-logs', [StaffLogController::class, 'index'])
-        ->middleware(['store.hash', 'tenant.dashboard']);
+        ->middleware(['store.hash', 'tenant.dashboard', 'permission:store_log']);
     Route::get('/staff-logs/{id}', [StaffLogController::class, 'show'])
         ->whereNumber('id')
-        ->middleware(['store.hash', 'tenant.dashboard']);
+        ->middleware(['store.hash', 'tenant.dashboard', 'permission:store_log']);
     Route::get('/system-logs', [StaffLogController::class, 'systemLogs'])
-        ->middleware(['store.hash', 'tenant.dashboard']);
+        ->middleware(['store.hash', 'tenant.dashboard', 'permission:store_log']);
     Route::get('/system-logs/{id}', [StaffLogController::class, 'systemLogShow'])
-        ->middleware(['store.hash', 'tenant.dashboard']);
+        ->middleware(['store.hash', 'tenant.dashboard', 'permission:store_log']);
 
     // Route::get('/admin-users', [AuthController::class, 'getAdminUsers']);
     // Route::get('/admin-users/{id}', [AuthController::class, 'getAdminUser']);
     // Route::put('/admin-users/{id}', [AuthController::class, 'updateAdminUser']);
     // Route::delete('/admin-users/{id}', [AuthController::class, 'deleteAdminUser']);
     Route::get('/admin-users', [AuthController::class, 'getAdminUsers'])
-        ->middleware(['store.hash', 'tenant.dashboard']);
+        ->middleware(['store.hash', 'tenant.dashboard', 'permission:manage_users']);
 
     Route::get('/admin-users/{id}', [AuthController::class, 'getAdminUser'])
-        ->middleware(['store.hash', 'tenant.dashboard']);
+        ->middleware(['store.hash', 'tenant.dashboard', 'permission:manage_users,edit_users']);
 
     Route::put('/admin-users/{id}', [AuthController::class, 'updateAdminUser'])
-        ->middleware(['store.hash', 'tenant.dashboard']);
+        ->middleware(['store.hash', 'tenant.dashboard', 'permission:edit_users']);
 
     Route::delete('/admin-users/{id}', [AuthController::class, 'deleteAdminUser'])
-        ->middleware(['store.hash', 'tenant.dashboard']);
+        ->middleware(['store.hash', 'tenant.dashboard', 'permission:delete_users']);
 
     // Route::post('/login-as-customer', [AuthController::class, 'loginAsCustomer']);
 
@@ -328,7 +328,7 @@ Route::prefix('dashboard')->middleware([
         ->middleware(['store.hash', 'tenant.dashboard']);
 
     Route::post('/login-as-customer', [AuthController::class, 'loginAsCustomer'])
-        ->middleware(['store.hash', 'tenant.dashboard']);
+        ->middleware(['store.hash', 'tenant.dashboard', 'permission:edit_customers']);
 
     // Store Management (no permission needed — store selection)
     Route::prefix('stores')->controller(StoreController::class)->group(function () {
@@ -362,14 +362,14 @@ Route::prefix('dashboard')->middleware([
 
         Route::get('/dashboard/overview', 'overview');
         Route::get('/show-order/{id}', 'show');
-        Route::patch('/update-status/{id}', 'updateOrderStatus');
+        Route::patch('/update-status/{id}', 'updateOrderStatus')->middleware('permission:edit_orders');
         Route::get('/export-orders', 'exportToExcel');
         Route::get('/get-notes/{orderId}', 'getOrderNotes');
         //  Route::get('/search-advanced', 'advancedOrderSearch');
-        Route::put('/update-order/{id}', 'updateFromDashboard');
+        Route::put('/update-order/{id}', 'updateFromDashboard')->middleware('permission:edit_orders');
         Route::get('/invoice/{ids}', 'downloadInvoice');
         Route::post('/resend-invoice/{id}', 'resendInvoice');
-        Route::post('/refund/{id}', 'refund');
+        Route::post('/refund/{id}', 'refund')->middleware('permission:refund_orders');
         Route::get('/timeline/{id}', 'getOrderTimeline');
         Route::get('/customer-by-order/{orderId}', 'getCustomerByOrder');
         Route::get('/send-payment-invoice/{id}', 'sendPaymentInvoice');
@@ -398,57 +398,58 @@ Route::prefix('dashboard')->middleware([
 
     // Orders — Draft
     Route::prefix('orders')->middleware('store.hash', 'tenant.dashboard')->controller(OrderController::class)->group(function () {
-        Route::get('/list-orders', 'index');
-        Route::get('/list-drafts', 'listDraftOrders');
-        Route::post('/create-draft', 'createDraftOrder');
-        Route::get('/get-draft-order', 'getDraftOrders');
+        Route::get('/list-orders', 'index')->middleware('permission:all_orders');
+        Route::get('/list-drafts', 'listDraftOrders')->middleware('permission:all_orders');
+        Route::post('/create-draft', 'createDraftOrder')->middleware('permission:add_order');
+        Route::get('/get-draft-order', 'getDraftOrders')->middleware('permission:all_orders');
     });
 
     // Orders — Shipments
-    Route::prefix('shipments')->middleware(['store.hash', 'tenant.dashboard', 'permission:shipments'])->controller(ShipmentController::class)->group(function () {
-        Route::post('/add-shipment', 'store');
-        Route::put('/update-shipment/{id}', 'update');
-        Route::delete('/destroy-shipment', 'destroy');
+    // BigCommerce: Manage Orders includes viewing shipments; changing them is Edit Orders.
+    Route::prefix('shipments')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_orders'])->controller(ShipmentController::class)->group(function () {
+        Route::post('/add-shipment', 'store')->middleware('permission:edit_orders');
+        Route::put('/update-shipment/{id}', 'update')->middleware('permission:edit_orders');
+        Route::delete('/destroy-shipment', 'destroy')->middleware('permission:edit_orders');
         Route::get('/packing-slip/{ids}', 'printPackingSlip');
         Route::post('/advanced-search', 'advancedSearch');
         Route::get('/export-csv', 'exportCSV');
     });
     Route::prefix('shipments')->middleware(['store.hash', 'tenant.dashboard'])->controller(ShipmentController::class)->group(function () {
-        Route::get('/list-shipment', 'index');
-        Route::get('/get-shipment/{id}', 'show');
-        Route::get('/shipment-by-order', 'getShipmentByOrderId');
+        Route::get('/list-shipment', 'index')->middleware('permission:all_orders');
+        Route::get('/get-shipment/{id}', 'show')->middleware('permission:all_orders');
+        Route::get('/shipment-by-order', 'getShipmentByOrderId')->middleware('permission:all_orders');
     });
 
     // Orders — Return Request
     Route::prefix('orders')->middleware(['store.hash', 'tenant.dashboard'])->controller(OrderController::class)->group(function () {
-        Route::get('admin-return-requests', [OrderController::class, 'listReturnRequestsForAdmin']);
+        Route::get('admin-return-requests', [OrderController::class, 'listReturnRequestsForAdmin'])->middleware('permission:return_request');
     });
 
     // Orders — Tracking
-    Route::prefix('orders-tracking')->middleware(['store.hash', 'tenant.dashboard', 'permission:shipments'])->controller(OrderTrackingImportController::class)->group(function () {
-        Route::post('/tracking/import', 'import');
+    Route::prefix('orders-tracking')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_orders'])->controller(OrderTrackingImportController::class)->group(function () {
+        Route::post('/tracking/import', 'import')->middleware('permission:import_tracking_numbers');
         Route::get('/tracking/template', 'template');
         Route::get('/tracking/export', 'export');
-        Route::post('/{order}/tracking', 'setSingle');
+        Route::post('/{order}/tracking', 'setSingle')->middleware('permission:edit_orders');
     });
 
     // Order Items
     Route::prefix('order-items')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_orders'])->controller(OrderItemController::class)->group(function () {
-        Route::post('/add/{orderId}', 'store');
-        Route::put('/update/{id}', 'update');
-        Route::delete('/delete/{id}', 'destroy');
+        Route::post('/add/{orderId}', 'store')->middleware('permission:edit_orders');
+        Route::put('/update/{id}', 'update')->middleware('permission:edit_orders');
+        Route::delete('/delete/{id}', 'destroy')->middleware('permission:edit_orders');
     });
     Route::prefix('order-items')->middleware(['store.hash', 'tenant.dashboard'])->controller(OrderItemController::class)->group(function () {
-        Route::get('/{orderId}', 'index');
+        Route::get('/{orderId}', 'index')->middleware('permission:all_orders');
     });
 
     // ===================== PRODUCTS =====================
     Route::prefix('products')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_products'])->controller(ProductController::class)->group(function () {
-        Route::put('/update-product', 'updateProduct');
-        Route::post('/update-single-product/{id}', 'updateSingleProduct');
+        Route::put('/update-product', 'updateProduct')->middleware('permission:edit_products');
+        Route::post('/update-single-product/{id}', 'updateSingleProduct')->middleware('permission:edit_products');
         Route::get('/product/{id}', 'show');
-        Route::delete('/delete-product/categories', 'destroyProductCategories');
-        Route::delete('/delete-product/{id?}', 'destroyProduct');
+        Route::delete('/delete-product/categories', 'destroyProductCategories')->middleware('permission:delete_products');
+        Route::delete('/delete-product/{id?}', 'destroyProduct')->middleware('permission:delete_products');
     });
     Route::prefix('products')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_products'])->controller(ProductController::class)->group(function () {
         Route::get('/products-list', 'index');
@@ -464,7 +465,7 @@ Route::prefix('dashboard')->middleware([
     });
 
     // Products — Search
-    Route::prefix('products')->middleware(['store.hash', 'tenant.dashboard', 'permission:search_products'])->controller(ProductController::class)->group(function () {
+    Route::prefix('products')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_products'])->controller(ProductController::class)->group(function () {
         Route::get('/search-product', 'searchProduct');
         // Route::post('/advanced-search', 'searchAdvanced');
     });
@@ -483,12 +484,12 @@ Route::prefix('dashboard')->middleware([
 
     // Products — Categories
     Route::prefix('categories')->middleware(['store.hash', 'tenant.dashboard', 'permission:categories'])->controller(CategoryController::class)->group(function () {
-        Route::post('/add-categories', 'storeCategory');
-        Route::put('/update-category/{id}', 'updateSingleCategory');
-        Route::put('/update-bulk-category', 'updateBulkCategory');
-        Route::delete('/delete-categories', 'destroyCategory');
-        Route::delete('/delete-subcategories/{id}', 'destroyOnlySubcategories');
-        Route::post('/update-categorySingle/{id}', 'updateCategoryExtras');
+        Route::post('/add-categories', 'storeCategory')->middleware('permission:create_categories');
+        Route::put('/update-category/{id}', 'updateSingleCategory')->middleware('permission:edit_categories');
+        Route::put('/update-bulk-category', 'updateBulkCategory')->middleware('permission:edit_categories');
+        Route::delete('/delete-categories', 'destroyCategory')->middleware('permission:delete_categories');
+        Route::delete('/delete-subcategories/{id}', 'destroyOnlySubcategories')->middleware('permission:delete_categories');
+        Route::post('/update-categorySingle/{id}', 'updateCategoryExtras')->middleware('permission:edit_categories');
     });
     Route::prefix('categories')->middleware(['store.hash', 'tenant.dashboard', 'permission:categories'])->controller(CategoryController::class)->group(function () {
         Route::get('/list-categories', 'listCategory');
@@ -499,12 +500,12 @@ Route::prefix('dashboard')->middleware([
     // Products — Reviews
 
     Route::prefix('reviews')->middleware(['store.hash', 'tenant.dashboard', 'permission:reviews'])->controller(ReviewController::class)->group(function () {
-        Route::put('/update-review/{id}', 'update');
-        Route::put('/bulk-status-review', 'bulkStatusUpdate');
-        Route::post('/approve', 'approveSelected');
-        Route::post('/disapprove', 'disapproveSelected');
-        Route::post('/delete', 'deleteSelected');
-        Route::delete('/bulk-delete-review', 'bulkDelete');
+        Route::put('/update-review/{id}', 'update')->middleware('permission:edit_reviews');
+        Route::put('/bulk-status-review', 'bulkStatusUpdate')->middleware('permission:edit_reviews');
+        Route::post('/approve', 'approveSelected')->middleware('permission:edit_reviews,approve_reviews');
+        Route::post('/disapprove', 'disapproveSelected')->middleware('permission:edit_reviews,approve_reviews');
+        Route::post('/delete', 'deleteSelected')->middleware('permission:delete_reviews');
+        Route::delete('/bulk-delete-review', 'bulkDelete')->middleware('permission:delete_reviews');
     });
     Route::prefix('reviews')->middleware(['store.hash', 'tenant.dashboard', 'permission:reviews'])->controller(ReviewController::class)->group(function () {
         Route::get('/admin', 'adminIndex');
@@ -513,9 +514,9 @@ Route::prefix('dashboard')->middleware([
     // Products — Brands
     Route::prefix('brands')->middleware(['store.hash', 'tenant.dashboard', 'permission:brands'])->controller(BrandController::class)->group(function () {
 
-        Route::post('/add-brand', 'storeBrands');
-        Route::post('/update-brand/{id}', 'updateBrands');
-        Route::delete('/delete-brand/{id}', 'destroyBrands');
+        Route::post('/add-brand', 'storeBrands')->middleware('permission:add_brands');
+        Route::post('/update-brand/{id}', 'updateBrands')->middleware('permission:edit_brands');
+        Route::delete('/delete-brand/{id}', 'destroyBrands')->middleware('permission:delete_brands');
     });
     Route::prefix('brands')->middleware(['store.hash', 'tenant.dashboard', 'permission:brands'])->controller(BrandController::class)->group(function () {
         Route::get('/brand-list', 'index');
@@ -535,12 +536,12 @@ Route::prefix('dashboard')->middleware([
         'permission:all_customers',
     ])->group(function () {
         Route::get('customers-by-email', [CustomerController::class, 'showByEmail']);
-        Route::put('/update-customer/{id}', [CustomerController::class, 'update']);
-        Route::delete('/delete-customer/{id?}', [CustomerController::class, 'destroy']);
+        Route::put('/update-customer/{id}', [CustomerController::class, 'update'])->middleware('permission:edit_customers');
+        Route::delete('/delete-customer/{id?}', [CustomerController::class, 'destroy'])->middleware('permission:delete_customers');
     });
     Route::prefix('customers')->middleware(['store.hash', 'tenant.dashboard'])->group(function () {
-        Route::get('/get-customers', [CustomerController::class, 'index']);
-        Route::get('/get-customer/{id}', [CustomerController::class, 'show']);
+        Route::get('/get-customers', [CustomerController::class, 'index'])->middleware('permission:all_customers');
+        Route::get('/get-customer/{id}', [CustomerController::class, 'show'])->middleware('permission:all_customers');
     });
 
     Route::prefix('customer-messages')->middleware([
@@ -602,7 +603,7 @@ Route::prefix('dashboard')->middleware([
         Route::delete('/delete-my-address/{addressId}', [CustomerController::class, 'deleteMyAddress']);
     });
     // ===================== STOREFRONT — LOGO =====================
-    Route::prefix('logos')->middleware(['store.hash', 'tenant.dashboard', 'permission:logo'])->controller(LogoController::class)->group(function () {
+    Route::prefix('logos')->middleware(['store.hash', 'tenant.dashboard', 'permission:store_design'])->controller(LogoController::class)->group(function () {
         Route::get('/get-logos', 'index');
         Route::get('/get-logo/{id}', 'showById');
         Route::post('/add-logo', 'store');
@@ -611,7 +612,7 @@ Route::prefix('dashboard')->middleware([
     });
 
     // ===================== STOREFRONT — CAROUSEL =====================
-    Route::prefix('carousels')->middleware(['store.hash', 'tenant.dashboard', 'permission:home_page_carousel'])->controller(CarouselController::class)->group(function () {
+    Route::prefix('carousels')->middleware(['store.hash', 'tenant.dashboard', 'permission:store_design'])->controller(CarouselController::class)->group(function () {
         Route::get('/get-crousel', 'index');
         Route::get('/get-single/{id}', 'show');
         Route::post('/add-crousel', 'store');
@@ -632,10 +633,10 @@ Route::prefix('dashboard')->middleware([
     Route::prefix('webpages')->middleware(['store.hash', 'tenant.dashboard', 'permission:web_pages'])->controller(WebPageController::class)->group(function () {
         Route::get('/dashboard-web-pages', 'dashboardIndex');
         Route::get('/single-page/{id}', 'show');
-        Route::post('/create-page', 'store');
-        Route::put('update/{id}', 'update');
-        Route::put('update-navigation/{id}', 'updateNavigation');
-        Route::delete('/delete/{ids}', 'destroy');
+        Route::post('/create-page', 'store')->middleware('permission:create_pages');
+        Route::put('update/{id}', 'update')->middleware('permission:edit_pages');
+        Route::put('update-navigation/{id}', 'updateNavigation')->middleware('permission:edit_pages');
+        Route::delete('/delete/{ids}', 'destroy')->middleware('permission:delete_pages');
     });
 
     // ===================== STOREFRONT — BLOG =====================
@@ -655,11 +656,11 @@ Route::prefix('dashboard')->middleware([
     // ===================== MARKETING — COUPONS =====================
     Route::prefix('coupons')->middleware(['store.hash', 'tenant.dashboard', 'permission:coupon_codes'])->controller(CouponCodeController::class)->group(function () {
 
-        Route::post('/add-couponcode', 'store');
-        Route::put('/update-couponcode/{id}', 'update');
-        Route::put('/update-enabled/{id}', 'updateEnabled');
+        Route::post('/add-couponcode', 'store')->middleware('permission:add_coupons');
+        Route::put('/update-couponcode/{id}', 'update')->middleware('permission:edit_coupons');
+        Route::put('/update-enabled/{id}', 'updateEnabled')->middleware('permission:edit_coupons');
 
-        Route::delete('/delete-couponcode/{id}', 'destroy');
+        Route::delete('/delete-couponcode/{id}', 'destroy')->middleware('permission:delete_coupons');
     });
     Route::prefix('coupons')->middleware(['store.hash', 'tenant.dashboard', 'permission:coupon_codes'])->controller(CouponCodeController::class)->group(function () {
         Route::get('/get-couponcode', 'index');
@@ -746,18 +747,18 @@ Route::prefix('dashboard')->middleware([
     });
     // Analytics — Visitor Sessions
     Route::prefix('analytics')->middleware(['store.hash', 'tenant.dashboard'])->controller(RealtimeController::class)->group(function () {
-        Route::get('/realtime', 'index');
+        Route::get('/realtime', 'index')->middleware('permission:real_time');
         Route::get('/dashboard/search', 'searchIndex');
         Route::get('/customers/{id}/details', 'showSearchCustomersDetails');
         Route::get('/orders/{id}/details', 'showSearchOrderDetails');
         Route::get('/products/{id}/details', 'showSearchProductDetails');
-        Route::get('/analytics-customers', 'analyticsCustomers');
-        Route::get('/analytics-orders', 'orderIndex');
-        Route::get('/analytics-products', 'productIndex');
+        Route::get('/analytics-customers', 'analyticsCustomers')->middleware('permission:customers');
+        Route::get('/analytics-orders', 'orderIndex')->middleware('permission:orders');
+        Route::get('/analytics-products', 'productIndex')->middleware('permission:merchandising');
     });
 
     // Order Notification Routes
-    Route::prefix('order-notifications')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Order notifications'])->controller(OrderNotificationController::class)->group(function () {
+    Route::prefix('order-notifications')->middleware(['store.hash', 'tenant.dashboard', 'permission:manage_order_settings', 'staff.settings.log:Order notifications'])->controller(OrderNotificationController::class)->group(function () {
         Route::get('/settings', 'getSettings');
         Route::post('/settings', 'saveSettings');
         Route::post('/test-notification', 'testNotification');
@@ -770,7 +771,7 @@ Route::prefix('dashboard')->middleware([
     });
 
     // order statuses Settings Routes (naya)
-    Route::prefix('order-statuses')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Order statuses'])->controller(OrderStatusController::class)->group(function () {
+    Route::prefix('order-statuses')->middleware(['store.hash', 'tenant.dashboard', 'permission:customize_order_statuses', 'staff.settings.log:Order statuses'])->controller(OrderStatusController::class)->group(function () {
         Route::get('/', 'index');
         Route::post('/', 'save');
         Route::post('/restore/{key}', 'restore');
@@ -795,7 +796,7 @@ Route::prefix('dashboard')->middleware([
     });
 
     // redirects Settings Routes (naya)
-    Route::prefix('redirects')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:301 redirects'])->controller(UrlSettingController::class)->group(function () {
+    Route::prefix('redirects')->middleware(['store.hash', 'tenant.dashboard', 'permission:redirects_301', 'staff.settings.log:301 redirects'])->controller(UrlSettingController::class)->group(function () {
         Route::get('/setting-redirect', 'redirectsSettingGetData');          // List
         Route::post('/setting-redirect-add', 'storeRedirect');                   // Create
         Route::get('/setting-redirect-show/{id}', 'showRedirect');                // Show by ID (Edit/Copy)
@@ -819,9 +820,14 @@ Route::prefix('dashboard')->middleware([
             Route::get('/get-store-setting', 'index');
             Route::post('/add-store-setting', 'store');
         });
+    });
 
-
-
+    // BigCommerce: Manage Shipping is its own permission (not Manage Settings).
+    Route::middleware([
+        'store.hash',
+        'tenant.dashboard',
+        'permission:manage_shipping',
+    ])->group(function () {
         // Store Shipping Address
         Route::prefix('store-shipping-address')->middleware('staff.settings.log:Shipping origin address')->controller(StoreShippingAddressController::class)->group(function () {
             Route::get('/get-address', 'index');
@@ -860,9 +866,13 @@ Route::prefix('dashboard')->middleware([
             Route::get('/get-quote-logs/{methodId}', 'quoteLogs');
             Route::get('/get-services', 'availableServices');
         });
+    });
 
-
-
+    Route::middleware([
+        'store.hash',
+        'tenant.dashboard',
+        'permission:settings',
+    ])->group(function () {
         // Transactional Emails
         Route::prefix('transactional-emails')->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Transactional emails'])->controller(TransactionalEmailController::class)->group(function () {
             Route::get('/get', 'index');
@@ -882,7 +892,14 @@ Route::prefix('dashboard')->middleware([
             Route::put('/{key}/code', 'updateCode');
             Route::post('/reset/{key}', 'resetToDefault');
         });
+    });
 
+    // BigCommerce: Manage Banners is its own permission (not Manage Settings).
+    Route::middleware([
+        'store.hash',
+        'tenant.dashboard',
+        'permission:manage_banners',
+    ])->group(function () {
         // Banners
         Route::prefix('banners')->controller(BannerController::class)->group(function () {
             Route::get('/list-banners', 'index');
@@ -891,20 +908,27 @@ Route::prefix('dashboard')->middleware([
             Route::patch('/update-banner/{id}', 'updateBanner');
             Route::delete('/delete-banner/{id}', 'destroyBanner');
         });
+    });
 
+    // BigCommerce: Manage / Add / Edit / Delete Promotions (not Manage Settings).
+    Route::middleware([
+        'store.hash',
+        'tenant.dashboard',
+        'permission:manage_promotions',
+    ])->group(function () {
         // Promotions
         Route::prefix('promotions')->controller(PromotionController::class)->group(function () {
             Route::get('/list-promotion', 'index');
             Route::get('/get-promotion/{id}', 'show');
-            Route::post('/add-promotion', 'store');
-            Route::post('/update-promotion/{id}', 'update');
-            Route::delete('/delete-promotion', 'destroy');
-            Route::post('/update-status', 'updateStatus');
+            Route::post('/add-promotion', 'store')->middleware('permission:add_promotions');
+            Route::post('/update-promotion/{id}', 'update')->middleware('permission:edit_promotions');
+            Route::delete('/delete-promotion', 'destroy')->middleware('permission:delete_promotions');
+            Route::post('/update-status', 'updateStatus')->middleware('permission:edit_promotions');
             Route::get('/download-codes/{id}', 'downloadCodes');
-            Route::post('/add-codes', 'addCodes');
+            Route::post('/add-codes', 'addCodes')->middleware('permission:edit_promotions');
             Route::get('/list-codes/{id}', 'listCodes');
-            Route::post('/update-codes', 'updateCodes');
-            Route::delete('/delete-codes', 'deleteCodes');
+            Route::post('/update-codes', 'updateCodes')->middleware('permission:edit_promotions');
+            Route::delete('/delete-codes', 'deleteCodes')->middleware('permission:edit_promotions');
         });
     });
 
@@ -913,12 +937,12 @@ Route::prefix('dashboard')->middleware([
     Route::post(
         '/stripe/capture',
         [StripePaymentController::class, 'capturePayment']
-    )->middleware(['store.hash', 'tenant.dashboard']);
+    )->middleware(['store.hash', 'tenant.dashboard', 'permission:capture_funds']);
 
     // Authenticated store administration endpoints.
     // Stripe Connect — authenticated store administration
     Route::prefix('stripe/connect')
-        ->middleware(['tenant.dashboard', 'staff.settings.log:Stripe Connect'])
+        ->middleware(['tenant.dashboard', 'permission:manage_payments', 'staff.settings.log:Stripe Connect'])
         ->controller(StripeConnectController::class)
         ->group(function () {
 

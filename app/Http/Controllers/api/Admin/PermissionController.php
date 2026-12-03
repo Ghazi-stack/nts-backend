@@ -40,7 +40,14 @@ class PermissionController extends Controller
     // Get user's permissions
     public function getUserPermissions($userId)
     {
-        $storeId = current_store_id();
+        // user_permissions is keyed by the central registry store ID (TEN-013).
+        $storeId = current_registry_store_id() ?? current_store_id();
+
+        // BigCommerce: viewing users requires Manage Users (or Edit Users).
+        if ($denied = $this->denyUnlessCan(['manage_users', 'edit_users'], $storeId)) {
+            return $denied;
+        }
+
         $user = CentralUser::findOrFail($userId);
 
         if ($user->userRole == 2) {
@@ -49,6 +56,23 @@ class PermissionController extends Controller
                 'data'    => null,
                 'message' => 'Customers do not have permissions.',
             ]);
+        }
+
+        // The store owner implicitly has every permission.
+        if ($user->ownsStore((int) $storeId)) {
+            return response()->json([
+                'status' => true,
+                'data'   => $this->groupPermissions(
+                    Permission::orderBy('group')->orderBy('sort_order')->get()
+                ),
+            ]);
+        }
+
+        if (!$this->isStoreMember($user, $storeId)) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'User not found in this store.',
+            ], 404);
         }
 
         $userPermissions = $user->permissions()
@@ -80,12 +104,20 @@ class PermissionController extends Controller
     // Assign permissions to user
     public function assignPermissions(Request $request, $userId)
     {
+        // user_permissions is keyed by the central registry store ID (TEN-013).
+        $storeId = current_registry_store_id() ?? current_store_id();
+
+        // BigCommerce: changing a user's permissions requires Edit Users.
+        if ($denied = $this->denyUnlessCan(['edit_users'], $storeId)) {
+            return $denied;
+        }
+
+        // Permissions live in the central database.
         $request->validate([
             'permissions'   => 'required|array',
-            'permissions.*' => 'exists:permissions,id',
+            'permissions.*' => 'integer|distinct|exists:central.permissions,id',
         ]);
 
-        $storeId = current_store_id();
         $user = CentralUser::findOrFail($userId);
 
         if ($user->userRole == 2) {
@@ -95,10 +127,25 @@ class PermissionController extends Controller
             ], 422);
         }
 
+        // The store owner always has every permission; it cannot be changed.
+        if ($user->ownsStore((int) $storeId)) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'The store owner has all permissions; they cannot be changed.',
+            ], 422);
+        }
+
+        if (!$this->isStoreMember($user, $storeId)) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'User not found in this store.',
+            ], 404);
+        }
+
         // Snapshot for the staff action log.
         $logPermissionIdsBefore = [];
         try {
-            $logPermissionIdsBefore = DB::table('user_permissions')
+            $logPermissionIdsBefore = DB::connection('central')->table('user_permissions')
                 ->where('user_id', $user->id)
                 ->where('store_id', $storeId)
                 ->pluck('permission_id')
@@ -140,7 +187,7 @@ class PermissionController extends Controller
      * Staff action log (BigCommerce: "( 123's permissions changed Manage_Orders, ... )").
      * Only written when the permission set really changed. Fail-safe.
      */
-    private function logPermissionsChanged(User $user, array $before, array $after): void
+    private function logPermissionsChanged(CentralUser $user, array $before, array $after): void
     {
         try {
             $added   = array_values(array_diff($after, $before));
@@ -195,6 +242,17 @@ class PermissionController extends Controller
             ? (int) $store->id
             : (int) current_store_id();
 
+        // BigCommerce: the store owner implicitly has every permission,
+        // including permissions added after the store was created.
+        if ($user instanceof CentralUser && $user->ownsStore($storeId)) {
+            return response()->json([
+                'status' => true,
+                'data' => $this->groupPermissions(
+                    Permission::orderBy('group')->orderBy('sort_order')->get()
+                ),
+            ]);
+        }
+
         // Permissions are stored in the central database.
         $permissions = $user->permissions()
             ->wherePivot('store_id', $storeId)
@@ -220,5 +278,61 @@ class PermissionController extends Controller
             'status' => true,
             'data' => $permissions,
         ]);
+    }
+
+    /**
+     * Returns a 403 response unless the caller is the store owner or holds
+     * one of $names for this store. Null means the caller is allowed.
+     * $storeId is the same store ID this controller reads and writes in
+     * central user_permissions.
+     */
+    private function denyUnlessCan(array $names, $storeId)
+    {
+        $caller = auth('sanctum')->user();
+
+        if (!$caller) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Unauthenticated.',
+            ], 401);
+        }
+
+        if (!$caller instanceof CentralUser || !$caller->canInStore($names, (int) $storeId)) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'You do not have permission to access this resource.',
+            ], 403);
+        }
+
+        return null;
+    }
+
+    // Whether the user has a central membership row for this store.
+    private function isStoreMember(CentralUser $user, $storeId): bool
+    {
+        return DB::connection('central')->table('store_user')
+            ->where('user_id', $user->id)
+            ->where('store_id', (int) $storeId)
+            ->exists();
+    }
+
+    // Same grouped shape as the existing permission responses.
+    private function groupPermissions($permissions)
+    {
+        return $permissions
+            ->groupBy('group')
+            ->map(function ($items, $group) {
+                return [
+                    'group' => $group,
+                    'permissions' => $items->map(function ($p) {
+                        return [
+                            'id'    => $p->id,
+                            'name'  => $p->name,
+                            'label' => $p->label,
+                            'slug'  => $p->slug,
+                        ];
+                    })->values(),
+                ];
+            })->values();
     }
 }

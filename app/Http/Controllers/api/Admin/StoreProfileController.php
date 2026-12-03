@@ -15,7 +15,8 @@ class StoreProfileController extends Controller
      */
     public function show(Request $request)
     {
-        $storeId = current_store_id();
+        // Central registry ID (central stores.id), never the legacy store ID (TEN-013).
+        $storeId = current_registry_store_id();
 
         if (!$storeId) {
             return response()->json([
@@ -57,7 +58,8 @@ class StoreProfileController extends Controller
     
     public function update(Request $request)
     {
-        $storeId = current_store_id();
+        // Central registry ID (central stores.id), never the legacy store ID (TEN-013).
+        $storeId = current_registry_store_id();
 
         if (!$storeId) {
             return response()->json([
@@ -178,8 +180,9 @@ class StoreProfileController extends Controller
             return true;
         }
 
-        // Staff access.
-        return DB::table('user_permissions')
+        // Staff access: Manage Settings (`settings`). Permissions and
+        // assignments live in the central database, keyed by central stores.id.
+        return DB::connection('central')->table('user_permissions')
             ->where('user_id', $user->id)
             ->where('store_id', $store->id)
             ->whereExists(function ($query) {
@@ -189,10 +192,7 @@ class StoreProfileController extends Controller
                         'permissions.id',
                         'user_permissions.permission_id'
                     )
-                    ->whereIn('permissions.slug', [
-                        'manage_store_profile',
-                        'manage_settings',
-                    ]);
+                    ->whereIn('permissions.name', ['settings']);
             })
             ->exists();
     }

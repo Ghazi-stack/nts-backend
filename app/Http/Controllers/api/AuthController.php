@@ -635,6 +635,12 @@ class AuthController extends Controller
             */
 
             if ($userRole !== 1) {
+                // BigCommerce: only the store owner or a user with Add Users
+                // can create store users.
+                if ($denied = $this->denyStaffCreationUnlessAllowed($registryStoreId)) {
+                    return $denied;
+                }
+
                 $central->beginTransaction();
 
                 $existingUser = CentralUser::on('central')
@@ -1312,6 +1318,14 @@ class AuthController extends Controller
             }
 
             $isStaffRegistration = $isSubUser || $isStaffUser;
+
+            // BigCommerce: only the store owner or a user with Add Users can
+            // create store users. Customer self-registration stays public.
+            if ($isStaffRegistration) {
+                if ($denied = $this->denyStaffCreationUnlessAllowed($registryStoreId)) {
+                    return $denied;
+                }
+            }
 
             /*
             |--------------------------------------------------------------------------
@@ -3825,6 +3839,32 @@ class AuthController extends Controller
     // }
 
 
+    /**
+     * BigCommerce rule: store users can be created only by the store owner or
+     * by a user holding Add Users for that store. $registryStoreId is central
+     * stores.id. Returns a JSON error response, or null when allowed.
+     */
+    private function denyStaffCreationUnlessAllowed(?int $registryStoreId)
+    {
+        $caller = auth('sanctum')->user();
+
+        if (!$caller) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Unauthenticated.',
+            ], 401);
+        }
+
+        if (!$caller instanceof CentralUser || !$caller->canInStore(['add_users'], $registryStoreId)) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'You do not have permission to add users to this store.',
+            ], 403);
+        }
+
+        return null;
+    }
+
     public function getAdminUsers(Request $request)
     {
         try {
@@ -4264,6 +4304,14 @@ class AuthController extends Controller
                 ], 404);
             }
 
+            // BigCommerce: the store owner account can only be changed by the owner.
+            if ($user->ownsStore((int) $storeId) && (int) $user->id !== (int) $currentUser->id) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'The store owner can only be edited by the owner.',
+                ], 403);
+            }
+
             $request->validate([
                 'firstName' => 'nullable|string|max:100',
                 'lastName'  => 'nullable|string|max:100',
@@ -4569,6 +4617,14 @@ class AuthController extends Controller
                     'status'  => false,
                     'message' => 'Admin user not found.',
                 ], 404);
+            }
+
+            // BigCommerce: the store owner account cannot be deleted.
+            if ($user->ownsStore((int) $storeId)) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'The store owner cannot be deleted.',
+                ], 403);
             }
 
             // Only owners or users with store permissions can manage users.

@@ -38,6 +38,14 @@ class CheckPermission
             ], 400);
         }
 
+        // BigCommerce rule: the store owner implicitly has every permission,
+        // including permissions added after the store was created.
+        if (isset($store->user_id) && (int) $store->user_id === (int) $user->id) {
+            return $next($request);
+        }
+
+        // Several names (permission:a,b) mean "any of them". Stacked
+        // middleware (permission:a then permission:b) means "all of them".
         $hasPermission = $user->permissions()
             ->whereIn('permissions.name', $names)
             ->wherePivot('store_id', (int) $store->id)

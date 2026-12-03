@@ -105,4 +105,41 @@ class CentralUser extends Authenticatable
             ->exists();
     }
 
+    /**
+     * Whether this user owns the store (central stores.user_id).
+     * $registryStoreId is central stores.id, never a legacy store ID.
+     */
+    public function ownsStore(?int $registryStoreId): bool
+    {
+        if (!$registryStoreId) {
+            return false;
+        }
+
+        return Store::on('central')
+            ->where('id', $registryStoreId)
+            ->where('user_id', $this->id)
+            ->exists();
+    }
+
+    /**
+     * BigCommerce rule: the store owner implicitly has every permission.
+     * Any other user needs at least one of $names assigned for this store.
+     * $registryStoreId is central stores.id (the ID used by user_permissions).
+     */
+    public function canInStore(array $names, ?int $registryStoreId): bool
+    {
+        if (!$registryStoreId || (int) $this->userRole === 2) {
+            return false;
+        }
+
+        if ($this->ownsStore($registryStoreId)) {
+            return true;
+        }
+
+        return $this->permissions()
+            ->whereIn('permissions.name', $names)
+            ->where('user_permissions.store_id', $registryStoreId)
+            ->exists();
+    }
+
 }
