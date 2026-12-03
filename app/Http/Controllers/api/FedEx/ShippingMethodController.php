@@ -85,6 +85,8 @@ class ShippingMethodController extends Controller
             'charge_shipping_by' => 'sometimes|nullable|string|in:by_weight,by_order_total',
             'default_shipping_cost' => 'sometimes|nullable|numeric|min:0',
             'rate_display_type' => 'sometimes|nullable|string|in:fixed,percentage',
+            'use_discounted_subtotal' => 'sometimes|boolean',
+            'exclude_fixed_shipping_products' => 'sometimes|boolean',
             // Ranges array
             'ranges' => 'sometimes|nullable|array',
             'ranges.*.from' => 'required_with:ranges|numeric|min:0',
@@ -126,6 +128,8 @@ class ShippingMethodController extends Controller
             'charge_shipping_by' => 'sometimes|nullable|string|in:by_weight,by_order_total',
             'default_shipping_cost' => 'sometimes|nullable|numeric|min:0',
             'rate_display_type' => 'sometimes|nullable|string|in:fixed,percentage',
+            'use_discounted_subtotal' => 'sometimes|boolean',
+            'exclude_fixed_shipping_products' => 'sometimes|boolean',
             // Ranges array
             'ranges' => 'sometimes|nullable|array',
             'ranges.*.from' => 'required_with:ranges|numeric|min:0',

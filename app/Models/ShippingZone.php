@@ -11,9 +11,29 @@ class ShippingZone extends Model
     use HasFactory;
     protected $connection = 'tenant';
 
-    protected $fillable = ['store_id', 'name', 'zone_type', 'countries', 'states', 'zip_ranges', 'is_active', 'sort_order'];
+    protected $fillable = [
+        'store_id',
+        'name',
+        'zone_type',
+        'countries',
+        'states',
+        'zip_ranges',
+        'is_active',
+        'sort_order',
+        'handling_fee_type',
+        'handling_fee_amount',
+        'handling_fee_amount_type',
+        'show_handling_fee_separately',
+    ];
 
-    protected $casts = ['countries' => 'array', 'states' => 'array', 'zip_ranges' => 'array', 'is_active' => 'boolean'];
+    protected $casts = [
+        'countries' => 'array',
+        'states' => 'array',
+        'zip_ranges' => 'array',
+        'show_handling_fee_separately' => 'boolean',
+        'handling_fee_amount' => 'decimal:2',
+        'is_active' => 'boolean'
+    ];
 
     public function shippingMethods()
     {

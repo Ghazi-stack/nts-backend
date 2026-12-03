@@ -33,9 +33,7 @@ class ShippingZoneService
 
     private const MAX_ZIP_ENTRIES = 1000;
 
-    public function __construct(private CurrencyCatalog $catalog)
-    {
-    }
+    public function __construct(private CurrencyCatalog $catalog) {}
 
     /**
      * Validated attributes ready for ShippingZone::create()/update().
@@ -57,9 +55,21 @@ class ShippingZoneService
             'zipCodes'   => ['sometimes', 'nullable', 'array', 'max:' . self::MAX_ZIP_ENTRIES],
             'isActive'   => ['sometimes', 'boolean'],
             'sortOrder'  => ['sometimes', 'integer', 'min:0'],
+
+            // Handling Fee fields
+            'handlingFeeType'         => ['sometimes', 'nullable', 'string', 'in:none,single,per_method'],
+            'handlingFeeAmount'       => ['sometimes', 'nullable', 'numeric', 'min:0'],
+            'handlingFeeAmountType'   => ['sometimes', 'nullable', 'string', 'in:fixed,percentage'],
+            'showHandlingFeeSeparately' => ['sometimes', 'boolean'],
         ], [], [
-            'zoneType' => 'zone type', 'zipCodes' => 'ZIP/postcodes',
-            'isActive' => 'enabled', 'sortOrder' => 'sort order',
+            'zoneType' => 'zone type',
+            'zipCodes' => 'ZIP/postcodes',
+            'isActive' => 'enabled',
+            'sortOrder' => 'sort order',
+            'handlingFeeType' => 'handling fee type',
+            'handlingFeeAmount' => 'handling fee amount',
+            'handlingFeeAmountType' => 'handling fee amount type',
+            'showHandlingFeeSeparately' => 'show handling fee separately',
         ]);
         $validator->validate();
 
@@ -80,10 +90,25 @@ class ShippingZoneService
             $attributes['sort_order'] = (int) $input['sortOrder'];
         }
 
+        // Handling Fee
+        if (array_key_exists('handlingFeeType', $input)) {
+            $attributes['handling_fee_type'] = $input['handlingFeeType'] ?? 'none';
+        }
+        if (array_key_exists('handlingFeeAmount', $input)) {
+            $attributes['handling_fee_amount'] = $input['handlingFeeAmount'];
+        }
+        if (array_key_exists('handlingFeeAmountType', $input)) {
+            $attributes['handling_fee_amount_type'] = $input['handlingFeeAmountType'];
+        }
+        if (array_key_exists('showHandlingFeeSeparately', $input)) {
+            $attributes['show_handling_fee_separately'] = filter_var($input['showHandlingFeeSeparately'], FILTER_VALIDATE_BOOLEAN);
+        }
+
         if (!$locationChanged) {
             return $attributes;
         }
 
+        // ... (baaki existing location logic same rehne do)
         // Resulting location data = existing values overridden by the request.
         $countries = array_key_exists('countries', $input) ? (array) ($input['countries'] ?? []) : (array) ($existing->countries ?? []);
         $states    = array_key_exists('states', $input) ? (array) ($input['states'] ?? []) : (array) ($existing->states ?? []);
@@ -136,6 +161,11 @@ class ShippingZoneService
             'is_active'  => 'isActive',
             'enabled'    => 'isActive',
             'sort_order' => 'sortOrder',
+            // Handling Fee aliases (snake_case → camelCase)
+            'handling_fee_type'             => 'handlingFeeType',
+            'handling_fee_amount'           => 'handlingFeeAmount',
+            'handling_fee_amount_type'      => 'handlingFeeAmountType',
+            'show_handling_fee_separately'  => 'showHandlingFeeSeparately',
         ];
 
         foreach ($aliases as $legacy => $canonical) {
