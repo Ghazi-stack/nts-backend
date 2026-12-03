@@ -4,13 +4,40 @@ namespace App\Http\Controllers\API\FedEx;
 
 use App\Http\Controllers\Controller;
 use App\Services\FedEx\ShippingRateService;
+use App\Support\ApiCase;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use App\Models\Cart;
 use Illuminate\Support\Facades\Log;
 
+/**
+ * Checkout shipping rates. The API uses camelCase keys
+ * (destination.countryCode, package.totalWeight, rates[].totalCharge, ...);
+ * legacy snake_case request keys are still accepted.
+ *
+ * ShippingRateService keeps its snake_case array shape because order
+ * placement (OrderController) reads it; keys are converted only at this
+ * HTTP boundary.
+ */
 class CheckoutShippingController extends Controller
 {
+    /** camelCase destination field => ShippingRateService destination key. */
+    private const DESTINATION_FIELDS = [
+        'countryCode' => 'country_code',
+        'state'       => 'state',
+        'city'        => 'city',
+        'postalCode'  => 'postal_code',
+    ];
+
+    /** camelCase package field => ShippingRateService package key. */
+    private const PACKAGE_FIELDS = [
+        'totalWeight'  => 'total_weight',
+        'weightUnit'   => 'weight_unit',
+        'orderTotal'   => 'order_total',
+        'itemCount'    => 'item_count',
+        'packageValue' => 'package_value',
+    ];
+
     protected ShippingRateService $shippingRateService;
 
     public function __construct(ShippingRateService $shippingRateService)
@@ -768,13 +795,13 @@ class CheckoutShippingController extends Controller
             | Validate request
             |--------------------------------------------------------------------------
             */
-            $validated = $request->validate([
+            $validated = validator(ApiCase::camelInput($request->all()), [
                 'destination' => 'required|array',
 
-                'destination.country_code' => 'required|string|size:2',
-                'destination.state'        => 'nullable|string|max:255',
-                'destination.city'         => 'nullable|string|max:255',
-                'destination.postal_code'  => 'nullable|string|max:50',
+                'destination.countryCode' => 'required|string|size:2',
+                'destination.state'       => 'nullable|string|max:255',
+                'destination.city'        => 'nullable|string|max:255',
+                'destination.postalCode'  => 'nullable|string|max:50',
                 'currency' => 'nullable|string|size:3',
 
                 /*
@@ -783,14 +810,15 @@ class CheckoutShippingController extends Controller
                 * Website does not need to send this.
                 */
                 'package' => 'nullable|array',
-                'package.total_weight'  => 'nullable|numeric|min:0.01',
-                'package.weight_unit'   => 'nullable|string|max:10',
-                'package.order_total'   => 'nullable|numeric|min:0',
-                'package.item_count'    => 'nullable|integer|min:1',
-                'package.package_value' => 'nullable|numeric|min:0',
-            ]);
+                'package.totalWeight'  => 'nullable|numeric|min:0.01',
+                'package.weightUnit'   => 'nullable|string|max:10',
+                'package.orderTotal'   => 'nullable|numeric|min:0',
+                'package.itemCount'    => 'nullable|integer|min:1',
+                'package.packageValue' => 'nullable|numeric|min:0',
+            ])->validate();
 
-            $destination = $validated['destination'];
+            // camelCase API fields => the snake_case keys ShippingRateService reads.
+            $destination = ApiCase::toColumns($validated['destination'], self::DESTINATION_FIELDS);
             $currency = strtoupper($validated['currency'] ?? 'USD');
 
             // Display-only currency (BigCommerce): rates are quoted in the
@@ -811,7 +839,9 @@ class CheckoutShippingController extends Controller
             |   package is not supplied, so calculate everything from cart.
             |
             */
-            $packageFromRequest = $validated['package'] ?? null;
+            $packageFromRequest = isset($validated['package']) && is_array($validated['package'])
+                ? ApiCase::toColumns($validated['package'], self::PACKAGE_FIELDS)
+                : null;
 
             $hasPackageFromRequest = is_array($packageFromRequest)
                 && isset($packageFromRequest['total_weight'])
@@ -1286,12 +1316,12 @@ class CheckoutShippingController extends Controller
                     'message'   => $rates['error'] ?? 'No shipping methods are available for this address.',
                     'errorCode' => $rates['code'] ?? 'NO_ELIGIBLE_RATES',
                     'data'      => [
-                        'rates' => $rates,
+                        'rates' => ApiCase::toCamel($rates),
 
                         'package' => [
-                            'total_weight' => $packageInfo['total_weight'],
-                            'weight_unit'  => $packageInfo['weight_unit'],
-                            'item_count'   => $packageInfo['item_count'],
+                            'totalWeight' => $packageInfo['total_weight'],
+                            'weightUnit'  => $packageInfo['weight_unit'],
+                            'itemCount'   => $packageInfo['item_count'],
                         ],
                     ],
                 ], 422);
@@ -1302,19 +1332,19 @@ class CheckoutShippingController extends Controller
             | Response
             |--------------------------------------------------------------------------
             |
-            | Keep the existing response structure unchanged.
+            | Same structure as before, with camelCase keys.
             |
             */
             return response()->json([
                 'status'  => true,
                 'message' => 'Shipping rates retrieved successfully.',
                 'data'    => [
-                    'rates' => $rates,
+                    'rates' => ApiCase::toCamel($rates),
 
                     'package' => [
-                        'total_weight' => $packageInfo['total_weight'],
-                        'weight_unit'  => $packageInfo['weight_unit'],
-                        'item_count'   => $packageInfo['item_count'],
+                        'totalWeight' => $packageInfo['total_weight'],
+                        'weightUnit'  => $packageInfo['weight_unit'],
+                        'itemCount'   => $packageInfo['item_count'],
                     ],
                 ],
             ], 200);

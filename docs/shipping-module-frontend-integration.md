@@ -4,7 +4,19 @@ Backend: Laravel 11, multi-tenant (one tenant database per store, store resolved
 Functional reference: BigCommerce Shipping Zones / Shipping Methods.
 
 This document describes the endpoints exactly as implemented in `routes/api.php`,
-`ShippingZoneController`, `ShippingMethodController` and `CheckoutShippingController`.
+`ShippingZoneController`, `ShippingMethodController`, `StoreShippingAddressController`,
+`FedexConfigurationController` and `CheckoutShippingController`.
+
+**Naming convention: camelCase.** Every shipping request and response uses
+camelCase keys at every depth (`zoneType`, `displayName`, `countryCode`,
+`totalCharge`, `createdAt`, ...). Database columns stay snake_case; the backend
+maps between them. For backward compatibility, requests may still send the old
+snake_case keys (`zone_type`, `display_name`, `destination.country_code`, ...):
+they are converted to camelCase before validation, and the camelCase key wins
+if both are sent. Responses contain camelCase keys only. Validation errors are
+keyed by the camelCase field (`displayName`, `destination.countryCode`).
+Enum **values** are unchanged (`flat_rate`, `per_order`, `rest_of_world`,
+`zip_range`, FedEx codes such as `FEDEX_GROUND`).
 
 ---
 
@@ -12,7 +24,7 @@ This document describes the endpoints exactly as implemented in `routes/api.php`
 
 ### 1.1 Zone types
 
-| API `zoneType` | Stored `zone_type` | Response `matchType` | Covers |
+| Request `zoneType` | Response `zoneType` (stored value) | Response `matchType` | Covers |
 | --- | --- | --- | --- |
 | `country` | `country` | `country` | One or more whole countries |
 | `state` | `state` | `state` | One or more states/provinces of **one** country |
@@ -29,7 +41,7 @@ Postcode entries in a ZIP zone can be:
 
 ### 1.2 How checkout picks a zone
 
-For a shipping address (`country_code`, `state`, `postal_code`), the backend:
+For a shipping address (`countryCode`, `state`, `postalCode`), the backend:
 
 1. Considers only **enabled** zones of the current store. Disabled zones are ignored, as if they did not exist.
 2. Picks the **most specific** matching zone: **ZIP/Postcode → State/Province → Country → Rest of World**.
@@ -43,7 +55,7 @@ Overlapping ZIP zones are allowed, for example `9*` and `902*`. Ties at the same
 1. Exact code beats range.
 2. Range beats wildcard.
 3. A wildcard with more fixed characters beats one with fewer.
-4. Lower `sort_order` wins.
+4. Lower `sortOrder` wins.
 5. Lower `id` wins.
 
 ### 1.3 Conflicts (rejected with 422)
@@ -80,26 +92,27 @@ Common errors:
 
 ### 2.1 Zone object (response)
 
-Responses keep the existing snake_case fields unchanged and add camelCase fields.
-
 ```json
 {
   "id": 12,
-  "store_id": 10,
+  "storeId": 10,
   "name": "California",
-  "zone_type": "state",
+  "zoneType": "state",
   "countries": ["US"],
   "states": ["CA", "NV"],
-  "zip_ranges": null,
-  "is_active": true,
-  "sort_order": 0,
-  "created_at": "2026-12-01T10:00:00.000000Z",
-  "updated_at": "2026-12-01T10:00:00.000000Z",
-  "shipping_methods": [ { "id": 31, "display_name": "California Standard", "method_type": "flat_rate", "is_active": true, "...": "..." } ],
+  "zipCodes": null,
+  "isActive": true,
+  "sortOrder": 0,
+  "handlingFeeType": "none",
+  "handlingFeeAmount": null,
+  "handlingFeeAmountType": null,
+  "showHandlingFeeSeparately": false,
+  "createdAt": "2026-12-01T10:00:00.000000Z",
+  "updatedAt": "2026-12-01T10:00:00.000000Z",
+  "shippingMethods": [ { "id": 31, "displayName": "California Standard", "methodType": "flat_rate", "isActive": true, "...": "..." } ],
 
   "matchType": "state",
   "isRestOfWorld": false,
-  "isActive": true,
   "locations": [
     { "countryCode": "US", "stateCode": "CA", "zip": null, "zipFrom": null, "zipTo": null },
     { "countryCode": "US", "stateCode": "NV", "zip": null, "zipFrom": null, "zipTo": null }
@@ -110,14 +123,15 @@ Responses keep the existing snake_case fields unchanged and add camelCase fields
 }
 ```
 
-- `shipping_methods` is included where the endpoint loads methods (list, show, create, update).
-- `methodsCount`, `activeMethodsCount` and `blocksShipping` are present only when `shipping_methods` is present.
+- `shippingMethods` is included where the endpoint loads methods (list, show, create, update). Each entry is a method object (section 2.10).
+- `methodsCount`, `activeMethodsCount` and `blocksShipping` are present only when `shippingMethods` is present.
 - `blocksShipping` is `true` when the zone is enabled and has no active methods, so addresses in it cannot be shipped to. Show a warning badge in the UI.
-- `zip_ranges` holds strings (exact codes or patterns) and/or `{"from", "to"}` objects.
+- `zipCodes` (stored in the `zip_ranges` column) holds strings (exact codes or patterns) and/or `{"from", "to"}` objects. It uses the same name as the request field.
+- The handling-fee fields are present on databases that have those columns.
 
 ### 2.2 Request fields (create/update)
 
-camelCase is the documented contract. The legacy snake_case keys are still accepted.
+camelCase is the contract. The legacy aliases are still accepted.
 
 | Field | Legacy alias | Type | Notes |
 | --- | --- | --- | --- |
@@ -128,8 +142,12 @@ camelCase is the documented contract. The legacy snake_case keys are still accep
 | `zipCodes` | `zip_ranges`, `zipRanges`, `postcodes` | (string \| {from,to})[] | ZIP zone only, up to 1000 entries. Strings: letters, digits, `-`, `*`, `?`, at most 12 characters, spaces removed. Ranges: same length, `from` ≤ `to`, no wildcards |
 | `isActive` | `is_active`, `enabled` | boolean | Default `true` |
 | `sortOrder` | `sort_order` | integer ≥0 | List order and same-level tie-break |
+| `handlingFeeType` | `handling_fee_type` | `none` \| `single` \| `per_method` | Optional |
+| `handlingFeeAmount` | `handling_fee_amount` | number ≥0 | Optional |
+| `handlingFeeAmountType` | `handling_fee_amount_type` | `fixed` \| `percentage` | Optional |
+| `showHandlingFeeSeparately` | `show_handling_fee_separately` | boolean | Optional |
 
-When the type changes, fields that don't apply to the new type are cleared. For example, changing a ZIP zone to a country zone sets `zip_ranges` to `null`.
+When the type changes, fields that don't apply to the new type are cleared. For example, changing a ZIP zone to a country zone sets `zipCodes` to `null`.
 
 ### 2.3 List zones
 
@@ -141,7 +159,7 @@ Optional query parameters: `status=enabled|disabled`, `type=country|state|zip|re
 { "success": true, "data": [ { "...zone object..." } ] }
 ```
 
-The list is sorted by `sort_order`, then `id`. Each zone includes `shipping_methods`, each with its `fedex_configuration`.
+The list is sorted by `sortOrder`, then `id`. Each zone includes `shippingMethods`, each with its `fedexConfiguration`.
 
 ### 2.4 Create zone
 
@@ -168,7 +186,7 @@ The list is sorted by `sort_order`, then `id`. Each zone includes `shipping_meth
 Response `201`:
 
 ```json
-{ "success": true, "message": "Shipping zone created successfully.", "data": { "...zone object...", "shipping_methods": [] } }
+{ "success": true, "message": "Shipping zone created successfully.", "data": { "...zone object...", "shippingMethods": [] } }
 ```
 
 Validation and conflict example, `422`:
@@ -208,7 +226,7 @@ Response `200`: `{ "success": true, "message": "Shipping zone updated successful
 - `{"isActive": true|false}`: sets it explicitly.
 
 ```json
-{ "success": true, "message": "Shipping zone disabled.", "data": { "id": 12, "is_active": false, "isActive": false } }
+{ "success": true, "message": "Shipping zone disabled.", "data": { "id": 12, "isActive": false } }
 ```
 
 `PUT update-zone` with `{"isActive": false}` also works.
@@ -243,9 +261,9 @@ This deletes the zone and **its shipping methods** (and their FedEx configuratio
 - No zone: `data.zone` is `null`, `shippingAvailable` is `false`, and the message is "No enabled shipping zone covers this address."
 - Blocked zone: `shippingAvailable` is `false` and the message says shipping is blocked.
 
-### 2.10 Shipping methods (existing; unchanged)
+### 2.10 Shipping methods
 
-Methods belong to one zone (`shipping_zone_id`). Configure them per zone:
+Methods belong to one zone (`shippingZoneId`). Configure them per zone:
 
 | Method | Endpoint |
 | --- | --- |
@@ -256,15 +274,88 @@ Methods belong to one zone (`shipping_zone_id`). Configure them per zone:
 | DELETE | `/api/dashboard/shipping-methods/delete-method/{id}` |
 | PATCH | `/api/dashboard/shipping-methods/toggle-method/{id}` |
 
-The `add-method` body is unchanged (snake_case):
+Request fields (`add-method`; `update-method` takes the same fields except `methodType`, all optional):
+
+| Field | Legacy key | Type / values |
+| --- | --- | --- |
+| `methodType` | `method_type` | `free_shipping` \| `flat_rate` \| `flat_rate_weight` \| `fedex_realtime` \| `custom_label`. Required on create; cannot be changed |
+| `displayName` | `display_name` | string ≤255. Required on create |
+| `isActive` | `is_active` | boolean |
+| `sortOrder` | `sort_order` | integer |
+| `flatRateAmount` | `flat_rate_amount` | number ≥0 |
+| `flatRateType` | `flat_rate_type` | `per_order` \| `per_item` |
+| `weightThreshold` | `weight_threshold` | number ≥0 |
+| `weightRateAmount` | `weight_rate_amount` | number ≥0 |
+| `freeShippingMinOrder` | `free_shipping_min_order` | number ≥0 |
+| `customDescription` | `custom_description` | string ≤1000 |
+| `chargeShippingBy` | `charge_shipping_by` | `by_weight` \| `by_order_total` |
+| `defaultShippingCost` | `default_shipping_cost` | number ≥0 |
+| `rateDisplayType` | `rate_display_type` | `fixed` \| `percentage` |
+| `useDiscountedSubtotal` | `use_discounted_subtotal` | boolean |
+| `excludeFixedShippingProducts` | `exclude_fixed_shipping_products` | boolean |
+| `ranges` | | array of `{ "from", "upTo", "cost" }` (legacy `up_to`), numbers ≥0 |
 
 ```json
-{ "method_type": "flat_rate", "display_name": "Standard", "flat_rate_amount": 7.5, "flat_rate_type": "per_order" }
+{ "methodType": "flat_rate", "displayName": "Standard", "flatRateAmount": 7.5, "flatRateType": "per_order" }
+
+{ "methodType": "flat_rate_weight", "displayName": "By weight", "chargeShippingBy": "by_weight",
+  "ranges": [ { "from": 0, "upTo": 5, "cost": 4 }, { "from": 5.01, "upTo": 20, "cost": 9 } ] }
 ```
 
-`method_type` is one of: `free_shipping`, `flat_rate`, `flat_rate_weight`, `fedex_realtime`, `custom_label`.
+Method object (response):
 
-FedEx credentials are per method: `/api/dashboard/fedex-config/...`.
+```json
+{
+  "id": 31, "storeId": 10, "shippingZoneId": 12,
+  "methodType": "flat_rate", "displayName": "Standard", "isActive": true, "sortOrder": 0,
+  "flatRateAmount": "7.50", "flatRateType": "per_order",
+  "weightThreshold": null, "weightRateAmount": null, "freeShippingMinOrder": null,
+  "customDescription": null, "chargeShippingBy": null, "defaultShippingCost": null,
+  "rateDisplayType": "fixed", "ranges": null,
+  "createdAt": "...", "updatedAt": "...",
+  "fedexConfiguration": null
+}
+```
+
+`fedexConfiguration` is included by `get-methods`, `get-method` and `update-method`. `toggle-method` returns `{ "id": 31, "isActive": false }`.
+
+### 2.11 Shipping origin address
+
+| Method | Endpoint |
+| --- | --- |
+| GET | `/api/dashboard/store-shipping-address/get-address` |
+| POST | `/api/dashboard/store-shipping-address/save-address` (creates or updates the store's single address) |
+
+| Field | Legacy key | Notes |
+| --- | --- | --- |
+| `addressLine1` | `address_line_1` | Required |
+| `addressLine2` | `address_line_2` | Optional |
+| `city` | | Required |
+| `postalCode` | `postal_code` | Required |
+| `country` | | Country name. Used to derive `countryCode` when that is not sent |
+| `countryCode` | `country_code` | Up to 5 characters |
+| `state` | | State name. Used to derive `stateCode` (US states) when that is not sent |
+| `stateCode` | `state_code` | Up to 5 characters |
+| `phoneNumber` | `phone_number` | Optional |
+
+The response `data` is the address with the same camelCase keys plus `id`, `storeId`, `isActive`, `createdAt` and `updatedAt`.
+
+### 2.12 FedEx configuration (per method)
+
+Base: `/api/dashboard/fedex-config`. Endpoints: `get-config/{methodId}`, `save-config/{methodId}`,
+`test-connection/{methodId}`, `disconnect/{methodId}`, `get-quote/{methodId}`, `get-quote-logs/{methodId}`, `get-services`.
+
+`save-config` fields (legacy snake_case keys accepted): `clientId`, `clientSecret`, `accountNumber`,
+`apiBaseUrl`, `wsKey`, `wsPassword`, `meterNumber`, `displayName`, `dropoffType`, `packagingType`,
+`packingMethod`, `rateType`, `includePackageValue`, `destinationType`, `enabledServices` (FedEx codes).
+
+`get-config` returns `data` (configuration with camelCase keys), `allServices`, `pickupTypes` and
+`enabledServices`. These three are maps keyed by FedEx code (`FEDEX_GROUND`, `USE_SCHEDULED_PICKUP`). The codes are not converted.
+`get-services` returns `services` and `pickupTypes`.
+
+`get-quote` parameters: `destinationCountry` (required), `destinationState`, `destinationZip`,
+`packageWeight` (required), `packageValue`, `packageLength`, `packageWidth`, `packageHeight`.
+Each returned rate has `serviceType`, `serviceName`, `displayName`, `totalCharge`, `currency`, `transitDays`, `deliveryDate`, ...
 
 ---
 
@@ -275,18 +366,19 @@ FedEx credentials are per method: `/api/dashboard/fedex-config/...`.
 | Storefront | `POST` (or `GET`) `/api/web/checkout/get-shipping-rates` | `X-Store-Hash`. Guests also send `X-Session-ID`; logged-in customers send `Authorization: Bearer {customer token}` |
 | Dashboard (manual orders) | `POST` (or `GET`) `/api/dashboard/checkout/get-shipping-rates` | Staff token + `X-Store-Hash` |
 
-### 3.1 Request (unchanged)
+### 3.1 Request
 
 ```json
 {
-  "destination": { "country_code": "US", "state": "CA", "city": "Los Angeles", "postal_code": "90210" },
+  "destination": { "countryCode": "US", "state": "CA", "city": "Los Angeles", "postalCode": "90210" },
   "currency": "USD",
-  "package": { "total_weight": 2.5, "weight_unit": "LB", "order_total": 80, "item_count": 2 }
+  "package": { "totalWeight": 2.5, "weightUnit": "LB", "orderTotal": 80, "itemCount": 2, "packageValue": 80 }
 }
 ```
 
+- Legacy keys still accepted: `destination.country_code`, `destination.postal_code`, `package.total_weight`, `package.weight_unit`, `package.order_total`, `package.item_count`, `package.package_value`.
 - `destination.state` should be the **state/province code** (`CA` or `US-CA`), not the full name, for state zones to match.
-- `destination.postal_code` is needed for ZIP zones (and for FedEx). Without it, ZIP zones don't match and the next level is used.
+- `destination.postalCode` is needed for ZIP zones (and for FedEx). Without it, ZIP zones don't match and the next level is used.
 - `package` is used by the dashboard only. The storefront computes the package from the cart.
 
 ### 3.2 Success: `200`
@@ -299,21 +391,21 @@ FedEx credentials are per method: `/api/dashboard/fedex-config/...`.
     "rates": {
       "success": true,
       "zone": { "id": 14, "name": "LA", "type": "zip" },
-      "origin": { "postal_code": "91723", "country_code": "US", "state": "CA", "city": "Covina" },
+      "origin": { "postalCode": "91723", "countryCode": "US", "state": "CA", "city": "Covina" },
       "rates": [
         {
-          "method_id": 33, "method_type": "flat_rate", "display_name": "LA Courier",
-          "total_charge": 3, "currency": "USD", "transit_days": null, "delivery_date": null,
-          "service_type": "flat_rate", "is_fedex": false
+          "methodId": 33, "methodType": "flat_rate", "displayName": "LA Courier",
+          "totalCharge": 3, "currency": "USD", "transitDays": null, "deliveryDate": null,
+          "serviceType": "flat_rate", "isFedex": false
         }
       ]
     },
-    "package": { "total_weight": 2.5, "weight_unit": "LB", "item_count": 2 }
+    "package": { "totalWeight": 2.5, "weightUnit": "LB", "itemCount": 2 }
   }
 }
 ```
 
-`data.rates.zone.type` is new: `zip` | `state` | `country` | `rest_of_world`.
+`data.rates.zone.type` is `zip` | `state` | `country` | `rest_of_world`. FedEx rates also carry `serviceName`, `deliveryDay`, `surcharges` and `rateType`. For a display-only currency, rates also carry `chargeTotal` and `chargeCurrency`, and `data.rates.isDisplayOnlyCurrency` is `true`.
 
 ### 3.3 No shipping available: `422` (changed)
 
@@ -332,7 +424,7 @@ Before this change, "no zone" came back as HTTP 200 with `status: true` and `dat
       "zone": { "id": 20, "name": "Hawaii (no shipping)", "type": "state" },
       "rates": []
     },
-    "package": { "total_weight": 2.5, "weight_unit": "LB", "item_count": 2 }
+    "package": { "totalWeight": 2.5, "weightUnit": "LB", "itemCount": 2 }
   }
 }
 ```
@@ -351,7 +443,7 @@ Other existing errors are unchanged:
 
 ### 3.4 Order placement
 
-Order calculation and order placement (`/web/orders/order-calculate`, `/web/orders/place-order`, dashboard order creation) recalculate shipping through the same `ShippingRateService`. The `method_id` (and `service_type` for FedEx) sent with the order must be one of the rates returned for the **same destination**. Keep sending `method_id` and `service_type` from the selected rate.
+Order calculation and order placement (`/web/orders/order-calculate`, `/web/orders/place-order`, dashboard order creation) recalculate shipping through the same `ShippingRateService`. These endpoints belong to the Orders module and were **not** changed: they still take the snake_case keys `method_id` and `service_type`. Send the selected rate's `methodId` as `method_id` and its `serviceType` as `service_type`. The rate must be one of those returned for the **same destination**.
 
 ---
 
@@ -425,10 +517,10 @@ async function loadShippingRates(address: { countryCode: string; stateCode?: str
     },
     body: JSON.stringify({
       destination: {
-        country_code: address.countryCode,
+        countryCode: address.countryCode,
         state: address.stateCode,          // code, e.g. "CA"
         city: address.city,
-        postal_code: address.postalCode,
+        postalCode: address.postalCode,
       },
       currency: selectedCurrency,
     }),
@@ -453,11 +545,12 @@ Re-request rates whenever the country, state or postcode changes. A different po
   - `countries: ["*"]` is read as Rest of World.
   - A zone with `states` is read as a state zone.
   - `zone_type: "zip_range"` with `zip_ranges` is read as a ZIP zone.
-- **Zone responses:** existing snake_case keys are unchanged. camelCase keys were added.
-- **Zone validation errors:** now keyed by the camelCase field (`zoneType`, `zipCodes`, …) even when legacy snake_case keys were sent.
-- **Checkout when no shipping is available:** now HTTP 422 with `status: false` and `errorCode`, instead of HTTP 200 with `status: true` and `data.rates.success: false`. Success responses are unchanged apart from the added `data.rates.zone.type`.
+- **camelCase API (breaking for response readers):** every shipping response now has camelCase keys only. That covers zones, methods, the origin address, FedEx configuration and checkout rates. The old snake_case response keys (`zone_type`, `is_active`, `shipping_methods`, `display_name`, `total_charge`, `method_id`, `created_at`, ...) are no longer returned. Zone `zip_ranges` is now returned as `zipCodes`. Clients must read the camelCase keys. Old snake_case request keys are still accepted.
+- **Not changed:** database columns, stored enum values, endpoints, and the Orders and Cart APIs (`/web/orders/*`, `/web/cart/*shipping-rate*`). Those still use their existing keys.
+- **Validation errors:** keyed by the camelCase field (`zoneType`, `zipCodes`, `displayName`, `ranges.0.upTo`, `destination.countryCode`, `addressLine1`, …) even when legacy snake_case keys were sent.
+- **Checkout when no shipping is available:** now HTTP 422 with `status: false` and `errorCode`, instead of HTTP 200 with `status: true` and `data.rates.success: false`. Success responses also gained `data.rates.zone.type`.
 - **Matching:**
-  - ZIP zones now actually match on `postal_code`. Before, postcodes were ignored.
+  - ZIP zones now actually match on the destination `postalCode`. Before, postcodes were ignored.
   - A state zone no longer matches an address that has no state. Such an address falls to the country or Rest of World zone.
   - Disabled zones and zones without methods behave as described in section 1.2.
 - **Deleting a zone also deletes its methods.** Before, they were left behind as orphaned rows.

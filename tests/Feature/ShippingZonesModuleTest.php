@@ -196,7 +196,7 @@ class ShippingZonesModuleTest extends TestCase
         return $this->dashboard()->postJson('/api/dashboard/checkout/get-shipping-rates', [
             'destination' => $destination,
             'currency'    => 'USD',
-            'package'     => array_merge(['total_weight' => 2, 'item_count' => 1, 'order_total' => 50], $package),
+            'package'     => array_merge(['totalWeight' => 2, 'itemCount' => 1, 'orderTotal' => 50], $package),
         ], $this->headers($storeId));
     }
 
@@ -278,24 +278,24 @@ class ShippingZonesModuleTest extends TestCase
     {
         $this->standardZones();
 
-        $response = $this->rates(['country_code' => 'US', 'state' => 'CA', 'postal_code' => '90210'])->assertOk();
+        $response = $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'])->assertOk();
         $response->assertJsonPath('status', true)
             ->assertJsonPath('data.rates.success', true)
             ->assertJsonPath('data.rates.zone.name', 'LA')
             ->assertJsonPath('data.rates.zone.type', 'zip');
-        $names = collect($response->json('data.rates.rates'))->pluck('display_name')->all();
+        $names = collect($response->json('data.rates.rates'))->pluck('displayName')->all();
         $this->assertSame(['LA Courier'], $names, 'Methods must not be inherited from broader zones.');
-        $this->assertEquals(3, $response->json('data.rates.rates.0.total_charge'));
+        $this->assertEquals(3, $response->json('data.rates.rates.0.totalCharge'));
 
-        $this->rates(['country_code' => 'US', 'state' => 'CA', 'postal_code' => '94105'])->assertOk()
+        $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '94105'])->assertOk()
             ->assertJsonPath('data.rates.zone.type', 'state')
-            ->assertJsonPath('data.rates.rates.0.display_name', 'California Standard');
-        $this->rates(['country_code' => 'US', 'state' => 'NY', 'postal_code' => '10001'])->assertOk()
+            ->assertJsonPath('data.rates.rates.0.displayName', 'California Standard');
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk()
             ->assertJsonPath('data.rates.zone.type', 'country')
-            ->assertJsonPath('data.rates.rates.0.display_name', 'US Standard');
-        $this->rates(['country_code' => 'JP', 'postal_code' => '100-0001'])->assertOk()
+            ->assertJsonPath('data.rates.rates.0.displayName', 'US Standard');
+        $this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->assertOk()
             ->assertJsonPath('data.rates.zone.type', 'rest_of_world')
-            ->assertJsonPath('data.rates.rates.0.display_name', 'International');
+            ->assertJsonPath('data.rates.rates.0.displayName', 'International');
     }
 
     public function test_zone_without_active_methods_blocks_shipping(): void
@@ -306,14 +306,14 @@ class ShippingZonesModuleTest extends TestCase
         // California's only method disabled → blocked too (no fallback to the US zone).
         ShippingMethod::where('shipping_zone_id', $z['ca']->id)->update(['is_active' => false]);
 
-        $this->rates(['country_code' => 'US', 'state' => 'HI', 'postal_code' => '96813'])
+        $this->rates(['countryCode' => 'US', 'state' => 'HI', 'postalCode' => '96813'])
             ->assertStatus(422)
             ->assertJsonPath('status', false)
             ->assertJsonPath('errorCode', 'SHIPPING_NOT_AVAILABLE')
             ->assertJsonPath('data.rates.zone.name', 'Hawaii (blocked)')
             ->assertJsonPath('data.rates.rates', []);
 
-        $this->rates(['country_code' => 'US', 'state' => 'CA', 'postal_code' => '94105'])
+        $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '94105'])
             ->assertStatus(422)->assertJsonPath('errorCode', 'SHIPPING_NOT_AVAILABLE');
     }
 
@@ -325,16 +325,16 @@ class ShippingZonesModuleTest extends TestCase
             'display_name' => 'Free over 100', 'free_shipping_min_order' => 100, 'is_active' => true,
         ]);
 
-        $this->rates(['country_code' => 'FR', 'postal_code' => '75001'])
+        $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'])
             ->assertStatus(422)
             ->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE')
             ->assertJsonPath('message', 'No shipping zone configured for this destination.');
 
-        $this->rates(['country_code' => 'US', 'state' => 'NY', 'postal_code' => '10001'], self::STORE_ID, ['order_total' => 20])
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'], self::STORE_ID, ['orderTotal' => 20])
             ->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
 
-        $this->rates(['country_code' => 'US', 'state' => 'NY', 'postal_code' => '10001'], self::STORE_ID, ['order_total' => 150])
-            ->assertOk()->assertJsonPath('data.rates.rates.0.total_charge', 0);
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'], self::STORE_ID, ['orderTotal' => 150])
+            ->assertOk()->assertJsonPath('data.rates.rates.0.totalCharge', 0);
     }
 
     public function test_storefront_cart_checkout_uses_zone_rates(): void
@@ -348,13 +348,13 @@ class ShippingZonesModuleTest extends TestCase
         ]);
 
         $this->dashboard()->postJson('/api/web/checkout/get-shipping-rates', [
-            'destination' => ['country_code' => 'US', 'state' => 'CA', 'postal_code' => '94105'],
+            'destination' => ['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '94105'],
             'currency'    => 'USD',
         ], $this->headers() + ['X-Session-ID' => 'guest-1'])
             ->assertOk()
             ->assertJsonPath('data.rates.zone.name', 'California')
-            ->assertJsonPath('data.rates.rates.0.display_name', 'California Standard')
-            ->assertJsonPath('data.package.item_count', 2);
+            ->assertJsonPath('data.rates.rates.0.displayName', 'California Standard')
+            ->assertJsonPath('data.package.itemCount', 2);
     }
 
     public function test_shipping_rate_service_used_by_order_creation_matches_zone(): void
@@ -382,10 +382,10 @@ class ShippingZonesModuleTest extends TestCase
 
         // Store 10 never matches store 11's zone (falls to its own ROW).
         $this->assertSame('Rest of World', $this->matcher()->match(self::STORE_ID, 'FR')->name);
-        $this->rates(['country_code' => 'FR', 'postal_code' => '75001'])->assertOk()
-            ->assertJsonPath('data.rates.rates.0.display_name', 'International');
+        $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'])->assertOk()
+            ->assertJsonPath('data.rates.rates.0.displayName', 'International');
         // Store 11 only sees its own zone.
-        $this->rates(['country_code' => 'US', 'state' => 'CA', 'postal_code' => '90210'], self::OTHER_STORE_ID)
+        $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'], self::OTHER_STORE_ID)
             ->assertStatus(422)->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE');
         $this->assertNull($this->matcher()->match(null, 'FR'));
 
@@ -414,23 +414,23 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertCount(2, $country->json('data.locations'));
 
         $this->dashboard()->postJson($api, ['name' => 'West', 'zoneType' => 'state', 'countries' => ['US'], 'states' => ['ca', 'US-OR', 'WA']], $this->headers())
-            ->assertCreated()->assertJsonPath('data.zone_type', 'state')->assertJsonPath('data.states', ['CA', 'OR', 'WA'])
+            ->assertCreated()->assertJsonPath('data.zoneType', 'state')->assertJsonPath('data.states', ['CA', 'OR', 'WA'])
             ->assertJsonPath('data.locations.1', ['countryCode' => 'US', 'stateCode' => 'OR', 'zip' => null, 'zipFrom' => null, 'zipTo' => null]);
 
         $this->dashboard()->postJson($api, [
             'name' => 'NYC', 'zoneType' => 'zip', 'countries' => ['US'],
             'zipCodes' => ['10001', '100*', ['from' => '11200', 'to' => '11299']],
         ], $this->headers())
-            ->assertCreated()->assertJsonPath('data.zone_type', 'zip_range')->assertJsonPath('data.matchType', 'zip')
-            ->assertJsonPath('data.zip_ranges', ['10001', '100*', ['from' => '11200', 'to' => '11299']]);
+            ->assertCreated()->assertJsonPath('data.zoneType', 'zip_range')->assertJsonPath('data.matchType', 'zip')
+            ->assertJsonPath('data.zipCodes', ['10001', '100*', ['from' => '11200', 'to' => '11299']]);
 
         $this->dashboard()->postJson($api, ['name' => 'Everywhere else', 'zoneType' => 'rest_of_world', 'isActive' => false], $this->headers())
             ->assertCreated()->assertJsonPath('data.countries', ['*'])->assertJsonPath('data.isRestOfWorld', true)
-            ->assertJsonPath('data.is_active', false)->assertJsonPath('data.blocksShipping', false);
+            ->assertJsonPath('data.isActive', false)->assertJsonPath('data.blocksShipping', false);
 
         // Legacy snake_case payload still accepted (type inferred from data).
         $this->dashboard()->postJson($api, ['name' => 'Canada', 'countries' => ['CA'], 'is_active' => true, 'sort_order' => 3], $this->headers())
-            ->assertCreated()->assertJsonPath('data.zone_type', 'country')->assertJsonPath('data.sort_order', 3);
+            ->assertCreated()->assertJsonPath('data.zoneType', 'country')->assertJsonPath('data.sortOrder', 3);
 
         $list = $this->dashboard()->getJson('/api/dashboard/shipping-zones/get-zones', $this->headers())->assertOk()->json('data');
         $this->assertCount(5, $list);
@@ -499,7 +499,7 @@ class ShippingZonesModuleTest extends TestCase
 
         // Rename only: location data untouched.
         $this->dashboard()->putJson($base . $z['ca']->id, ['name' => 'Golden State', 'sortOrder' => 4], $this->headers())
-            ->assertOk()->assertJsonPath('data.name', 'Golden State')->assertJsonPath('data.states', ['CA'])->assertJsonPath('data.sort_order', 4);
+            ->assertOk()->assertJsonPath('data.name', 'Golden State')->assertJsonPath('data.states', ['CA'])->assertJsonPath('data.sortOrder', 4);
 
         // Add states to the state zone.
         $this->dashboard()->putJson($base . $z['ca']->id, ['states' => ['CA', 'NV']], $this->headers())
@@ -509,7 +509,7 @@ class ShippingZonesModuleTest extends TestCase
         $this->dashboard()->putJson($base . $z['la']->id, ['zoneType' => 'country'], $this->headers())
             ->assertStatus(422)->assertJsonValidationErrors('countries');
         $this->dashboard()->putJson($base . $z['la']->id, ['zoneType' => 'country', 'countries' => ['MX']], $this->headers())
-            ->assertOk()->assertJsonPath('data.zone_type', 'country')->assertJsonPath('data.zip_ranges', null)
+            ->assertOk()->assertJsonPath('data.zoneType', 'country')->assertJsonPath('data.zipCodes', null)
             ->assertJsonPath('data.countries', ['MX']);
 
         // Updating a zone with its own unchanged locations is not a conflict.
@@ -523,10 +523,10 @@ class ShippingZonesModuleTest extends TestCase
         $z = $this->standardZones();
 
         $this->dashboard()->patchJson("/api/dashboard/shipping-zones/toggle-zone/{$z['la']->id}", [], $this->headers())
-            ->assertOk()->assertJsonPath('data.isActive', false)->assertJsonPath('data.is_active', false);
+            ->assertOk()->assertJsonPath('data.isActive', false)->assertJsonMissingPath('data.is_active');
         $this->dashboard()->getJson('/api/dashboard/shipping-zones/match-zone?countryCode=US&stateCode=CA&postalCode=90210', $this->headers())
             ->assertOk()->assertJsonPath('data.zone.name', 'California')->assertJsonPath('data.shippingAvailable', true)
-            ->assertJsonPath('data.methods.0.display_name', 'California Standard');
+            ->assertJsonPath('data.methods.0.displayName', 'California Standard');
 
         $this->dashboard()->patchJson("/api/dashboard/shipping-zones/toggle-zone/{$z['la']->id}", ['isActive' => true], $this->headers())
             ->assertOk()->assertJsonPath('data.isActive', true);
@@ -535,7 +535,7 @@ class ShippingZonesModuleTest extends TestCase
 
         $this->dashboard()->getJson("/api/dashboard/shipping-zones/get-zone/{$z['la']->id}", $this->headers())
             ->assertOk()->assertJsonPath('data.matchType', 'zip')->assertJsonPath('data.methodsCount', 1)
-            ->assertJsonPath('data.activeMethodsCount', 1)->assertJsonPath('data.shipping_methods.0.display_name', 'LA Courier');
+            ->assertJsonPath('data.activeMethodsCount', 1)->assertJsonPath('data.shippingMethods.0.displayName', 'LA Courier');
 
         $blocked = $this->zone(['name' => 'Alaska', 'zone_type' => 'state', 'countries' => ['US'], 'states' => ['AK']]);
         $this->dashboard()->getJson('/api/dashboard/shipping-zones/match-zone?countryCode=US&stateCode=AK', $this->headers())
@@ -573,12 +573,12 @@ class ShippingZonesModuleTest extends TestCase
         $z = $this->standardZones();
 
         $this->dashboard()->postJson("/api/dashboard/shipping-methods/add-method/{$z['ca']->id}", [
-            'method_type' => 'flat_rate', 'display_name' => 'CA Express', 'flat_rate_amount' => 15, 'flat_rate_type' => 'per_order',
-        ], $this->headers())->assertCreated()->assertJsonPath('data.shipping_zone_id', $z['ca']->id);
+            'methodType' => 'flat_rate', 'displayName' => 'CA Express', 'flatRateAmount' => 15, 'flatRateType' => 'per_order',
+        ], $this->headers())->assertCreated()->assertJsonPath('data.shippingZoneId', $z['ca']->id);
 
-        $this->rates(['country_code' => 'US', 'state' => 'CA', 'postal_code' => '94105'])->assertOk()
+        $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '94105'])->assertOk()
             ->assertJsonCount(2, 'data.rates.rates');
-        $this->rates(['country_code' => 'US', 'state' => 'NY', 'postal_code' => '10001'])->assertOk()
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk()
             ->assertJsonCount(1, 'data.rates.rates');
     }
 
@@ -608,10 +608,10 @@ class ShippingZonesModuleTest extends TestCase
         $this->dashboard()->getJson('/api/dashboard/shipping-zones/get-zones', $this->headers())->assertOk()
             ->assertJsonCount(2, 'data');
         $this->assertSame('rest_of_world', $this->matcher()->match(self::STORE_ID, 'JP')->matchType());
-        $this->rates(['country_code' => 'US', 'state' => 'NY', 'postal_code' => '10001'])->assertOk()
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk()
             ->assertJsonPath('data.rates.zone.name', 'United States')
             ->assertJsonPath('data.rates.zone.type', 'country');
-        $this->rates(['country_code' => 'JP', 'postal_code' => '100-0001'])->assertOk()
+        $this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->assertOk()
             ->assertJsonPath('data.rates.zone.name', 'Rest of the World')
             ->assertJsonPath('data.rates.zone.type', 'rest_of_world');
 
@@ -657,5 +657,187 @@ class ShippingZonesModuleTest extends TestCase
 
         $this->expectException(\RuntimeException::class);
         app(ShippingSeeder::class)->run(null);
+    }
+
+    // ------------------------------------------------- camelCase API contract
+
+    /** Fails when any key at any depth is lowercase snake_case. */
+    private function assertNoSnakeKeys($data, string $path = 'response'): void
+    {
+        if (!is_array($data)) {
+            return;
+        }
+        foreach ($data as $key => $value) {
+            if (is_string($key)) {
+                $this->assertDoesNotMatchRegularExpression('/^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/', $key, "snake_case key at {$path}.{$key}");
+            }
+            $this->assertNoSnakeKeys($value, "{$path}.{$key}");
+        }
+    }
+
+    public function test_zone_responses_use_only_camel_case_keys(): void
+    {
+        $z = $this->standardZones();
+
+        $zone = $this->dashboard()->getJson("/api/dashboard/shipping-zones/get-zone/{$z['la']->id}", $this->headers())->assertOk()
+            ->assertJsonPath('data.zoneType', 'zip_range')
+            ->assertJsonPath('data.zipCodes', ['902*'])
+            ->assertJsonPath('data.storeId', self::STORE_ID)
+            ->assertJsonPath('data.shippingMethods.0.shippingZoneId', $z['la']->id)
+            ->assertJsonPath('data.shippingMethods.0.methodType', 'flat_rate')
+            ->json();
+        $this->assertArrayHasKey('createdAt', $zone['data']);
+        $this->assertNoSnakeKeys($zone);
+
+        $this->assertNoSnakeKeys($this->dashboard()->getJson('/api/dashboard/shipping-zones/get-zones', $this->headers())->assertOk()->json());
+        $this->assertNoSnakeKeys($this->dashboard()->getJson('/api/dashboard/shipping-zones/match-zone?countryCode=US&stateCode=CA', $this->headers())->assertOk()->json());
+        $this->assertNoSnakeKeys($this->dashboard()->patchJson("/api/dashboard/shipping-zones/toggle-zone/{$z['la']->id}", [], $this->headers())->assertOk()->json());
+    }
+
+    public function test_methods_api_accepts_camel_case_and_maps_to_existing_columns(): void
+    {
+        $z = $this->standardZones();
+        $add = "/api/dashboard/shipping-methods/add-method/{$z['us']->id}";
+
+        $created = $this->dashboard()->postJson($add, [
+            'methodType' => 'flat_rate_weight', 'displayName' => 'By weight', 'chargeShippingBy' => 'by_weight',
+            'ranges' => [['from' => 0, 'upTo' => 5, 'cost' => 4], ['from' => 5.01, 'upTo' => 20, 'cost' => 9]],
+            'sortOrder' => 2, 'isActive' => true,
+        ], $this->headers())->assertCreated()
+            ->assertJsonPath('data.methodType', 'flat_rate_weight')
+            ->assertJsonPath('data.displayName', 'By weight')
+            ->assertJsonPath('data.ranges.0.upTo', 5)
+            ->assertJsonPath('data.shippingZoneId', $z['us']->id)
+            ->json();
+        $this->assertNoSnakeKeys($created);
+
+        // Stored in the existing snake_case columns and JSON shape.
+        $row = DB::connection('tenant')->table('shipping_methods')->where('id', $created['data']['id'])->first();
+        $this->assertSame('flat_rate_weight', $row->method_type);
+        $this->assertSame('by_weight', $row->charge_shipping_by);
+        $this->assertSame(2, (int) $row->sort_order);
+        $this->assertSame([['from' => 0, 'up_to' => 5, 'cost' => 4], ['from' => 5.01, 'up_to' => 20, 'cost' => 9]], json_decode($row->ranges, true));
+        // The stored ranges still drive the rate calculation.
+        $this->assertSame(4.0, ShippingMethod::find($row->id)->calculateStaticRate(10, 3));
+
+        // Update with camelCase.
+        $this->dashboard()->putJson("/api/dashboard/shipping-methods/update-method/{$row->id}", ['displayName' => 'Weight based', 'isActive' => false], $this->headers())
+            ->assertOk()->assertJsonPath('data.displayName', 'Weight based')->assertJsonPath('data.isActive', false);
+        $this->assertSame('Weight based', ShippingMethod::find($row->id)->display_name);
+
+        // Legacy snake_case request keys are still accepted.
+        $this->dashboard()->postJson($add, [
+            'method_type' => 'flat_rate', 'display_name' => 'Legacy', 'flat_rate_amount' => 6, 'flat_rate_type' => 'per_item',
+            'ranges' => [['from' => 0, 'up_to' => 1, 'cost' => 1]],
+        ], $this->headers())->assertCreated()->assertJsonPath('data.flatRateType', 'per_item')->assertJsonPath('data.ranges.0.upTo', 1);
+
+        // Validation errors are keyed by the camelCase field.
+        $this->dashboard()->postJson($add, ['methodType' => 'flat_rate'], $this->headers())
+            ->assertStatus(422)->assertJsonValidationErrors('displayName');
+        $this->dashboard()->postJson($add, ['methodType' => 'flat_rate', 'displayName' => 'X', 'ranges' => [['from' => 0, 'cost' => 1]]], $this->headers())
+            ->assertStatus(422)->assertJsonValidationErrors('ranges.0.upTo');
+
+        // List, show and toggle.
+        $this->assertNoSnakeKeys($this->dashboard()->getJson("/api/dashboard/shipping-methods/get-methods/{$z['us']->id}", $this->headers())->assertOk()->json());
+        $this->assertNoSnakeKeys($this->dashboard()->getJson("/api/dashboard/shipping-methods/get-method/{$row->id}", $this->headers())->assertOk()->json());
+        $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$row->id}", [], $this->headers())
+            ->assertOk()->assertJsonPath('data.isActive', true)->assertJsonMissingPath('data.is_active');
+    }
+
+    public function test_checkout_rates_use_camel_case_and_accept_legacy_keys(): void
+    {
+        $this->standardZones();
+
+        $ok = $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'])->assertOk()
+            ->assertJsonPath('data.rates.rates.0.methodType', 'flat_rate')
+            ->assertJsonPath('data.rates.rates.0.serviceType', 'flat_rate')
+            ->assertJsonPath('data.rates.rates.0.isFedex', false)
+            ->assertJsonPath('data.package.totalWeight', 2)
+            ->assertJsonPath('data.package.weightUnit', 'LB')
+            ->json();
+        $this->assertIsInt($ok['data']['rates']['rates'][0]['methodId']);
+        $this->assertArrayHasKey('postalCode', $ok['data']['rates']['origin']);
+        $this->assertNoSnakeKeys($ok);
+
+        $this->assertNoSnakeKeys($this->rates(['countryCode' => 'FR', 'postalCode' => '75001'], self::OTHER_STORE_ID)->assertStatus(422)->json());
+
+        // Legacy snake_case request (destination and package) gives the same result.
+        $this->dashboard()->postJson('/api/dashboard/checkout/get-shipping-rates', [
+            'destination' => ['country_code' => 'US', 'state' => 'CA', 'postal_code' => '90210'],
+            'currency'    => 'USD',
+            'package'     => ['total_weight' => 2, 'item_count' => 1, 'order_total' => 50],
+        ], $this->headers())->assertOk()
+            ->assertJsonPath('data.rates.zone.name', 'LA')
+            ->assertJsonPath('data.rates.rates.0.totalCharge', $ok['data']['rates']['rates'][0]['totalCharge']);
+
+        $this->dashboard()->postJson('/api/dashboard/checkout/get-shipping-rates', ['destination' => ['state' => 'CA']], $this->headers())
+            ->assertStatus(422)->assertJsonValidationErrors('destination.countryCode');
+    }
+
+    public function test_origin_address_api_uses_camel_case_and_existing_columns(): void
+    {
+        $save = '/api/dashboard/store-shipping-address/save-address';
+
+        $saved = $this->dashboard()->postJson($save, [
+            'addressLine1' => '1 Main St', 'addressLine2' => 'Suite 2', 'city' => 'Covina', 'postalCode' => '91723',
+            'country' => 'United States', 'state' => 'California', 'phoneNumber' => '555-0100',
+        ], $this->headers())->assertOk()
+            ->assertJsonPath('data.addressLine1', '1 Main St')
+            ->assertJsonPath('data.countryCode', 'US')
+            ->assertJsonPath('data.stateCode', 'CA')
+            ->assertJsonPath('data.isActive', true)
+            ->json();
+        $this->assertNoSnakeKeys($saved);
+
+        $row = DB::connection('tenant')->table('store_shipping_address')->first();
+        $this->assertSame('1 Main St', $row->address_line_1);
+        $this->assertSame('91723', $row->postal_code);
+        $this->assertSame('US', $row->country_code);
+        $this->assertSame(self::STORE_ID, (int) $row->store_id);
+
+        // Legacy snake_case still updates the same single row.
+        $this->dashboard()->postJson($save, ['address_line_1' => '2 Side St', 'city' => 'Covina', 'postal_code' => '91724'], $this->headers())
+            ->assertOk()->assertJsonPath('data.addressLine1', '2 Side St')->assertJsonPath('data.postalCode', '91724');
+        $this->assertSame(1, DB::connection('tenant')->table('store_shipping_address')->count());
+
+        $this->dashboard()->postJson($save, ['city' => 'Covina'], $this->headers())
+            ->assertStatus(422)->assertJsonValidationErrors(['addressLine1', 'postalCode']);
+
+        $this->assertNoSnakeKeys($this->dashboard()->getJson('/api/dashboard/store-shipping-address/get-address', $this->headers())->assertOk()->json());
+    }
+
+    public function test_fedex_config_api_uses_camel_case_and_keeps_service_codes(): void
+    {
+        $z = $this->standardZones();
+        $fedex = $this->flat($z['us'], 'FedEx', 0, ['method_type' => 'fedex_realtime']);
+
+        $saved = $this->dashboard()->postJson("/api/dashboard/fedex-config/save-config/{$fedex->id}", [
+            'clientId' => 'cid', 'clientSecret' => 'secret', 'accountNumber' => '123',
+            'rateType' => 'ACCOUNT', 'enabledServices' => ['FEDEX_GROUND'],
+        ], $this->headers())->assertOk()
+            ->assertJsonPath('data.clientId', 'cid')
+            ->assertJsonPath('data.shippingMethodId', $fedex->id)
+            ->assertJsonPath('data.enabledServices', ['FEDEX_GROUND'])
+            ->json();
+        $this->assertNoSnakeKeys($saved);
+
+        $row = DB::connection('tenant')->table('fedex_configurations')->where('shipping_method_id', $fedex->id)->first();
+        $this->assertSame('cid', $row->client_id);
+        $this->assertSame('ACCOUNT', $row->rate_type);
+        $this->assertNotSame('secret', $row->client_secret, 'The secret is still stored encrypted.');
+
+        // Legacy snake_case key still accepted.
+        $this->dashboard()->postJson("/api/dashboard/fedex-config/save-config/{$fedex->id}", ['account_number' => '456'], $this->headers())
+            ->assertOk()->assertJsonPath('data.accountNumber', '456');
+
+        $show = $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$fedex->id}", $this->headers())->assertOk()
+            ->assertJsonPath('enabledServices.FEDEX_GROUND', 'FedEx Ground')
+            ->assertJsonPath('allServices.FEDEX_GROUND', 'FedEx Ground')
+            ->assertJsonPath('pickupTypes.USE_SCHEDULED_PICKUP', 'Use Scheduled Pickup')
+            ->json();
+        $this->assertNoSnakeKeys($show);
+
+        $this->dashboard()->getJson('/api/dashboard/fedex-config/get-services', $this->headers())->assertOk()
+            ->assertJsonPath('pickupTypes.DROPOFF_AT_FEDEX_LOCATION', 'Dropoff at FedEx Location');
     }
 }

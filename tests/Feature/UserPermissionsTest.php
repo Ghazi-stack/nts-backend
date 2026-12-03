@@ -38,6 +38,8 @@ class UserPermissionsTest extends TestCase
         config([
             'database.connections.central' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
             'database.connections.tenant'  => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
+            // Sanctum reads tokens on the default connection: keep it in memory too.
+            'database.default'             => 'central',
         ]);
         DB::purge('central');
         DB::purge('tenant');
@@ -87,6 +89,7 @@ class UserPermissionsTest extends TestCase
             $table->string('name')->nullable();
             $table->unsignedBigInteger('user_id');
             $table->string('store_hash');
+            $table->string('base_url')->nullable();
             $table->unsignedBigInteger('legacy_store_id')->nullable();
             $table->string('provisioning_status')->default('active');
             $table->timestamps();
@@ -382,7 +385,6 @@ class UserPermissionsTest extends TestCase
     private function addStoreProfileColumns(): void
     {
         Schema::connection('central')->table('stores', function (Blueprint $table) {
-            $table->string('base_url')->nullable();
             $table->text('store_address')->nullable();
             $table->text('store_address_full')->nullable();
             $table->string('address_type')->nullable();

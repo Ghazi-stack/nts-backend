@@ -246,12 +246,14 @@ class ShippingZone extends Model
     }
 
     /**
-     * Existing response fields (snake_case, unchanged) plus the new
-     * camelCase fields added by the zones module.
+     * API representation (camelCase keys). Columns are converted to camelCase
+     * (zone_type → zoneType, created_at → createdAt, loaded shipping_methods
+     * → shippingMethods). `zip_ranges` is returned as `zipCodes`, the same
+     * name the create/update request uses. Derived fields are added.
      */
     public function toApiArray(): array
     {
-        $data = $this->toArray();
+        $data = \App\Support\ApiCase::toCamel($this->toArray(), ['zip_ranges' => 'zipCodes']);
 
         $data['matchType']     = $this->matchType();
         $data['isRestOfWorld'] = $this->matchType() === self::MATCH_REST_OF_WORLD;

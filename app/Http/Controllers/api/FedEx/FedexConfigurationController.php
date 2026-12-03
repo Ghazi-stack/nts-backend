@@ -8,11 +8,37 @@ use App\Models\FedexConfiguration;
 use App\Models\StoreShippingAddress;
 use App\Services\FedEx\FedExRateService;
 use App\Services\FedEx\FedExAuthService;
+use App\Support\ApiCase;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 
+/**
+ * FedEx configuration of a shipping method. The API uses camelCase keys
+ * (clientId, accountNumber, enabledServices, ...); legacy snake_case request
+ * keys are still accepted. Columns stay snake_case. FedEx codes used as keys
+ * (e.g. FEDEX_GROUND) are returned unchanged.
+ */
 class FedexConfigurationController extends Controller
 {
+    /** camelCase API field => fedex_configurations column. */
+    private const FIELDS = [
+        'clientId'            => 'client_id',
+        'clientSecret'        => 'client_secret',
+        'accountNumber'       => 'account_number',
+        'apiBaseUrl'          => 'api_base_url',
+        'wsKey'               => 'ws_key',
+        'wsPassword'          => 'ws_password',
+        'meterNumber'         => 'meter_number',
+        'displayName'         => 'display_name',
+        'dropoffType'         => 'dropoff_type',
+        'packagingType'       => 'packaging_type',
+        'packingMethod'       => 'packing_method',
+        'rateType'            => 'rate_type',
+        'includePackageValue' => 'include_package_value',
+        'destinationType'     => 'destination_type',
+        'enabledServices'     => 'enabled_services',
+    ];
+
     protected FedExRateService $rateService;
     protected FedExAuthService $authService;
 
@@ -58,10 +84,10 @@ class FedexConfigurationController extends Controller
 
         return response()->json([
             'success' => true,
-            'data' => $config,
-            'all_services' => FedexConfiguration::allServiceCodes(),
-            'pickup_types' => FedexConfiguration::validPickupTypes(),
-            'enabled_services' => $config->getEnabledServiceLabels(),
+            'data' => ApiCase::toCamel($config),
+            'allServices' => FedexConfiguration::allServiceCodes(),
+            'pickupTypes' => FedexConfiguration::validPickupTypes(),
+            'enabledServices' => $config->getEnabledServiceLabels(),
         ]);
     }
 
@@ -70,26 +96,26 @@ class FedexConfigurationController extends Controller
         [$method, $error] = $this->resolveMethod($methodId);
         if ($error) return $error;
 
-        $validated = $request->validate([
-            'client_id' => 'sometimes|required|string|max:255',
-            'client_secret' => 'sometimes|required|string|max:255',
-            'account_number' => 'sometimes|required|string|max:50',
-            'api_base_url' => 'sometimes|string|url|max:255',
-            'ws_key' => 'sometimes|nullable|string|max:255',
-            'ws_password' => 'sometimes|nullable|string|max:255',
-            'meter_number' => 'sometimes|nullable|string|max:50',
-            'display_name' => 'sometimes|string|max:255',
-            'dropoff_type' => 'sometimes|string|max:255',
-            'packaging_type' => 'sometimes|string',
-            'packing_method' => 'sometimes|string|in:ALL_IN_ONE,INDIVIDUAL',
-            'rate_type' => 'sometimes|string|in:LIST,ACCOUNT,PREFERRED',
-            'include_package_value' => 'sometimes|boolean',
-            'destination_type' => 'sometimes|string|in:COMMERCIAL,RESIDENTIAL',
-            'enabled_services' => 'sometimes|array',
-            'enabled_services.*' => 'string',
-        ]);
-        $config = FedexConfiguration::updateOrCreate(['shipping_method_id' => $method->id], $validated);
-        return response()->json(['success' => true, 'message' => 'FedEx configuration saved successfully.', 'data' => $config->fresh()]);
+        $validated = validator(ApiCase::camelInput($request->all()), [
+            'clientId' => 'sometimes|required|string|max:255',
+            'clientSecret' => 'sometimes|required|string|max:255',
+            'accountNumber' => 'sometimes|required|string|max:50',
+            'apiBaseUrl' => 'sometimes|string|url|max:255',
+            'wsKey' => 'sometimes|nullable|string|max:255',
+            'wsPassword' => 'sometimes|nullable|string|max:255',
+            'meterNumber' => 'sometimes|nullable|string|max:50',
+            'displayName' => 'sometimes|string|max:255',
+            'dropoffType' => 'sometimes|string|max:255',
+            'packagingType' => 'sometimes|string',
+            'packingMethod' => 'sometimes|string|in:ALL_IN_ONE,INDIVIDUAL',
+            'rateType' => 'sometimes|string|in:LIST,ACCOUNT,PREFERRED',
+            'includePackageValue' => 'sometimes|boolean',
+            'destinationType' => 'sometimes|string|in:COMMERCIAL,RESIDENTIAL',
+            'enabledServices' => 'sometimes|array',
+            'enabledServices.*' => 'string',
+        ])->validate();
+        $config = FedexConfiguration::updateOrCreate(['shipping_method_id' => $method->id], ApiCase::toColumns($validated, self::FIELDS));
+        return response()->json(['success' => true, 'message' => 'FedEx configuration saved successfully.', 'data' => ApiCase::toCamel($config->fresh())]);
     }
 
     public function testConnection(int $methodId): JsonResponse
@@ -103,7 +129,7 @@ class FedexConfigurationController extends Controller
         $this->authService->clearToken($config);
         $result = $this->rateService->testConnection($config);
         $config->update(['is_connected' => $result['success']]);
-        return response()->json($result);
+        return response()->json(ApiCase::toCamel($result));
     }
 
     public function disconnect(int $methodId): JsonResponse
@@ -121,7 +147,7 @@ class FedexConfigurationController extends Controller
 
     /**
      * GET + POST dono support
-     * GET  /fedex-config/get-quote/3?destination_country=US&destination_state=CA&destination_zip=90210&package_weight=1
+     * GET  /fedex-config/get-quote/3?destinationCountry=US&destinationState=CA&destinationZip=90210&packageWeight=1
      * POST /fedex-config/get-quote/3  {body}
      *
      * Origin address database (store_shipping_address) se aata hai
@@ -134,16 +160,16 @@ class FedexConfigurationController extends Controller
         $config = $method->fedexConfiguration;
         if (!$config || !$config->is_connected) return response()->json(['success' => false, 'message' => 'FedEx is not connected.'], 400);
 
-        $validated = $request->validate([
-            'destination_country' => 'required|string|max:5',
-            'destination_state' => 'sometimes|string|max:5',
-            'destination_zip' => 'sometimes|string|max:20',
-            'package_weight' => 'required|numeric|min:0.01',
-            'package_value' => 'sometimes|numeric|min:0',
-            'package_length' => 'sometimes|numeric|min:0',
-            'package_width' => 'sometimes|numeric|min:0',
-            'package_height' => 'sometimes|numeric|min:0',
-        ]);
+        $validated = validator(ApiCase::camelInput($request->all()), [
+            'destinationCountry' => 'required|string|max:5',
+            'destinationState' => 'sometimes|string|max:5',
+            'destinationZip' => 'sometimes|string|max:20',
+            'packageWeight' => 'required|numeric|min:0.01',
+            'packageValue' => 'sometimes|numeric|min:0',
+            'packageLength' => 'sometimes|numeric|min:0',
+            'packageWidth' => 'sometimes|numeric|min:0',
+            'packageHeight' => 'sometimes|numeric|min:0',
+        ])->validate();
 
         // Origin from database pickup address
         $storeAddress = StoreShippingAddress::getActive();
@@ -157,24 +183,25 @@ class FedexConfigurationController extends Controller
             'origin_country_code'      => $originCountry,
             'origin_state'             => $originState,
             'origin_city'              => $originCity,
-            'destination_postal_code'  => $validated['destination_zip'] ?? '',
-            'destination_country_code' => $validated['destination_country'],
-            'destination_state'        => $validated['destination_state'] ?? null,
-            'total_weight'             => $validated['package_weight'],
+            'destination_postal_code'  => $validated['destinationZip'] ?? '',
+            'destination_country_code' => $validated['destinationCountry'],
+            'destination_state'        => $validated['destinationState'] ?? null,
+            'total_weight'             => $validated['packageWeight'],
             'weight_unit'              => 'LB',
-            'package_length'           => $validated['package_length'] ?? null,
-            'package_width'            => $validated['package_width'] ?? null,
-            'package_height'           => $validated['package_height'] ?? null,
+            'package_length'           => $validated['packageLength'] ?? null,
+            'package_width'            => $validated['packageWidth'] ?? null,
+            'package_height'           => $validated['packageHeight'] ?? null,
             'dimension_unit'           => 'IN',
-            'package_value'            => $validated['package_value'] ?? null,
+            'package_value'            => $validated['packageValue'] ?? null,
         ];
 
-        return response()->json($this->rateService->getRates($config, $shipmentData));
+        // FedExRateService keeps its snake_case shipment keys; only the response is converted.
+        return response()->json(ApiCase::toCamel($this->rateService->getRates($config, $shipmentData)));
     }
 
     public function availableServices(): JsonResponse
     {
-        return response()->json(['success' => true, 'services' => FedexConfiguration::allServiceCodes(), 'pickup_types' => FedexConfiguration::validPickupTypes()]);
+        return response()->json(['success' => true, 'services' => FedexConfiguration::allServiceCodes(), 'pickupTypes' => FedexConfiguration::validPickupTypes()]);
     }
 
     public function quoteLogs(Request $request, int $methodId): JsonResponse
@@ -185,6 +212,6 @@ class FedexConfigurationController extends Controller
         $config = $method->fedexConfiguration;
         if (!$config) return response()->json(['success' => true, 'data' => []]);
         $logs = $config->quoteLogs()->orderBy('created_at', 'desc')->limit($request->input('limit', 20))->get();
-        return response()->json(['success' => true, 'data' => $logs]);
+        return response()->json(['success' => true, 'data' => ApiCase::toCamel($logs)]);
     }
 }

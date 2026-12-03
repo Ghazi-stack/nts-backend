@@ -4,11 +4,30 @@ namespace App\Http\Controllers\API\FedEx;
 
 use App\Http\Controllers\Controller;
 use App\Models\StoreShippingAddress;
+use App\Support\ApiCase;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 
+/**
+ * Store shipping origin (pickup) address. The API uses camelCase keys
+ * (addressLine1, postalCode, countryCode, stateCode, ...); legacy
+ * snake_case request keys are still accepted. Columns stay snake_case.
+ */
 class StoreShippingAddressController extends Controller
 {
+    /** camelCase API field => store_shipping_address column. */
+    private const FIELDS = [
+        'addressLine1' => 'address_line_1',
+        'addressLine2' => 'address_line_2',
+        'city'         => 'city',
+        'postalCode'   => 'postal_code',
+        'country'      => 'country',
+        'countryCode'  => 'country_code',
+        'state'        => 'state',
+        'stateCode'    => 'state_code',
+        'phoneNumber'  => 'phone_number',
+    ];
+
     /**
      * GET /store-shipping-address/get-address
      *
@@ -29,7 +48,7 @@ class StoreShippingAddressController extends Controller
 
         return response()->json([
             'success' => true,
-            'data'    => $address,
+            'data'    => ApiCase::toCamel($address),
         ]);
     }
 
@@ -51,17 +70,18 @@ class StoreShippingAddressController extends Controller
             ], 400);
         }
 
-        $validated = $request->validate([
-            'address_line_1' => 'required|string|max:255',
-            'address_line_2' => 'sometimes|nullable|string|max:255',
-            'city'           => 'required|string|max:255',
-            'postal_code'    => 'required|string|max:20',
-            'country'        => 'sometimes|string|max:255',
-            'country_code'   => 'sometimes|string|max:5',
-            'state'          => 'sometimes|nullable|string|max:255',
-            'state_code'     => 'sometimes|nullable|string|max:5',
-            'phone_number'   => 'sometimes|nullable|string|max:20',
-        ]);
+        $validated = validator(ApiCase::camelInput($request->all()), [
+            'addressLine1' => 'required|string|max:255',
+            'addressLine2' => 'sometimes|nullable|string|max:255',
+            'city'         => 'required|string|max:255',
+            'postalCode'   => 'required|string|max:20',
+            'country'      => 'sometimes|string|max:255',
+            'countryCode'  => 'sometimes|string|max:5',
+            'state'        => 'sometimes|nullable|string|max:255',
+            'stateCode'    => 'sometimes|nullable|string|max:5',
+            'phoneNumber'  => 'sometimes|nullable|string|max:20',
+        ])->validate();
+        $validated = ApiCase::toColumns($validated, self::FIELDS);
 
         // Map country name to code if not provided
         if (!empty($validated['country']) && empty($validated['country_code'])) {
@@ -89,7 +109,7 @@ class StoreShippingAddressController extends Controller
         return response()->json([
             'success' => true,
             'message' => $message,
-            'data'    => $address->fresh(),
+            'data'    => ApiCase::toCamel($address->fresh()),
         ]);
     }
 

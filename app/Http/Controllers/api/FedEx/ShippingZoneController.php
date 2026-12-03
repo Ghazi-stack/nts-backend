@@ -6,13 +6,15 @@ use App\Http\Controllers\Controller;
 use App\Models\ShippingZone;
 use App\Services\Shipping\ShippingZoneMatcher;
 use App\Services\Shipping\ShippingZoneService;
+use App\Support\ApiCase;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 
 /**
  * Dashboard shipping zones (BigCommerce-style: ZIP/Postcode, State/Province,
- * Country and Rest of World). Responses keep the existing snake_case zone
- * fields and add camelCase fields (matchType, locations, isActive, ...).
+ * Country and Rest of World). Requests and responses use camelCase keys
+ * (zoneType, zipCodes, isActive, matchType, locations, ...); legacy
+ * snake_case request keys are still accepted by ShippingZoneService.
  */
 class ShippingZoneController extends Controller
 {
@@ -142,7 +144,7 @@ class ShippingZoneController extends Controller
         return response()->json([
             'success' => true,
             'message' => $zone->is_active ? 'Shipping zone enabled.' : 'Shipping zone disabled.',
-            'data'    => ['id' => $zone->id, 'is_active' => $zone->is_active, 'isActive' => $zone->is_active],
+            'data'    => ['id' => $zone->id, 'isActive' => $zone->is_active],
         ]);
     }
 
@@ -181,7 +183,7 @@ class ShippingZoneController extends Controller
             'message' => $methods->isEmpty() ? 'The matching zone has no active shipping methods, so shipping is blocked.' : 'Matching shipping zone found.',
             'data'    => [
                 'zone'              => $zone->toApiArray(),
-                'methods'           => $methods,
+                'methods'           => ApiCase::toCamel($methods),
                 'shippingAvailable' => $methods->isNotEmpty(),
             ],
         ]);
