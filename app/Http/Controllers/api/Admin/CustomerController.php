@@ -1239,7 +1239,23 @@ class CustomerController extends Controller
                 return response()->json(['error' => 'Store not selected.'], 400);
             }
 
-            Excel::import(new CustomerImport($storeId), $request->file('file'));
+            // This import loads the whole file in the request: check its
+            // size, rows and columns first without loading it (IC-04).
+            $file = $request->file('file');
+            $limits = \App\Support\ImportLimits::for('customers');
+            $limitError = $limits->fileSizeError((int) $file->getSize());
+            if ($limitError === null) {
+                $dimensions = \App\Support\ImportRowCounter::inspectOrNull(
+                    $file->getRealPath(),
+                    $file->getClientOriginalExtension()
+                );
+                $limitError = $dimensions !== null ? $limits->dimensionsError($dimensions) : null;
+            }
+            if ($limitError !== null) {
+                return response()->json(['error' => $limitError], 422);
+            }
+
+            Excel::import(new CustomerImport($storeId), $file);
 
             return response()->json([
                 'status' => true,

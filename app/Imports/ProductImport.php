@@ -24,7 +24,9 @@ use Aws\S3\Exception\S3Exception;
 use App\Jobs\ProcessProductImage;
 use Maatwebsite\Excel\Concerns\SkipsEmptyRows;
 use Maatwebsite\Excel\Concerns\WithEvents;
+use Maatwebsite\Excel\Events\AfterChunk;
 use Maatwebsite\Excel\Events\AfterImport;
+use App\Services\ProductImportLock;
 use Maatwebsite\Excel\Events\ImportFailed;
 use App\Jobs\Middleware\RunInTenant;
 
@@ -93,9 +95,26 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
     public function registerEvents(): array
     {
         return [
+            // Every chunk job keeps the store's import lock alive.
+            AfterChunk::class => fn () => $this->refreshImportLock(),
             AfterImport::class => fn () => $this->finalizeProgress(),
             ImportFailed::class => fn (ImportFailed $event) => $this->markFailed($event->getException()),
         ];
+    }
+
+    /** The store's product import lock (ProductImportLock), owned by this import's progress key. */
+    private function refreshImportLock(): void
+    {
+        if ($this->storeHash) {
+            ProductImportLock::refresh($this->storeHash, $this->progressKey);
+        }
+    }
+
+    private function releaseImportLock(): void
+    {
+        if ($this->storeHash) {
+            ProductImportLock::release($this->storeHash, $this->progressKey);
+        }
     }
 
     public function chunkSize(): int
@@ -774,6 +793,16 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
     /** After the last chunk: the outcome reflects every row. */
     public function finalizeProgress(): void
     {
+        try {
+            $this->publishFinalProgress();
+        } finally {
+            // Every chunk has run: the store can start another import.
+            $this->releaseImportLock();
+        }
+    }
+
+    private function publishFinalProgress(): void
+    {
         if (Cache::get($this->progressKey . "_cancel")) {
             $this->publishProgress('cancelled');
 
@@ -796,8 +825,13 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
     /** The import stopped (a chunk job threw). */
     public function markFailed(\Throwable $e): void
     {
-        report($e);
-        $this->publishProgress('failed', 'The import stopped because of an unexpected error. No further rows were processed.');
+        try {
+            report($e);
+            $this->publishProgress('failed', 'The import stopped because of an unexpected error. No further rows were processed.');
+        } finally {
+            // A chunk failed for good and the rest of the chain will not run.
+            $this->releaseImportLock();
+        }
     }
 
     /**
