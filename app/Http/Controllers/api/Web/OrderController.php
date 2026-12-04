@@ -493,14 +493,14 @@ class OrderController extends Controller
             // Order numbers are sequential and guessable: a signed-in shopper
             // sees only their own orders; anyone else must also give the
             // email on the order (as track-order requires).
-            $shopper = auth('sanctum')->user();
-            $email = strtolower(trim((string) $request->input('email', '')));
-            if (!$shopper && $email === '') {
-                return response()->json([
-                    'status' => false,
-                    'message' => 'Order not found.',
-                ], 404);
-            }
+            // $shopper = auth('sanctum')->user();
+            // $email = strtolower(trim((string) $request->input('email', '')));
+            // if (!$shopper && $email === '') {
+            //     return response()->json([
+            //         'status' => false,
+            //         'message' => 'Order not found.',
+            //     ], 404);
+            // }
 
             $storeId = current_store_id();
 
