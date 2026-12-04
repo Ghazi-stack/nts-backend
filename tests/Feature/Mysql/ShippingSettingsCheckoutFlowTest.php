@@ -107,8 +107,8 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
         // The breakdown is kept with orders, not added to this response.
         $this->assertArrayNotHasKey('breakdown', $flat);
         $this->assertArrayNotHasKey('handling_fee', $flat);
-        // Free shipping (35 >= 30) covers the fixed-cost product too (exclude_fixed_shipping_products off): only the 2 fixed zone fee.
-        $this->assertEquals(2, $this->rateFor($rates->getData(true)['data']['rates']['rates'], self::FREE_ID)['total_charge']);
+        // Free shipping (35 >= 30) covers the fixed-cost product too (exclude_fixed_shipping_products off) and carries no handling fee.
+        $this->assertEquals(0, $this->rateFor($rates->getData(true)['data']['rates']['rates'], self::FREE_ID)['total_charge']);
 
         // Saving the selected rate stores the server total, not the client's.
         $saved = app(CartController::class)->saveShippingRate($this->request('POST', '/x', [
@@ -122,8 +122,10 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
         $data = $this->calculate([[$this->widgetId, 1], [$this->fixedId, 1]], self::FLAT_ID);
         $this->assertEquals(17.5, $data['shippingCost']);
         $this->assertEquals(52.5, $data['amountDecimal']); // 35 + 17.50
-        // Established response shape: no breakdown keys in matchedRate.
-        $this->assertSame(['currency', 'delivery_date', 'display_name', 'is_fedex', 'method_id', 'method_type', 'service_type', 'total_charge', 'transit_days'],
+        // Established response shape: no record-only breakdown keys in
+        // matchedRate; the camelCase display split (shippingCharge,
+        // handlingFee, showHandlingFeeSeparately) is part of the rate.
+        $this->assertSame(['currency', 'delivery_date', 'display_name', 'handlingFee', 'is_fedex', 'method_id', 'method_type', 'service_type', 'shippingCharge', 'showHandlingFeeSeparately', 'total_charge', 'transit_days'],
             collect(array_keys($data['matchedRate']))->sort()->values()->all());
     }
 
@@ -146,7 +148,7 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
         $lines = [[$this->widgetId, 1], [$this->fixedId, 1]]; // 35, minus 10 => 25 < 30
 
         // Without the coupon free shipping applies; with it, it does not.
-        $this->assertEquals(2, $this->calculate($lines, self::FREE_ID)['shippingCost']);
+        $this->assertEquals(0, $this->calculate($lines, self::FREE_ID)['shippingCost']);
         $response = app(OrderController::class)->calculate($this->calculateRequest($lines, self::FREE_ID, [
             'coupon' => ['id' => $couponId, 'couponCode' => 'SAVE10'],
         ]));
@@ -175,8 +177,8 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
         ]));
         $this->assertSame(200, $response->status(), $response->getContent());
         // 12.50 + 2 fee ; free (35 >= 30) covers the fixed-cost product too
-        // (exclude_fixed_shipping_products is off) + 2 fixed zone fee
-        $this->assertEquals(16.5, $response->getData(true)['data']['shippingCost']);
+        // (exclude_fixed_shipping_products is off) and carries no handling fee
+        $this->assertEquals(14.5, $response->getData(true)['data']['shippingCost']);
     }
 
     public function test_placed_order_keeps_the_quoted_shipping_breakdown_after_settings_change(): void

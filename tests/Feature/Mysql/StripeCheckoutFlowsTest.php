@@ -1145,14 +1145,52 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $orderNumber = DB::table('orders')->value('order_number');
         $this->assertSame('guest-session-normalized', DB::table('orders')->value('session_id'));
-        $this->getJson('/api/web/order-detail?orderId=' . $orderNumber, [
+        $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
             'X-Store-Hash' => self::STORE_HASH,
             'X-Session-ID' => 'guest-session-normalized',
         ])->assertOk()->assertJsonPath('status', true);
-        $this->getJson('/api/web/order-detail?orderId=' . $orderNumber, [
+        $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
             'X-Store-Hash' => self::STORE_HASH,
             'X-Session-ID' => 'another-guest-session',
         ])->assertNotFound();
+    }
+
+    public function test_guest_session_of_another_store_cannot_read_the_order(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'), headers: [
+            'X-Session-ID' => 'shared-guest-session',
+        ])->assertOk();
+        $orderNumber = DB::table('orders')->value('order_number');
+        $this->assertSame('shared-guest-session', DB::table('orders')->value('session_id'));
+        $this->assertNull(DB::table('orders')->value('user_id'));
+
+        // A second store, resolved by its own hash. The mocked resolver keeps
+        // the test database connected, so only the store scoping separates
+        // the two (production tenants also have separate databases).
+        DB::connection('central')->table('stores')->insert([
+            'id' => 2, 'store_hash' => 'store-otherstore01', 'legacy_store_id' => self::STORE_ID + 100,
+            'name' => 'Other store', 'provisioning_status' => 'active',
+            // Unique per store; the mocked resolver keeps the test connection.
+            'tenant_database' => DB::connection('tenant')->getDatabaseName() . '_other',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $resolver = Mockery::mock(TenantCredentialResolver::class);
+        $resolver->shouldReceive('connectByStoreHash')->andReturnUsing(
+            fn ($hash) => DB::connection('central')->table('stores')->where('store_hash', $hash)->first()
+        );
+        $resolver->shouldReceive('disconnect')->zeroOrMoreTimes();
+        $this->app->instance(TenantCredentialResolver::class, $resolver);
+
+        $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
+            'X-Store-Hash' => 'store-otherstore01',
+            'X-Session-ID' => 'shared-guest-session',
+        ])->assertNotFound();
+        // The owning store still finds it with the same session.
+        $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
+            'X-Store-Hash' => self::STORE_HASH,
+            'X-Session-ID' => 'shared-guest-session',
+        ])->assertOk()->assertJsonPath('status', true);
     }
 
     public function test_guest_order_requires_a_valid_session_header_before_writing_or_charging(): void
