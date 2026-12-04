@@ -1,0 +1,108 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\Currency;
+use App\Models\Order;
+use App\Models\Product;
+use App\Services\Shipping\ShippingPackageBuilder;
+use Brick\Math\BigDecimal;
+use Brick\Math\RoundingMode;
+
+/**
+ * Authoritative checkout amounts, shared by order-calculate and place-order
+ * so both price the same cart identically. Every amount comes from the
+ * store's own records (product price, currency settings, the shopper's
+ * server-side draft), never from the request.
+ *
+ * Currency convention (CurrencyConverter): catalog prices are in the store
+ * default currency; currencies.exchange_rate is "1 default = X of this
+ * currency"; the default currency's rate is always 1. Amounts are converted
+ * with exact decimals and rounded half-up to the charge currency's decimals.
+ */
+class CheckoutPricing
+{
+    public function __construct(private CurrencyConverter $converter)
+    {
+    }
+
+    /**
+     * The charge currency's exchange rate as a float for the existing
+     * checkout code (coupon context, shipping discount).
+     *
+     * @throws \InvalidArgumentException when a non-default currency has no valid rate
+     */
+    public function exchangeRate(Currency $currency): float
+    {
+        return (float) $this->converter->rate($currency);
+    }
+
+    /**
+     * One checkout line: the product's catalog price (base currency), its
+     * converted unit price and the line total in the charge currency.
+     *
+     * @return array{unitPrice: float, convertedPrice: float, lineTotal: float}
+     */
+    public function line(Product $product, int $quantity, Currency $currency): array
+    {
+        $unitPrice = ShippingPackageBuilder::catalogPrice($product);
+        $converted = $this->converter->fromDefault($unitPrice, $currency);
+        $lineTotal = BigDecimal::of($converted)->multipliedBy($quantity)
+            ->toScale($this->decimals($currency), RoundingMode::HALF_UP);
+
+        return [
+            'unitPrice'      => $unitPrice,
+            'convertedPrice' => (float) $converted,
+            'lineTotal'      => (float) (string) $lineTotal,
+        ];
+    }
+
+    /** Sum of amounts, exact, rounded to the currency's decimals. */
+    public function sum(array $amounts, Currency $currency): float
+    {
+        $total = BigDecimal::zero();
+        foreach ($amounts as $amount) {
+            $total = $total->plus(BigDecimal::of($this->converter->round($amount, $currency)));
+        }
+
+        return (float) (string) $total->toScale($this->decimals($currency), RoundingMode::HALF_UP);
+    }
+
+    /**
+     * A draft order's manual discount in the charge currency and in the base
+     * currency. The dashboard stores it in the draft's own currency
+     * (orders.currency_code / orders.exchange_rate), so it is converted only
+     * when the shopper checks out in another currency.
+     *
+     * @return array{charge: float, base: float}
+     */
+    public function draftManualDiscount(?Order $draft, Currency $currency): array
+    {
+        $amount = $draft ? max(0.0, (float) ($draft->manual_discount ?? 0)) : 0.0;
+        if ($amount <= 0) {
+            return ['charge' => 0.0, 'base' => 0.0];
+        }
+
+        $chargeRate = BigDecimal::of($this->converter->rate($currency));
+        $draftCode = strtoupper((string) ($draft->currency_code ?? ''));
+        $draftRate = (float) ($draft->exchange_rate ?? 0);
+
+        if ($draftCode === '' || $draftCode === strtoupper((string) $currency->code) || $draftRate <= 0) {
+            $charge = BigDecimal::of($this->converter->round($amount, $currency));
+        } else {
+            $charge = BigDecimal::of((string) $amount)
+                ->multipliedBy($chargeRate)
+                ->dividedBy(BigDecimal::of(sprintf('%.6F', $draftRate)), $this->decimals($currency), RoundingMode::HALF_UP);
+        }
+
+        return [
+            'charge' => (float) (string) $charge,
+            'base'   => round((float) (string) $charge->dividedBy($chargeRate, 6, RoundingMode::HALF_UP), 2),
+        ];
+    }
+
+    private function decimals(Currency $currency): int
+    {
+        return max(0, min(6, (int) ($currency->decimal_places ?? 2)));
+    }
+}

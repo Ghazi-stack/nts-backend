@@ -22,11 +22,11 @@ class ShippingPackageBuilder
 {
     /**
      * @param array<int, array{product_id?: int, productId?: int, quantity: int, unit_price?: float|null}> $items
-     *        unit_price (base currency) overrides the catalog price
-     *        (sale_price, else price), for callers whose line prices differ.
+     *        unit_price (base currency) overrides the selling price
+     *        (products.price), for callers whose line prices differ.
      * @param float $discount merchandise discount in base currency
-     * @param bool $listPrice use products.price instead of the checkout
-     *        price (the dashboard order paths quote on the list price)
+     * @param bool $listPrice kept for the dashboard order paths; the
+     *        checkout price is products.price as well
      *
      * @throws RuntimeException for unknown products or invalid quantities
      */
@@ -194,12 +194,17 @@ class ShippingPackageBuilder
             ->where(fn ($q) => $q->where('isdraftcart', 0)->orWhereNull('isdraftcart'));
     }
 
-    /** Catalog unit price used by checkout: sale_price when set, else price. */
+    /**
+     * Selling unit price (base currency) used by every checkout path:
+     * products.price, the store's authoritative selling price. msrp (retail
+     * price, display only), cost_price (internal cost) and sale_price
+     * (internal field) are never the selling price. Checkout used to prefer
+     * sale_price whenever it was not null, which priced imported products
+     * (blank sale price stored as 0.00) at zero.
+     */
     public static function catalogPrice(Product $product): float
     {
-        $sale = $product->getAttribute('sale_price');
-
-        return $sale !== null ? (float) $sale : (float) ($product->getAttribute('price') ?? 0);
+        return (float) ($product->getAttribute('price') ?? 0);
     }
 
     /** products.weight, else dimensions.weight (existing checkout rule). */

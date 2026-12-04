@@ -1690,8 +1690,7 @@ class StripePaymentController extends Controller
                     ], 422);
                 }
 
-                $salePrice = $product->getAttribute('sale_price');
-                $unitPrice = $salePrice !== null ? (float) $salePrice : (float) $product->price;
+                $unitPrice = \App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product);
                 $productTotal += $unitPrice * (int) $item['quantity'];
             }
 
@@ -2068,8 +2067,7 @@ class StripePaymentController extends Controller
                     ], 422);
                 }
 
-                $salePrice = $product->getAttribute('sale_price');
-                $unitPrice = $salePrice !== null ? (float) $salePrice : (float) $product->price;
+                $unitPrice = \App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product);
                 $productTotal += $unitPrice * (int) $item['quantity'];
             }
 

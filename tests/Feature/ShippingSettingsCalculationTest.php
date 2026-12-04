@@ -488,7 +488,8 @@ class ShippingSettingsCalculationTest extends TestCase
         $builder = app(ShippingPackageBuilder::class);
 
         $package = $builder->build(self::STORE_ID, [['productId' => $sale, 'quantity' => 2]], 500);
-        $this->assertSame(80.0, $package['order_total']);
+        // products.price is the selling price; sale_price is an internal field.
+        $this->assertSame(100.0, $package['order_total']);
         $this->assertSame(4.0, $package['total_weight']);
         $this->assertSame(0.0, $package['discounted_order_total']);
 

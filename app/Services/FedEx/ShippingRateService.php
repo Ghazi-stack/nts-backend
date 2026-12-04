@@ -6,7 +6,9 @@ use App\Models\ShippingMethod;
 use App\Models\ShippingZone;
 use App\Models\StoreShippingAddress;
 use Illuminate\Support\Facades\Log;
+use App\Models\Currency;
 use App\Services\CurrencyConversionService;
+use App\Services\CurrencyConverter;
 use App\Services\Shipping\ShippingZoneMatcher;
 
 class ShippingRateService
@@ -94,6 +96,10 @@ class ShippingRateService
         // subtotals every method evaluates its conditions on.
         $rules = $this->packageRules($packageInfo);
         $targetCurrency = strtoupper($currency ?: 'USD');
+        // Shipping amounts are configured in the store default currency,
+        // like product prices, and converted with the store's own rates.
+        $storeCurrencies = $this->storeCurrencies($storeId);
+        $baseCurrency = $this->baseCurrencyCode($storeCurrencies);
         $subtotal = (float) ($packageInfo['order_total'] ?? 0);
         $discountedSubtotal = (float) ($packageInfo['discounted_order_total'] ?? $subtotal);
         $separateHandling = $zone->showsHandlingFeeSeparately();
@@ -128,10 +134,11 @@ class ShippingRateService
                     $totalBase = round($shippingBase + $feeBase, 2);
 
                     try {
-                        $convertedRate = $this->currencyConversionService->convert(
+                        $convertedRate = $this->convertAmount(
                             (float) $totalBase,
-                            'USD', // Base currency of your configured shipping prices
-                            $targetCurrency
+                            $baseCurrency,
+                            $targetCurrency,
+                            $storeCurrencies
                         );
                     } catch (\Throwable $e) {
                         Log::error(
@@ -203,8 +210,8 @@ class ShippingRateService
                 $relativeFee = $zone->getAttribute('handling_fee_type') === 'per_method'
                     && $zone->getAttribute('handling_fee_amount_type') === 'percentage';
                 try {
-                    $fixed = $this->convertExtra($rules['fixed_charge'], $targetCurrency);
-                    $absoluteFee = $relativeFee ? 0.0 : $this->convertExtra($zone->handlingFee(0.0, $subtotal), $targetCurrency);
+                    $fixed = $this->convertExtra($rules['fixed_charge'], $targetCurrency, $baseCurrency, $storeCurrencies);
+                    $absoluteFee = $relativeFee ? 0.0 : $this->convertExtra($zone->handlingFee(0.0, $subtotal), $targetCurrency, $baseCurrency, $storeCurrencies);
                 } catch (\Throwable $e) {
                     Log::error('Shipping extras currency conversion failed', [
                         'method_id' => $method->id,
@@ -216,6 +223,24 @@ class ShippingRateService
 
                 foreach ($fedexResult['rates'] as $rate) {
                     $carrierCharge = (float) ($rate['total_charge'] ?? 0);
+                    // FedEx falls back to another currency (usually the
+                    // account's) when it cannot quote in the requested one:
+                    // convert it instead of charging it as the target amount.
+                    $rateCurrency = strtoupper((string) ($rate['currency'] ?? $targetCurrency));
+                    if ($rateCurrency !== '' && $rateCurrency !== $targetCurrency) {
+                        try {
+                            $carrierCharge = $this->convertAmount($carrierCharge, $rateCurrency, $targetCurrency, $storeCurrencies);
+                        } catch (\Throwable $e) {
+                            Log::error('FedEx rate currency conversion failed', [
+                                'method_id' => $method->id,
+                                'from' => $rateCurrency,
+                                'currency' => $targetCurrency,
+                                'error' => $e->getMessage(),
+                            ]);
+                            return $conversionFailed();
+                        }
+                        $rate['currency'] = $targetCurrency;
+                    }
                     $fee = $relativeFee ? $zone->handlingFee($carrierCharge + $fixed, $subtotal) : $absoluteFee;
 
                     $allRates[] = $this->withCharges(array_merge($rate, [
@@ -334,13 +359,72 @@ class ShippingRateService
     }
 
     /** Base-currency amount in the target currency (no call for zero). */
-    protected function convertExtra(float $amount, string $targetCurrency): float
+    protected function convertExtra(float $amount, string $targetCurrency, string $baseCurrency = 'USD', array $storeCurrencies = []): float
     {
         if ($amount <= 0) {
             return 0.0;
         }
 
-        return round((float) $this->currencyConversionService->convert($amount, 'USD', $targetCurrency), 2);
+        return $this->convertAmount($amount, $baseCurrency, $targetCurrency, $storeCurrencies);
+    }
+
+    /**
+     * Converts with the store's configured exchange rates when both
+     * currencies are set up for the store (the rates checkout charges
+     * products with). Otherwise falls back to the market rate service, as
+     * before. Rounded to the target currency's decimals (2 when unknown).
+     *
+     * @param array<string, Currency> $storeCurrencies keyed by upper-case code
+     */
+    protected function convertAmount(float $amount, string $fromCurrency, string $toCurrency, array $storeCurrencies): float
+    {
+        $fromCurrency = strtoupper($fromCurrency);
+        $toCurrency = strtoupper($toCurrency);
+        $target = $storeCurrencies[$toCurrency] ?? null;
+
+        if ($fromCurrency === $toCurrency) {
+            return $target
+                ? (float) app(CurrencyConverter::class)->round($amount, $target)
+                : round($amount, 2);
+        }
+
+        $source = $storeCurrencies[$fromCurrency] ?? null;
+        if ($source && $target) {
+            return (float) app(CurrencyConverter::class)->between($amount, $source, $target);
+        }
+
+        return round((float) $this->currencyConversionService->convert($amount, $fromCurrency, $toCurrency), 2);
+    }
+
+    /** @return array<string, Currency> the store's currencies keyed by upper-case code */
+    protected function storeCurrencies(?int $storeId): array
+    {
+        if (!$storeId) {
+            return [];
+        }
+
+        try {
+            return Currency::query()
+                ->where('store_id', $storeId)
+                ->get()
+                ->keyBy(fn (Currency $currency) => strtoupper((string) $currency->code))
+                ->all();
+        } catch (\Throwable $e) {
+            Log::warning('Store currencies unavailable for shipping conversion', ['store_id' => $storeId, 'error' => $e->getMessage()]);
+            return [];
+        }
+    }
+
+    /** The store default currency's code: the currency shipping amounts are configured in. */
+    protected function baseCurrencyCode(array $storeCurrencies): string
+    {
+        foreach ($storeCurrencies as $code => $currency) {
+            if ($currency->is_default) {
+                return (string) $code;
+            }
+        }
+
+        return 'USD';
     }
 
     /**

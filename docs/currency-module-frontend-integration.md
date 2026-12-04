@@ -448,6 +448,18 @@ The response includes:
 - Multi-address `destinations[].shippingCost` must be sent in the charge currency.
 - New keys `displayAmountDecimal` and `displayShippingCost` hold the total and the shipping converted to `displayCurrency` with the saved rate. They use the same calculation as order-detail, so checkout, the thank-you page and order-detail show the same numbers. Show these values instead of converting shipping yourself.
 
+**Calculation rules** (order-calculate and place-order use the same rules):
+
+- **Selling price:** each line's selling price is the product's `price` column, converted with the charge currency's saved rate and rounded half-up to its `decimal_places`. `msrp` (retail price), `costPrice` and `salePrice` are never used as the selling price. `items[].basePrice` is that `price`.
+- **Ignored request values:** monetary values in the request are ignored for the calculation: prices, line totals, `shippingCost`, `discountAmount`, `manualDiscount`, `selectedCurrency.exchangeRate` and `amount`.
+- **Shipping:** without `methodId` and `destination`, the order total is the product subtotal with zero shipping. A missing shipping match never changes product prices.
+- **Shipping conversion:** shipping amounts are set in the store default currency and converted with the store's saved rates, the same rates as products.
+- **Manual discount:** a draft order's manual discount is kept in the draft's currency. It is converted only when the shopper checks out in another currency. `manualDiscount` in the response is in the charge currency.
+- **Errors:**
+  - A product that is not this store's: 422 `{"status": false, "message": "Product not found.", "productId": …}`.
+  - Invalid input (an unknown product ID, a quantity below 1): 422 `{"status": false, "message": "…", "errors": {…}}`. Previously this returned 500 `"Calculation failed"`.
+  - A transactional currency with no usable exchange rate: 422 `"The selected currency has no valid exchange rate."`.
+
 **Shipping rates** (`GET|POST /api/web/checkout/get-shipping-rates`, `currency` = selected code): for a display-only currency, rates are now quoted in the charge currency and converted with the store's saved rate. Before this change, they used the FedEx or live market rate, so checkout shipping did not match the charged amount. Each rate's `totalCharge` (formerly `total_charge`; the shipping API now uses camelCase keys, see `docs/shipping-module-frontend-integration.md`) and `currency` are in the display currency. New keys:
 - `chargeTotal`: the amount that is actually charged.
 - `chargeCurrency`: the currency of `chargeTotal`.

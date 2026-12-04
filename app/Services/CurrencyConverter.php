@@ -43,6 +43,32 @@ class CurrencyConverter
             ->dividedBy($rate, $this->decimalsOf($default), RoundingMode::HALF_UP);
     }
 
+    /**
+     * Amount in one store currency → another store currency, through the
+     * default currency, rounded once to the target's decimals.
+     */
+    public function between($amount, Currency $source, Currency $target): string
+    {
+        $sourceRate = BigDecimal::of($this->rateOf($source));
+        if ($sourceRate->isZero()) {
+            throw new \InvalidArgumentException('Exchange rate must be greater than zero.');
+        }
+
+        return (string) BigDecimal::of($this->normalize($amount))
+            ->multipliedBy(BigDecimal::of($this->rateOf($target)))
+            ->dividedBy($sourceRate, $this->decimalsOf($target), RoundingMode::HALF_UP);
+    }
+
+    /**
+     * The currency's rate against the default currency ('1' for the default
+     * currency). Throws when a non-default currency has no valid rate, so a
+     * missing rate is never treated as zero.
+     */
+    public function rate(Currency $currency): string
+    {
+        return $this->rateOf($currency);
+    }
+
     /** Unrounded conversion, for intermediate calculations. */
     public function fromDefaultExact($amount, Currency $target): string
     {

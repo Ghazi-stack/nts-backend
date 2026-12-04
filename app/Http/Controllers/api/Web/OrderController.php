@@ -4304,7 +4304,14 @@ class OrderController extends Controller
             }
             $currency = $displayCurrencyResult;
 
-            $exchangeRate = (float) $currency->exchange_rate;
+            // Same authoritative pricing as order-calculate: the store's own
+            // rate (never selectedCurrency.exchangeRate), 1 for the default.
+            $pricing = app(\App\Services\CheckoutPricing::class);
+            try {
+                $exchangeRate = $pricing->exchangeRate($currency);
+            } catch (\InvalidArgumentException $e) {
+                return response()->json(['status' => false, 'message' => 'The selected currency has no valid exchange rate.'], 422);
+            }
             $currencyCode = $currency->code;
             $currencySymbol = $currency->symbol;
             $decimalPlaces = (int) ($currency->decimal_places ?? 2);
@@ -4625,7 +4632,11 @@ class OrderController extends Controller
             // ECOMAPI-05: the storefront cannot set its own discount. The
             // manualDiscount request key is still accepted for compatibility
             // but ignored; only the server-side draft's manual discount counts.
-            $manualDiscount = $existingDraft ? (float) ($existingDraft->manual_discount ?? 0) : 0.0;
+            // The draft keeps it in its own currency; converted only when the
+            // shopper checks out in another one (same rule as order-calculate).
+            $draftManualDiscount = $pricing->draftManualDiscount($existingDraft, $currency);
+            $manualDiscount = $draftManualDiscount['charge'];
+            $manualDiscountBase = $draftManualDiscount['base'];
             $isMulti = $validated['isMultiAddress'];
             $frontendAmount = (int) $request->input('amount', 0);
 
@@ -4648,7 +4659,7 @@ class OrderController extends Controller
                             $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces),
                             ['exchangeRate' => $exchangeRate, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => auth('sanctum')->user()?->id, 'email' => $validated['email'] ?? null],
                             (float) $exchangeRate,
-                            (float) $manualDiscount
+                            (float) $manualDiscountBase
                         )
                     );
                     $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
@@ -4679,36 +4690,14 @@ class OrderController extends Controller
 
             // ===== AMOUNT VERIFICATION =====
             if (!$isMulti) {
-                $totalWeight = 0;
-                $itemCount = 0;
-                $baseOrderTotal = 0;
-
                 foreach ($validated['products'] as $item) {
                     $product = Product::where('store_id', $storeId)->find($item['product_id']);
                     if (!$product) {
                         return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
                     }
-                    if ($product) {
-                        $salePrice = $product->getAttribute('sale_price');
-                        $unitPrice = $salePrice !== null ? (float) $salePrice : (float) $product->price;
-                        $convertedPrice = round($unitPrice * $exchangeRate, $decimalPlaces);
-                        $calculatedTotal += $convertedPrice * $item['quantity'];
-                        $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $convertedPrice];
-
-                        $baseOrderTotal += $unitPrice * $item['quantity'];
-
-                        $productWeight = (float) ($product->getAttribute('weight') ?? 0);
-                        $dimensions = $product->dimensions;
-                        if (is_string($dimensions)) {
-                            $decoded = json_decode($dimensions, true);
-                            $dimensions = (json_last_error() === JSON_ERROR_NONE) ? $decoded : [];
-                        }
-                        if (!is_array($dimensions)) $dimensions = [];
-                        $dimensionWeight = (float) ($dimensions['weight'] ?? 0);
-                        $weightUsed = $productWeight > 0 ? $productWeight : $dimensionWeight;
-                        $totalWeight += $weightUsed * $item['quantity'];
-                        $itemCount += $item['quantity'];
-                    }
+                    $line = $pricing->line($product, (int) $item['quantity'], $currency);
+                    $calculatedTotal += $line['lineTotal'];
+                    $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $line['convertedPrice']];
                 }
 
                 if (!empty($validated['method_id']) && !empty($validated['destination'])) {
@@ -4718,7 +4707,7 @@ class OrderController extends Controller
                         $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
                             (int) $storeId,
                             $validated['products'],
-                            $this->shippingMerchandiseDiscount($coupon ?? null, $couponLines, $couponContext + ['countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscount)
+                            $this->shippingMerchandiseDiscount($coupon ?? null, $couponLines, $couponContext + ['countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase)
                         );
                     } catch (\RuntimeException $e) {
                         return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
@@ -4783,7 +4772,7 @@ class OrderController extends Controller
                 }
 
                 $calculatedTotal -= $convertedDiscount;
-                $calculatedTotal -= round($manualDiscount * $exchangeRate, $decimalPlaces);
+                $calculatedTotal -= $manualDiscount;   // already in the charge currency
             } else {
                 $multiShipping = 0;
                 foreach ($validated['destinations'] as $dest) {
@@ -4792,13 +4781,9 @@ class OrderController extends Controller
                         if (!$product) {
                             return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
                         }
-                        if ($product) {
-                            $salePrice = $product->getAttribute('sale_price');
-                            $unitPrice = $salePrice !== null ? (float) $salePrice : (float) $product->price;
-                            $convertedPrice = round($unitPrice * $exchangeRate, $decimalPlaces);
-                            $calculatedTotal += $convertedPrice * $item['quantity'];
-                            $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $convertedPrice];
-                        }
+                        $line = $pricing->line($product, (int) $item['quantity'], $currency);
+                        $calculatedTotal += $line['lineTotal'];
+                        $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $line['convertedPrice']];
                     }
                     $calculatedTotal += ($dest['shippingCost'] ?? 0);
                     $multiShipping += (float) ($dest['shippingCost'] ?? 0);
@@ -4821,7 +4806,7 @@ class OrderController extends Controller
                 }
 
                 $calculatedTotal -= $convertedDiscount;
-                $calculatedTotal -= round($manualDiscount * $exchangeRate, $decimalPlaces);
+                $calculatedTotal -= $manualDiscount;   // already in the charge currency
             }
 
             if ($calculatedTotal < 0) $calculatedTotal = 0;
@@ -5075,7 +5060,7 @@ class OrderController extends Controller
                             'store_id'   => $storeId,
                             'product_id' => $product->id,
                             'quantity'   => $item['quantity'],
-                            'price'      => round($resolvePrice($product->id, $product->getAttribute('sale_price') ?? $product->price) * $exchangeRate, $decimalPlaces),
+                            'price'      => round($resolvePrice($product->id, \App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product)) * $exchangeRate, $decimalPlaces),
                         ]);
                         if (!$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
                             // The finally block rolls the checkout transaction back.
@@ -5160,7 +5145,7 @@ class OrderController extends Controller
                                 'store_id'   => $storeId,
                                 'product_id' => $product->id,
                                 'quantity'   => $item['quantity'],
-                                'price'      => round($resolvePrice($product->id, $product->getAttribute('sale_price') ?? $product->price) * $exchangeRate, $decimalPlaces),
+                                'price'      => round($resolvePrice($product->id, \App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product)) * $exchangeRate, $decimalPlaces),
                             ]);
                             if (!$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
                                 // The finally block rolls the checkout transaction back.
@@ -6029,22 +6014,33 @@ class OrderController extends Controller
      */
     private function trustedDraftManualDiscount(int $storeId, $user): float
     {
+        $draft = $this->trustedDraft($storeId, $user);
+
+        return $draft ? (float) ($draft->manual_discount ?? 0) : 0.0;
+    }
+
+    /**
+     * The authenticated shopper's current draft order (merchant-created
+     * quote), or null. Never read from the request.
+     */
+    private function trustedDraft(int $storeId, $user): ?Order
+    {
         if (!$user) {
-            return 0.0;
+            return null;
         }
 
         try {
             $sessionId = null;
             $quoteToken = $this->cartContext->getCurrentQuoteToken($storeId, $user, $sessionId);
             if (!$quoteToken) {
-                return 0.0;
+                return null;
             }
 
             $payload = $this->draftQuote->decode($quoteToken);
             if ((int) ($payload['store_id'] ?? 0) !== $storeId
                 || (int) ($payload['user_id'] ?? 0) !== (int) $user->id
                 || (int) ($payload['order_id'] ?? 0) <= 0) {
-                return 0.0;
+                return null;
             }
 
             $draft = Order::query()
@@ -6054,9 +6050,9 @@ class OrderController extends Controller
                 ->where('is_draft', 1)
                 ->first();
 
-            return $draft ? (float) ($draft->manual_discount ?? 0) : 0.0;
+            return $draft;
         } catch (\Throwable $e) {
-            return 0.0;
+            return null;
         }
     }
 
@@ -6302,7 +6298,15 @@ class OrderController extends Controller
             }
             $currency = $chargeCurrency;
 
-            $exchangeRate = (float) $currency->exchange_rate;
+            // Authoritative rate from the store's currency settings (never
+            // selectedCurrency.exchangeRate from the request); the default
+            // currency is always 1, and a missing rate is an error, not 0.
+            $pricing = app(\App\Services\CheckoutPricing::class);
+            try {
+                $exchangeRate = $pricing->exchangeRate($currency);
+            } catch (\InvalidArgumentException $e) {
+                return response()->json(['status' => false, 'message' => 'The selected currency has no valid exchange rate.'], 422);
+            }
             $decimalPlaces = (int) ($currency->decimal_places ?? 2);
 
             $currencyData = [
@@ -6355,7 +6359,11 @@ class OrderController extends Controller
 
             // ECOMAPI-05: same rule as store(): the client's manualDiscount
             // is ignored; only the shopper's server-side draft supplies one.
-            $manualDiscount = $this->trustedDraftManualDiscount((int) $storeId, $couponUser);
+            // The draft stores it in its own currency: converted to the charge
+            // currency (and to base for shipping conditions) as place-order does.
+            $draftManualDiscount = $pricing->draftManualDiscount($this->trustedDraft((int) $storeId, $couponUser), $currency);
+            $manualDiscount     = $draftManualDiscount['charge'];
+            $manualDiscountBase = $draftManualDiscount['base'];
             $isMulti        = $validated['isMultiAddress'];
 
             $calculatedTotal = 0;
@@ -6374,7 +6382,7 @@ class OrderController extends Controller
                             $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces),
                             ['exchangeRate' => $exchangeRate, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email],
                             (float) $exchangeRate,
-                            (float) $manualDiscount
+                            (float) $manualDiscountBase
                         )
                     );
                     $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
@@ -6403,54 +6411,25 @@ class OrderController extends Controller
 
             // ===== SINGLE ADDRESS =====
             if (!$isMulti) {
-                $totalWeight = 0;
-                $itemCount = 0;
-                $baseOrderTotal = 0;
-
+                // Product subtotal from this store's catalog prices only; it
+                // never depends on a shipping match.
                 foreach ($validated['products'] as $item) {
                     $product = Product::where('store_id', $storeId)->find($item['product_id']);
-                    if ($product) {
-                       $salePrice = $product->getAttribute('sale_price');
-                       $unitPrice = $salePrice !== null ? (float) $salePrice : (float) $product->price;
-                       $convertedPrice = round($unitPrice * $exchangeRate, $decimalPlaces);
-                       $lineTotal = round($convertedPrice * $item['quantity'], $decimalPlaces);
-                        $calculatedTotal += $lineTotal;
-                        $baseOrderTotal += $unitPrice * $item['quantity'];
-
-                        $items[] = [
-                            'productId'      => $product->id,
-                            'name'           => $product->name,
-                            'sku'            => $product->sku,
-                            'basePrice'      => $product->price,
-                            'convertedPrice' => $convertedPrice,
-                            'quantity'       => $item['quantity'],
-                            'lineTotal'      => $lineTotal,
-                        ];
-
-                        $salePrice = $product->getAttribute('sale_price');
-                        $normalPrice = $product->getAttribute('price');
-                        $unitPrice = $salePrice !== null
-                            ? (float) $salePrice
-                            : (float) ($normalPrice ?? 0);
-                        $baseOrderTotal += $unitPrice * $item['quantity'];
-
-                        $productWeight = (float) ($product->getAttribute('weight') ?? 0);
-                        $dimensions = $product->dimensions;
-
-                        if (is_string($dimensions)) {
-                            $decoded = json_decode($dimensions, true);
-                            $dimensions = (json_last_error() === JSON_ERROR_NONE) ? $decoded : [];
-                        }
-                        if (!is_array($dimensions)) {
-                            $dimensions = [];
-                        }
-
-                        $dimensionWeight = (float) ($dimensions['weight'] ?? 0);
-                        $weightUsed = $productWeight > 0 ? $productWeight : $dimensionWeight;
-
-                        $totalWeight += $weightUsed * $item['quantity'];
-                        $itemCount += $item['quantity'];
+                    if (!$product) {
+                        return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
                     }
+                    $line = $pricing->line($product, (int) $item['quantity'], $currency);
+                    $calculatedTotal += $line['lineTotal'];
+
+                    $items[] = [
+                        'productId'      => $product->id,
+                        'name'           => $product->name,
+                        'sku'            => $product->sku,
+                        'basePrice'      => $product->price,
+                        'convertedPrice' => $line['convertedPrice'],
+                        'quantity'       => $item['quantity'],
+                        'lineTotal'      => $line['lineTotal'],
+                    ];
                 }
 
                 // ===== METHOD_ID MATCHING =====
@@ -6462,7 +6441,7 @@ class OrderController extends Controller
                         $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
                             (int) $storeId,
                             $validated['products'],
-                            $this->shippingMerchandiseDiscount($coupon ?? null, $this->couponItems($items), ['exchangeRate' => $exchangeRate, 'decimals' => $decimalPlaces, 'manualDiscount' => $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscount)
+                            $this->shippingMerchandiseDiscount($coupon ?? null, $this->couponItems($items), ['exchangeRate' => $exchangeRate, 'decimals' => $decimalPlaces, 'manualDiscount' => $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase)
                         );
                     } catch (\RuntimeException $e) {
                         return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
@@ -6511,7 +6490,6 @@ class OrderController extends Controller
                 // ShippingCost already in selected currency → directly add
                 $calculatedTotal += $shippingCost;
 
-                // Only coupon is converted. manualDiscount is NOT converted
                 $convertedCouponDiscount = 0;
                 if ($coupon) {
                     $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($items), [
@@ -6532,29 +6510,27 @@ class OrderController extends Controller
                     $convertedCouponDiscount = $couponResult['discount'];
                 }
                 $calculatedTotal -= $convertedCouponDiscount;
-                $calculatedTotal -= $manualDiscount;   // raw value, no conversion
+                $calculatedTotal -= $manualDiscount;   // already in the charge currency
 
             } else {
                 foreach ($validated['destinations'] as $dest) {
                     foreach ($dest['products'] as $item) {
                         $product = Product::where('store_id', $storeId)->find($item['product_id']);
-                        if ($product) {
-                            $salePrice = $product->getAttribute('sale_price');
-                            $unitPrice = $salePrice !== null ? (float) $salePrice : (float) $product->price;
-                            $convertedPrice = round($unitPrice * $exchangeRate, $decimalPlaces);
-                            $lineTotal = round($convertedPrice * $item['quantity'], $decimalPlaces);
-                            $calculatedTotal += $lineTotal;
-
-                            $items[] = [
-                                'productId'      => $product->id,
-                                'name'           => $product->name,
-                                'sku'            => $product->sku,
-                                'basePrice'      => $product->price,
-                                'convertedPrice' => $convertedPrice,
-                                'quantity'       => $item['quantity'],
-                                'lineTotal'      => $lineTotal,
-                            ];
+                        if (!$product) {
+                            return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
                         }
+                        $line = $pricing->line($product, (int) $item['quantity'], $currency);
+                        $calculatedTotal += $line['lineTotal'];
+
+                        $items[] = [
+                            'productId'      => $product->id,
+                            'name'           => $product->name,
+                            'sku'            => $product->sku,
+                            'basePrice'      => $product->price,
+                            'convertedPrice' => $line['convertedPrice'],
+                            'quantity'       => $item['quantity'],
+                            'lineTotal'      => $line['lineTotal'],
+                        ];
                     }
 
                     $calculatedTotal += ($dest['shippingCost'] ?? 0);
@@ -6578,7 +6554,7 @@ class OrderController extends Controller
                     $convertedCouponDiscount = $couponResult['discount'];
                 }
                 $calculatedTotal -= $convertedCouponDiscount;
-                $calculatedTotal -= $manualDiscount;   // raw value, no conversion
+                $calculatedTotal -= $manualDiscount;   // already in the charge currency
             }
 
             if ($calculatedTotal < 0) {
@@ -6632,6 +6608,14 @@ class OrderController extends Controller
                     'items'                   => $items,
                 ],
             ]);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            // Invalid input (unknown product, bad quantity, missing currency)
+            // is a 422 with its errors, not a server failure.
+            return response()->json([
+                'status'  => false,
+                'message' => $e->getMessage(),
+                'errors'  => $e->errors(),
+            ], 422);
         } catch (\Exception $e) {
             return response()->json([
                 'status'  => false,

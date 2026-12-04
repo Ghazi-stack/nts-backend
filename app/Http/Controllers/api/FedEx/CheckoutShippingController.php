@@ -1204,16 +1204,9 @@ class CheckoutShippingController extends Controller
                         continue;
                     }
 
-                    /*
-                    * Use sale price when available,
-                    * otherwise normal price.
-                    */
-                    $salePrice = $product->getAttribute('sale_price');
-                    $normalPrice = $product->getAttribute('price');
-
-                    $unitPrice = $salePrice !== null
-                        ? (float) $salePrice
-                        : (float) ($normalPrice ?? 0);
+                    // Same catalog price rule as order placement (a 0 sale
+                    // price means no sale price).
+                    $unitPrice = ShippingPackageBuilder::catalogPrice($product);
 
                     $orderTotal += $unitPrice * $quantity;
                 }
