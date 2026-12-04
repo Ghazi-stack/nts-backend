@@ -182,14 +182,9 @@ class StripeConnectedPaymentService
             return;
         }
 
+        // Connect mode: always the currency's connected account, never the
+        // platform account as a fallback.
         if (empty($stripeOptions['stripe_account'])) {
-            // Only the sandbox platform fallback may run without a connected
-            // account, and only on the platform's TEST secret.
-            if (StripeConnectAccountResolver::sandboxPlatformFallbackEnabled()
-                && \Stripe\Stripe::getApiKey() === config('services.stripe.connect.sandbox.secret')) {
-                return;
-            }
-
             throw new RuntimeException('A connected Stripe account is required for this payment operation.');
         }
     }

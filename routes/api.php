@@ -1266,6 +1266,11 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         [StripePaymentController::class, 'updateExpressCheckoutIntent']
     );
 
+    // Stripe Checkout Session for the re-priced checkout (the order is
+    // created by place-order with checkoutSessionId, or by the webhook).
+    Route::post('/checkout/stripe-session', [OrderController::class, 'createStripeCheckoutSession'])
+        ->middleware('throttle:60,1');
+
     // â”€â”€ Checkout Shipping Rates (public) â”€â”€
     Route::prefix('checkout')->controller(CheckoutShippingController::class)->group(function () {
         Route::get('/get-shipping-rates', 'getRates');

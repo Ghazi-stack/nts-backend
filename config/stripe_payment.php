@@ -55,6 +55,11 @@ return [
         'payment_intent.payment_failed',
         // Refunds made in the Stripe Dashboard (StripeRefundWebhookRecorder).
         'charge.refunded',
+        // Storefront Checkout Sessions (StripeCheckoutSessionWebhook).
+        'checkout.session.completed',
+        'checkout.session.async_payment_succeeded',
+        'checkout.session.async_payment_failed',
+        'checkout.session.expired',
     ],
 
 ];

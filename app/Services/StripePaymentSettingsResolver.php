@@ -120,11 +120,31 @@ class StripePaymentSettingsResolver
 
         $livemode = (bool) ($connection['livemode'] ?? $credentials['livemode']);
 
+        $link = self::linkAvailability(
+            (bool) ($configuration['stripe_link_enabled'] ?? false),
+            (bool) ($paymentMethods['link'] ?? false),
+            $platformMode,
+            $connection['accountStatus'] ?? null
+        );
+        $adaptivePricing = self::adaptivePricingAvailability(
+            (bool) ($configuration['adaptive_pricing_enabled'] ?? false),
+            $transactionType
+        );
+
         return [
             'active' => true,
             'reason' => null,
             'storeId' => $storeId,
             'environment' => $livemode ? 'live' : 'sandbox',
+            // What checkout actually applies, with the reason when a saved
+            // setting cannot take effect. Storefront, place-order and the
+            // Checkout Session endpoint all read these.
+            'effective' => [
+                'link' => $link['available'],
+                'linkUnavailableReason' => $link['reason'],
+                'adaptivePricing' => $adaptivePricing['available'],
+                'adaptivePricingUnavailableReason' => $adaptivePricing['reason'],
+            ],
             'settings' => [
                 'transactionType' => $transactionType,
                 'testMode' => !$livemode,
@@ -141,10 +161,11 @@ class StripePaymentSettingsResolver
                 'stripeLinkEnabled' => (bool) (
                     $configuration['stripe_link_enabled'] ?? false
                 ),
-                // Stripe Adaptive Pricing only works with Stripe Checkout
-                // Sessions; this integration charges PaymentIntents in the
-                // store's own currencies, so it is never in effect.
-                'adaptivePricingEnabled' => false,
+                // Stripe Adaptive Pricing works only with Checkout Sessions
+                // and automatic capture (manual capture turns it off): true
+                // only when both hold. The PaymentIntent checkout never
+                // applies it.
+                'adaptivePricingEnabled' => $adaptivePricing['available'],
                 'savedCardsEnabled' => (bool) (
                     $configuration['saved_cards_enabled'] ?? false
                 ),
@@ -159,6 +180,56 @@ class StripePaymentSettingsResolver
                 ],
             ],
         ];
+    }
+
+    /**
+     * The one rule for whether Stripe Link is offered and accepted: the
+     * store's Link switch AND its Link payment method must both be on, and in
+     * Connect mode the connected account must have Stripe's link_payments
+     * capability active (recorded in its account status snapshot; refreshed
+     * by account.updated or stripe:refresh-account-status). In platform mode
+     * the platform's own Stripe settings decide.
+     *
+     * @return array{available: bool, reason: ?string}
+     */
+    public static function linkAvailability(bool $stripeLinkEnabled, bool $linkMethodEnabled, bool $platformMode, ?array $accountStatus): array
+    {
+        if (!$stripeLinkEnabled) {
+            return ['available' => false, 'reason' => 'stripe_link_disabled'];
+        }
+        if (!$linkMethodEnabled) {
+            return ['available' => false, 'reason' => 'link_payment_method_disabled'];
+        }
+        if (!$platformMode) {
+            $capability = is_array($accountStatus) ? ($accountStatus['linkPayments'] ?? null) : null;
+            if ($capability === null) {
+                return ['available' => false, 'reason' => 'link_capability_unverified'];
+            }
+            if ($capability !== 'active') {
+                return ['available' => false, 'reason' => 'link_capability_inactive'];
+            }
+        }
+
+        return ['available' => true, 'reason' => null];
+    }
+
+    /**
+     * Adaptive Pricing applies only to Checkout Sessions with automatic
+     * capture. Authorize-only stays authorize-only; Adaptive Pricing is then
+     * reported as unavailable rather than switching the capture method.
+     *
+     * @return array{available: bool, reason: ?string}
+     */
+    public static function adaptivePricingAvailability(bool $enabled, string $transactionType): array
+    {
+        if (!$enabled) {
+            return ['available' => false, 'reason' => 'adaptive_pricing_disabled'];
+        }
+        if ($transactionType !== 'authorize_capture') {
+            return ['available' => false, 'reason' => 'requires_authorize_capture'];
+        }
+
+        return ['available' => true, 'reason' => null];
     }
 
     /** A well-formed Payment Method Configuration ID, or null. */

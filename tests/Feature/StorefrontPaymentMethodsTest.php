@@ -245,6 +245,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         $stripeResolver = Mockery::mock(StripePaymentSettingsResolver::class);
         $stripeResolver->shouldReceive('resolve')->with(self::STORE_ID, 'USD')->andReturn([
             'active' => true,
+            'effective' => ['link' => true, 'adaptivePricing' => false],
             'settings' => [
                 'stripeLinkEnabled' => true,
                 'paymentMethods' => [
@@ -2058,7 +2059,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             // Dynamic mode: the USD configuration's payment methods.
             $usd->assertJsonPath('data.paymentMethods.0.stripeAccountMode', 'connect')
                 ->assertJsonPath('data.paymentMethods.0.paymentOptions', [
-                    'card' => true, 'applePay' => true, 'googlePay' => true, 'link' => true,
+                    'card' => true, 'applePay' => true, 'googlePay' => true, 'link' => true, 'adaptivePricing' => false,
                 ]);
             $resolved = app(StripePaymentSettingsResolver::class)->resolve(self::STORE_ID, 'USD');
             $this->assertTrue($resolved['active']);
@@ -2080,6 +2081,65 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->assertJsonPath('data.paymentMethods.0.methodCode', 'stripe')
             ->assertJsonPath('data.paymentMethods.1.paymentInstructions', 'USD courier')
             ->assertJsonCount(2, 'data.paymentMethods');
+    }
+
+    /**
+     * Store 4 / USD as reported: the dashboard showed the USD connected
+     * account while the storefront answered "platform", and Link was on as
+     * a payment method but off as a switch. Both now come from the same
+     * account and option resolution.
+     */
+    public function test_dashboard_and_storefront_resolve_the_same_usd_account_and_effective_link(): void
+    {
+        $this->suppliedRecordsStore(true);
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+        $setLink = function (bool $switch, ?string $capability = 'active') {
+            $connection = \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->firstOrFail();
+            $connection->update([
+                'configuration' => array_replace($connection->configuration, ['stripe_link_enabled' => $switch]),
+                'account_status' => array_replace($connection->account_status, ['linkPayments' => $capability]),
+            ]);
+            $method = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->firstOrFail();
+            $configuration = $method->configuration;
+            $configuration['currencySettings']['USD']['stripe_link_enabled'] = $switch;
+            $method->update(['configuration' => $configuration]);
+        };
+        $both = function () use ($headers) {
+            $dashboard = collect($this->dashboard()->getJson('/api/dashboard/payment-settings?currency=USD', $headers)
+                ->assertOk()->json('data.online'))->firstWhere('methodCode', 'stripe');
+            $storefront = collect($this->storefrontStripe('USD')->json('data.paymentMethods'))->firstWhere('methodCode', 'stripe');
+
+            return [$dashboard, $storefront];
+        };
+
+        // stripeLinkEnabled false + paymentMethods.link true.
+        $setLink(false);
+        [$dashboard, $storefront] = $both();
+        $this->assertSame('acct_usd_supplied', $dashboard['connection']['accountId']);
+        $this->assertSame(['acct_usd_supplied', 'connect', 'sandbox', false, 'pk_test_platform'], [
+            $storefront['stripeAccountId'], $storefront['stripeAccountMode'], $storefront['stripeEnvironment'],
+            $storefront['sandboxPlatformFallback'], $storefront['publishableKey'],
+        ]);
+        $this->assertSame(['acct_usd_supplied', 'connect', 'sandbox'], [
+            $dashboard['storefrontAvailability']['stripeAccountId'], $dashboard['storefrontAvailability']['stripeAccountMode'],
+            $dashboard['storefrontAvailability']['stripeEnvironment'],
+        ]);
+        $this->assertSame($storefront['paymentOptions'], $dashboard['storefrontAvailability']['paymentOptions']);
+        $this->assertFalse($storefront['paymentOptions']['link']);
+        $this->assertSame('stripe_link_disabled', app(StripePaymentSettingsResolver::class)->resolve(self::STORE_ID, 'USD')['effective']['linkUnavailableReason']);
+
+        // Both switches on and Link active on the account: offered by both.
+        $setLink(true);
+        [$dashboard, $storefront] = $both();
+        $this->assertTrue($storefront['paymentOptions']['link']);
+        $this->assertSame($storefront['paymentOptions'], $dashboard['storefrontAvailability']['paymentOptions']);
+
+        // Settings on, but Stripe reports Link inactive on the account.
+        $setLink(true, 'inactive');
+        [$dashboard, $storefront] = $both();
+        $this->assertFalse($storefront['paymentOptions']['link']);
+        $this->assertFalse($dashboard['storefrontAvailability']['paymentOptions']['link']);
+        $this->assertSame('link_capability_inactive', app(StripePaymentSettingsResolver::class)->resolve(self::STORE_ID, 'USD')['effective']['linkUnavailableReason']);
     }
 
     public function test_supplied_records_display_only_eur_inherits_the_default_usd_providers(): void
@@ -2769,7 +2829,7 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->assertJsonPath('data.paymentMethods.0.methodCode', 'stripe')
             ->assertJsonPath('data.paymentMethods.0.stripeAccountMode', 'platform')
             ->assertJsonPath('data.paymentMethods.0.paymentOptions', [
-                'card' => true, 'applePay' => false, 'googlePay' => false, 'link' => false,
+                'card' => true, 'applePay' => false, 'googlePay' => false, 'link' => false, 'adaptivePricing' => false,
             ]);
 
         // Disabling Stripe removes it from USD and the display-only currencies.
@@ -3140,12 +3200,13 @@ class StorefrontPaymentMethodsTest extends TestCase
     /**
      * Blank Stripe TEST account (onboarding skipped, charges not enabled)
      * connected through OAuth - including a reconnect after the currency
-     * was disabled from the dashboard: Stripe is active through the sandbox
-     * platform fallback, and the dashboard and storefront agree.
+     * was disabled from the dashboard: the account is connected, but Stripe
+     * stays unavailable (never the platform account), and the dashboard and
+     * storefront agree.
      *
      * @dataProvider oauthCurrencies
      */
-    public function test_blank_test_account_oauth_activates_stripe_through_the_platform_test_account(string $currency): void
+    public function test_blank_test_account_oauth_connects_but_stripe_stays_unavailable_without_platform_fallback(string $currency): void
     {
         $this->oauthCallbackSetup();
         DB::connection('tenant')->table('currencies')->where('code', 'EUR')->update(['is_transactional' => true]);
@@ -3165,37 +3226,31 @@ class StorefrontPaymentMethodsTest extends TestCase
             $this->get("/api/web/stripe/connect/callback?code=c&state={$state}")
                 ->assertRedirect(self::STRIPE_PAGE . "?stripe_status=success&currency={$currency}");
         };
-        $assertActiveThroughPlatform = function () use ($currency, $headers, $account) {
+        $assertConnectedButUnavailable = function () use ($currency, $headers, $account) {
             $dashboard = collect($this->dashboard()->getJson("/api/dashboard/payment-settings?currency={$currency}", $headers)
                 ->assertOk()->json('data.online'))->firstWhere('methodCode', 'stripe');
-            $this->assertSame([true, true, true, true], [$dashboard['isEnabled'], $dashboard['isConfigured'], $dashboard['hasCredentials'], $dashboard['connection']['connected']]);
+            $this->assertTrue($dashboard['connection']['connected']);
             $this->assertSame($account, $dashboard['connection']['accountId']);
-            $this->assertSame(['isAvailable' => true, 'unavailableReason' => null, 'chargeCurrency' => $currency], $dashboard['storefrontAvailability']);
+            $this->assertFalse($dashboard['storefrontAvailability']['isAvailable']);
 
-            $stripe = collect($this->storefrontStripe($currency)->json('data.paymentMethods'))->firstWhere('methodCode', 'stripe');
-            $this->assertSame([true, true, true], [$stripe['isEnabled'], $stripe['isConfigured'], $stripe['isAvailable']]);
-            $this->assertSame([
-                'stripeAccountId' => null, 'publishableKey' => 'pk_test_platform', 'stripeAccountMode' => 'platform',
-                'stripeEnvironment' => 'sandbox', 'stripeCurrency' => $currency, 'sandboxPlatformFallback' => true,
-            ], array_intersect_key($stripe, array_flip(['stripeAccountId', 'publishableKey', 'stripeAccountMode', 'stripeEnvironment', 'stripeCurrency', 'sandboxPlatformFallback'])));
-            $this->assertTrue($stripe['paymentOptions']['card']);
-            $this->assertStringNotContainsString('tok_blank', json_encode($stripe));
+            $this->assertNotContains('stripe', array_column($this->storefrontStripe($currency)->json('data.paymentMethods'), 'methodCode'));
         };
 
         $connect('first');
-        $assertActiveThroughPlatform();
+        $assertConnectedButUnavailable();
 
         // Disabled from the dashboard, then connected again through OAuth.
         $this->dashboard()->patchJson('/api/dashboard/payment-settings/stripe/disable', ['currency' => $currency], $headers)->assertOk()
             ->assertJsonPath('data.isEnabled', false);
-        $this->assertNotContains('stripe', array_column($this->storefrontStripe($currency)->json('data.paymentMethods'), 'methodCode'));
         $connect('again');
-        $assertActiveThroughPlatform();
+        $assertConnectedButUnavailable();
 
-        // Checkout context: the platform TEST account, never the blank account.
-        $options = app(\App\Services\StripeConnectAccountResolver::class)->optionsForRequest($this->storefrontRequest(), true, $currency);
-        $this->assertSame([], $options);
-        $this->assertSame('sk_test_platform_secret', \Stripe\Stripe::getApiKey());
+        // Checkout: no options at all, never the platform TEST account.
+        try {
+            app(\App\Services\StripeConnectAccountResolver::class)->optionsForRequest($this->storefrontRequest(), true, $currency);
+            $this->fail('A blank connected account must not produce checkout options.');
+        } catch (\App\Exceptions\StripeAccountUnavailableException) {
+        }
 
         // Other currencies are not connected or activated by this.
         foreach (array_diff(['USD', 'GBP', 'EUR'], [$currency]) as $other) {
@@ -4040,7 +4095,7 @@ class StorefrontPaymentMethodsTest extends TestCase
     private function verifiedStatus(string $currency): array
     {
         return [
-            'chargesEnabled' => true, 'cardPayments' => 'active',
+            'chargesEnabled' => true, 'cardPayments' => 'active', 'linkPayments' => 'active',
             'supportedCurrencies' => [strtoupper($currency)], 'verifiedAt' => now()->toIso8601String(),
         ];
     }

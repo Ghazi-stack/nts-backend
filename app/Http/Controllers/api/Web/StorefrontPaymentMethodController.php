@@ -345,17 +345,20 @@ class StorefrontPaymentMethodController extends Controller
             }
             $publishableKey = $platform['key'];
 
-            // No connected-account context: the sandbox platform fallback
-            // (a test account Stripe has not enabled yet). Payments go to the
-            // platform's TEST account, so Stripe.js is initialised without it.
-            $platformFallback = !array_key_exists('stripe_account', $options);
+            // Connect mode always charges the currency's connected account
+            // (optionsForRequest never falls back to the platform account).
+            if (empty($options['stripe_account'])
+                || !hash_equals((string) $connection['stripeAccountId'], (string) $options['stripe_account'])) {
+                return $unavailable('account_unavailable');
+            }
             $context = [
-                'stripeAccountId' => $platformFallback ? null : $connection['stripeAccountId'],
+                'stripeAccountId' => $connection['stripeAccountId'],
                 'publishableKey' => $publishableKey,
-                'stripeAccountMode' => $platformFallback ? 'platform' : 'connect',
+                'stripeAccountMode' => 'connect',
                 'stripeEnvironment' => $connection['environment'],
                 'stripeCurrency' => $stripeCurrency,
-                'sandboxPlatformFallback' => $platformFallback,
+                // Kept for compatibility: the platform fallback was removed.
+                'sandboxPlatformFallback' => false,
             ];
         }
 
@@ -363,12 +366,15 @@ class StorefrontPaymentMethodController extends Controller
 
         if ($stripeResolved['active'] ?? false) {
             $settings = $stripeResolved['settings'] ?? [];
+            $effective = $stripeResolved['effective'] ?? [];
         } elseif (($stripeResolved['reason'] ?? null) === 'dynamic_settings_disabled') {
             // The dynamic-settings flag is off: checkout still charges with
             // the default Stripe settings (OrderController), so Stripe stays
             // available. Enablement, configuration and the account/key
-            // checks above have already been applied.
+            // checks above have already been applied. That checkout charges
+            // cards only, so Link and Adaptive Pricing are off.
             $settings = $this->defaultStripeSettings();
+            $effective = ['link' => false, 'adaptivePricing' => false];
         } else {
             return $unavailable((string) ($stripeResolved['reason'] ?? 'stripe_settings_inactive'));
         }
@@ -390,15 +396,18 @@ class StorefrontPaymentMethodController extends Controller
             'card' => (bool) ($configuredOptions['card'] ?? false),
             'applePay' => $walletAvailable['applePay'],
             'googlePay' => $walletAvailable['googlePay'],
-            'link' => (bool) (
-                ($settings['stripeLinkEnabled'] ?? false)
-                && ($configuredOptions['link'] ?? false)
-            ),
+            // StripePaymentSettingsResolver::linkAvailability(): the Link
+            // switch, the Link method and the account's Link capability.
+            'link' => (bool) ($effective['link'] ?? false),
         ];
 
         if (!in_array(true, $paymentOptions, true)) {
             return $unavailable('no_payment_options_enabled');
         }
+
+        // Read by the Checkout Session flow only (Phase 2); never true with
+        // authorize-only (manual capture).
+        $paymentOptions['adaptivePricing'] = (bool) ($effective['adaptivePricing'] ?? false);
 
         // Public Stripe.js options (no credentials): saved cards for
         // signed-in shoppers, and the Payment Method Configuration that the
@@ -437,7 +446,17 @@ class StorefrontPaymentMethodController extends Controller
 
         foreach ($checkout['methods'] as $entry) {
             if ($entry['method']->method_code === 'stripe') {
-                return $status(null);
+                // The storefront's own account and option resolution, so the
+                // dashboard shows the same connected account, environment
+                // and effective payment options (Link included).
+                $availability = $this->stripeAvailability($request, $storeId, $chargeCurrency);
+
+                return $status(null) + [
+                    'stripeAccountId' => $availability['context']['stripeAccountId'] ?? null,
+                    'stripeAccountMode' => $availability['context']['stripeAccountMode'] ?? null,
+                    'stripeEnvironment' => $availability['context']['stripeEnvironment'] ?? null,
+                    'paymentOptions' => $availability['paymentOptions'],
+                ];
             }
         }
 

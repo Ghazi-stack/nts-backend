@@ -900,15 +900,15 @@ class StripeDynamicIntegrationTest extends TestCase
         $this->assertSame(1, DB::connection('tenant')->table('stripe_webhook_events')->where('event_id', 'evt_hist')->count());
 
         // Reconnect (a user action): exactly one record, active again with
-        // fresh settings (card only; the old settings were removed). This
-        // sandbox account has no verified status, so the platform fallback
-        // makes it chargeable.
+        // fresh settings. This sandbox account has no verified status, so it
+        // stays connected but unavailable until Stripe reports it can charge
+        // (there is no platform fallback).
         $service->connect(self::STORE_ID, 'USD', $this->oauth('acct_usd'));
         $this->assertSame([1, 1], $this->recordCounts('USD'));
         $usd = StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first();
         $this->assertTrue($usd->is_connected);
-        $this->assertTrue($usd->is_enabled);
-        $this->assertSame(['payment_methods' => ['card' => true]], $usd->configuration);
+        $this->assertFalse($usd->is_enabled);
+        $this->assertFalse($this->storefrontAvailability('USD')['available']);
     }
 
     public function test_an_account_cannot_be_shared_between_stores_or_currencies(): void
@@ -1096,41 +1096,43 @@ class StripeDynamicIntegrationTest extends TestCase
         ], $availability['context']);
     }
 
-    public function test_sandbox_blank_test_account_charges_the_platform_test_account_and_says_so(): void
+    public function test_sandbox_blank_test_account_is_unavailable_and_never_falls_back_to_the_platform(): void
     {
         // Stripe's "blank test account": connected, charges not enabled yet.
         $this->connect('GBP', 'acct_blank', status: ['chargesEnabled' => false, 'cardPayments' => 'inactive', 'detailsSubmitted' => false]);
 
-        $options = app(StripeConnectAccountResolver::class)->optionsForRequest($this->storeRequest(), true, 'GBP');
-        $this->assertSame([], $options);
-        $this->assertSame('sk_test_connect_platform', Stripe::getApiKey());
-
+        try {
+            app(StripeConnectAccountResolver::class)->optionsForRequest($this->storeRequest(), true, 'GBP');
+            $this->fail('A connected account that cannot charge must not produce payment options.');
+        } catch (StripeAccountUnavailableException $e) {
+            $this->assertSame('charges_disabled', $e->reason);
+        }
         $availability = $this->storefrontAvailability('GBP');
-        $this->assertTrue($availability['available']);
-        $this->assertSame([
-            'stripeAccountId' => null, 'publishableKey' => 'pk_test_connect_platform', 'stripeAccountMode' => 'platform',
-            'stripeEnvironment' => 'sandbox', 'stripeCurrency' => 'GBP', 'sandboxPlatformFallback' => true,
-            'savedCardsEnabled' => false, 'paymentMethodConfigurationId' => null, 'sortPaymentMethodsFirst' => false,
-        ], $availability['context']);
-        $this->assertTrue($availability['paymentOptions']['card']);
+        $this->assertFalse($availability['available']);
+        $this->assertSame('charges_disabled', $availability['reason']);
+        $this->assertNull($availability['context']);
 
-        // The test PaymentIntent is created on the platform test account (no Stripe-Account header).
-        $this->stripeApi->on('POST', '/v1/payment_intents', $this->intentPayload('pi_sandbox', 'requires_capture'));
-        $intent = app(StripeConnectedPaymentService::class)->createPaymentIntent(
-            ['amount' => 2500, 'currency' => 'gbp', 'payment_method' => 'pm_card_visa', 'confirm' => true],
-            $options
-        );
-        $this->assertSame('pi_sandbox', $intent->id);
-        $this->assertNull($this->stripeApi->stripeAccountHeaderFor(0));
-        $this->assertSame('Bearer sk_test_connect_platform', $this->stripeApi->authorizationFor(0));
+        // No payment can be created without the connected account, even on
+        // the platform's test secret.
+        Stripe::setApiKey('sk_test_connect_platform');
+        try {
+            app(StripeConnectedPaymentService::class)->createPaymentIntent(
+                ['amount' => 2500, 'currency' => 'gbp', 'payment_method' => 'pm_card_visa', 'confirm' => true],
+                []
+            );
+            $this->fail('A platform PaymentIntent must not be created while Connect is enabled.');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('connected Stripe account is required', $e->getMessage());
+        }
 
-        // Recorded as a platform test payment; capture uses the same account.
+        // A payment the former fallback already created on the platform test
+        // account is still captured/refunded there; a connected-account
+        // payment keeps its own account.
         $payment = $this->payment('pi_sandbox', null, 'GBP');
         $this->assertTrue(StripeConnectAccountResolver::isSandboxPlatformPayment($payment));
         Stripe::setApiKey('sk_live_other');
         $this->assertSame([], $this->connectedStripeOptions($payment));
         $this->assertSame('sk_test_connect_platform', Stripe::getApiKey());
-        // A connected-account payment keeps its own account.
         $this->assertSame(['stripe_account' => 'acct_blank'], $this->connectedStripeOptions($this->payment('pi_connected', 'acct_blank', 'GBP')));
     }
 
@@ -1152,46 +1154,36 @@ class StripeDynamicIntegrationTest extends TestCase
         app(StripeConnectedPaymentService::class)->createPaymentIntent(['amount' => 2500, 'currency' => 'gbp'], []);
     }
 
-    public function test_switching_a_blank_account_between_test_and_live_changes_the_payment_context(): void
+    public function test_a_blank_account_is_unavailable_in_test_and_live_mode(): void
     {
         $this->stripeMethod();
         $blank = ['chargesEnabled' => false, 'cardPayments' => 'inactive'];
         $service = app(\App\Services\StripeCurrencyConnectionService::class);
 
         $service->connect(self::STORE_ID, 'GBP', $this->oauth('acct_switch'), $blank);
-        $this->assertSame('platform', $this->storefrontAvailability('GBP')['context']['stripeAccountMode']);
+        $this->assertFalse($this->storefrontAvailability('GBP')['available']);
 
         $service->connect(self::STORE_ID, 'GBP', $this->oauth('acct_switch', livemode: true), $blank);
         $this->assertFalse($this->storefrontAvailability('GBP')['available']);
         $this->assertSame(1, StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->count());
 
         $service->connect(self::STORE_ID, 'GBP', $this->oauth('acct_switch'), $blank);
-        $this->assertSame('platform', $this->storefrontAvailability('GBP')['context']['stripeAccountMode']);
+        $this->assertFalse($this->storefrontAvailability('GBP')['available']);
     }
 
-    public function test_currencies_keep_independent_sandbox_contexts_and_the_fallback_can_be_turned_off(): void
+    public function test_currencies_keep_independent_accounts_and_a_blank_one_is_never_replaced_by_the_platform(): void
     {
         $this->connect('GBP', 'acct_gb_blank', status: ['chargesEnabled' => false]);
         $this->connect('EUR', 'acct_eu_ready', status: $this->chargeable('EUR'));
 
-        $this->assertSame('platform', $this->storefrontAvailability('GBP')['context']['stripeAccountMode']);
+        // The legacy flag no longer turns a platform fallback on.
+        config(['services.stripe.connect.sandbox_platform_fallback' => true]);
+        $this->assertSame('charges_disabled', $this->storefrontAvailability('GBP')['reason']);
         $this->assertSame(['connect', 'acct_eu_ready'], [
             $this->storefrontAvailability('EUR')['context']['stripeAccountMode'],
             $this->storefrontAvailability('EUR')['context']['stripeAccountId'],
         ]);
-
-        config(['services.stripe.connect.sandbox_platform_fallback' => false]);
-        $this->assertSame('charges_disabled', $this->storefrontAvailability('GBP')['reason']);
-        $this->assertTrue($this->storefrontAvailability('EUR')['available']);
     }
-
-    // ------------------------------------------------------------------
-    // Helpers
-    // ------------------------------------------------------------------
-
-    // ------------------------------------------------------------------
-    // Publishable key resolution
-    // ------------------------------------------------------------------
 
     public function test_storefront_publishes_the_platform_key_of_each_connections_own_environment(): void
     {
@@ -1300,9 +1292,10 @@ class StripeDynamicIntegrationTest extends TestCase
             'sortPaymentMethodsFirst' => true,
             'adaptivePricingEnabled' => true,
         ]])->assertOk()
-            // Stored (existing contract) but reported as having no effect.
+            // Applied (Checkout Sessions) with automatic capture.
             ->assertJsonPath('data.configuration.adaptivePricingEnabled', true)
-            ->assertJsonPath('data.unsupportedSettings.adaptivePricingEnabled', fn ($reason) => is_string($reason) && $reason !== '');
+            ->assertJsonMissingPath('data.unsupportedSettings.adaptivePricingEnabled')
+            ->assertJsonPath('data.resolvedSettings.effective.adaptivePricing', true);
 
         $settings = $resolved();
         $this->assertSame('ACME STORE', $settings['statementDescriptor']);
@@ -1310,8 +1303,17 @@ class StripeDynamicIntegrationTest extends TestCase
         $this->assertTrue($settings['createCustomerOnPaymentAttempt']);
         $this->assertTrue($settings['sendReceiptEmail']);
         $this->assertTrue($settings['savedCardsEnabled']);
-        $this->assertFalse($settings['adaptivePricingEnabled']);
+        $this->assertTrue($settings['adaptivePricingEnabled']);
         $this->assertNull($settings['paymentMethodConfigurationId']);
+
+        // Authorize-only keeps manual capture; Adaptive Pricing is then
+        // reported as not applied instead of changing the capture method.
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['transactionType' => 'authorize_only']])->assertOk()
+            ->assertJsonPath('data.unsupportedSettings.adaptivePricingEnabled', fn ($reason) => is_string($reason) && str_contains($reason, 'manual capture'))
+            ->assertJsonPath('data.resolvedSettings.effective.adaptivePricingUnavailableReason', 'requires_authorize_capture');
+        $this->assertFalse($resolved()['adaptivePricingEnabled']);
+        $this->assertFalse($this->storefrontAvailability('GBP')['paymentOptions']['adaptivePricing']);
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['transactionType' => 'authorize_capture']])->assertOk();
 
         $context = $this->storefrontAvailability('GBP')['context'];
         $this->assertTrue($context['savedCardsEnabled']);

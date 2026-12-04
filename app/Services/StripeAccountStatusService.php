@@ -34,6 +34,7 @@ class StripeAccountStatusService
     public function fromAccountObject(object $account, ?array $supportedCurrencies): array
     {
         $cardPayments = $account->capabilities->card_payments ?? null;
+        $linkPayments = $account->capabilities->link_payments ?? null;
         $requirements = $account->requirements ?? null;
 
         return [
@@ -43,6 +44,9 @@ class StripeAccountStatusService
             'payoutsEnabled' => (bool) ($account->payouts_enabled ?? false),
             'detailsSubmitted' => (bool) ($account->details_submitted ?? false),
             'cardPayments' => is_string($cardPayments) ? $cardPayments : null,
+            // Stripe Link on this account (null when Stripe reports no
+            // link_payments capability).
+            'linkPayments' => is_string($linkPayments) ? $linkPayments : null,
             'country' => isset($account->country) ? strtoupper((string) $account->country) : null,
             'defaultCurrency' => isset($account->default_currency) ? strtoupper((string) $account->default_currency) : null,
             'supportedCurrencies' => $supportedCurrencies,

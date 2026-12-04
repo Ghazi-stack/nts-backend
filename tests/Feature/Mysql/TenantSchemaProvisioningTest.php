@@ -53,6 +53,9 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
         ['customers', 'PRIMARY', 'id'],
         ['coupon_code', 'coupon_code_store_code_unique', 'store_id,couponCode'],
         ['payments', 'stripe_session_id', 'stripe_session_id'],
+        ['payments', 'payments_stripe_checkout_session_id_unique', 'stripe_checkout_session_id'],
+        ['stripe_checkout_sessions', 'stripe_checkout_sessions_reference_unique', 'reference'],
+        ['stripe_checkout_sessions', 'stripe_checkout_sessions_session_unique', 'stripe_session_id'],
         ['personal_access_tokens', 'personal_access_tokens_token_unique', 'token'],
         ['url_settings', 'url_settings_store_id_entity_type_unique', 'store_id,entity_type'],
         // One saved-cards Stripe customer per shopper, account and mode.

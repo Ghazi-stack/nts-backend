@@ -21,6 +21,9 @@ class Payment extends Model
         'stripe_account_id',
         'stripe_livemode',
         'stripe_currency',
+        'stripe_checkout_session_id',
+        'presentment_currency',
+        'presentment_amount',
     ];
 
     public function order()

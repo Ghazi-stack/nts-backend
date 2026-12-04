@@ -1,0 +1,273 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\StripeCheckoutSession;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
+use RuntimeException;
+use Stripe\Checkout\Session;
+use Stripe\Exception\InvalidRequestException;
+use Stripe\PaymentIntent;
+
+/**
+ * Stripe Checkout Sessions for the storefront (POST web/checkout/stripe-session).
+ *
+ * The session is created on the account that charges the currency (the
+ * currency's connected account with Stripe-Account, or the platform account
+ * when Stripe Connect is disabled) and the validated checkout payload is
+ * kept as a pending checkout. Every later read of the session uses the
+ * account and environment recorded on that pending checkout, never another.
+ */
+class StripeCheckoutSessionService
+{
+    /** Pending checkouts without an order are deleted this long after the session expired. */
+    public const PRUNE_AFTER_EXPIRY_HOURS = 24;
+
+    /**
+     * Create the Checkout Session and its pending checkout.
+     *
+     * @param array{storeId:int, amount:int, currency:string, captureMethod:string, paymentMethodTypes:array, paymentMethodConfigurationId:?string, adaptivePricing:bool, statementDescriptor:?string, receiptEmail:?string, createCustomer:bool, stripeOptions:array, livemode:bool, productName:string, returnUrl:string} $quote
+     */
+    public function create(array $quote, array $payload, ?int $userId, ?string $cartSessionId): array
+    {
+        $options = $quote['stripeOptions'];
+        $this->prune((int) $quote['storeId']);
+
+        $pending = StripeCheckoutSession::create([
+            'store_id' => $quote['storeId'],
+            'reference' => (string) Str::uuid(),
+            'stripe_account_id' => $options['stripe_account'] ?? null,
+            'livemode' => $quote['livemode'],
+            'currency' => strtoupper($quote['currency']),
+            'amount' => $quote['amount'],
+            'capture_method' => $quote['captureMethod'],
+            'payload' => $payload,
+            'user_id' => $userId,
+            'cart_session_id' => $cartSessionId,
+            'status' => StripeCheckoutSession::PENDING,
+        ]);
+
+        $paymentIntentData = array_filter([
+            // Authorize-only stays authorize-only. Stripe then turns Adaptive
+            // Pricing off, so it is never requested together with it.
+            'capture_method' => $quote['captureMethod'] === 'manual' ? 'manual' : null,
+            'statement_descriptor_suffix' => $quote['statementDescriptor'] ?: null,
+            'receipt_email' => $quote['receiptEmail'] ?: null,
+            'metadata' => [
+                'storeId' => (string) $quote['storeId'],
+                'pendingCheckoutId' => $pending->reference,
+            ],
+        ], fn ($value) => $value !== null);
+
+        $parameters = array_filter([
+            'ui_mode' => 'elements',
+            'mode' => 'payment',
+            'line_items' => [[
+                'price_data' => [
+                    'currency' => strtolower($quote['currency']),
+                    'unit_amount' => $quote['amount'],
+                    'product_data' => ['name' => $quote['productName']],
+                ],
+                'quantity' => 1,
+            ]],
+            // No customer_email: the storefront sets it with
+            // checkout.updateEmail, which is what lets Link recognise a
+            // returning shopper.
+            'payment_method_types' => $quote['paymentMethodConfigurationId'] ? null : $quote['paymentMethodTypes'],
+            'payment_method_configuration' => $quote['paymentMethodConfigurationId'] ?: null,
+            'excluded_payment_method_types' => $quote['paymentMethodConfigurationId'] ? $this->excludedTypes($quote['paymentMethodTypes']) : null,
+            'adaptive_pricing' => ['enabled' => (bool) $quote['adaptivePricing']],
+            'customer_creation' => $quote['createCustomer'] ? 'always' : null,
+            'return_url' => $quote['returnUrl'],
+            'payment_intent_data' => $paymentIntentData,
+            'metadata' => [
+                'storeId' => (string) $quote['storeId'],
+                'pendingCheckoutId' => $pending->reference,
+            ],
+        ], fn ($value) => $value !== null);
+
+        try {
+            $session = Session::create($parameters, array_merge($options, [
+                // One new session per call (the storefront abandons the old
+                // one); the key only makes the SDK's own retries safe.
+                'idempotency_key' => 'checkout_session_' . $pending->reference,
+            ]));
+        } catch (\Throwable $exception) {
+            $pending->delete();
+
+            throw $exception;
+        }
+
+        $pending->forceFill([
+            'stripe_session_id' => $session->id,
+            'expires_at' => isset($session->expires_at) ? \Carbon\Carbon::createFromTimestamp((int) $session->expires_at) : now()->addDay(),
+        ])->save();
+
+        return ['pending' => $pending, 'session' => $session];
+    }
+
+    /**
+     * Request options for the account and environment the session was
+     * created on. Fails instead of using any other account.
+     */
+    public function optionsFor(StripeCheckoutSession $pending): array
+    {
+        $live = (bool) $pending->livemode;
+
+        if ($pending->stripe_account_id === null) {
+            // Platform account: only while Stripe Connect is disabled.
+            if (StripeConnectAccountResolver::connectEnabled()) {
+                throw new RuntimeException('This checkout was created on the platform Stripe account, which is not used while Stripe Connect is enabled.');
+            }
+            $secret = config('services.stripe.secret');
+            if (!StripePlatformKeys::secretMatches($secret, $live)) {
+                throw new RuntimeException('The platform Stripe secret does not match the environment of this checkout.');
+            }
+            \Stripe\Stripe::setApiKey($secret);
+
+            return [];
+        }
+
+        if (!StripeConnectAccountResolver::connectEnabled()) {
+            throw new RuntimeException('This checkout was created on a connected Stripe account, but Stripe Connect is disabled.');
+        }
+        $environment = $live ? 'live' : 'sandbox';
+        $secret = config("services.stripe.connect.{$environment}.secret");
+        if (!StripePlatformKeys::secretMatches($secret, $live)) {
+            throw new RuntimeException("The Stripe {$environment} platform secret is not configured for this checkout.");
+        }
+        \Stripe\Stripe::setApiKey($secret);
+
+        return ['stripe_account' => $pending->stripe_account_id];
+    }
+
+    /**
+     * Read the session and its PaymentIntent from Stripe and decide whether
+     * the order may be created.
+     *
+     * @return array{paid: bool, reason: ?string, session: ?Session, intent: ?PaymentIntent, options: array}
+     */
+    public function verifyPaid(StripeCheckoutSession $pending): array
+    {
+        $options = $this->optionsFor($pending);
+        $result = fn (bool $paid, ?string $reason, ?Session $session = null, ?PaymentIntent $intent = null) => [
+            'paid' => $paid, 'reason' => $reason, 'session' => $session, 'intent' => $intent, 'options' => $options,
+        ];
+
+        try {
+            $session = Session::retrieve((string) $pending->stripe_session_id, $options);
+        } catch (InvalidRequestException $exception) {
+            if (($exception->getError()->code ?? null) === 'resource_missing') {
+                return $result(false, 'session_not_found');
+            }
+
+            throw $exception;
+        }
+
+        $metadata = $session->metadata ?? null;
+        if (($session->id ?? null) !== $pending->stripe_session_id
+            || (string) ($metadata['storeId'] ?? '') !== (string) $pending->store_id
+            || (string) ($metadata['pendingCheckoutId'] ?? '') !== (string) $pending->reference) {
+            return $result(false, 'session_mismatch', $session);
+        }
+        if ((int) ($session->amount_total ?? -1) !== (int) $pending->amount
+            || strtolower((string) ($session->currency ?? '')) !== strtolower($pending->currency)) {
+            return $result(false, 'amount_mismatch', $session);
+        }
+        if (($session->status ?? null) === 'expired') {
+            return $result(false, 'session_expired', $session);
+        }
+        if (($session->status ?? null) !== 'complete') {
+            return $result(false, 'session_not_complete', $session);
+        }
+
+        $intentId = is_string($session->payment_intent ?? null)
+            ? $session->payment_intent
+            : ($session->payment_intent->id ?? null);
+        if (!is_string($intentId) || !str_starts_with($intentId, 'pi_')) {
+            return $result(false, 'awaiting_payment', $session);
+        }
+        $intent = PaymentIntent::retrieve($intentId, $options);
+
+        if ((int) ($intent->amount ?? -1) !== (int) $pending->amount
+            || strtolower((string) ($intent->currency ?? '')) !== strtolower($pending->currency)) {
+            return $result(false, 'amount_mismatch', $session, $intent);
+        }
+
+        $manual = $pending->capture_method === 'manual';
+        if ($manual && $intent->status === 'requires_capture') {
+            return $result(true, null, $session, $intent);
+        }
+        if (!$manual && $intent->status === 'succeeded' && ($session->payment_status ?? null) === 'paid') {
+            return $result(true, null, $session, $intent);
+        }
+        if (in_array($intent->status, ['processing', 'requires_action', 'requires_confirmation'], true)
+            || ($session->payment_status ?? null) === 'unpaid') {
+            return $result(false, 'awaiting_payment', $session, $intent);
+        }
+
+        return $result(false, 'payment_not_successful', $session, $intent);
+    }
+
+    /** Record a non-final or failed outcome (never on a checkout that has its order). */
+    public function mark(StripeCheckoutSession $pending, string $status, ?string $reason = null): void
+    {
+        $fresh = StripeCheckoutSession::whereKey($pending->id)->first();
+        if (!$fresh || $fresh->order_id !== null) {
+            return;
+        }
+
+        $attributes = ['status' => $status, 'failure_reason' => $reason];
+        if (in_array($status, [StripeCheckoutSession::EXPIRED, StripeCheckoutSession::FAILED], true)) {
+            // No order will be created from it: drop the shopper's data.
+            $attributes['payload'] = null;
+        }
+        $fresh->forceFill($attributes)->save();
+    }
+
+    /**
+     * Delete this store's pending checkouts that can no longer become an
+     * order: their Stripe session expired more than a day ago, or creating
+     * the session failed. Paid checkouts and checkouts awaiting a delayed
+     * payment are kept.
+     */
+    public function prune(int $storeId): int
+    {
+        try {
+            return StripeCheckoutSession::where('store_id', $storeId)
+                ->whereNull('order_id')
+                ->where(function ($query) {
+                    $query->where(function ($expired) {
+                        $expired->whereIn('status', [
+                            StripeCheckoutSession::PENDING,
+                            StripeCheckoutSession::EXPIRED,
+                            StripeCheckoutSession::FAILED,
+                        ])->where('expires_at', '<', now()->subHours(self::PRUNE_AFTER_EXPIRY_HOURS));
+                    })->orWhere(function ($orphan) {
+                        $orphan->whereNull('stripe_session_id')->where('created_at', '<', now()->subHour());
+                    });
+                })
+                ->limit(200)
+                ->delete();
+        } catch (\Throwable $exception) {
+            Log::warning('Stripe pending checkouts could not be pruned.', [
+                'store_id' => $storeId,
+                'exception_type' => get_class($exception),
+            ]);
+
+            return 0;
+        }
+    }
+
+    /** Payment method types to exclude when a Payment Method Configuration decides the methods. */
+    private function excludedTypes(array $allowed): array
+    {
+        $excluded = ['klarna'];
+        if (!in_array('link', $allowed, true)) {
+            $excluded[] = 'link';
+        }
+
+        return $excluded;
+    }
+}

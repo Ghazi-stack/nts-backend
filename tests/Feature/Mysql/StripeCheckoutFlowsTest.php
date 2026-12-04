@@ -420,25 +420,26 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame(0, DB::table('customers')->count());
     }
 
-    public function test_dynamic_checkout_uses_sandbox_platform_fallback_for_unverified_test_accounts(): void
+    public function test_connected_account_that_cannot_charge_is_unavailable_and_never_falls_back_to_the_platform(): void
     {
         $this->enableDynamicMode();
+        // Configured, but Stripe has not verified it can charge.
         $this->connect('GBP', 'acct_gb', status: null);
-        $this->stripeApi
-            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
-            ->on('POST', '/v1/payment_intents', $this->intent('pi_gb', 'requires_capture', 'gbp'));
+        $this->stripeApi->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'));
 
         $this->placeOrder(['selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1]])
-            ->assertOk()->assertJsonPath('status', true);
+            ->assertStatus(422)->assertJsonPath('status', false);
+        $this->postJson('/api/web/checkout/stripe-session', $this->sessionPayload(['currency' => 'GBP', 'stripeCurrency' => 'GBP']), ['X-Store-Hash' => self::STORE_HASH])
+            ->assertStatus(422)->assertJsonPath('status', false);
 
-        foreach (array_keys($this->stripeApi->requests) as $i) {
-            $this->assertNull($this->stripeApi->stripeAccountHeaderFor($i), 'Sandbox fallback uses the platform test account.');
-            $this->assertSame('Bearer sk_test_connect_platform', $this->stripeApi->authorizationFor($i));
+        // Nothing was created anywhere: no PaymentIntent, Checkout Session
+        // or other write on the platform account or the connected account.
+        foreach ($this->stripeApi->requests as $request) {
+            $this->assertNotSame('POST', $request['method'], $request['path']);
         }
-        $payment = DB::table('payments')->first();
-        $this->assertNull($payment->stripe_account_id);
-        $this->assertSame('GBP', $payment->stripe_currency);
-        $this->assertSame(0, (int) $payment->stripe_livemode);
+        $this->assertSame([0, 0, 0], [
+            DB::table('orders')->count(), DB::table('payments')->count(), DB::table('stripe_checkout_sessions')->count(),
+        ]);
     }
 
     /**
@@ -1126,6 +1127,293 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         [, $intent] = $this->stripeRequestTo('POST', '/v1/payment_intents');
         $this->assertSame('cus_grace', $intent['params']['customer']);
         $this->assertSame(0, $this->stripeRequestCount('POST', '/v1/customers'));
+    }
+
+    // ================================================================
+    // Stripe Checkout Sessions
+    // ================================================================
+
+    public function test_checkout_session_is_created_on_the_connected_account_with_the_repriced_total(): void
+    {
+        $this->sessionStore(['transaction_type' => 'authorize_capture', 'adaptive_pricing_enabled' => true]);
+
+        $response = $this->createSession()->assertOk()
+            ->assertJsonPath('status', true)
+            ->assertJsonPath('data.sessionId', 'cs_test_1')
+            ->assertJsonPath('data.clientSecret', 'cs_test_1_secret_abc');
+
+        [$index, $request] = $this->stripeRequestTo('POST', '/v1/checkout/sessions');
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($index));
+        $this->assertSame('Bearer sk_test_connect_platform', $this->stripeApi->authorizationFor($index));
+        $params = $request['params'];
+        $this->assertSame(['elements', 'payment'], [$params['ui_mode'], $params['mode']]);
+        $this->assertSame('gbp', $params['line_items'][0]['price_data']['currency']);
+        $this->assertSame(2500, (int) $params['line_items'][0]['price_data']['unit_amount']);
+        $this->assertSame(1, (int) $params['line_items'][0]['quantity']);
+        $this->assertSame(['card', 'link'], $params['payment_method_types']);
+        $this->assertContains($params['adaptive_pricing']['enabled'], [true, 'true']);
+        $this->assertArrayNotHasKey('customer_email', $params);
+        $this->assertArrayNotHasKey('capture_method', $params['payment_intent_data'] ?? []);
+        $this->assertStringEndsWith('/checkout/complete?session_id={CHECKOUT_SESSION_ID}', $params['return_url']);
+
+        $pending = DB::table('stripe_checkout_sessions')->first();
+        $this->assertSame(['cs_test_1', 'acct_gb', 0, 'GBP', 2500, 'automatic', 'pending'], [
+            $pending->stripe_session_id, $pending->stripe_account_id, (int) $pending->livemode,
+            $pending->currency, (int) $pending->amount, $pending->capture_method, $pending->status,
+        ]);
+        $this->assertSame(['storeId' => '4', 'pendingCheckoutId' => $pending->reference], $params['metadata']);
+        // The stored payload is encrypted (it holds the shopper's address).
+        $this->assertStringNotContainsString('ada@example.test', (string) $pending->payload);
+        // Nothing else was written.
+        $this->assertSame([0, 0, 10], [DB::table('orders')->count(), DB::table('payments')->count(), (int) DB::table('products')->value('current_stock')]);
+        $this->assertNotNull($response->json('data.clientSecret'));
+    }
+
+    public function test_checkout_session_rejects_a_browser_amount_or_currency_that_does_not_match_the_server(): void
+    {
+        $this->sessionStore();
+
+        $this->createSession(['amount' => 999])->assertStatus(422)->assertJsonPath('calculated', 2500);
+        $this->createSession(['stripeCurrency' => 'USD'])->assertStatus(422)->assertJsonPath('chargeCurrency', 'GBP');
+        $this->createSession(['paymentMethodCode' => 'cash_on_delivery'])->assertStatus(422);
+
+        $this->assertNull($this->stripeRequestTo('POST', '/v1/checkout/sessions', required: false));
+        $this->assertSame(0, DB::table('stripe_checkout_sessions')->count());
+    }
+
+    public function test_place_order_creates_the_order_of_a_paid_session_once(): void
+    {
+        $this->sessionStore(['transaction_type' => 'authorize_capture']);
+        $this->createSession()->assertOk();
+        $this->paidSessionRoutes();
+
+        $first = $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])
+            ->assertOk()->assertJsonPath('status', true)->assertJsonPath('message', 'Order placed successfully.');
+        $orderNumber = $first->json('order_number');
+        $this->assertNotNull($orderNumber);
+        $this->assertSame($orderNumber, $first->json('data.0.orderNumber') ?? $first->json('data.0.order_number'));
+
+        // Session and intent are read on the session's own account.
+        foreach (['/v1/checkout/sessions/cs_test_1', '/v1/payment_intents/pi_gb'] as $path) {
+            [$index] = $this->stripeRequestTo('GET', $path);
+            $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($index));
+        }
+        $this->assertNull($this->stripeRequestTo('POST', '/v1/payment_intents', required: false));
+
+        $payment = DB::table('payments')->first();
+        $this->assertSame(['pi_gb', 'cs_test_1', 'completed', 'acct_gb', 'GBP', 'USD', 3100], [
+            $payment->stripe_session_id, $payment->stripe_checkout_session_id, $payment->payment_status,
+            $payment->stripe_account_id, $payment->stripe_currency, $payment->presentment_currency, (int) $payment->presentment_amount,
+        ]);
+        $this->assertSame('Awaiting Fulfillment', DB::table('orders')->value('status'));
+        $this->assertSame(9, (int) DB::table('products')->value('current_stock'));
+        $pending = DB::table('stripe_checkout_sessions')->first();
+        $this->assertSame(['completed', (int) DB::table('orders')->value('id'), 'pi_gb'], [$pending->status, (int) $pending->order_id, $pending->payment_intent_id]);
+        $this->assertNull($pending->payload);
+
+        // Retried place-order and a late webhook return the same order.
+        $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])
+            ->assertOk()->assertJsonPath('order_number', $orderNumber)->assertJsonPath('message', 'Order already placed successfully.');
+        $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject())->assertOk();
+        $this->assertSame([1, 1, 9], [DB::table('orders')->count(), DB::table('payments')->count(), (int) DB::table('products')->value('current_stock')]);
+
+        // Another shopper cannot claim it.
+        $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1', 'email' => 'someone@example.test'])->assertStatus(403);
+    }
+
+    public function test_webhook_creates_the_order_when_place_order_never_arrives(): void
+    {
+        $this->sessionStore(['transaction_type' => 'authorize_capture']);
+        $this->createSession()->assertOk();
+        $this->paidSessionRoutes();
+
+        // Unsigned or wrongly signed events are refused.
+        $this->postJson('/api/stripe/connect/webhook', ['type' => 'checkout.session.completed'], ['Stripe-Signature' => 't=1,v1=bad'])->assertStatus(400);
+        $this->assertSame(0, DB::table('orders')->count());
+
+        $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject())->assertOk();
+        $this->assertSame(1, DB::table('orders')->count());
+        $orderNumber = DB::table('orders')->value('order_number');
+        $this->assertSame('cs_test_1', DB::table('payments')->value('stripe_checkout_session_id'));
+        $this->assertSame('completed', DB::table('stripe_checkout_sessions')->value('status'));
+
+        // Redelivery and the late browser call do not duplicate it.
+        $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject(), 'evt_cs_again')->assertOk();
+        $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])
+            ->assertOk()->assertJsonPath('order_number', $orderNumber);
+        $this->assertSame([1, 1], [DB::table('orders')->count(), DB::table('payments')->count()]);
+    }
+
+    public function test_unpaid_failed_and_expired_sessions_never_create_an_order(): void
+    {
+        $this->sessionStore(['transaction_type' => 'authorize_capture']);
+        $this->createSession()->assertOk();
+        $this->stripeApi
+            ->on('GET', '/v1/checkout/sessions/cs_test_1', $this->sessionObject(['status' => 'open', 'payment_status' => 'unpaid', 'payment_intent' => null]));
+
+        // Not paid yet: place-order refuses, nothing is written.
+        $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])
+            ->assertStatus(409)->assertJsonPath('reason', 'session_not_complete');
+
+        // Delayed method: completed but unpaid waits for the async result.
+        $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject(['payment_status' => 'unpaid']), 'evt_unpaid')->assertOk();
+        $this->assertSame('awaiting_payment', DB::table('stripe_checkout_sessions')->value('status'));
+        $this->signedConnectWebhook('checkout.session.async_payment_failed', $this->sessionObject(['payment_status' => 'unpaid']), 'evt_failed')->assertOk();
+        $pending = DB::table('stripe_checkout_sessions')->first();
+        $this->assertSame(['failed', null], [$pending->status, $pending->payload]);
+
+        // A failed checkout cannot be completed afterwards.
+        $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])->assertStatus(409);
+        $this->assertSame([0, 0, 10], [DB::table('orders')->count(), DB::table('payments')->count(), (int) DB::table('products')->value('current_stock')]);
+
+        // Expiry drops a second, abandoned session.
+        $this->stripeApi->on('POST', '/v1/checkout/sessions', ['id' => 'cs_test_2', 'object' => 'checkout.session', 'client_secret' => 'cs_test_2_secret', 'expires_at' => time() + 86400]);
+        $this->createSession()->assertOk();
+        $this->signedConnectWebhook('checkout.session.expired', ['id' => 'cs_test_2', 'object' => 'checkout.session', 'status' => 'expired',
+            'metadata' => ['storeId' => (string) self::STORE_ID]], 'evt_expired')->assertOk();
+        $expired = DB::table('stripe_checkout_sessions')->where('stripe_session_id', 'cs_test_2')->first();
+        $this->assertSame(['expired', null], [$expired->status, $expired->payload]);
+        $this->assertSame(0, DB::table('orders')->count());
+    }
+
+    public function test_authorize_only_session_keeps_manual_capture_and_adaptive_pricing_off(): void
+    {
+        $this->sessionStore(['transaction_type' => 'authorize_only', 'adaptive_pricing_enabled' => true]);
+        $this->createSession()->assertOk();
+
+        [, $request] = $this->stripeRequestTo('POST', '/v1/checkout/sessions');
+        $this->assertSame('manual', $request['params']['payment_intent_data']['capture_method']);
+        $this->assertContains($request['params']['adaptive_pricing']['enabled'], [false, 'false']);
+        $this->assertSame('manual', DB::table('stripe_checkout_sessions')->value('capture_method'));
+
+        // Manual capture: the session completes as "unpaid" with the
+        // intent authorized; the order is created as authorized.
+        $this->paidSessionRoutes(['payment_status' => 'unpaid'], 'requires_capture');
+        $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])
+            ->assertOk()->assertJsonPath('capture_method', 'manual');
+        $this->assertSame('authorized', DB::table('payments')->value('payment_status'));
+        $this->assertSame('Awaiting Payment', DB::table('orders')->value('status'));
+    }
+
+    public function test_explicit_platform_mode_creates_sessions_on_the_platform_account(): void
+    {
+        // STRIPE_CONNECT_ENABLED off: the store is in platform mode.
+        $this->stripeApi->on('POST', '/v1/checkout/sessions', ['id' => 'cs_test_1', 'object' => 'checkout.session', 'client_secret' => 'cs_test_1_secret_abc', 'expires_at' => time() + 86400]);
+
+        $this->createSession(['currency' => 'USD', 'stripeCurrency' => 'USD'], $this->usdId)->assertOk();
+
+        [$index, $request] = $this->stripeRequestTo('POST', '/v1/checkout/sessions');
+        $this->assertNull($this->stripeApi->stripeAccountHeaderFor($index));
+        $this->assertSame('Bearer sk_test_legacy_platform', $this->stripeApi->authorizationFor($index));
+        $this->assertSame(['card'], $request['params']['payment_method_types']);
+        $this->assertSame('manual', $request['params']['payment_intent_data']['capture_method']);
+        $this->assertNull(DB::table('stripe_checkout_sessions')->value('stripe_account_id'));
+    }
+
+    public function test_link_payment_method_is_charged_on_the_connected_account_only_when_link_is_effective(): void
+    {
+        $this->sessionStore();
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_link', ['id' => 'pm_link', 'object' => 'payment_method', 'type' => 'link', 'billing_details' => ['address' => []]])
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_gb', 'requires_capture', 'gbp', 'pm_link'));
+
+        $this->placeOrder(['paymentMethodId' => 'pm_link', 'paymentMethod' => 'Link (Via Stripe)', 'paymentMethodCode' => 'stripe',
+            'selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1]])->assertOk()->assertJsonPath('status', true);
+
+        [$index, $intent] = $this->stripeRequestTo('POST', '/v1/payment_intents');
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($index));
+        $this->assertSame(['card', 'link'], $intent['params']['payment_method_types']);
+        $this->assertSame('pm_link', $intent['params']['payment_method']);
+
+        // Link switched off for the store: a Link PaymentMethod is refused
+        // before any write, and never sent to Stripe as a card.
+        $this->stripeSettingsFor('GBP', ['stripe_link_enabled' => false]);
+        $before = $this->stripeRequestCount('POST', '/v1/payment_intents');
+        $this->placeOrder(['paymentMethodId' => 'pm_link', 'selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1]], 'checkout-attempt-2')
+            ->assertStatus(422);
+        $this->assertSame($before, $this->stripeRequestCount('POST', '/v1/payment_intents'));
+        $this->assertSame(1, DB::table('orders')->count());
+    }
+
+    /** Connect mode, GBP on acct_gb with Link active on the account and on in settings. */
+    private function sessionStore(array $configuration = []): void
+    {
+        $this->enableDynamicMode();
+        config(['services.stripe.connect.webhook_secret' => 'whsec_test_connect']);
+        DB::connection('central')->table('stores')->where('id', 1)->update(['base_url' => 'https://shop.example.test']);
+        $this->connect('GBP', 'acct_gb', status: ['chargesEnabled' => true, 'cardPayments' => 'active', 'linkPayments' => 'active']);
+        $this->stripeSettingsFor('GBP', array_replace([
+            'stripe_link_enabled' => true,
+            'payment_methods' => ['card' => true, 'link' => true],
+        ], $configuration));
+        $this->stripeApi->on('POST', '/v1/checkout/sessions', [
+            'id' => 'cs_test_1', 'object' => 'checkout.session', 'client_secret' => 'cs_test_1_secret_abc', 'expires_at' => time() + 86400,
+        ]);
+    }
+
+    private function sessionPayload(array $overrides = [], ?int $currencyId = null): array
+    {
+        return array_replace([
+            'paymentMethodId' => '',
+            'paymentMethod' => 'Stripe',
+            'paymentMethodCode' => 'stripe',
+            'firstName' => 'Ada',
+            'lastName' => 'Lovelace',
+            'email' => 'ada@example.test',
+            'addressLine1' => '1 Test Street',
+            'city' => 'London',
+            'state' => 'LDN',
+            'zip' => 'N1',
+            'country' => 'GB',
+            'isMultiAddress' => false,
+            'amount' => 2500,
+            'method_id' => 1,
+            'service_type' => 'GROUND',
+            'destination' => ['country_code' => 'GB'],
+            'selectedCurrency' => ['id' => $currencyId ?? $this->gbpId, 'exchangeRate' => 1],
+            'currency' => 'GBP',
+            'stripeCurrency' => 'GBP',
+            'products' => [['product_id' => $this->productId, 'quantity' => 1]],
+        ], $overrides);
+    }
+
+    private function createSession(array $overrides = [], ?int $currencyId = null)
+    {
+        return $this->postJson('/api/web/checkout/stripe-session', $this->sessionPayload($overrides, $currencyId), ['X-Store-Hash' => self::STORE_HASH]);
+    }
+
+    private function sessionObject(array $overrides = []): array
+    {
+        return array_replace([
+            'id' => 'cs_test_1', 'object' => 'checkout.session', 'status' => 'complete', 'payment_status' => 'paid',
+            'amount_total' => 2500, 'currency' => 'gbp', 'payment_intent' => 'pi_gb', 'livemode' => false,
+            'metadata' => ['storeId' => (string) self::STORE_ID, 'pendingCheckoutId' => (string) DB::table('stripe_checkout_sessions')->where('stripe_session_id', 'cs_test_1')->value('reference')],
+            'presentment_details' => ['presentment_amount' => 3100, 'presentment_currency' => 'usd'],
+        ], $overrides);
+    }
+
+    private function paidSessionRoutes(array $sessionOverrides = [], string $intentStatus = 'succeeded'): void
+    {
+        $this->stripeApi
+            ->on('GET', '/v1/checkout/sessions/cs_test_1', $this->sessionObject($sessionOverrides))
+            ->on('GET', '/v1/payment_intents/pi_gb', $this->intent('pi_gb', $intentStatus, 'gbp'))
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents/pi_gb', $this->intent('pi_gb', $intentStatus, 'gbp'));
+    }
+
+    private function signedConnectWebhook(string $type, array $session, string $eventId = 'evt_cs_1')
+    {
+        $payload = json_encode([
+            'id' => $eventId, 'object' => 'event', 'type' => $type, 'account' => 'acct_gb', 'livemode' => false,
+            'data' => ['object' => $session],
+        ]);
+        $timestamp = time();
+        $signature = hash_hmac('sha256', $timestamp . '.' . $payload, 'whsec_test_connect');
+
+        return $this->call('POST', '/api/stripe/connect/webhook', [], [], [], [
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_STRIPE_SIGNATURE' => "t={$timestamp},v1={$signature}",
+        ], $payload);
     }
 
     private function stripeRequestCount(string $method, string $path): int

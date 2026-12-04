@@ -3861,8 +3861,319 @@ class OrderController extends Controller
     //     }
     // }
 
+    /**
+     * Stage of store() for Stripe Checkout Sessions: null for the
+     * PaymentIntent and offline checkout (unchanged), 'quote' to validate and
+     * re-price a checkout for POST web/checkout/stripe-session without
+     * writing anything, 'complete' to create the order of a paid session.
+     */
+    private ?string $checkoutSessionStage = null;
+
+    /** Result of the 'quote' stage. */
+    private ?array $checkoutSessionQuote = null;
+
+    /** Verified pending checkout, Stripe session, PaymentIntent and account options for the 'complete' stage. */
+    private ?array $checkoutSessionContext = null;
+
+    /**
+     * POST web/checkout/stripe-session: create a Stripe Checkout Session for
+     * the re-priced checkout and keep the payload until it is paid.
+     */
+    public function createStripeCheckoutSession(Request $request)
+    {
+        $request->validate([
+            'currency' => 'nullable|string|size:3',
+            'stripeCurrency' => 'nullable|string|size:3',
+        ]);
+
+        if ($this->offlineCheckoutMethodCode($request->input('paymentMethodCode')) !== null) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Checkout Sessions are used only for Stripe payments.',
+            ], 422);
+        }
+
+        // Same validation, store, currency, account, shipping, coupon and
+        // pricing checks as place-order; nothing is written.
+        $this->checkoutSessionStage = 'quote';
+        $this->checkoutSessionQuote = null;
+        try {
+            $response = $this->store($request);
+        } finally {
+            $this->checkoutSessionStage = null;
+        }
+        $quote = $this->checkoutSessionQuote;
+        $this->checkoutSessionQuote = null;
+        if ($quote === null) {
+            return $response;
+        }
+
+        // The session is created in the charge currency only. A display
+        // currency (e.g. PKR) is charged in the store currency (e.g. USD).
+        foreach (['currency', 'stripeCurrency'] as $field) {
+            $value = $request->input($field);
+            if (is_string($value) && $value !== '' && strtoupper($value) !== $quote['currency']) {
+                return response()->json([
+                    'status' => false,
+                    'message' => "{$field} {$value} does not match the charge currency {$quote['currency']}. Reload the payment methods and try again.",
+                    'chargeCurrency' => $quote['currency'],
+                ], 422);
+            }
+        }
+
+        $storeId = (int) $quote['storeId'];
+        $storeName = trim((string) (current_store_registry()->name ?? ''));
+        $payload = \Illuminate\Support\Arr::except($request->all(), ['checkoutSessionId', 'paymentIntentId', 'savePaymentMethod']);
+
+        try {
+            $created = app(\App\Services\StripeCheckoutSessionService::class)->create($quote + [
+                'productName' => $storeName !== '' ? "Order from {$storeName}" : 'Order',
+                'returnUrl' => store_frontend_url($storeId) . '/checkout/complete?session_id={CHECKOUT_SESSION_ID}',
+            ], $payload, $quote['userId'], $request->header('X-Session-ID'));
+        } catch (\Stripe\Exception\ApiErrorException $stripeError) {
+            Log::warning('Stripe Checkout Session could not be created.', [
+                'store_id' => $storeId,
+                'stripe_account_id' => $quote['stripeOptions']['stripe_account'] ?? null,
+                'stripe_error_code' => $stripeError->getStripeCode(),
+            ]);
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Stripe could not create the checkout session: ' . $stripeError->getMessage(),
+            ], 502);
+        }
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Checkout session created.',
+            'data' => [
+                'clientSecret' => $created['session']->client_secret,
+                'sessionId' => $created['session']->id,
+            ],
+        ]);
+    }
+
+    /**
+     * place-order with checkoutSessionId: create the order of a paid Checkout
+     * Session from its stored payload (or return it if it already exists).
+     */
+    private function completeStripeCheckoutSession(Request $request)
+    {
+        $request->validate([
+            'checkoutSessionId' => 'required|string|starts_with:cs_|max:255',
+            'email' => 'nullable|email',
+        ]);
+
+        $storeId = current_store_id();
+        if (!$storeId) {
+            return response()->json(['status' => false, 'message' => 'Store not selected'], 400);
+        }
+
+        $pending = \App\Models\StripeCheckoutSession::where('store_id', $storeId)
+            ->where('stripe_session_id', $request->input('checkoutSessionId'))
+            ->first();
+        if (!$pending) {
+            return response()->json(['status' => false, 'message' => 'Checkout session not found.'], 404);
+        }
+
+        // Failed or expired: nothing to complete (its data is already gone).
+        if ($pending->order_id === null && in_array($pending->status, [\App\Models\StripeCheckoutSession::EXPIRED, \App\Models\StripeCheckoutSession::FAILED], true)) {
+            return response()->json([
+                'status' => false,
+                'message' => 'This checkout session can no longer be completed.',
+                'reason' => $pending->failure_reason ?? $pending->status,
+            ], 409);
+        }
+
+        // Only the shopper who started this checkout.
+        $user = $request->user('sanctum') ?? auth('sanctum')->user();
+        if ($pending->user_id !== null) {
+            if (!$user || (int) $user->id !== (int) $pending->user_id) {
+                return response()->json(['status' => false, 'message' => 'This checkout belongs to another customer.'], 403);
+            }
+        } else {
+            $checkoutEmail = is_array($pending->payload) ? ($pending->payload['email'] ?? null) : null;
+            if ($checkoutEmail === null && $pending->order_id !== null) {
+                $checkoutEmail = optional(Order::with('billingInformation')->where('store_id', $storeId)->find($pending->order_id)?->billingInformation)->email;
+            }
+            if (!is_string($checkoutEmail) || strcasecmp(trim($checkoutEmail), trim((string) $request->input('email'))) !== 0) {
+                return response()->json(['status' => false, 'message' => 'This checkout belongs to another customer.'], 403);
+            }
+        }
+
+        return $this->runCheckoutSessionCompletion($pending, $request, $user);
+    }
+
+    /**
+     * checkout.session.completed / async_payment_succeeded: create the order
+     * when the browser never called place-order. The tenant connection is
+     * already selected by the webhook controller.
+     */
+    public function completeCheckoutSessionFromWebhook(\App\Models\StripeCheckoutSession $pending, object $centralStore): \Illuminate\Http\JsonResponse
+    {
+        $base = Request::create('/api/web/orders/place-order', 'POST');
+        $base->attributes->set('resolved_store', $centralStore);
+        $base->attributes->set('tenant_store', $centralStore);
+        $base->attributes->set('store_hash', $centralStore->store_hash ?? null);
+
+        $user = $pending->user_id !== null ? User::find($pending->user_id) : null;
+        if ($pending->user_id !== null && !$user) {
+            return response()->json(['status' => false, 'message' => 'The customer of this checkout no longer exists.'], 422);
+        }
+        $base->setUserResolver(fn () => $user);
+
+        $previousConnection = DB::getDefaultConnection();
+        DB::setDefaultConnection('tenant');
+        try {
+            return $this->runCheckoutSessionCompletion($pending, $base, $user);
+        } finally {
+            DB::setDefaultConnection($previousConnection);
+        }
+    }
+
+    private function runCheckoutSessionCompletion(\App\Models\StripeCheckoutSession $pending, Request $base, $user): \Illuminate\Http\JsonResponse
+    {
+        if ($pending->order_id !== null) {
+            return $this->checkoutSessionOrderResponse($pending);
+        }
+        if (in_array($pending->status, [\App\Models\StripeCheckoutSession::EXPIRED, \App\Models\StripeCheckoutSession::FAILED], true)) {
+            return response()->json([
+                'status' => false,
+                'message' => 'This checkout session can no longer be completed.',
+                'reason' => $pending->failure_reason ?? $pending->status,
+            ], 409);
+        }
+
+        $sessions = app(\App\Services\StripeCheckoutSessionService::class);
+        try {
+            $verification = $sessions->verifyPaid($pending);
+        } catch (\Throwable $exception) {
+            Log::warning('Stripe Checkout Session could not be verified.', [
+                'store_id' => $pending->store_id,
+                'checkout_session_id' => $pending->stripe_session_id,
+                'exception_type' => get_class($exception),
+            ]);
+
+            return response()->json([
+                'status' => false,
+                'message' => 'The payment could not be confirmed with Stripe. Do not pay again; the order is created as soon as Stripe confirms it.',
+            ], 503);
+        }
+
+        if (!$verification['paid']) {
+            $reason = $verification['reason'];
+            if ($reason === 'awaiting_payment') {
+                $sessions->mark($pending, \App\Models\StripeCheckoutSession::AWAITING_PAYMENT);
+            } elseif ($reason === 'session_expired') {
+                $sessions->mark($pending, \App\Models\StripeCheckoutSession::EXPIRED, $reason);
+            } elseif (in_array($reason, ['amount_mismatch', 'session_mismatch'], true)) {
+                Log::critical('Stripe Checkout Session does not match its pending checkout; no order was created.', [
+                    'store_id' => $pending->store_id,
+                    'checkout_session_id' => $pending->stripe_session_id,
+                    'reason' => $reason,
+                ]);
+            }
+
+            return response()->json([
+                'status' => false,
+                'message' => $reason === 'awaiting_payment'
+                    ? 'The payment for this checkout is not complete yet.'
+                    : 'This checkout session has not been paid.',
+                'reason' => $reason,
+            ], in_array($reason, ['amount_mismatch', 'session_mismatch'], true) ? 422 : 409);
+        }
+
+        $payload = $pending->payload;
+        if (!is_array($payload)) {
+            return response()->json(['status' => false, 'message' => 'The checkout data for this session is no longer available.'], 409);
+        }
+
+        $sessionRequest = Request::create(
+            '/api/web/orders/place-order',
+            'POST',
+            [],
+            [],
+            [],
+            $base->server->all(),
+            json_encode($payload)
+        );
+        $sessionRequest->headers->replace($base->headers->all());
+        $sessionRequest->headers->set('Content-Type', 'application/json');
+        $sessionRequest->headers->set('Accept', 'application/json');
+        if ($pending->cart_session_id !== null) {
+            $sessionRequest->headers->set('X-Session-ID', $pending->cart_session_id);
+        } else {
+            $sessionRequest->headers->remove('X-Session-ID');
+        }
+        $sessionRequest->attributes->add($base->attributes->all());
+
+        $previousRequest = app('request');
+        app()->instance('request', $sessionRequest);
+        // After the rebinding, which replaces the request's user resolver.
+        $sessionRequest->setUserResolver(fn () => $user);
+        if ($user) {
+            auth('sanctum')->setUser($user);
+        }
+
+        $this->checkoutSessionStage = 'complete';
+        $this->checkoutSessionContext = [
+            'pending' => $pending,
+            'session' => $verification['session'],
+            'intent' => $verification['intent'],
+            'options' => $verification['options'],
+        ];
+        try {
+            $response = $this->store($sessionRequest);
+        } finally {
+            $this->checkoutSessionStage = null;
+            $this->checkoutSessionContext = null;
+            app()->instance('request', $previousRequest);
+        }
+
+        // A paid checkout the store rejects for good (stock, coupon limit,
+        // price change, ...) never becomes an order: release the payment.
+        // Server errors are left for a retry (place-order or webhook).
+        $statusCode = $response->getStatusCode();
+        if ($statusCode >= 400 && $statusCode < 500 && $statusCode !== 409) {
+            $fresh = $pending->fresh();
+            if ($fresh && $fresh->order_id === null) {
+                $sessions->mark($fresh, \App\Models\StripeCheckoutSession::FAILED, 'order_rejected_' . $statusCode);
+                app(\App\Services\StripeConnectedPaymentService::class)
+                    ->releaseUnrecordedIntent($verification['intent'], $verification['options'], 'checkout_session_order_rejected');
+            }
+        }
+
+        return $response;
+    }
+
+    /** The order already created for a Checkout Session, in place-order's response shape. */
+    private function checkoutSessionOrderResponse(\App\Models\StripeCheckoutSession $pending): \Illuminate\Http\JsonResponse
+    {
+        $orders = Order::with('items.product.images', 'billingInformation', 'customer')
+            ->where('store_id', $pending->store_id)
+            ->where('id', $pending->order_id)
+            ->get();
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Order already placed successfully.',
+            'payment_intent_id' => $pending->payment_intent_id,
+            'payment_status' => null,
+            'capture_method' => $pending->capture_method,
+            'order_number' => $orders->first()?->order_number,
+            'data' => \App\Http\Resources\OrderResource::collection($orders),
+        ]);
+    }
+
    public function store(Request $request)
     {
+        // Stripe Checkout Session flow: the order comes from the payload
+        // stored with the paid session. Without checkoutSessionId nothing
+        // changes (PaymentIntent and offline checkout).
+        if ($this->checkoutSessionStage === null && $request->filled('checkoutSessionId')) {
+            return $this->completeStripeCheckoutSession($request);
+        }
+
         try {
             // Offline methods (cash on delivery, bank deposit, check, ...) have
             // no gateway payment method. Detected only from paymentMethodCode
@@ -3873,7 +4184,8 @@ class OrderController extends Controller
             $isOfflinePayment = $offlineMethodCode !== null;
 
             $validated = $request->validate([
-                'paymentMethodId' => $isOfflinePayment ? 'nullable|string' : 'required|string',
+                // Not used by the Checkout Session flow (Stripe collects it).
+                'paymentMethodId' => ($isOfflinePayment || $this->checkoutSessionStage !== null) ? 'nullable|string' : 'required|string',
                 'paymentMethodCode' => 'nullable|string|max:100',
                 // Set when resubmitting after Stripe.js completed 3D Secure
                 // (requires_action) for an intent created by this endpoint.
@@ -4026,7 +4338,10 @@ class OrderController extends Controller
             $stripeSettings = app(\App\Services\StripePaymentSettingsResolver::class)
                 ->resolve((int) $storeId, $currencyCode);
 
-            if (($stripeSettings['reason'] ?? null) === 'stripe_not_enabled_or_configured') {
+            // A paid Checkout Session is completed even if Stripe was
+            // switched off after the shopper paid.
+            if (($stripeSettings['reason'] ?? null) === 'stripe_not_enabled_or_configured'
+                && $this->checkoutSessionStage !== 'complete') {
                 return response()->json([
                     'status' => false,
                     'message' => 'Stripe is not enabled for this currency.',
@@ -4052,22 +4367,31 @@ class OrderController extends Controller
             }
 
             try {
-                $stripeOptions = app(\App\Services\StripeConnectAccountResolver::class)
-                    ->optionsForRequest($request, true, $currencyCode);
+                // A paid Checkout Session is read and recorded on the account
+                // and environment it was created on, never another one.
+                $stripeOptions = $this->checkoutSessionStage === 'complete'
+                    ? $this->checkoutSessionContext['options']
+                    : app(\App\Services\StripeConnectAccountResolver::class)
+                        ->optionsForRequest($request, true, $currencyCode);
             } catch (\App\Exceptions\StripeAccountUnavailableException $unavailable) {
                 return response()->json([
                     'status' => false,
                     'message' => $unavailable->getMessage(),
                 ], 422);
             }
-            $stripeCurrencyConnection = $stripeConnectEnabled
-                ? app(\App\Services\StripeCurrencyConnectionResolver::class)
-                    ->resolveForRequest($request, $currencyCode)
-                : null;
+            $stripeCurrencyConnection = $this->checkoutSessionStage === 'complete'
+                ? ['livemode' => (bool) $this->checkoutSessionContext['pending']->livemode]
+                : ($stripeConnectEnabled
+                    ? app(\App\Services\StripeCurrencyConnectionResolver::class)
+                        ->resolveForRequest($request, $currencyCode)
+                    : null);
 
             $connectedStripe = app(\App\Services\StripeConnectedPaymentService::class);
-            $stripePaymentMethod = $connectedStripe->findPaymentMethod($validated['paymentMethodId'], $stripeOptions);
-            if ($stripePaymentMethod === null) {
+            // Checkout Sessions: Stripe collects the payment method itself.
+            $stripePaymentMethod = $this->checkoutSessionStage === null
+                ? $connectedStripe->findPaymentMethod($validated['paymentMethodId'], $stripeOptions)
+                : null;
+            if ($this->checkoutSessionStage === null && $stripePaymentMethod === null) {
                 return response()->json([
                     'status' => false,
                     'message' => $stripeConnectEnabled
@@ -4080,6 +4404,10 @@ class OrderController extends Controller
                 && $stripeSettings['settings']['transactionType'] === 'authorize_capture'
                     ? 'automatic'
                     : 'manual';
+            if ($this->checkoutSessionStage === 'complete') {
+                // What the session was created (and paid) with.
+                $captureMethod = $this->checkoutSessionContext['pending']->capture_method === 'automatic' ? 'automatic' : 'manual';
+            }
 
             $expectedStripeStatus = $captureMethod === 'automatic'
                 ? 'succeeded'
@@ -4102,17 +4430,30 @@ class OrderController extends Controller
                     || ($options['googlePay'] ?? false)) {
                     $stripeMethodTypes[] = 'card';
                 }
-                if (($stripeSettings['settings']['stripeLinkEnabled'] ?? false)
-                    && ($options['link'] ?? false)) {
+                // One Link rule for the storefront, place-order and Checkout
+                // Sessions (StripePaymentSettingsResolver::linkAvailability).
+                if ($stripeSettings['effective']['link'] ?? false) {
                     $stripeMethodTypes[] = 'link';
                 }
 
-                if ($stripeMethodTypes === []) {
+                if ($stripeMethodTypes === [] && $this->checkoutSessionStage !== 'complete') {
                     return response()->json([
                         'status' => false,
                         'message' => 'No Stripe payment methods are enabled for this currency.',
                     ], 422);
                 }
+            }
+
+            // The PaymentMethod's type must be one this checkout accepts
+            // (Apple Pay and Google Pay PaymentMethods are cards; Link only
+            // when Link is effectively on).
+            $paymentMethodType = $stripePaymentMethod->type ?? null;
+            if ($this->checkoutSessionStage === null && is_string($paymentMethodType) && $paymentMethodType !== ''
+                && !in_array($paymentMethodType, $stripeMethodTypes, true)) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'This payment method type is not enabled for this store\'s Stripe checkout.',
+                ], 422);
             }
 
             // Stripe Customer for this payment (same account context).
@@ -4128,6 +4469,10 @@ class OrderController extends Controller
             $savedCardsShopper = $savedCardsEnabled && $storeShopper;
             $stripeCustomerId = null;
             $saveStripePaymentMethod = false;
+
+            // Saved cards and 3D Secure resubmission belong to the
+            // PaymentIntent checkout only.
+            if ($this->checkoutSessionStage === null) {
 
             // A card saved on a Customer: only the signed-in shopper it was
             // saved for, and only while saved cards are on.
@@ -4180,6 +4525,7 @@ class OrderController extends Controller
                     'name' => trim(($validated['firstName'] ?? '') . ' ' . ($validated['lastName'] ?? '')) ?: null,
                 ], $stripeOptions);
             }
+            } // end PaymentIntent-only customer handling
             } // end Stripe-only checks
 
             // ===== DRAFT CONTEXT =====
@@ -4497,6 +4843,46 @@ class OrderController extends Controller
             $totalAmountFromPayload = $calculatedCents / 100;
             // ===== AMOUNT VERIFICATION END =====
 
+            if ($this->checkoutSessionStage === 'quote') {
+                // POST web/checkout/stripe-session: the re-priced checkout,
+                // in the charge currency, on the resolved account. Nothing
+                // has been written.
+                $settingsActive = (bool) ($stripeSettings['active'] ?? false);
+                $this->checkoutSessionQuote = [
+                    'storeId' => (int) $storeId,
+                    'amount' => $calculatedCents,
+                    'currency' => strtoupper((string) $currencyCode),
+                    'captureMethod' => $captureMethod,
+                    'paymentMethodTypes' => $stripeMethodTypes,
+                    'paymentMethodConfigurationId' => $settingsActive
+                        ? ($stripeSettings['settings']['paymentMethodConfigurationId'] ?? null)
+                        : null,
+                    // Never together with manual capture (Stripe turns it off).
+                    'adaptivePricing' => $captureMethod === 'automatic'
+                        && (bool) ($stripeSettings['effective']['adaptivePricing'] ?? false),
+                    'statementDescriptor' => $settingsActive ? ($stripeSettings['settings']['statementDescriptor'] ?? null) : null,
+                    'receiptEmail' => $settingsActive && ($stripeSettings['settings']['sendReceiptEmail'] ?? false)
+                        ? $validated['email']
+                        : null,
+                    'createCustomer' => $settingsActive && ($stripeSettings['settings']['createCustomerOnPaymentAttempt'] ?? false),
+                    'stripeOptions' => $stripeOptions,
+                    'livemode' => $stripeConnectEnabled
+                        ? (bool) ($stripeCurrencyConnection['livemode'] ?? false)
+                        : \App\Services\StripePlatformKeys::secretMatches(\Stripe\Stripe::getApiKey(), true),
+                    'userId' => $currentUser?->id,
+                ];
+
+                return response()->json(['status' => true]);
+            }
+
+            if ($this->checkoutSessionStage === 'complete'
+                && $calculatedCents !== (int) $this->checkoutSessionContext['pending']->amount) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'The order total changed after payment. The payment is released and the order was not placed.',
+                ], 422);
+            }
+
             // Every write from here until the payment is verified is atomic:
             // a declined card, 3D Secure step or any error rolls back the
             // customer, coupon usage, orders, items, stock and payment rows.
@@ -4504,6 +4890,23 @@ class OrderController extends Controller
             DB::connection('tenant')->beginTransaction();
             $checkoutTransactionOpen = true;
             $sendGuestAccountEmail = false;
+
+            // One order per Checkout Session: place-order and the webhook
+            // wait for each other here; the second sees the first's order.
+            $lockedCheckout = null;
+            if ($this->checkoutSessionStage === 'complete') {
+                $lockedCheckout = \App\Models\StripeCheckoutSession::whereKey($this->checkoutSessionContext['pending']->id)
+                    ->lockForUpdate()
+                    ->first();
+                if (!$lockedCheckout || $lockedCheckout->order_id !== null) {
+                    DB::connection('tenant')->rollBack();
+                    $checkoutTransactionOpen = false;
+
+                    return $lockedCheckout
+                        ? $this->checkoutSessionOrderResponse($lockedCheckout)
+                        : response()->json(['status' => false, 'message' => 'Checkout session not found.'], 404);
+                }
+            }
 
             // ECOMAPI-23: re-check the coupon's usage limits under a row
             // lock, so concurrent checkouts cannot both take its last use.
@@ -4782,7 +5185,11 @@ class OrderController extends Controller
             // ===== CREATE PAYMENT INTENT (after order, with order_number) =====
             // Offline orders skip the whole gateway step (no Stripe call).
             if (!$isOfflinePayment) {
-            if (!empty($validated['paymentIntentId'])) {
+            if ($this->checkoutSessionStage === 'complete') {
+                // Paid through the Checkout Session (verified with Stripe on
+                // the session's own account before the transaction).
+                $intent = $this->checkoutSessionContext['intent'];
+            } elseif (!empty($validated['paymentIntentId'])) {
                 // Resubmission after 3D Secure: continue the same intent on
                 // the same account instead of creating a second charge.
                 try {
@@ -5079,7 +5486,22 @@ class OrderController extends Controller
                 'stripe_account_id' => $stripeOptions['stripe_account'] ?? null,
                 'stripe_livemode' => (bool) ($stripeCurrencyConnection['livemode'] ?? ($intent->livemode ?? false)),
                 'stripe_currency' => strtoupper($currencyCode),
-            ], $riskData));
+            ], $riskData, $this->checkoutSessionStage === 'complete' ? $this->checkoutSessionPaymentFields() : []));
+            }
+
+            if ($lockedCheckout !== null) {
+                $presentment = $this->checkoutSessionPaymentFields();
+                $lockedCheckout->forceFill([
+                    'order_id' => $orders[0]->id,
+                    'status' => \App\Models\StripeCheckoutSession::COMPLETED,
+                    'failure_reason' => null,
+                    'payment_intent_id' => $paymentIntentId,
+                    'presentment_currency' => $presentment['presentment_currency'],
+                    'presentment_amount' => $presentment['presentment_amount'],
+                    'completed_at' => now(),
+                    // The order now holds the checkout data.
+                    'payload' => null,
+                ])->save();
             }
 
             foreach ($orders as $ord) {
@@ -5429,7 +5851,10 @@ class OrderController extends Controller
 
             // Stripe may have authorized or charged before the failure; the
             // orders no longer exist, so release that money.
-            if ($ordersRolledBack && isset($intent) && $intent instanceof \Stripe\PaymentIntent && isset($stripeOptions)) {
+            // A paid Checkout Session is not released on a server error: the
+            // webhook (or a retried place-order) still creates its order.
+            if ($ordersRolledBack && isset($intent) && $intent instanceof \Stripe\PaymentIntent && isset($stripeOptions)
+                && $this->checkoutSessionStage !== 'complete') {
                 app(\App\Services\StripeConnectedPaymentService::class)
                     ->releaseUnrecordedIntent($intent, $stripeOptions, 'checkout_failed');
             }
@@ -5474,6 +5899,23 @@ class OrderController extends Controller
                 DB::connection('tenant')->rollBack();
             }
         }
+    }
+
+    /** Checkout Session ID and what the shopper actually paid (Adaptive Pricing), for the payments row. */
+    private function checkoutSessionPaymentFields(): array
+    {
+        $session = $this->checkoutSessionContext['session'] ?? null;
+        $presentment = $session->presentment_details ?? null;
+
+        return [
+            'stripe_checkout_session_id' => $session->id ?? null,
+            'presentment_currency' => isset($presentment->presentment_currency)
+                ? strtoupper((string) $presentment->presentment_currency)
+                : (isset($session->currency) ? strtoupper((string) $session->currency) : null),
+            'presentment_amount' => isset($presentment->presentment_amount)
+                ? (int) $presentment->presentment_amount
+                : (isset($session->amount_total) ? (int) $session->amount_total : null),
+        ];
     }
 
     /**

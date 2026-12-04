@@ -38,66 +38,52 @@ class StripeConnectAccountResolver
         return [];
     }
 
-    /** Account states a TEST connection may fall back from (never live). */
-    public const SANDBOX_FALLBACK_REASONS = ['charges_disabled', 'card_payments_inactive', 'account_unverified'];
-
-    public static function sandboxPlatformFallbackEnabled(): bool
-    {
-        $secret = config('services.stripe.connect.sandbox.secret');
-        $key = config('services.stripe.connect.sandbox.key');
-
-        return filter_var(config('services.stripe.connect.sandbox_platform_fallback', true), FILTER_VALIDATE_BOOLEAN)
-            && is_string($secret) && str_starts_with($secret, 'sk_test_')
-            && is_string($key) && str_starts_with($key, 'pk_test_');
-    }
-
     /**
-     * Whether a currency connection can take payments, and how.
+     * Whether a currency connection can take payments: only when Stripe
+     * reports the connected account can charge in the currency (charges
+     * enabled, card payments active, currency supported), in test and live
+     * mode alike.
      *
-     * - Live: only when Stripe reports the connected account can charge in
-     *   the currency (charges enabled, card payments active, currency
-     *   supported). Never bypassed.
-     * - Test: the same, except that a test account Stripe has not enabled
-     *   yet (e.g. a blank test account) uses the sandbox platform fallback:
-     *   payments are created on the platform's TEST account, not the
-     *   connected account, and are labelled as platform payments.
+     * There is no platform fallback: a connected account that cannot charge
+     * makes Stripe unavailable for the currency. Payments are never created
+     * on the platform account instead of the configured connected account.
+     * platformFallback is kept in the result for compatibility and is always
+     * false.
      *
      * @return array{available: bool, reason: ?string, platformFallback: bool}
      */
     public static function chargeability(?array $accountStatus, ?bool $livemode, string $currency): array
     {
         $evaluation = app(StripeAccountStatusService::class)->evaluate($accountStatus, strtoupper($currency));
-        if ($evaluation['available']) {
-            return ['available' => true, 'reason' => null, 'platformFallback' => false];
-        }
 
-        if ($livemode === false
-            && in_array($evaluation['reason'], self::SANDBOX_FALLBACK_REASONS, true)
-            && self::sandboxPlatformFallbackEnabled()) {
-            return ['available' => true, 'reason' => $evaluation['reason'], 'platformFallback' => true];
-        }
-
-        return ['available' => false, 'reason' => $evaluation['reason'], 'platformFallback' => false];
+        return [
+            'available' => $evaluation['available'],
+            'reason' => $evaluation['available'] ? null : $evaluation['reason'],
+            'platformFallback' => false,
+        ];
     }
 
     /**
-     * Request options for the sandbox platform fallback: the platform's
-     * TEST secret and no connected-account context.
+     * Request options for an EXISTING payment that the former sandbox
+     * platform fallback created on the platform's TEST account. Capture and
+     * refund must reach the account that holds that payment. Never used to
+     * create or look up a new payment.
      */
     public function sandboxPlatformOptions(): array
     {
-        if (!self::sandboxPlatformFallbackEnabled()) {
-            throw new RuntimeException('The Stripe sandbox platform fallback is not available.');
+        $secret = config('services.stripe.connect.sandbox.secret');
+        if (!is_string($secret) || !StripePlatformKeys::secretMatches($secret, false)) {
+            throw new RuntimeException('The Stripe sandbox platform secret is not configured.');
         }
-        \Stripe\Stripe::setApiKey(config('services.stripe.connect.sandbox.secret'));
+        \Stripe\Stripe::setApiKey($secret);
 
         return [];
     }
 
     /**
-     * A Connect-mode payment created by the sandbox platform fallback: no
-     * connected account in its snapshot and recorded as a test payment.
-     * Capture and refund must use the platform test account too.
+     * A Connect-mode payment created by the former sandbox platform
+     * fallback: no connected account in its snapshot and recorded as a test
+     * payment. Capture and refund must use the platform test account too.
      */
     public static function isSandboxPlatformPayment(\App\Models\Payment $payment): bool
     {
@@ -187,17 +173,6 @@ class StripeConnectAccountResolver
                 StripeAccountStatusService::reasonMessage($evaluation['reason'], strtoupper($currency)),
                 $evaluation['reason']
             );
-        }
-        if ($evaluation['platformFallback']) {
-            // Test-mode account Stripe has not enabled yet: charge the
-            // platform's TEST account (no Stripe-Account context).
-            \Illuminate\Support\Facades\Log::info('Stripe sandbox platform fallback used.', [
-                'store_id' => $connection['storeId'] ?? null,
-                'currency' => strtoupper($currency),
-                'account_state' => $evaluation['reason'],
-            ]);
-
-            return $this->sandboxPlatformOptions();
         }
         $environment = $connection['environment'];
         $platformSecret = config("services.stripe.connect.{$environment}.secret");

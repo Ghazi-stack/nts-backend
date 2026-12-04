@@ -159,7 +159,7 @@ Never put real values in frontend code or in this document. Variable names only:
 |---|---|
 | `STRIPE_CONNECT_ENABLED` | `true` = Connect mode (per-currency accounts). Default `false`. |
 | `STRIPE_DYNAMIC_SETTINGS_ENABLED` | `true` = per-store/currency Stripe settings (capture mode, enabled methods). Default `false`. Turn on together with Connect. |
-| `STRIPE_SECRET`, `STRIPE_KEY` | Platform account secret/publishable key used in **platform mode**. Also the sandbox Connect fallback. |
+| `STRIPE_SECRET`, `STRIPE_KEY` | Platform account secret/publishable key used in **platform mode**. In Connect mode they are only the fallback for an unset `STRIPE_SANDBOX_SECRET`/`STRIPE_SANDBOX_KEY`; a key pair of the wrong mode is refused. |
 | `STRIPE_WEBHOOK_SECRET` | Fallback signing secret for per-store platform webhooks (sandbox). |
 | `STRIPE_SANDBOX_SECRET`, `STRIPE_SANDBOX_KEY` | Optional. Test-mode platform keys for **sandbox Connect connections**. Set these when `STRIPE_SECRET`/`STRIPE_KEY` hold live keys for platform mode. |
 | `STRIPE_CONNECT_CLIENT_ID`, `STRIPE_CONNECT_REDIRECT_URI` (or `STRIPE_SANDBOX_CONNECT_CLIENT_ID`, `STRIPE_SANDBOX_CONNECT_REDIRECT_URI`) | Sandbox OAuth client ID and redirect URI. |
@@ -466,8 +466,8 @@ Each setting below changes payment processing. Settings are per currency in Conn
 | `createCustomerOnPaymentAttempt` | boolean | For **guests** (and for stores with saved cards off), storefront checkout creates a new Stripe Customer on the charged account for each new payment attempt and attaches it to the PaymentIntent. A retry of the same attempt reuses it. Signed-in customers of a store with saved cards on always use their own persistent Customer instead (D.7). Express checkout has no email yet, so it does not create one. |
 | `sendReceiptEmail` | boolean | `receipt_email` = the checkout email. |
 | `sortPaymentMethodsFirst` | boolean | Stripe is listed before the store's other methods in `GET /api/web/payment-methods`. With the current catalog Stripe is already first. The flag is also returned to the storefront as `sortPaymentMethodsFirst`, to place Stripe's widget first. |
-| `stripeLinkEnabled` + `paymentMethods.link` | boolean | Both must be true to add `link` to the PaymentIntent's method types. |
-| `adaptivePricingEnabled` | boolean | **Not supported.** It is stored for compatibility but never applied: Adaptive Pricing works only with Stripe Checkout Sessions, and this store charges PaymentIntents in its own currencies. `GET …/configuration` reports it in `unsupportedSettings` and `resolvedSettings.adaptivePricingEnabled` is always `false`. |
+| `stripeLinkEnabled` + `paymentMethods.link` | boolean | One rule decides Link everywhere (storefront `paymentOptions.link`, place-order, express checkout, Checkout Sessions): **both** must be true, and in Connect mode the connected account must have Stripe's `link_payments` capability **active** (from its account status; refreshed by `account.updated` or `POST …/refresh-status`). Otherwise Link is off and a Link PaymentMethod is refused with `422`. The reason is in `resolvedSettings.effective.linkUnavailableReason`: `stripe_link_disabled`, `link_payment_method_disabled`, `link_capability_unverified` or `link_capability_inactive`. |
+| `adaptivePricingEnabled` | boolean | Applied **only** to Stripe Checkout Sessions (D.8) and **only with `transactionType: authorize_capture`**: manual capture turns Adaptive Pricing off in Stripe, and authorize-only is never switched to automatic capture to allow it. The PaymentIntent checkout never applies it. `resolvedSettings.adaptivePricingEnabled` / `resolvedSettings.effective.adaptivePricing` are `true` only when it can apply; otherwise `unsupportedSettings.adaptivePricingEnabled` explains why (`effective.adaptivePricingUnavailableReason`: `adaptive_pricing_disabled` or `requires_authorize_capture`). It must also be turned on in the Stripe Dashboard of the charged account. |
 | `savedCardsEnabled` | boolean | Lets signed-in customers save cards and pay with them (see D.7). |
 | `paymentMethodConfigurationId` | `pmc_…`, **currency required in Connect mode** | Checked with Stripe on save: it must exist and be active **on that currency's charged account**. Otherwise `422`. When set, PaymentIntents use `automatic_payment_methods` + `payment_method_configuration` instead of `payment_method_types`, and the storefront receives it as `paymentMethodConfigurationId`. Send `null` to clear it. |
 | `paymentMethods.googlePay` / `applePay` | boolean | Offered only when this flag is on **and** the wallet's Stripe provider is enabled, available and connected. |
@@ -540,7 +540,7 @@ Response `200`:
         "isAvailable": true,
         "availableCountries": { "allCountries": true, "countries": [] },
         "supportedCurrencies": ["*"],
-        "paymentOptions": { "card": true, "applePay": false, "googlePay": false, "link": false },
+        "paymentOptions": { "card": true, "applePay": false, "googlePay": false, "link": false, "adaptivePricing": false },
         "stripeAccountId": "acct_1Example",
         "publishableKey": "pk_test_…",
         "stripeAccountMode": "connect",
@@ -557,7 +557,7 @@ Rules:
 - **Stripe is omitted** when the currency has no usable account: not connected, disabled, unverified, charges disabled, or the currency is unsupported. Do not show a card form in that case.
 - In Connect mode, `stripeAccountMode: "connect"` and `stripeAccountId` is set: initialise Stripe.js with `{ stripeAccount }`.
 - In platform mode (`STRIPE_CONNECT_ENABLED=false`), `stripeAccountMode: "platform"`, `stripeAccountId: null` and `publishableKey` is the platform key: initialise without `stripeAccount`. This includes full legacy mode (both flags off); Stripe is listed when it is enabled and configured for the charge currency.
-- Sandbox only: when the connected **test** account cannot charge yet (for example Stripe's "connect a blank test account" with onboarding skipped), Stripe is still offered with `sandboxPlatformFallback: true`, `stripeAccountMode: "platform"`, `stripeAccountId: null` and the platform's test `publishableKey`. Initialise Stripe.js without `stripeAccount`. Those test payments are created on the platform's test account, not the connected account, and capture/refund use the same account. Live mode never falls back: an account that cannot charge is not offered. Backend switch: `STRIPE_SANDBOX_PLATFORM_FALLBACK` (default on; applies only with `sk_test_`/`pk_test_` sandbox keys).
+- **No platform fallback.** When a connected account is configured for the currency, every Stripe call uses it (platform secret + `Stripe-Account`). If that account is missing, disconnected, unverified, cannot charge, or its environment does not match the platform keys, Stripe is **omitted** (test and live alike). The platform account is used only in platform mode (`STRIPE_CONNECT_ENABLED=false`). `sandboxPlatformFallback` is still returned for compatibility and is always `false`. Payments the former sandbox fallback already created on the platform test account are still captured and refunded there.
 - `storeId` is the tenant store ID (`stores.legacy_store_id`, or `stores.id` for a store without one), not the central registry ID. Do not send it back; the store is always identified by `X-Store-Hash`.
 - `chargeCurrency` is the currency the order will be charged in, and the list is the methods for that currency:
   - Default currency: its eligible methods.
@@ -576,7 +576,8 @@ Rules:
 - **New fields** on the Stripe entry:
   - `savedCardsEnabled`;
   - `paymentMethodConfigurationId` (pass it to `stripe.elements({ paymentMethodConfiguration })` when it is set, so the Payment Element matches the server's PaymentIntent);
-  - `sortPaymentMethodsFirst`.
+  - `sortPaymentMethodsFirst`;
+  - `paymentOptions.adaptivePricing` (Checkout Sessions only; see D.8).
 
 ### D.2 Transactional vs display-only currencies
 
@@ -715,6 +716,35 @@ Saved cards are available when `savedCardsEnabled` is `true` and the shopper is 
 **Errors:**
 - `403`: not signed in as a customer of this store.
 - `422`: Stripe is not available for the currency.
+
+### D.8 Stripe Checkout Sessions (storefront flag `NEXT_PUBLIC_STRIPE_CHECKOUT_SESSIONS`)
+
+This flow runs next to the PaymentIntent flow (D.3); requests without `checkoutSessionId` are unchanged.
+
+**1. `POST /api/web/checkout/stripe-session`** (same headers as place-order; `Authorization` and `X-Session-ID` when present). Body: exactly the place-order payload (single or multi-address, `paymentMethodId: ""`, `paymentMethodCode: "stripe"`), plus `currency` and `stripeCurrency`.
+
+- The backend validates and re-prices the order exactly as place-order does (products, shipping quote, coupon, draft discount, currency). A browser `amount` that differs gets `422 "Amount mismatch…"` with `calculated`.
+- The session is created in the **charge currency**. A display-only currency (e.g. PKR) is charged in the store default (e.g. USD). If `currency` or `stripeCurrency` differs from the charge currency: `422` with `chargeCurrency`; reload payment-methods and retry.
+- Created on the charged account (`Stripe-Account: acct_…` in Connect mode, platform account in platform mode) with `ui_mode: "elements"`, `mode: "payment"`, one line item for the re-priced total, `return_url: <site>/checkout/complete?session_id={CHECKOUT_SESSION_ID}`, and `metadata.storeId` + `metadata.pendingCheckoutId`. No `customer_email` (use `checkout.updateEmail`).
+- Payment methods: `card` (Apple Pay / Google Pay ride on it) and `link` only when effectively on (C.7.1); Klarna is never offered. With a Payment Method Configuration, the configuration is used and `klarna` (and `link` when off) are excluded.
+- `transactionType: authorize_only` sends `payment_intent_data.capture_method: "manual"` and `adaptive_pricing.enabled: false`. Adaptive Pricing is requested only with automatic capture and `adaptivePricingEnabled`.
+- Each call creates a new session; abandoned ones are simply left to expire.
+
+Response: `{ "status": true, "message": "Checkout session created.", "data": { "clientSecret": "cs_…_secret_…", "sessionId": "cs_…" } }`. Errors: any non-2xx with `message` (`422` validation/pricing/currency/Stripe unavailable, `502` Stripe refused the session).
+
+**2. `POST /api/web/orders/place-order` with `checkoutSessionId`** (after `checkout.confirm()` succeeds; send the usual payload, `paymentMethodId: ""`).
+
+- The order is built from the payload stored with the session, not from this request. Only the shopper who started it may complete it (same signed-in user; for guests the same `email`), otherwise `403`.
+- The session and its PaymentIntent are read on the account the session was created on. Required: `status: complete`, the same amount and currency as stored, and a paid PaymentIntent (`succeeded` with `payment_status: paid`; with authorize-only, `requires_capture`). The order total is re-priced again and must still match.
+- Response: the normal place-order response (`order_number`, `data[0].orderNumber`). If the webhook already created the order, the same order comes back with `"message": "Order already placed successfully."`.
+- Not paid yet: `409` with `reason` (`session_not_complete`, `awaiting_payment`). Expired/failed: `409`. Stripe unreachable: `503`. Tell the shopper not to pay again; the webhook creates the order.
+- If the store rejects a paid checkout for good (out of stock, coupon limit, price changed), the payment is released (authorization cancelled / payment refunded) and the `422` is returned.
+
+**3. Records.** `payments.stripe_session_id` = PaymentIntent ID (as before), `payments.stripe_checkout_session_id` = session ID (unique: one order per session), `presentment_currency` / `presentment_amount` = what the shopper actually paid (`presentment_details`; differs with Adaptive Pricing). Order status: `Awaiting Fulfillment` (automatic capture) or `Awaiting Payment` (authorize-only, capture later as today).
+
+**4. Pending checkouts** (tenant table `stripe_checkout_sessions`): the payload is stored encrypted and cleared once the order exists, the session expires or fails. Rows without an order are deleted 24 hours after the session expired (Stripe's default lifetime is 24 hours); paid or awaiting-payment rows are never deleted.
+
+**5. Webhook** (G.1): the order is also created when the browser never calls place-order. Both paths lock the same pending checkout, so only one order is created.
 
 ## E. Dashboard manual-order payments
 
@@ -999,6 +1029,7 @@ Subscribe to:
 - `payment_intent.succeeded`, `payment_intent.amount_capturable_updated`, `payment_intent.payment_failed`, `payment_intent.canceled`
 - `charge.refunded`
 - Connect only: `account.updated` and `account.application.deauthorized`
+- Checkout Sessions (D.8): `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `checkout.session.expired` (Connect webhook for connected accounts; the per-store platform webhook in platform mode)
 
 | Event | Effect |
 |---|---|
@@ -1010,6 +1041,11 @@ Subscribe to:
 | `charge.refunded` (partial) | timeline entry only; payment status unchanged |
 | `account.updated` | Refreshes the account's capability record (can make a currency available/unavailable) |
 | `account.application.deauthorized` | Merchant revoked access in Stripe: that account's connections are closed. Old payments keep their account ID. |
+| `checkout.session.completed` (paid, or authorized with authorize-only) | Creates the order from the pending checkout unless it exists |
+| `checkout.session.completed` (unpaid, delayed method) | Pending checkout → `awaiting_payment`; no order |
+| `checkout.session.async_payment_succeeded` | Creates the order (delayed methods) |
+| `checkout.session.async_payment_failed` | Pending checkout → `failed` (payload dropped) |
+| `checkout.session.expired` | Pending checkout → `expired` (payload dropped) |
 
 Safety rules applied:
 - Signatures are always verified.

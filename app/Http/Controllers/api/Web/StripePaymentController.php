@@ -1256,6 +1256,31 @@ class StripePaymentController extends Controller
                 ], 400);
             }
 
+            // Storefront Checkout Sessions created on the platform account
+            // (Stripe Connect disabled). Sessions of connected accounts
+            // arrive through the Connect webhook instead.
+            if (\App\Services\StripeCheckoutSessionWebhook::handles($event)) {
+                $ledger = app(\App\Services\StripeWebhookEventLedger::class);
+                $claim = $ledger->claim($storeId, $event, 'platform');
+                if ($claim === \App\Services\StripeWebhookEventLedger::DUPLICATE) {
+                    return response()->json(['status' => 'success', 'message' => 'Event already processed.']);
+                }
+                if ($claim === \App\Services\StripeWebhookEventLedger::IN_PROGRESS) {
+                    return response()->json(['error' => 'Event is being processed.'], 409);
+                }
+                $claimedEventId = (string) $event->id;
+
+                $outcome = app(\App\Services\StripeCheckoutSessionWebhook::class)
+                    ->handle($event, $storeId, $store, isset($event->account) ? (string) $event->account : null);
+
+                if (!$ledger->markProcessed($storeId, $claimedEventId)) {
+                    return response()->json(['error' => 'Event claim ownership was lost.'], 409);
+                }
+                $claimedEventId = null;
+
+                return response()->json(['status' => 'success', 'message' => 'Checkout Session event: ' . $outcome . '.']);
+            }
+
             $intent = $event->data->object ?? null;
 
             // Charge events (e.g. charge.refunded) reference their intent.
@@ -1796,8 +1821,9 @@ class StripePaymentController extends Controller
                     || ($configuredOptions['googlePay'] ?? false)) {
                     $paymentMethodTypes[] = 'card';
                 }
-                if (($stripeSettings['settings']['stripeLinkEnabled'] ?? false)
-                    && ($configuredOptions['link'] ?? false)) {
+                // Same Link rule as the storefront and place-order
+                // (StripePaymentSettingsResolver::linkAvailability).
+                if ($stripeSettings['effective']['link'] ?? false) {
                     $paymentMethodTypes[] = 'link';
                 }
 

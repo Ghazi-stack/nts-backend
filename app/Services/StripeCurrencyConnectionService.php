@@ -361,9 +361,8 @@ class StripeCurrencyConnectionService
      *   (webhook, refresh command, storefront status check). Only a user
      *   action lifts it: an explicit enable, or completing OAuth again for
      *   this currency (connecting = true).
-     * - TEST accounts that cannot charge yet activate through the sandbox
-     *   platform fallback when it is available (see chargeability()); LIVE
-     *   accounts never do.
+     * - Accounts that cannot charge yet (TEST or LIVE) wait as
+     *   awaiting_account; there is no platform fallback (chargeability()).
      *
      * Only this currency's records change.
      *

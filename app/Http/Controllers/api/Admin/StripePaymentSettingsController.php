@@ -99,6 +99,18 @@ class StripePaymentSettingsController extends Controller
             $configuration['test_mode'] = !(bool) $credentials['livemode'];
         }
 
+        $resolvedSettings = app(
+            \App\Services\PaymentSettingsService::class
+        )->getResolvedStripeSettings($storeId, $currency);
+        // Settings that are stored but have no effect on payments.
+        $unsupportedSettings = [];
+        if (!($resolvedSettings['effective']['adaptivePricing'] ?? false)) {
+            $unsupportedSettings['adaptivePricingEnabled'] = match ($resolvedSettings['effective']['adaptivePricingUnavailableReason'] ?? null) {
+                'requires_authorize_capture' => 'Stripe Adaptive Pricing needs automatic capture. With transactionType authorize_only (manual capture) it is not applied; capture stays manual.',
+                default => 'Stripe Adaptive Pricing applies only to Stripe Checkout Sessions with automatic capture (transactionType authorize_capture). The PaymentIntent checkout never applies it.',
+            };
+        }
+
         return response()->json([
             'status' => true,
             'data' => [
@@ -111,13 +123,8 @@ class StripePaymentSettingsController extends Controller
                     config('services.stripe.dynamic_settings_enabled', false)
                 ),
                 'configuration' => $this->toCamelCase($configuration),
-                // Settings that are stored but have no effect on payments.
-                'unsupportedSettings' => [
-                    'adaptivePricingEnabled' => 'Stripe Adaptive Pricing works only with Stripe Checkout Sessions. This store charges PaymentIntents in its own currencies, so it is never applied.',
-                ],
-                'resolvedSettings' => app(
-                    \App\Services\PaymentSettingsService::class
-                )->getResolvedStripeSettings($storeId, $currency),
+                'unsupportedSettings' => $unsupportedSettings,
+                'resolvedSettings' => $resolvedSettings,
                 'storefrontAvailability' => app(\App\Http\Controllers\api\Web\StorefrontPaymentMethodController::class)
                     ->stripeStorefrontStatus($request, $storeId, $currency),
                 'connection' => [
@@ -173,8 +180,8 @@ class StripePaymentSettingsController extends Controller
 
             'configuration.stripeLinkEnabled' => 'sometimes|boolean',
 
-            // Stored for compatibility but never applied: see
-            // unsupportedSettings in the response.
+            // Applied only to Checkout Sessions with automatic capture: see
+            // resolvedSettings.effective and unsupportedSettings.
             'configuration.adaptivePricingEnabled' =>
                 'sometimes|boolean',
 

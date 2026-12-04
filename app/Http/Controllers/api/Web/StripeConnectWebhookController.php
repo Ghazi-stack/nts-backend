@@ -118,6 +118,18 @@ class StripeConnectWebhookController extends Controller
                 return response()->json(['error' => 'Event claim ownership was lost.'], 409);
             }
 
+            if (\App\Services\StripeCheckoutSessionWebhook::handles($event)) {
+                // Storefront Checkout Session on this connected account.
+                app(\App\Services\StripeCheckoutSessionWebhook::class)->handle($event, $storeId, $store, (string) $accountId);
+
+                if (!$ledger->markProcessed($storeId, $claimedEventId)) {
+                    return response()->json(['error' => 'Event claim ownership was lost.'], 409);
+                }
+                $claimedEventId = null;
+
+                return response()->json(['received' => true]);
+            }
+
             if ($event->type === 'account.application.deauthorized') {
                 // The merchant revoked access in Stripe: close every local
                 // connection to this account. Payments keep their snapshot.
