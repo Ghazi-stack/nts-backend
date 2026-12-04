@@ -12,7 +12,8 @@ class ProductResource extends JsonResource
     {
         $price = $this->price ?? 0;
         $msrp = $this->msrp ?? 0;
-        $retailPrice = ($msrp > $price) ? round($msrp - $price, 2) : 0;
+        // Catalog prices: the store default currency's precision.
+        $retailPrice = ($msrp > $price) ? round($msrp - $price, app(\App\Services\CurrencyPrecision::class)->defaultDecimals($this->store_id)) : 0;
 
         // $savingPercent = ($msrp > 0 && $retailPrice > 0)
         //     ? round(($retailPrice / $msrp) * 100, 2)

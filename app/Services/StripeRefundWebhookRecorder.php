@@ -19,7 +19,12 @@ class StripeRefundWebhookRecorder
         $fullyRefunded = (bool) ($charge->refunded ?? false);
         $refunded = (int) ($charge->amount_refunded ?? 0);
         $currency = strtoupper((string) ($charge->currency ?? ($payment->stripe_currency ?? '')));
-        $amountLabel = $currency . ' ' . number_format($refunded / 100, 2);
+        // "GBP 12.50": the refunded amount at the store's precision for the currency.
+        $amountLabel = $currency . ' ' . app(\App\Services\CurrencyPrecision::class)->number(
+            app(\App\Services\CurrencyConverter::class)->fromMinorUnits($refunded, $currency),
+            $storeId,
+            $currency
+        );
 
         if ($fullyRefunded) {
             if ($payment->payment_status === 'refunded') {

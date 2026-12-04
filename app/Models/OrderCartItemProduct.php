@@ -19,7 +19,7 @@ class OrderCartItemProduct extends Model
     ];
 
     protected $casts = [
-        'price' => 'decimal:2',
+        'price' => \App\Casts\MoneyDecimal::class,
         'qty'   => 'integer',
     ];
 

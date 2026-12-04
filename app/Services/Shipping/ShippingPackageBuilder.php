@@ -42,6 +42,8 @@ class ShippingPackageBuilder
             ->get()
             ->keyBy('id');
 
+        // Base-currency amounts: the store default currency's precision.
+        $moneyDecimals = app(\App\Services\CurrencyPrecision::class)->defaultDecimals($storeId);
         $lines = [];
         $weight = 0.0;
         $subtotal = 0.0;
@@ -68,17 +70,17 @@ class ShippingPackageBuilder
                 'product_id'          => $productId,
                 'quantity'            => $quantity,
                 'unit_price'          => $unitPrice,
-                'line_total'          => round($unitPrice * $quantity, 2),
+                'line_total'          => round($unitPrice * $quantity, $moneyDecimals),
                 'weight'              => round($unitWeight * $quantity, 4),
                 'free_shipping'       => (bool) $product->getAttribute('free_shipping'),
-                'fixed_shipping_cost' => $fixed > 0 ? round($fixed, 2) : 0.0,
+                'fixed_shipping_cost' => $fixed > 0 ? round($fixed, $moneyDecimals) : 0.0,
             ];
             $weight += $unitWeight * $quantity;
             $subtotal += $unitPrice * $quantity;
             $count += $quantity;
         }
 
-        $subtotal = round($subtotal, 2);
+        $subtotal = round($subtotal, $moneyDecimals);
 
         return [
             'total_weight'           => round($weight, 2),
@@ -86,7 +88,7 @@ class ShippingPackageBuilder
             'order_total'            => $subtotal,
             'item_count'             => $count,
             'package_value'          => $subtotal,
-            'discounted_order_total' => round(max(0.0, $subtotal - max(0.0, $discount)), 2),
+            'discounted_order_total' => round(max(0.0, $subtotal - max(0.0, $discount)), $moneyDecimals),
             'items'                  => $lines,
         ];
     }

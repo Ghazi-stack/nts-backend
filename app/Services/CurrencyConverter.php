@@ -24,6 +24,50 @@ use Brick\Math\RoundingMode;
  */
 class CurrencyConverter
 {
+    /**
+     * Stripe's minor unit for currencies that do not use 2 decimals
+     * (https://docs.stripe.com/currencies). A payment amount is always sent
+     * in the provider's minor unit, whatever decimal_places the store
+     * configured for display and storage.
+     */
+    private const PROVIDER_ZERO_DECIMAL = ['BIF', 'CLP', 'DJF', 'GNF', 'JPY', 'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'];
+    private const PROVIDER_THREE_DECIMAL = ['BHD', 'JOD', 'KWD', 'OMR', 'TND'];
+
+    /** Configured decimal places of a currency (0..6). */
+    public function decimals(Currency $currency): int
+    {
+        return $this->decimalsOf($currency);
+    }
+
+    /** Decimals of the payment provider's (Stripe's) minor unit for a currency code. */
+    public static function providerExponent(?string $code): int
+    {
+        $code = strtoupper((string) $code);
+        if (in_array($code, self::PROVIDER_ZERO_DECIMAL, true)) {
+            return 0;
+        }
+
+        return in_array($code, self::PROVIDER_THREE_DECIMAL, true) ? 3 : 2;
+    }
+
+    /**
+     * Decimals a card payment can be charged with: the configured precision,
+     * capped at the provider's minor unit (GBP configured with 6 decimals is
+     * charged with 2). The order total of a card payment is rounded to this
+     * so the stored total equals the charge.
+     */
+    public function cardDecimals(Currency $currency): int
+    {
+        return min($this->decimalsOf($currency), self::providerExponent($currency->code));
+    }
+
+    /** Round to an explicit number of decimals (half-up, exact). */
+    public function roundTo($amount, int $decimals): string
+    {
+        return (string) BigDecimal::of($this->normalize($amount))
+            ->toScale(max(0, min(6, $decimals)), RoundingMode::HALF_UP);
+    }
+
     /** Default-currency amount → target currency (rounded to its decimals). */
     public function fromDefault($amount, Currency $target): string
     {
@@ -83,12 +127,30 @@ class CurrencyConverter
             ->toScale($this->decimalsOf($currency), RoundingMode::HALF_UP);
     }
 
-    /** Integer minor units (e.g. cents) for payment providers. */
-    public function toMinorUnits($amount, Currency $currency): int
+    /**
+     * Integer minor units for the payment provider (cents for USD/GBP, yen
+     * for JPY, fils for KWD): the provider's exponent, never the configured
+     * decimal_places (GBP configured with 6 decimals is still charged in
+     * pence). Rounded half-up to that unit.
+     */
+    public function toMinorUnits($amount, Currency|string $currency): int
     {
-        return BigDecimal::of($this->round($amount, $currency))
-            ->withPointMovedRight($this->decimalsOf($currency))
+        $exponent = self::providerExponent($currency instanceof Currency ? $currency->code : $currency);
+
+        return BigDecimal::of($this->normalize($amount))
+            ->toScale($exponent, RoundingMode::HALF_UP)
+            ->withPointMovedRight($exponent)
             ->toInt();
+    }
+
+    /** Provider minor units back to a decimal amount (exact). */
+    public function fromMinorUnits(int|string|null $minor, Currency|string $currency): string
+    {
+        $exponent = self::providerExponent($currency instanceof Currency ? $currency->code : $currency);
+
+        return (string) BigDecimal::of($this->normalize($minor ?? 0))
+            ->withPointMovedLeft($exponent)
+            ->toScale($exponent);
     }
 
     /**
@@ -141,7 +203,12 @@ class CurrencyConverter
 
     private function decimalsOf(Currency $currency): int
     {
-        return max(0, min(6, (int) ($currency->decimal_places ?? 2)));
+        // Unset decimal_places: the provider's minor unit for the code.
+        if ($currency->decimal_places === null || $currency->decimal_places === '') {
+            return self::providerExponent($currency->code);
+        }
+
+        return max(0, min(6, (int) $currency->decimal_places));
     }
 
     private function normalize($amount): string

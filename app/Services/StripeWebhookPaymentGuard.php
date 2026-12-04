@@ -71,7 +71,8 @@ class StripeWebhookPaymentGuard
         }
 
         if ($payment->amount !== null && isset($intent->amount)) {
-            $expectedCents = (int) round((float) $payment->amount * 100);
+            // Provider minor units of the recorded amount (cents, yen, ...).
+            $expectedCents = app(\App\Services\CurrencyConverter::class)->toMinorUnits((float) $payment->amount, $intentCurrency !== '' ? $intentCurrency : $snapshotCurrency);
             if (abs($expectedCents - (int) $intent->amount) > 1) {
                 Log::warning('Stripe webhook intent amount differs from the payment record.', [
                     'event_id' => $eventId,

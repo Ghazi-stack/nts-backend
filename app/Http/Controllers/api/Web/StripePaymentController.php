@@ -704,9 +704,10 @@ class StripePaymentController extends Controller
                             [
                                 'source' => 'Credit Card (via Stripe)',
                                 'payment_intent' => $intentId,
-                                'amount' => '$' . number_format(
-                                    ($captured->amount_received ?? 0) / 100,
-                                    2
+                                'amount' => app(\App\Services\CurrencyPrecision::class)->format(
+                                    app(\App\Services\CurrencyConverter::class)->fromMinorUnits($captured->amount_received ?? 0, (string) ($captured->currency ?? $order->currency_code)),
+                                    $storeId,
+                                    strtoupper((string) ($captured->currency ?? $order->currency_code))
                                 ),
                             ],
                             'payment'
@@ -727,7 +728,7 @@ class StripePaymentController extends Controller
 
                     // ===================== STORE LOGS (payment captured from dashboard) =====================
                     try {
-                        $capturedAmount = ($captured->amount_received ?? 0) / 100;
+                        $capturedAmount = (float) app(\App\Services\CurrencyConverter::class)->fromMinorUnits($captured->amount_received ?? 0, (string) ($captured->currency ?? $order->currency_code));
                         \App\Services\StoreLogService::payment(
                             $order,
                             'success',
@@ -1426,9 +1427,10 @@ class StripePaymentController extends Controller
                                     [
                                         'source' => 'Stripe',
                                         'payment_intent' => $intent->id,
-                                        'amount' => '$' . number_format(
-                                            ($intent->amount_received ?? $intent->amount ?? 0) / 100,
-                                            2
+                                        'amount' => app(\App\Services\CurrencyPrecision::class)->format(
+                                            app(\App\Services\CurrencyConverter::class)->fromMinorUnits($intent->amount_received ?? $intent->amount ?? 0, (string) ($intent->currency ?? $order->currency_code)),
+                                            $orderStoreId,
+                                            strtoupper((string) ($intent->currency ?? $order->currency_code))
                                         ),
                                     ],
                                     'payment'
@@ -1511,7 +1513,7 @@ class StripePaymentController extends Controller
                                     'transaction_id' => $intent->id,
                                     'error_code'     => $intent->last_payment_error->code ?? null,
                                     'decline_code'   => $intent->last_payment_error->decline_code ?? null,
-                                    'amount'         => isset($intent->amount) ? $intent->amount / 100 : null,
+                                    'amount'         => isset($intent->amount) ? (float) app(\App\Services\CurrencyConverter::class)->fromMinorUnits($intent->amount, (string) ($intent->currency ?? '')) : null,
                                     'currency'       => isset($intent->currency) ? strtoupper($intent->currency) : null,
                                     'payment_method' => 'card',
                                     'source'         => 'webhook',
@@ -1748,7 +1750,12 @@ class StripePaymentController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $stripeAmount = (int) round($totalAmount * 100);
+            // Provider minor units of the total in card precision (the
+            // currency's configured decimals, capped at Stripe's unit).
+            $cardDecimals = min(app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $paymentCurrency), \App\Services\CurrencyConverter::providerExponent($paymentCurrency));
+            // Card total at the precision Stripe can charge (amount = charge).
+            $totalAmount = round($totalAmount, $cardDecimals);
+            $stripeAmount = app(\App\Services\CurrencyConverter::class)->toMinorUnits($totalAmount, $paymentCurrency);
 
             if ($stripeAmount <= 0) {
                 return response()->json([
@@ -2107,9 +2114,10 @@ class StripePaymentController extends Controller
                 0
             );
 
-            $stripeAmount = (int) round(
-                $totalAmount * 100
-            );
+            $cardDecimals = min(app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $paymentCurrency), \App\Services\CurrencyConverter::providerExponent($paymentCurrency));
+            // Card total at the precision Stripe can charge (amount = charge).
+            $totalAmount = round($totalAmount, $cardDecimals);
+            $stripeAmount = app(\App\Services\CurrencyConverter::class)->toMinorUnits($totalAmount, $paymentCurrency);
 
             if ($stripeAmount <= 0) {
                 return response()->json([

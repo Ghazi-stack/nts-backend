@@ -97,12 +97,16 @@ class CheckoutPricing
 
         return [
             'charge' => (float) (string) $charge,
-            'base'   => round((float) (string) $charge->dividedBy($chargeRate, 6, RoundingMode::HALF_UP), 2),
+            // Base (store default) currency amount at that currency's precision.
+            'base'   => round(
+                (float) (string) $charge->dividedBy($chargeRate, 6, RoundingMode::HALF_UP),
+                app(\App\Services\CurrencyPrecision::class)->defaultDecimals($draft?->store_id ?? $currency->store_id)
+            ),
         ];
     }
 
     private function decimals(Currency $currency): int
     {
-        return max(0, min(6, (int) ($currency->decimal_places ?? 2)));
+        return $this->converter->decimals($currency);
     }
 }

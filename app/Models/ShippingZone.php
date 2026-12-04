@@ -31,7 +31,7 @@ class ShippingZone extends Model
         'states' => 'array',
         'zip_ranges' => 'array',
         'show_handling_fee_separately' => 'boolean',
-        'handling_fee_amount' => 'decimal:2',
+        'handling_fee_amount' => \App\Casts\MoneyDecimal::class,
         'is_active' => 'boolean'
     ];
 
@@ -78,10 +78,23 @@ class ShippingZone extends Model
         $amount = (float) $amount;
 
         if ($this->getAttribute('handling_fee_amount_type') !== 'percentage') {
-            return round($amount, 2);
+            return round($amount, $this->moneyDecimals());
         }
 
-        return round(max(0.0, $methodShippingCharge) * $amount / 100, 2);
+        return round(max(0.0, $methodShippingCharge) * $amount / 100, $this->moneyDecimals());
+    }
+
+    /**
+     * Precision of amounts configured on this record: the store default
+     * currency's decimal_places. ShippingRateService sets it once per quote;
+     * otherwise it is looked up for this record's store.
+     */
+    public ?int $baseDecimals = null;
+
+    public function moneyDecimals(): int
+    {
+        return $this->baseDecimals
+            ?? app(\App\Services\CurrencyPrecision::class)->defaultDecimals($this->getAttribute('store_id'));
     }
 
     /** Whether the storefront shows the handling fee as its own line. */

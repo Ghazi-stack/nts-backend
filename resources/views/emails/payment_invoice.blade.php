@@ -305,6 +305,7 @@
 </head>
 
 <body>
+    @php($moneyFmt = \App\Services\TransactionalEmailContext::currencyFormat($order))
     <table class="body">
         <tr>
             <td>
@@ -550,7 +551,7 @@
                                                             </th>
 
                                                             <th class="products__total">
-                                                                <p><strong>${{ number_format($item->price * $item->quantity, 2) }}</strong></p>
+                                                                <p><strong>{{ \App\Services\TransactionalEmailContext::money($item->price * $item->quantity, $moneyFmt) }}</strong></p>
                                                             </th>
                                                         </tr>
                                                         @endforeach
@@ -577,7 +578,7 @@
                                             <tr>
                                                 <th>
                                                     <p style="text-align: right; font-size: 18px;">
-                                                        <strong>Total Paid: ${{ number_format($order->total_amount ?? 0, 2) }}</strong>
+                                                        <strong>Total Paid: {{ \App\Services\TransactionalEmailContext::money($order->total_amount ?? 0, $moneyFmt) }}</strong>
                                                     </p>
                                                 </th>
                                                 <th class="expander"></th>

@@ -74,13 +74,32 @@ class ShippingDisplayCurrency
 
         $chargeRate = (float) $charge->exchange_rate > 0 ? (float) $charge->exchange_rate : 1.0;
         $ratio = (float) $display->exchange_rate / $chargeRate;
-        $decimals = (int) ($display->decimal_places ?? 2);
+        $decimals = app(\App\Services\CurrencyConverter::class)->decimals($display);
         $chargeTotal = (float) $rate['total_charge'];
+        $toDisplay = fn ($amount) => round((float) $amount * $ratio, $decimals);
 
         $rate['chargeTotal'] = $chargeTotal;
         $rate['chargeCurrency'] = $charge->code;
-        $rate['total_charge'] = round($chargeTotal * $ratio, $decimals);
+        $rate['total_charge'] = $toDisplay($chargeTotal);
         $rate['currency'] = $display->code;
+
+        // The parts are shown in the display currency too, and still add up
+        // to total_charge (the shipping charge takes the rounding remainder).
+        if (isset($rate['handling_fee'])) {
+            $rate['handling_fee'] = min($toDisplay($rate['handling_fee']), $rate['total_charge']);
+            $rate['shipping_charge'] = round($rate['total_charge'] - $rate['handling_fee'], $decimals);
+        }
+        if (isset($rate['breakdown']) && is_array($rate['breakdown'])) {
+            $breakdown = array_map($toDisplay, $rate['breakdown']);
+            $breakdown['method_charge'] = round(
+                $rate['total_charge'] - ($breakdown['fixed_product_charge'] ?? 0) - ($breakdown['handling_fee'] ?? 0),
+                $decimals
+            );
+            $rate['breakdown'] = $breakdown;
+        }
+        if (array_key_exists('decimals', $rate)) {
+            $rate['decimals'] = $decimals;
+        }
 
         return $rate;
     }

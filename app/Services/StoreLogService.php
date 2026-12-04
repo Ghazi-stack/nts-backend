@@ -175,7 +175,7 @@ class StoreLogService
             $action .= ' for ' . $customerName;
         }
 
-        $action .= ' | Total: ' . $symbol . number_format((float) $order->total_amount, 2);
+        $action .= ' | Total: ' . $symbol . app(\App\Services\CurrencyPrecision::class)->number($order->total_amount, $order->store_id, $order->currency_code);
 
         if ($paymentMethod && !$isDraft) {
             $action .= ' | Payment: ' . $paymentMethod;
@@ -207,7 +207,7 @@ class StoreLogService
 
         self::staff([
             'store_id'    => $order->store_id,
-            'action'      => 'Payment of ' . $symbol . number_format($amount, 2)
+            'action'      => 'Payment of ' . $symbol . app(\App\Services\CurrencyPrecision::class)->number($amount, $order->store_id, $order->currency_code)
                 . ' captured for order #' . $number,
             'action_type' => 'payment_capture',
             'model_type'  => 'Order',

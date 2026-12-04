@@ -234,15 +234,9 @@
         @endphp
 
         @php
-        $decimalPlaces = 2; // default
-        if ($order->currency_code) {
-        // Currency se decimal places lo (agar available ho)
-        $currency = \App\Models\Currency::where('store_id', $order->store_id)
-        ->where('code', $order->currency_code)
-        ->first();
-        $decimalPlaces = $currency->decimal_places ?? 2;
-        }
-        $decimalPlaces = min($decimalPlaces, 6); // max 6
+        // The order currency's decimal_places for this store (provider
+        // minor unit when the store has not configured the code).
+        $decimalPlaces = app(\App\Services\CurrencyPrecision::class)->decimals($order->store_id, $order->currency_code ?: 'USD');
         @endphp
         <table class="two-column">
             <tr>

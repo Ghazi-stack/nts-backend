@@ -157,10 +157,13 @@ class TransactionalEmailContext
                 ->where('code', $code)
                 ->first();
 
-            if ($currency) {
+            if (!$currency) {
+                // Not configured for this store: the provider's minor unit.
+                $fmt['decimals'] = \App\Services\CurrencyConverter::providerExponent($code);
+            } else {
                 $fmt += [
                     'location'        => $currency->symbol_location === 'right' ? 'right' : 'left',
-                    'decimals'        => (int) ($currency->decimal_places ?? 2),
+                    'decimals'        => app(\App\Services\CurrencyConverter::class)->decimals($currency),
                     'decimal_token'   => (string) ($currency->decimal_token ?: '.'),
                     'thousands_token' => (string) ($currency->thousands_token ?? ','),
                 ];

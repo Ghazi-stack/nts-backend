@@ -17,7 +17,9 @@ class CurrencyConversionService
         $toCurrency = strtoupper($toCurrency);
 
         if ($fromCurrency === $toCurrency || $amount == 0.0) {
-            return round($amount, 2);
+            // Unrounded beyond 6 places: callers round to the target
+            // currency's own decimal_places (ShippingRateService).
+            return round($amount, 6);
         }
 
         $rate = Cache::remember(
@@ -46,6 +48,6 @@ class CurrencyConversionService
             }
         );
 
-        return round($amount * $rate, 2);
+        return round($amount * $rate, 6);
     }
 }

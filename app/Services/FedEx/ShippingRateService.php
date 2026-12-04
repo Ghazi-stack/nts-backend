@@ -100,6 +100,16 @@ class ShippingRateService
         // like product prices, and converted with the store's own rates.
         $storeCurrencies = $this->storeCurrencies($storeId);
         $baseCurrency = $this->baseCurrencyCode($storeCurrencies);
+        // Precision of configured amounts (store default currency) and of
+        // the quoted currency: each currency's own decimal_places.
+        $baseDecimals = $this->decimalsFor($baseCurrency, $storeCurrencies);
+        $targetDecimals = $this->decimalsFor($targetCurrency, $storeCurrencies);
+        $zone->baseDecimals = $baseDecimals;
+        foreach ($methods as $method) {
+            $method->baseDecimals = $baseDecimals;
+        }
+        $rules['fixed_charge'] = round($rules['fixed_charge'], $baseDecimals);
+        $rules['fixed_value'] = round($rules['fixed_value'], $baseDecimals);
         $subtotal = (float) ($packageInfo['order_total'] ?? 0);
         $discountedSubtotal = (float) ($packageInfo['discounted_order_total'] ?? $subtotal);
         $separateHandling = $zone->showsHandlingFeeSeparately();
@@ -135,9 +145,9 @@ class ShippingRateService
                     // method applies + the zone handling fee. Ship on my own
                     // and Pickup in Store charge nothing at all.
                     $fixedCharge = $method->chargesFixedProductShipping() ? $rules['fixed_charge'] : 0.0;
-                    $shippingBase = round($methodCharge + $fixedCharge, 2);
+                    $shippingBase = round($methodCharge + $fixedCharge, $baseDecimals);
                     $feeBase = $method->isNoChargeMethod() ? 0.0 : $this->handlingFee($zone, $method, $methodCharge);
-                    $totalBase = round($shippingBase + $feeBase, 2);
+                    $totalBase = round($shippingBase + $feeBase, $baseDecimals);
 
                     try {
                         $convertedRate = $this->convertAmount(
@@ -164,8 +174,8 @@ class ShippingRateService
 
                     // Split the converted total in the same proportions, so
                     // the parts always add up to the charged total.
-                    $fee = $totalBase > 0 ? round($convertedRate * $feeBase / $totalBase, 2) : 0.0;
-                    $fixed = $totalBase > 0 ? round($convertedRate * $fixedCharge / $totalBase, 2) : 0.0;
+                    $fee = $totalBase > 0 ? round($convertedRate * $feeBase / $totalBase, $targetDecimals) : 0.0;
+                    $fixed = $totalBase > 0 ? round($convertedRate * $fixedCharge / $totalBase, $targetDecimals) : 0.0;
 
                     $allRates[] = $this->withCharges([
                         'method_id'     => $method->id,
@@ -176,7 +186,7 @@ class ShippingRateService
                         'delivery_date' => null,
                         'service_type'  => $method->method_type,
                         'is_fedex'      => $method->isFedexRealtime(),
-                    ], (float) $convertedRate, $fixed, $fee, $separateHandling);
+                    ], (float) $convertedRate, $fixed, $fee, $separateHandling, $targetDecimals);
                 }
                 continue;
             }
@@ -260,7 +270,7 @@ class ShippingRateService
                         'method_id'   => $method->id,
                         'method_type' => 'fedex_realtime',
                         'is_fedex'    => true,
-                    ]), round($carrierCharge + $fixed + $fee, 2), $fixed, $fee, $separateHandling);
+                    ]), round($carrierCharge + $fixed + $fee, $targetDecimals), $fixed, $fee, $separateHandling, $targetDecimals);
                 }
             } else {
                 Log::warning('FedEx rate fetch failed', ['method_id' => $method->id, 'error' => $fedexResult['error']]);
@@ -339,9 +349,9 @@ class ShippingRateService
             $rules['count'] += $quantity;
             $rules['has_chargeable'] = true;
         }
+        // Weight only; money parts are rounded to the store default
+        // currency's precision by the caller.
         $rules['weight'] = round($rules['weight'], 2);
-        $rules['fixed_charge'] = round($rules['fixed_charge'], 2);
-        $rules['fixed_value'] = round($rules['fixed_value'], 2);
 
         return $rules;
     }
@@ -409,7 +419,7 @@ class ShippingRateService
         }
 
         return $type === 'percentage'
-            ? round(max(0.0, $carrierCharge) * (float) $amount / 100, 2)
+            ? round(max(0.0, $carrierCharge) * (float) $amount / 100, $this->decimalsFor($targetCurrency, $storeCurrencies))
             : $this->convertExtra((float) $amount, $targetCurrency, $baseCurrency, $storeCurrencies);
     }
 
@@ -427,7 +437,8 @@ class ShippingRateService
      * Converts with the store's configured exchange rates when both
      * currencies are set up for the store (the rates checkout charges
      * products with). Otherwise falls back to the market rate service, as
-     * before. Rounded to the target currency's decimals (2 when unknown).
+     * before. Rounded to the target currency's decimals (the provider's
+     * minor unit for a currency the store has not configured).
      *
      * @param array<string, Currency> $storeCurrencies keyed by upper-case code
      */
@@ -440,7 +451,7 @@ class ShippingRateService
         if ($fromCurrency === $toCurrency) {
             return $target
                 ? (float) app(CurrencyConverter::class)->round($amount, $target)
-                : round($amount, 2);
+                : round($amount, CurrencyConverter::providerExponent($toCurrency));
         }
 
         $source = $storeCurrencies[$fromCurrency] ?? null;
@@ -448,7 +459,22 @@ class ShippingRateService
             return (float) app(CurrencyConverter::class)->between($amount, $source, $target);
         }
 
-        return round((float) $this->currencyConversionService->convert($amount, $fromCurrency, $toCurrency), 2);
+        return round((float) $this->currencyConversionService->convert($amount, $fromCurrency, $toCurrency), $this->decimalsFor($toCurrency, $storeCurrencies));
+    }
+
+    /**
+     * Decimal places of a currency for this store: its configured
+     * decimal_places, else the provider's minor unit for the code.
+     *
+     * @param array<string, Currency> $storeCurrencies keyed by upper-case code
+     */
+    protected function decimalsFor(string $code, array $storeCurrencies): int
+    {
+        $currency = $storeCurrencies[strtoupper($code)] ?? null;
+
+        return $currency
+            ? app(CurrencyConverter::class)->decimals($currency)
+            : CurrencyConverter::providerExponent($code);
     }
 
     /** @return array<string, Currency> the store's currencies keyed by upper-case code */
@@ -491,7 +517,7 @@ class ShippingRateService
      * actual components for order records.
      */
     /** Rate keys added for order records; not part of the existing API responses. */
-    public const RECORD_ONLY_KEYS = ['shipping_charge', 'handling_fee', 'show_handling_fee_separately', 'breakdown'];
+    public const RECORD_ONLY_KEYS = ['shipping_charge', 'handling_fee', 'show_handling_fee_separately', 'breakdown', 'decimals'];
 
     /**
      * A rate (or a list of rates) in the established API response shape:
@@ -513,27 +539,32 @@ class ShippingRateService
         if (array_key_exists('total_charge', $rate)) {
             $separate = (bool) ($rate['show_handling_fee_separately'] ?? false);
             $handlingFee = $separate ? (float) ($rate['handling_fee'] ?? 0) : 0.0;
-            $response['shippingCharge'] = round((float) $rate['total_charge'] - $handlingFee, 2);
-            $response['handlingFee'] = round($handlingFee, 2);
+            // The rate currency's precision (recorded by withCharges); rates
+            // without it are only cleaned of float noise.
+            $decimals = isset($rate['decimals']) && is_numeric($rate['decimals']) ? (int) $rate['decimals'] : 6;
+            $response['shippingCharge'] = round((float) $rate['total_charge'] - $handlingFee, $decimals);
+            $response['handlingFee'] = round($handlingFee, $decimals);
             $response['showHandlingFeeSeparately'] = $separate;
         }
 
         return $response;
     }
 
-    protected function withCharges(array $rate, float $total, float $fixedCharge, float $handlingFee, bool $separate): array
+    /** $decimals: the rate currency's decimal places (recorded on the rate as "decimals"). */
+    protected function withCharges(array $rate, float $total, float $fixedCharge, float $handlingFee, bool $separate, int $decimals): array
     {
-        $total = round($total, 2);
-        $handlingFee = round(min($handlingFee, $total), 2);
+        $total = round($total, $decimals);
+        $handlingFee = round(min($handlingFee, $total), $decimals);
 
         return array_merge($rate, [
             'total_charge'                 => $total,
-            'shipping_charge'              => $separate ? round($total - $handlingFee, 2) : $total,
+            'shipping_charge'              => $separate ? round($total - $handlingFee, $decimals) : $total,
             'handling_fee'                 => $separate ? $handlingFee : 0.0,
             'show_handling_fee_separately' => $separate,
+            'decimals'                     => $decimals,
             'breakdown'                    => [
-                'method_charge'        => round($total - $handlingFee - $fixedCharge, 2),
-                'fixed_product_charge' => round($fixedCharge, 2),
+                'method_charge'        => round($total - $handlingFee - $fixedCharge, $decimals),
+                'fixed_product_charge' => round($fixedCharge, $decimals),
                 'handling_fee'         => $handlingFee,
             ],
         ]);

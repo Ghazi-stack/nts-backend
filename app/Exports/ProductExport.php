@@ -71,7 +71,7 @@ class ProductExport
             $this->money($retail),
             $this->money($sale),
             $this->money($sale > 0 ? $sale : $retail),
-            $this->money($product->fixed_shipping_cost ?? 0, 4),
+            $this->money($product->fixed_shipping_cost ?? 0, max(4, $this->moneyDecimals())),
             $this->yn($product->free_shipping),
             optional($product->content)->warranty ?? '',
             $this->money($dimensions['weight'] ?? $product->weight ?? 0, 4),
@@ -173,9 +173,17 @@ class ProductExport
         return is_numeric($value) ? $value + 0 : $fallback;
     }
 
-    private function money($value, int $decimals = 2): string
+    private ?int $moneyDecimals = null;
+
+    /** Product prices are in the store default currency: its decimal places. */
+    private function moneyDecimals(): int
     {
-        return number_format((float) $this->num($value), $decimals, '.', '');
+        return $this->moneyDecimals ??= app(\App\Services\CurrencyPrecision::class)->defaultDecimals($this->storeId);
+    }
+
+    private function money($value, ?int $decimals = null): string
+    {
+        return number_format((float) $this->num($value), $decimals ?? $this->moneyDecimals(), '.', '');
     }
 
     private function formatDate($value): string

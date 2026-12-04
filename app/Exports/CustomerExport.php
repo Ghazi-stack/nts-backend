@@ -33,7 +33,7 @@ class CustomerExport
             $this->str($customer->email ?? ''),
             $this->str($customer->phone ?? ''),
             $this->str($customer->notes ?? $customer->note ?? ''),
-            $this->money($customer->store_credit ?? 0),
+            $this->money($customer->store_credit ?? 0, $customer->store_id ?? null),
             $this->str($customer->customer_group ?? ''),
             $this->formatDate($customer->created_at),
             $this->addresses($customer),
@@ -127,9 +127,15 @@ class CustomerExport
         return $val ? 'Y' : 'N';
     }
 
-    private function money($value): string
+    private ?\App\Services\CurrencyPrecision $precision = null;
+
+    /** Store credit is in the store default currency: its decimal places. */
+    private function money($value, $storeId = null): string
     {
-        return number_format((float) ($value ?: 0), 2, '.', '');
+        $this->precision ??= app(\App\Services\CurrencyPrecision::class);
+        $decimals = $this->precision->defaultDecimals($storeId);
+
+        return number_format((float) ($value ?: 0), $decimals, '.', '');
     }
 
     private function formatDate($value): string

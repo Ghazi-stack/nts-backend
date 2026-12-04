@@ -402,6 +402,8 @@
 
     @php
     $orderData = is_array($order) ? (object) $order : $order;
+    // Order currency: its symbol, separators and decimal places.
+    $moneyFmt = \App\Services\TransactionalEmailContext::currencyFormat($orderData);
     $orderNumber = $orderData->order_number ?? $orderData->orderNumber ?? 'N/A';
     $totalAmount = $orderData->total_amount ?? $orderData->totalAmount ?? 0;
     $shippingCost = $orderData->shipping_cost ?? $orderData->shippingCost ?? 0;
@@ -549,7 +551,7 @@
                                                                 <p class="products__brand">Brand: {{ $product->brand->name ?? '' }}</p>
                                                                 @endif
 
-                                                                <p class="products__price">${{ number_format($item->price, 2) }}</p>
+                                                                <p class="products__price">{{ \App\Services\TransactionalEmailContext::money($item->price, $moneyFmt) }}</p>
                                                             </th>
 
                                                             <th class="products__quantity">
@@ -557,7 +559,7 @@
                                                             </th>
 
                                                             <th class="products__total">
-                                                                <p><strong>${{ number_format($item->price * $item->quantity, 2) }}</strong></p>
+                                                                <p><strong>{{ \App\Services\TransactionalEmailContext::money($item->price * $item->quantity, $moneyFmt) }}</strong></p>
                                                             </th>
                                                         </tr>
                                                         @endforeach
@@ -593,7 +595,7 @@
                                                                             <p>Shipping:</p>
                                                                         </th>
                                                                         <th class="total__value">
-                                                                            <p><strong>${{ number_format($shippingCost, 2) }}</strong></p>
+                                                                            <p><strong>{{ \App\Services\TransactionalEmailContext::money($shippingCost, $moneyFmt) }}</strong></p>
                                                                         </th>
                                                                     </tr>
                                                                     @endif
@@ -604,7 +606,7 @@
                                                                             <p>Discount:</p>
                                                                         </th>
                                                                         <th class="total__value">
-                                                                            <p><strong>-${{ number_format($discountAmt, 2) }}</strong></p>
+                                                                            <p><strong>-{{ \App\Services\TransactionalEmailContext::money($discountAmt, $moneyFmt) }}</strong></p>
                                                                         </th>
                                                                     </tr>
                                                                     @endif
@@ -615,7 +617,7 @@
                                                                             <p>Manual Discount:</p>
                                                                         </th>
                                                                         <th class="total__value">
-                                                                            <p><strong>-${{ number_format((float) $manualDiscount, 2) }}</strong></p>
+                                                                            <p><strong>-{{ \App\Services\TransactionalEmailContext::money((float) $manualDiscount, $moneyFmt) }}</strong></p>
                                                                         </th>
                                                                     </tr>
                                                                     @endif
@@ -625,7 +627,7 @@
                                                                             <p>Total:</p>
                                                                         </th>
                                                                         <th class="total__value">
-                                                                            <p><strong>${{ number_format($totalAmount, 2) }}</strong></p>
+                                                                            <p><strong>{{ \App\Services\TransactionalEmailContext::money($totalAmount, $moneyFmt) }}</strong></p>
                                                                         </th>
                                                                     </tr>
 

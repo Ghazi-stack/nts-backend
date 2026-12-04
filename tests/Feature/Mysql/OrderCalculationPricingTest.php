@@ -468,6 +468,78 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
 
     // ------------------------------------------------------------ helpers
 
+    // ------------------------------------------------------------ currency precision
+
+    public function test_three_decimal_currency_keeps_three_decimals_through_place_order(): void
+    {
+        $this->enableOfflinePayment();
+        $pkr = $this->currency('PKR', 276.9316, 3);
+
+        $calculated = $this->calculate([[self::PRODUCT_ID, 1]], self::FLAT, self::US, $pkr);
+
+        // 75.61 x 276.9316 = 20938.798276 -> 20938.798; 12.50 x 276.9316 = 3461.645
+        $this->assertSame('PKR', $calculated['currency']['code']);
+        $this->assertEquals(20938.798, $calculated['items'][0]['convertedPrice']);
+        $this->assertEquals(24400.443, $calculated['amountDecimal']);
+        // Provider minor units are still x100 for PKR: 24400.44.
+        $this->assertSame(2440044, $calculated['amount']);
+
+        $this->ok($this->placeOrder([[self::PRODUCT_ID, 1]], $calculated['amount'], 'po-pkr', [
+            'selectedCurrency' => ['id' => $pkr, 'exchangeRate' => '276.931600'],
+        ]))->assertJsonPath('status', true);
+
+        // Offline payment: stored at the configured 3 decimals (columns widened).
+        $order = DB::table('orders')->where('is_draft', 0)->latest('id')->first();
+        $this->assertSame('PKR', $order->currency_code);
+        $this->assertSame('24400.443000', (string) $order->total_amount);
+        $this->assertSame('3461.645000', (string) $order->shipping_cost);
+        $this->assertEquals(20938.798, (float) DB::table('order_items')->where('order_id', $order->id)->value('price'));
+    }
+
+    public function test_six_decimal_currency_is_priced_at_six_and_charged_at_stripes_unit(): void
+    {
+        DB::table('currencies')->where('id', $this->gbp)->update(['decimal_places' => 6, 'exchange_rate' => 0.812345, 'is_transactional' => true]);
+
+        $data = $this->calculate([[self::PRODUCT_ID, 1]], currencyId: $this->gbp);
+
+        // 75.61 x 0.812345 = 61.42140545 -> 61.421405 (6 decimals)
+        $this->assertSame('GBP', $data['currency']['code']);
+        $this->assertEquals(61.421405, $data['items'][0]['convertedPrice']);
+        // A card can only be charged in pence: 61.42.
+        $this->assertSame(6142, $data['amount']);
+    }
+
+    public function test_display_only_amount_uses_the_display_currency_precision_and_charge_stays_default(): void
+    {
+        DB::table('currencies')->where('id', $this->gbp)->update(['decimal_places' => 6, 'exchange_rate' => 0.812345]);
+
+        $data = $this->calculate([[self::PRODUCT_ID, 1]], currencyId: $this->gbp);
+
+        $this->assertTrue($data['isDisplayOnlyCurrency']);
+        $this->assertSame('USD', $data['currency']['code']);
+        $this->assertEquals(75.61, $data['amountDecimal']);
+        $this->assertSame(7561, $data['amount']);
+        $this->assertEquals(61.421405, $data['displayAmountDecimal']);
+    }
+
+    public function test_changing_decimal_places_changes_rounding_without_code_changes(): void
+    {
+        $pkr = $this->currency('PKR', 276.9316, 3);
+        $this->assertEquals(20938.798, $this->calculate([[self::PRODUCT_ID, 1]], currencyId: $pkr)['amountDecimal']);
+
+        DB::table('currencies')->where('id', $pkr)->update(['decimal_places' => 0]);
+
+        $this->assertEquals(20939, $this->calculate([[self::PRODUCT_ID, 1]], currencyId: $pkr)['amountDecimal']);
+    }
+
+    public function test_usd_totals_are_unchanged(): void
+    {
+        $data = $this->calculate([[self::PRODUCT_ID, 2], [$this->mug, 1]], self::FLAT, self::US);
+
+        $this->assertSame(18372, $data['amount']);
+        $this->assertEquals(183.72, $data['amountDecimal']);
+    }
+
     private function ok($response)
     {
         $this->assertSame(200, $response->status(), $response->getContent());
@@ -541,7 +613,10 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
             'available_currencies' => json_encode(['*']), 'configuration' => json_encode([
                 'delivery_information' => 'Pay the courier.',
                 // Offered for EUR too (a non-default currency needs its own entry).
-                'currencySettings' => ['EUR' => ['isEnabled' => true, 'isConfigured' => true, 'delivery_information' => 'Pay the courier.']],
+                'currencySettings' => [
+                    'EUR' => ['isEnabled' => true, 'isConfigured' => true, 'delivery_information' => 'Pay the courier.'],
+                    'PKR' => ['isEnabled' => true, 'isConfigured' => true, 'delivery_information' => 'Pay the courier.'],
+                ],
             ]),
             'created_at' => now(), 'updated_at' => now(),
         ]);

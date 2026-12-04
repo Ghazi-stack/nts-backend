@@ -20,8 +20,8 @@ class ManualDiscount extends Model
     ];
 
     protected $casts = [
-        'discount_amount' => 'decimal:2',
-        'total_amount'    => 'decimal:2',
+        'discount_amount' => \App\Casts\MoneyDecimal::class,
+        'total_amount'    => \App\Casts\MoneyDecimal::class,
     ];
 
     public function store()

@@ -797,9 +797,11 @@ class FedExRateService
                             . ')'
                         : $serviceName,
 
+                // FedEx quotes in the currency's minor unit; the caller
+                // converts and rounds to the store currency's precision.
                 'total_charge' => round(
                     (float) $totalCharge,
-                    2
+                    \App\Services\CurrencyConverter::providerExponent($currency)
                 ),
 
                 'currency' => $currency,

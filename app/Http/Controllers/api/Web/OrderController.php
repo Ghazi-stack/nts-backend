@@ -762,11 +762,7 @@ class OrderController extends Controller
                 ? $displayRate / $chargeRate
                 : 1.0;
 
-            $displayDecimals = (int) (
-                \App\Models\Currency::where('store_id', $storeId)
-                    ->where('code', $displayCode)
-                    ->value('decimal_places') ?? 2
-            );
+            $displayDecimals = app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $displayCode);
 
             $toDisplay = fn ($amount) => $amount === null
                 ? null
@@ -4565,7 +4561,7 @@ class OrderController extends Controller
             }
             $currencyCode = $currency->code;
             $currencySymbol = $currency->symbol;
-            $decimalPlaces = (int) ($currency->decimal_places ?? 2);
+            $decimalPlaces = app(\App\Services\CurrencyConverter::class)->decimals($currency);
             $displayCurrencyFields = [
                 'display_currency_code'   => $displayCurrency->code,
                 'display_currency_symbol' => $displayCurrency->symbol,
@@ -5055,7 +5051,22 @@ class OrderController extends Controller
 
             if ($calculatedTotal < 0) $calculatedTotal = 0;
 
-            $calculatedCents = (int) round($calculatedTotal * 100);
+            // Rounded once, to the charge currency's precision; a card
+            // payment is capped at the provider's minor unit (GBP configured
+            // with 6 decimals is charged in pence), so the stored total
+            // equals the charge. `amount` is in the provider's minor unit
+            // (cents for USD, yen for JPY).
+            $moneyConverter = app(\App\Services\CurrencyConverter::class);
+            // The client's `amount` is compared in card precision for every
+            // payment method, as order-calculate returns it.
+            $calculatedCents = $moneyConverter->toMinorUnits(
+                $moneyConverter->roundTo($calculatedTotal, $moneyConverter->cardDecimals($currency)),
+                $currency
+            );
+            $calculatedTotal = (float) $moneyConverter->roundTo(
+                $calculatedTotal,
+                $isOfflinePayment ? $moneyConverter->decimals($currency) : $moneyConverter->cardDecimals($currency)
+            );
 
             if (abs($calculatedCents - $frontendAmount) > 1) {
                 return response()->json([
@@ -5069,7 +5080,7 @@ class OrderController extends Controller
             // Charge and record the server-calculated amount, never the
             // client's (ECOMAPI-05); the check above only rejects a client
             // that displayed a different total.
-            $totalAmountFromPayload = $calculatedCents / 100;
+            $totalAmountFromPayload = $calculatedTotal;
             // ===== AMOUNT VERIFICATION END =====
 
             if ($this->checkoutSessionStage === 'quote') {
@@ -5741,7 +5752,7 @@ class OrderController extends Controller
                 \App\Models\OrderTimeline::addEvent($ord->id, $storeId, 'order_created', 'Order created', ['status' => $ord->status], 'dot');
                 \App\Models\OrderTimeline::addEvent($ord->id, $storeId, 'status_changed', 'Order status changed', ['previous_status' => 'Incomplete', 'new_status' => $ord->status], 'dot');
                 \App\Models\OrderTimeline::addEvent($ord->id, $storeId, 'shipping_quote', 'Shipping quote persisted', [
-                    'shipping_cost'   => $currencySymbol . number_format($ord->shipping_cost, 2),
+                    'shipping_cost'   => $currencySymbol . app(\App\Services\CurrencyPrecision::class)->number($ord->shipping_cost, $ord->store_id, $ord->currency_code),
                     'shipping_method' => $ord->billingInformation->shipping_method ?? null,
                 ], 'dot');
                 \App\Models\OrderTimeline::addEvent($ord->id, $storeId, 'order_confirmed', 'Order confirmed', [], 'dot');
@@ -5755,7 +5766,7 @@ class OrderController extends Controller
 
                 \App\Models\OrderTimeline::addEvent($ord->id, $storeId, $paymentEvent, $paymentTitle, [
                     'source'         => ucwords(str_replace('_', ' ', $validated['paymentMethod'] ?? 'N/A')),
-                    'amount'         => $currencySymbol . number_format($ord->total_amount, 2),
+                    'amount'         => $currencySymbol . app(\App\Services\CurrencyPrecision::class)->number($ord->total_amount, $ord->store_id, $ord->currency_code),
                     'payment_intent' => $paymentIntentId,
                 ], 'payment');
             }
@@ -6372,7 +6383,8 @@ class OrderController extends Controller
             }
         }
 
-        return round($discount, 2);
+        // Base (store default) currency amount.
+        return round($discount, app(\App\Services\CurrencyPrecision::class)->defaultDecimals(current_store_id()));
     }
 
     /** Coupon lines (order-currency catalog unit prices) for this store's products. */
@@ -6447,7 +6459,7 @@ class OrderController extends Controller
                    $to,
                    $methodId,
                    is_string($serviceType) ? $serviceType : null,
-                   $allSubtotals > 0 ? round($merchandiseDiscount * ($subtotals[$destinationIndex] ?? 0) / $allSubtotals, 2) : 0.0
+                   $allSubtotals > 0 ? round($merchandiseDiscount * ($subtotals[$destinationIndex] ?? 0) / $allSubtotals, app(\App\Services\CurrencyPrecision::class)->defaultDecimals($storeId)) : 0.0
                );
            } catch (\RuntimeException $e) {
                throw new \RuntimeException('Destination ' . ($destinationIndex + 1) . ': ' . $e->getMessage());
@@ -6554,7 +6566,7 @@ class OrderController extends Controller
             } catch (\InvalidArgumentException $e) {
                 return response()->json(['status' => false, 'message' => 'The selected currency has no valid exchange rate.'], 422);
             }
-            $decimalPlaces = (int) ($currency->decimal_places ?? 2);
+            $decimalPlaces = app(\App\Services\CurrencyConverter::class)->decimals($currency);
 
             $currencyData = [
                 'id'           => $currency->id,
@@ -6808,7 +6820,13 @@ class OrderController extends Controller
                 $calculatedTotal = 0;
             }
 
-            $amountInCents = (int) round($calculatedTotal * 100);
+            // Provider minor units (cents for USD, yen for JPY) of the total
+            // in card precision: the `amount` place-order compares.
+            $moneyConverter = app(\App\Services\CurrencyConverter::class);
+            $amountInCents = $moneyConverter->toMinorUnits(
+                $moneyConverter->roundTo($calculatedTotal, $moneyConverter->cardDecimals($currency)),
+                $currency
+            );
 
             // ===== ORDER CALCULATION SAVE (only when orderId present) =====
             if ($request->filled('orderId')) {
@@ -6834,7 +6852,7 @@ class OrderController extends Controller
             $displayRatio = ($isDisplayOnlyCurrency && $exchangeRate > 0)
                 ? (float) $displayCurrency->exchange_rate / $exchangeRate
                 : 1.0;
-            $displayDecimals = (int) ($displayCurrency->decimal_places ?? 2);
+            $displayDecimals = app(\App\Services\CurrencyConverter::class)->decimals($displayCurrency);
 
             return response()->json([
                 'status' => true,
@@ -7086,8 +7104,8 @@ class OrderController extends Controller
             $data = [
                 'customerId'     => $order->customer_id,
                 'couponCode'     => $order->coupon_code,
-                'discountAmount' => round((float) ($order->discountAmount ?? 0), 2),
-                'manualDiscount' => round((float) ($order->manual_discount ?? 0), 2),
+                'discountAmount' => app(\App\Services\CurrencyPrecision::class)->round($order->discountAmount ?? 0, $order->store_id, $order->currency_code),
+                'manualDiscount' => app(\App\Services\CurrencyPrecision::class)->round($order->manual_discount ?? 0, $order->store_id, $order->currency_code),
                 'orderId'        => $order->id,
             ];
 
@@ -8747,14 +8765,16 @@ class OrderController extends Controller
             $saveBilling  = (bool) ($validated['isSaveAddressForBilling'] ?? $formAddress['saveToAddressBook'] ?? false);
             $saveShipping = (bool) ($validated['isSaveAddressForShipping'] ?? $billingInput['saveToAddressBook'] ?? false);
 
-            $products = collect($validated['products'])->map(function ($item) use ($storeId, $exchangeRate) {
+            // Precision of the order currency (this store's setting for the code).
+            $lineDecimals = app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $currencyCode);
+            $products = collect($validated['products'])->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals) {
                 $productId = $item['product_id'] ?? $item['productId'];
                 $hasPrice  = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '';
                 if ($hasPrice) {
                     $price = (float) $item['price'];
                 } else {
                     $basePrice = (float) Product::where('store_id', $storeId)->findOrFail($productId)->price;
-                    $price = $basePrice * $exchangeRate;
+                    $price = round($basePrice * $exchangeRate, $lineDecimals);
                 }
                 return [
                     'product_id' => $productId,
@@ -8851,11 +8871,15 @@ class OrderController extends Controller
 
             $totalAmount = $cartTotal + $shippingCost - $convertedDiscount - $manualDiscount;
             if ($totalAmount < 0) $totalAmount = 0;
+            // Order currency precision; a card charge is capped at the
+            // provider's minor unit so the stored total equals the charge.
+            $cardDecimals = min($lineDecimals, \App\Services\CurrencyConverter::providerExponent($currencyCode));
+            $totalAmount = round($totalAmount, $isCard && !$isDraft ? $cardDecimals : $lineDecimals);
 
-            // Amount verification
+            // Amount verification (provider minor units: cents, yen, ...)
             $frontendAmount = (int) $request->input('amount', 0);
             if ($frontendAmount > 0) {
-                $calculatedCents = (int) round($totalAmount * 100);
+                $calculatedCents = app(\App\Services\CurrencyConverter::class)->toMinorUnits(round($totalAmount, $cardDecimals), $currencyCode);
                 if (abs($calculatedCents - $frontendAmount) > 1) {
                     DB::rollBack();
                     return response()->json([
@@ -8900,7 +8924,7 @@ class OrderController extends Controller
 
                 try {
                     $intent = $this->createOrResumeDashboardIntent($request, [
-                        'amount'               => (int) round($totalAmount * 100),
+                        'amount'               => app(\App\Services\CurrencyConverter::class)->toMinorUnits($totalAmount, $currencyCode),
                         'currency'             => strtolower($currencyCode),
                         'payment_method'       => $paymentMethodId,
                         'confirmation_method'  => 'manual',
@@ -9260,14 +9284,14 @@ class OrderController extends Controller
             OrderTimeline::addEvent($order->id, $storeId, 'order_created', 'Order created', ['status' => $order->status], 'dot');
             OrderTimeline::addEvent($order->id, $storeId, 'status_changed', 'Order status changed', ['previous_status' => 'Incomplete', 'new_status' => $order->status], 'dot');
             OrderTimeline::addEvent($order->id, $storeId, 'shipping_quote', 'Shipping quote persisted', [
-                'shipping_cost'   => $currencySymbol . number_format((float) $order->shipping_cost, 2),
+                'shipping_cost'   => $currencySymbol . app(\App\Services\CurrencyPrecision::class)->number($order->shipping_cost, $order->store_id, $order->currency_code),
                 'shipping_method' => $order->billingInformation->shipping_method ?? $shippingProvider,
             ], 'dot');
             OrderTimeline::addEvent($order->id, $storeId, 'order_confirmed', 'Order confirmed', [], 'dot');
             if ($intent) {
                 OrderTimeline::addEvent($order->id, $storeId, 'payment_authorized', 'Payment authorized', [
                     'source'         => $displayPaymentMethod,
-                    'amount'         => $currencySymbol . number_format((float) $order->total_amount, 2),
+                    'amount'         => $currencySymbol . app(\App\Services\CurrencyPrecision::class)->number($order->total_amount, $order->store_id, $order->currency_code),
                     'payment_intent' => $intent->id,
                 ], 'payment');
             }
@@ -11956,8 +11980,9 @@ class OrderController extends Controller
 
             $shippingMethodId = is_numeric($shippingMethod['method'] ?? null) ? (int) $shippingMethod['method'] : null;
 
-            $mapProducts = function ($items) use ($storeId, $exchangeRate) {
-                return collect($items)->map(function ($item) use ($storeId, $exchangeRate) {
+            $lineDecimals = app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $currencyCode);
+            $mapProducts = function ($items) use ($storeId, $exchangeRate, $lineDecimals) {
+                return collect($items)->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals) {
                     $productId = $item['product_id'] ?? $item['productId'];
                     $hasPrice = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '';
 
@@ -11965,7 +11990,7 @@ class OrderController extends Controller
                         $price = (float) $item['price'];
                     } else {
                         $basePrice = (float) Product::where('store_id', $storeId)->findOrFail($productId)->price;
-                        $price = $basePrice * $exchangeRate;
+                        $price = round($basePrice * $exchangeRate, $lineDecimals);
                     }
 
                     return [
@@ -12047,11 +12072,15 @@ class OrderController extends Controller
                 if ($totalAmount < 0) {
                     $totalAmount = 0;
                 }
+                // Order currency precision; a card charge is capped at the
+                // provider's minor unit so the stored total equals the charge.
+                $cardDecimals = min($lineDecimals, \App\Services\CurrencyConverter::providerExponent($currencyCode));
+                $totalAmount = round($totalAmount, $isCard && !$isDraft ? $cardDecimals : $lineDecimals);
 
                 // ===== AMOUNT VERIFICATION =====
                 $frontendAmount = (int) $request->input('amount', 0);
                 if ($frontendAmount > 0) {
-                    $calculatedCents = (int) round($totalAmount * 100);
+                    $calculatedCents = app(\App\Services\CurrencyConverter::class)->toMinorUnits(round($totalAmount, $cardDecimals), $currencyCode);
                     if (abs($calculatedCents - $frontendAmount) > 1) {
                         DB::rollBack();
                         return response()->json([
@@ -12165,7 +12194,7 @@ class OrderController extends Controller
 
                     try {
                         $intent = $this->createOrResumeDashboardIntent($request, [
-                            'amount'               => (int) round($totalAmount * 100),
+                            'amount'               => app(\App\Services\CurrencyConverter::class)->toMinorUnits($totalAmount, $currencyCode),
                             'currency'             => strtolower($currencyCode),
                             'payment_method'       => $paymentMethodId,
                             'confirmation_method'  => 'manual',
@@ -12633,7 +12662,7 @@ class OrderController extends Controller
                     'new_status'      => $order->status,
                 ], 'dot');
                 OrderTimeline::addEvent($order->id, $storeId, 'shipping_quote', 'Shipping quote persisted', [
-                    'shipping_cost'   => $currencySymbol . number_format((float) $order->shipping_cost, 2),
+                    'shipping_cost'   => $currencySymbol . app(\App\Services\CurrencyPrecision::class)->number($order->shipping_cost, $order->store_id, $order->currency_code),
                     'shipping_method' => $order->billingInformation->shipping_method ?? $shippingProvider,
                 ], 'dot');
                 OrderTimeline::addEvent($order->id, $storeId, 'order_confirmed', 'Order confirmed', [], 'dot');
@@ -12641,7 +12670,7 @@ class OrderController extends Controller
                 if ($intent) {
                     OrderTimeline::addEvent($order->id, $storeId, 'payment_authorized', 'Payment authorized', [
                         'source'         => $displayPaymentMethod,
-                        'amount'         => $currencySymbol . number_format((float) $order->total_amount, 2),
+                        'amount'         => $currencySymbol . app(\App\Services\CurrencyPrecision::class)->number($order->total_amount, $order->store_id, $order->currency_code),
                         'payment_intent' => $intent->id,
                     ], 'payment');
                 }
@@ -13700,7 +13729,7 @@ class OrderController extends Controller
             \App\Services\StoreLogService::staffOrderAction(
                 $order,
                 'Order #' . \App\Services\StoreLogService::orderNumber($order) . ' refunded | Amount: '
-                    . ($order->currency_symbol ?: '$') . number_format((float) $order->total_amount, 2)
+                    . ($order->currency_symbol ?: '$') . app(\App\Services\CurrencyPrecision::class)->number($order->total_amount, $order->store_id, $order->currency_code)
                     . ' | Status changed from "' . $previousStatus . '" to "Refunded"',
                 'order_refund',
                 ['status' => $previousStatus],

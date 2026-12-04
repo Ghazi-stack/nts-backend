@@ -289,6 +289,7 @@
 </head>
 
 <body>
+    @php($moneyFmt = \App\Services\TransactionalEmailContext::currencyFormat($order))
     <table class="body">
         <tr>
             <td>
@@ -442,7 +443,7 @@
                                                                             <p>Order Total:</p>
                                                                         </th>
                                                                         <th>
-                                                                            <p><strong>${{ number_format($order->total_amount, 2) }}</strong></p>
+                                                                            <p><strong>{{ \App\Services\TransactionalEmailContext::money($order->total_amount, $moneyFmt) }}</strong></p>
                                                                         </th>
                                                                     </tr>
 
@@ -461,7 +462,7 @@
                                                                             <p>Shipping Cost:</p>
                                                                         </th>
                                                                         <th>
-                                                                            <p><strong>${{ number_format($order->shipping_cost, 2) }}</strong></p>
+                                                                            <p><strong>{{ \App\Services\TransactionalEmailContext::money($order->shipping_cost, $moneyFmt) }}</strong></p>
                                                                         </th>
                                                                     </tr>
                                                                     @endif

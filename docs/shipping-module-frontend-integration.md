@@ -556,7 +556,7 @@ Zone handling fee (zone settings):
 
 The checkout rate response retains legacy `total_charge` (the final combined amount) and adds camelCase `shippingCharge`, `handlingFee`, and `showHandlingFeeSeparately`. When separate display is enabled, `shippingCharge + handlingFee = total_charge`; when disabled, `shippingCharge = total_charge` and `handlingFee = 0`. The final payable amount is identical either way. `order-calculate.matchedRate` returns the same fields; placed-order snapshots retain their existing internal breakdown.
 
-Currency: configured amounts (method, fixed product, fixed handling fee) are in the store's default currency and are converted to the checkout currency; FedEx rates come in the checkout currency. A conversion failure returns `SHIPPING_CURRENCY_CONVERSION_FAILED` with no rates. Amounts are rounded to 2 decimals, and the parts always add up to `total_charge`.
+Currency: configured amounts (method, fixed product, fixed handling fee) are in the store's default currency and are converted to the checkout currency; FedEx rates come in the checkout currency. A conversion failure returns `SHIPPING_CURRENCY_CONVERSION_FAILED` with no rates. Amounts are rounded to the rate currency's `decimalPlaces` (configured amounts to the default currency's first), and the parts always add up to `total_charge`. For a display-only currency, `total_charge`, `shippingCharge` and `handlingFee` are all shown in the display currency at its `decimalPlaces`; `chargeTotal` stays in the charge currency.
 
 ### 3.5 Saving the selected rate (storefront cart)
 
@@ -600,7 +600,7 @@ The saved rate is quoted exactly like the rates list (3.2), in the selected curr
 
 | Key | Meaning |
 | --- | --- |
-| `total_charge` | Amount in `currency`, the one the shopper selected and saw (stored with 2 decimals). |
+| `total_charge` | Amount in `currency`, the one the shopper selected and saw (stored with that currency's `decimalPlaces`, up to 6). |
 | `currency` | The selected / display currency. |
 | `chargeTotal` | The quoted amount in `chargeCurrency`. |
 | `chargeCurrency` | The currency the order is charged in: the store default for a display-only currency, otherwise the same as `currency`. |

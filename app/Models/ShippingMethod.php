@@ -35,15 +35,15 @@ class ShippingMethod extends Model
 
     protected $casts = [
         'is_active' => 'boolean',
-        'flat_rate_amount' => 'decimal:2',
+        'flat_rate_amount' => \App\Casts\MoneyDecimal::class,
         'weight_threshold' => 'decimal:2',
-        'weight_rate_amount' => 'decimal:2',
-        'free_shipping_min_order' => 'decimal:2',
-        'default_shipping_cost' => 'decimal:2',
+        'weight_rate_amount' => \App\Casts\MoneyDecimal::class,
+        'free_shipping_min_order' => \App\Casts\MoneyDecimal::class,
+        'default_shipping_cost' => \App\Casts\MoneyDecimal::class,
         'ranges' => 'array',
         'use_discounted_subtotal' => 'boolean',
         'exclude_fixed_shipping_products' => 'boolean',
-        'handling_fee_amount' => 'decimal:2',
+        'handling_fee_amount' => \App\Casts\MoneyDecimal::class,
     ];
 
     public function shippingZone()
@@ -157,7 +157,7 @@ class ShippingMethod extends Model
         }
 
         return $this->getAttribute('rate_display_type') === 'percentage'
-            ? round(max(0.0, $orderTotal) * (float) $default / 100, 2)
+            ? round(max(0.0, $orderTotal) * (float) $default / 100, $this->moneyDecimals())
             : (float) $default;
     }
 
@@ -178,7 +178,7 @@ class ShippingMethod extends Model
         $discountedSubtotal = min($subtotal, max(0.0, $discountedSubtotal));
         $basis = $this->use_discounted_subtotal ? $discountedSubtotal : $subtotal;
 
-        return round(max(0.0, $basis), 2);
+        return round(max(0.0, $basis), $this->moneyDecimals());
     }
 
     /**
@@ -199,6 +199,19 @@ class ShippingMethod extends Model
         return $this->method_type !== 'free_shipping' || (bool) $this->exclude_fixed_shipping_products;
     }
 
+    /**
+     * Precision of amounts configured on this record: the store default
+     * currency's decimal_places. ShippingRateService sets it once per quote;
+     * otherwise it is looked up for this record's store.
+     */
+    public ?int $baseDecimals = null;
+
+    public function moneyDecimals(): int
+    {
+        return $this->baseDecimals
+            ?? app(\App\Services\CurrencyPrecision::class)->defaultDecimals($this->getAttribute('store_id'));
+    }
+
     /** Ship on my own (custom_label) has no shipping charge or handling fee. */
     public function isNoChargeMethod(): bool
     {
@@ -214,7 +227,7 @@ class ShippingMethod extends Model
         // Pickup accepts an amount only; its fee is always fixed and never
         // inherits a zone fee.
         if ($this->method_type === 'pickup_in_store') {
-            return is_numeric($this->handling_fee_amount) ? round(max(0.0, (float) $this->handling_fee_amount), 2) : 0.0;
+            return is_numeric($this->handling_fee_amount) ? round(max(0.0, (float) $this->handling_fee_amount), $this->moneyDecimals()) : 0.0;
         }
 
         if ($zoneFeeType === 'single') {
@@ -225,8 +238,8 @@ class ShippingMethod extends Model
         $amountType = $this->getAttribute('handling_fee_amount_type');
         if (is_numeric($amount) && (float) $amount > 0) {
             return $amountType === 'percentage'
-                ? round(max(0.0, $shippingCharge) * (float) $amount / 100, 2)
-                : round((float) $amount, 2);
+                ? round(max(0.0, $shippingCharge) * (float) $amount / 100, $this->moneyDecimals())
+                : round((float) $amount, $this->moneyDecimals());
         }
 
         return 0.0;

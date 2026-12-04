@@ -208,9 +208,10 @@ class StripeConnectWebhookController extends Controller
                                         [
                                             'source' => 'Stripe Connect',
                                             'payment_intent' => $intentId,
-                                            'amount' => '$' . number_format(
-                                                (($object->amount_received ?? $object->amount ?? 0) / 100),
-                                                2
+                                            'amount' => app(\App\Services\CurrencyPrecision::class)->format(
+                                                app(\App\Services\CurrencyConverter::class)->fromMinorUnits($object->amount_received ?? $object->amount ?? 0, (string) ($object->currency ?? '')),
+                                                $storeId,
+                                                strtoupper((string) ($object->currency ?? ''))
                                             ),
                                         ],
                                         'payment'
@@ -260,7 +261,7 @@ class StripeConnectWebhookController extends Controller
                                         'transaction_id' => $intentId,
                                         'error_code'     => $object->last_payment_error->code ?? null,
                                         'decline_code'   => $object->last_payment_error->decline_code ?? null,
-                                        'amount'         => isset($object->amount) ? $object->amount / 100 : null,
+                                        'amount'         => isset($object->amount) ? (float) app(\App\Services\CurrencyConverter::class)->fromMinorUnits($object->amount, (string) ($object->currency ?? '')) : null,
                                         'currency'       => isset($object->currency) ? strtoupper($object->currency) : null,
                                         'payment_method' => 'card',
                                         'source'         => 'webhook',

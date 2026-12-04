@@ -10,6 +10,8 @@ class OrdersExport
 {
     protected int $storeId;
     protected string $channelName;
+    /** Order-currency precision (each order's own currency settings). */
+    private ?\App\Services\CurrencyPrecision $precision = null;
 
     // public function __construct(int $storeId)
     // {
@@ -230,7 +232,7 @@ class OrdersExport
             return '';
         }
 
-        return $order->items->map(function ($item) {
+        return $order->items->map(function ($item) use ($order) {
             $product = $item->product;
             $qty     = (int) ($item->quantity ?? 0);
             $unit    = $this->num($item->price ?? optional($product)->price ?? 0);
@@ -244,8 +246,8 @@ class OrdersExport
                 'Product Name: ' . $this->str(optional($product)->name ?? $item->name ?? ''),
                 'Product Weight: ' . $weight,
                 'Product Variation Details: ' . $this->str($item->variation_details ?? ''),
-                'Product Unit Price: ' . number_format((float) $unit, 2, '.', ''),
-                'Product Total Price: ' . number_format((float) $total, 2, '.', ''),
+                'Product Unit Price: ' . $this->orderMoney($unit, $order),
+                'Product Total Price: ' . $this->orderMoney($total, $order),
             ]);
         })->implode('|');
     }
@@ -289,7 +291,7 @@ class OrdersExport
             $parts[] = 'Coupon Name: ' . ($name !== '' ? $name : $code);
         }
         if ((float) $discountAmt > 0) {
-            $parts[] = 'Coupon Value: ' . number_format((float) $discountAmt, 2, '.', '');
+            $parts[] = 'Coupon Value: ' . $this->orderMoney($discountAmt, $order);
         }
 
         return implode(', ', $parts);
@@ -372,6 +374,14 @@ class OrdersExport
         }
 
         return trim((string) $value);
+    }
+
+    /** Amount in the order's currency, with that currency's decimal places. */
+    private function orderMoney($value, $order): string
+    {
+        $this->precision ??= app(\App\Services\CurrencyPrecision::class);
+
+        return $this->precision->number((float) $value, $order->store_id ?? $this->storeId, $order->currency_code ?? null, '');
     }
 
     private function num($value, $fallback = 0)

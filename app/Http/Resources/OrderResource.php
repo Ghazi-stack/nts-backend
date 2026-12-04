@@ -91,7 +91,8 @@ class OrderResource extends JsonResource
 
                         $price = $product->price ?? 0;
                         $msrp  = $product->msrp ?? 0;
-                        $retailPrice = ($msrp > $price) ? round($msrp - $price, 2) : 0;
+                        // Catalog prices: the store default currency's precision.
+                        $retailPrice = ($msrp > $price) ? round($msrp - $price, app(\App\Services\CurrencyPrecision::class)->defaultDecimals($product->store_id)) : 0;
 
                         $dimensions = [];
                         if (is_array($product->dimensions)) {

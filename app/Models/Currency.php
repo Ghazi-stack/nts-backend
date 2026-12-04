@@ -7,6 +7,13 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 
 class Currency extends Model
 {
+    protected static function booted(): void
+    {
+        // decimal_places drives money formatting; drop cached precision.
+        static::saved(fn () => \App\Casts\MoneyDecimal::flushCache());
+        static::deleted(fn () => \App\Casts\MoneyDecimal::flushCache());
+    }
+
     use HasFactory;
 
     // Aapke Category model jaisa tenant connection

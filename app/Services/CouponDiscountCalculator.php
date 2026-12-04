@@ -59,7 +59,9 @@ class CouponDiscountCalculator
     public function calculate(CouponCode $coupon, array $items, array $context = []): array
     {
         $rate      = (float) ($context['exchangeRate'] ?? 1) ?: 1.0;
-        $decimals  = (int) ($context['decimals'] ?? 2);
+        // Charge-currency decimals from the caller; else the store default
+        // currency's (the coupon amounts' currency, rate 1).
+        $decimals  = (int) ($context['decimals'] ?? app(\App\Services\CurrencyPrecision::class)->defaultDecimals($coupon->store_id ?? current_store_id()));
         $shipping  = max(0.0, (float) ($context['shippingCost'] ?? 0));
         $items     = $this->normalizeItems($items);
 
