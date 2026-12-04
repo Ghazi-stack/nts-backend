@@ -85,6 +85,8 @@ class ShippingSettingsCalculationTest extends TestCase
             $table->decimal('free_shipping_min_order', 10, 2)->nullable();
             $table->boolean('use_discounted_subtotal')->default(false);
             $table->boolean('exclude_fixed_shipping_products')->default(false);
+            $table->decimal('handling_fee_amount', 10, 2)->nullable();
+            $table->string('handling_fee_amount_type')->nullable();
             $table->text('custom_description')->nullable();
             $table->timestamps();
         });
@@ -342,7 +344,7 @@ class ShippingSettingsCalculationTest extends TestCase
         $this->assertSame(7.5, $rate['shipping_charge']);
         $this->assertSame(3.0, $rate['handling_fee']);
         $this->assertTrue($rate['show_handling_fee_separately']);
-        $this->assertSame(3.0, $this->rateFor($response, $free->id)['total_charge'], 'The fee applies to every method.');
+        $this->assertSame(0.0, $this->rateFor($response, $free->id)['total_charge'], 'Free shipping never receives a handling fee.');
 
         // Included in the shipping amount: same total, no separate fee.
         $zone->update(['show_handling_fee_separately' => false]);
@@ -355,17 +357,32 @@ class ShippingSettingsCalculationTest extends TestCase
 
     public function test_per_method_percentage_fee_follows_each_method_charge(): void
     {
-        $zone = $this->zone(['handling_fee_type' => 'per_method', 'handling_fee_amount' => 10, 'handling_fee_amount_type' => 'percentage', 'show_handling_fee_separately' => true]);
+        $zone = $this->zone(['handling_fee_type' => 'per_method', 'show_handling_fee_separately' => true]);
         $cheap = $this->flat($zone, 5);
+        $cheap->update(['handling_fee_amount' => 10, 'handling_fee_amount_type' => 'percentage']);
         $dear = $this->flat($zone, 20);
+        $dear->update(['handling_fee_amount' => 10, 'handling_fee_amount_type' => 'percentage']);
         $fixed = $this->product(['fixed_shipping_cost' => 10]);
         $normal = $this->product([]);
 
         $response = $this->rates([[$normal, 1], [$fixed, 1]]);
         // (5 + 10 fixed) * 10% = 1.5 ; (20 + 10) * 10% = 3
-        $this->assertSame(16.5, $this->rateFor($response, $cheap->id)['total_charge']);
-        $this->assertSame(1.5, $this->rateFor($response, $cheap->id)['handling_fee']);
-        $this->assertSame(33.0, $this->rateFor($response, $dear->id)['total_charge']);
+        $this->assertSame(15.5, $this->rateFor($response, $cheap->id)['total_charge']);
+        $this->assertSame(0.5, $this->rateFor($response, $cheap->id)['handling_fee']);
+        $this->assertSame(32.0, $this->rateFor($response, $dear->id)['total_charge']);
+    }
+
+    public function test_method_fixed_fee_is_independent_in_none_mode_and_applied_once_per_shipment(): void
+    {
+        $zone = $this->zone(['handling_fee_type' => 'none']);
+        $flat = $this->flat($zone, 7);
+        $flat->update(['handling_fee_amount' => 4, 'handling_fee_amount_type' => 'fixed']);
+        $rate = $this->rateFor($this->rates([[$this->product(['price' => 25]), 4]]), $flat->id);
+
+        $this->assertSame(7.0, $rate['breakdown']['method_charge']);
+        $this->assertSame(4.0, $rate['breakdown']['handling_fee']);
+        $this->assertSame(11.0, $rate['total_charge']);
+        $this->assertSame(11.0, $rate['shipping_charge']);
     }
 
     public function test_single_percentage_fee_is_a_share_of_each_methods_shipping_charge(): void
@@ -431,8 +448,9 @@ class ShippingSettingsCalculationTest extends TestCase
 
     public function test_fedex_rates_get_fixed_product_charges_and_handling_with_carrier_weight_only(): void
     {
-        $zone = $this->zone(['handling_fee_type' => 'per_method', 'handling_fee_amount' => 10, 'handling_fee_amount_type' => 'percentage', 'show_handling_fee_separately' => true]);
+        $zone = $this->zone(['handling_fee_type' => 'per_method', 'show_handling_fee_separately' => true]);
         $fedexMethod = $this->method($zone, ['method_type' => 'fedex_realtime']);
+        $fedexMethod->update(['handling_fee_amount' => 10, 'handling_fee_amount_type' => 'percentage']);
         FedexConfiguration::unguarded(fn () => FedexConfiguration::create(['shipping_method_id' => $fedexMethod->id, 'client_id' => 'x', 'account_number' => 'x', 'is_connected' => true]));
         $normal = $this->product(['weight' => 3]);
         $free = $this->product(['weight' => 40, 'free_shipping' => true]);
@@ -445,11 +463,11 @@ class ShippingSettingsCalculationTest extends TestCase
             ]]);
 
         $rate = $this->rateFor($this->rates([[$normal, 1], [$free, 1], [$fixed, 1]], 0.0, 'GBP'), $fedexMethod->id);
-        // fixed 4 USD => 3.2 GBP; fee 10% of (20 + 3.2) = 2.32
+        // fixed 4 USD => 3.2 GBP; fee is 10% of the carrier charge only.
         $this->assertSame('FEDEX_GROUND', $rate['service_type']);
-        $this->assertSame(25.52, $rate['total_charge']);
-        $this->assertSame(2.32, $rate['handling_fee']);
-        $this->assertSame(['method_charge' => 20.0, 'fixed_product_charge' => 3.2, 'handling_fee' => 2.32], $rate['breakdown']);
+        $this->assertSame(25.2, $rate['total_charge']);
+        $this->assertSame(2.0, $rate['handling_fee']);
+        $this->assertSame(['method_charge' => 20.0, 'fixed_product_charge' => 3.2, 'handling_fee' => 2.0], $rate['breakdown']);
     }
 
     public function test_fedex_is_not_called_when_no_product_needs_a_carrier_shipment(): void
@@ -510,7 +528,7 @@ class ShippingSettingsCalculationTest extends TestCase
 
         // The server total (fee included) is returned; clients send only ids.
         $this->assertSame(9.5, $quote->quote(self::STORE_ID, 'USD', [['product_id' => $p, 'quantity' => 2]], ['countryCode' => 'US'], $flat->id)['total_charge']);
-        $this->assertSame(2.0, $quote->quote(self::STORE_ID, 'USD', [['product_id' => $p, 'quantity' => 2]], ['countryCode' => 'US'], $free->id)['total_charge']);
+        $this->assertSame(0.0, $quote->quote(self::STORE_ID, 'USD', [['product_id' => $p, 'quantity' => 2]], ['countryCode' => 'US'], $free->id)['total_charge']);
 
         // A merchandise discount can make the discounted-subtotal method unavailable.
         $this->expectException(RuntimeException::class);
@@ -636,6 +654,33 @@ class ShippingSettingsCalculationTest extends TestCase
         $response = $this->rates([[$normal, 1]]);
         $this->assertSame(0.0, $this->rateFor($response, $label->id)['total_charge']);
         $this->assertSame(0.0, $this->rateFor($response, $pickup->id)['total_charge']);
+    }
+
+    public function test_pickup_uses_its_own_fixed_fee_without_zone_fee_or_percentage(): void
+    {
+        $zone = $this->zone(['handling_fee_type' => 'single', 'handling_fee_amount' => 25, 'handling_fee_amount_type' => 'percentage', 'show_handling_fee_separately' => true]);
+        // Even a legacy/corrupt percentage marker is treated as fixed for Pickup.
+        $pickup = $this->method($zone, ['method_type' => 'pickup_in_store', 'handling_fee_amount' => 5, 'handling_fee_amount_type' => 'percentage']);
+        $rate = $this->rateFor($this->rates([[$this->product(['price' => 500]), 3]]), $pickup->id);
+
+        $this->assertSame(0.0, $rate['breakdown']['method_charge']);
+        $this->assertSame(0.0, $rate['breakdown']['fixed_product_charge']);
+        $this->assertSame(5.0, $rate['handling_fee']);
+        $this->assertSame(5.0, $rate['total_charge']);
+    }
+
+    public function test_rate_response_exposes_separate_checkout_amounts_in_camel_case(): void
+    {
+        $rate = ShippingRateService::responseRate([
+            'total_charge' => 37.4, 'shipping_charge' => 34.0, 'handling_fee' => 3.4,
+            'show_handling_fee_separately' => true, 'breakdown' => ['handling_fee' => 3.4],
+        ]);
+
+        $this->assertSame(37.4, $rate['total_charge']);
+        $this->assertSame(34.0, $rate['shippingCharge']);
+        $this->assertSame(3.4, $rate['handlingFee']);
+        $this->assertTrue($rate['showHandlingFeeSeparately']);
+        $this->assertArrayNotHasKey('handling_fee', $rate);
     }
 
     /** The reported bug: a percentage zone fee added a share of the subtotal to every method. */

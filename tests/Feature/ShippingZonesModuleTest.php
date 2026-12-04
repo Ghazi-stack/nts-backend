@@ -49,6 +49,10 @@ class ShippingZonesModuleTest extends TestCase
             $table->longText('zip_ranges')->nullable();
             $table->boolean('is_active')->default(true);
             $table->integer('sort_order')->default(0);
+            $table->string('handling_fee_type')->default('none');
+            $table->decimal('handling_fee_amount', 10, 2)->nullable();
+            $table->string('handling_fee_amount_type')->nullable();
+            $table->boolean('show_handling_fee_separately')->default(false);
             $table->timestamps();
         });
 
@@ -69,6 +73,8 @@ class ShippingZonesModuleTest extends TestCase
             $table->string('rate_display_type')->nullable()->default('fixed');
             $table->json('ranges')->nullable();
             $table->decimal('free_shipping_min_order', 10, 2)->nullable();
+            $table->decimal('handling_fee_amount', 10, 2)->nullable();
+            $table->string('handling_fee_amount_type')->nullable();
             $table->text('custom_description')->nullable();
             $table->timestamps();
         });
@@ -223,6 +229,38 @@ class ShippingZonesModuleTest extends TestCase
         $this->dashboard()->postJson("/api/dashboard/shipping-methods/add-method/{$zone}", [
             'methodType' => 'pickup_in_store', 'displayName' => 'Warehouse pickup',
         ], $this->headers())->assertCreated()->assertJsonPath('data.methodType', 'pickup_in_store');
+    }
+
+    public function test_method_handling_fee_settings_persist_and_pickup_is_fixed_only(): void
+    {
+        $zone = $this->newZone();
+        $flat = $this->methodOf($zone, 'flat_rate');
+        $this->dashboard()->putJson("/api/dashboard/shipping-methods/update-method/{$flat->id}", [
+            'handlingFeeAmount' => 12,
+            'handlingFeeAmountType' => 'percentage',
+        ], $this->headers())->assertOk()
+            ->assertJsonPath('data.handlingFeeAmount', '12.00')
+            ->assertJsonPath('data.handlingFeeAmountType', 'percentage');
+
+        $pickup = $this->methodOf($zone, 'pickup_in_store');
+        $this->dashboard()->putJson("/api/dashboard/shipping-methods/update-method/{$pickup->id}", [
+            'handlingFeeAmount' => 5,
+        ], $this->headers())->assertOk()
+            ->assertJsonPath('data.handlingFeeAmount', '5.00')
+            ->assertJsonPath('data.handlingFeeAmountType', 'fixed');
+
+        $this->dashboard()->putJson("/api/dashboard/shipping-methods/update-method/{$pickup->id}", [
+            'handlingFeeAmountType' => 'percentage',
+        ], $this->headers())->assertStatus(422);
+
+        DB::connection('tenant')->table('shipping_zones')->where('id', $zone)->update([
+            'handling_fee_type' => 'single', 'handling_fee_amount' => 9, 'handling_fee_amount_type' => 'fixed',
+        ]);
+        $this->dashboard()->putJson("/api/dashboard/shipping-zones/update-zone/{$zone}", [
+            'handlingFeeType' => 'none',
+        ], $this->headers())->assertOk();
+        $this->assertNull(DB::connection('tenant')->table('shipping_zones')->where('id', $zone)->value('handling_fee_amount'));
+        $this->assertSame(12.0, (float) $flat->fresh()->handling_fee_amount, 'Independent method fee stays configured.');
     }
 
     public function test_supported_methods_duplicate_into_independent_copies(): void
@@ -1010,7 +1048,7 @@ class ShippingZonesModuleTest extends TestCase
     public function test_checkout_rates_keep_the_established_snake_case_response(): void
     {
         $this->standardZones();
-        $rateKeys = ['currency', 'delivery_date', 'display_name', 'is_fedex', 'method_id', 'method_type', 'service_type', 'total_charge', 'transit_days'];
+        $rateKeys = ['currency', 'delivery_date', 'display_name', 'handlingFee', 'is_fedex', 'method_id', 'method_type', 'service_type', 'shippingCharge', 'showHandlingFeeSeparately', 'total_charge', 'transit_days'];
 
         foreach ([
             'snake_case request' => ['destination' => ['country_code' => 'US', 'state' => 'CA', 'postal_code' => '90210'],
@@ -1034,12 +1072,15 @@ class ShippingZonesModuleTest extends TestCase
             $rate = $json['data']['rates']['rates'][0];
             $keys = array_keys($rate);
             sort($keys);
-            $this->assertSame($rateKeys, $keys, "{$label}: no charge-breakdown or camelCase keys in the rate");
+            $this->assertSame($rateKeys, $keys, "{$label}: legacy keys plus explicit camelCase fee display fields");
             $this->assertIsInt($rate['method_id']);
             $this->assertSame('flat_rate', $rate['method_type']);
             $this->assertSame('flat_rate', $rate['service_type']);
             $this->assertSame('LA Courier', $rate['display_name']);
             $this->assertEquals(3, $rate['total_charge']);
+            $this->assertEquals(3, $rate['shippingCharge']);
+            $this->assertEquals(0, $rate['handlingFee']);
+            $this->assertFalse($rate['showHandlingFeeSeparately']);
             $this->assertSame('USD', $rate['currency']);
             $this->assertNull($rate['transit_days']);
             $this->assertNull($rate['delivery_date']);

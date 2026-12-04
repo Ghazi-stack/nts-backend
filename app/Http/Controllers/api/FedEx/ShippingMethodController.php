@@ -10,6 +10,7 @@ use App\Services\Shipping\ShippingMethodRuleException;
 use App\Support\ApiCase;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Validation\ValidationException;
 
 /**
  * Dashboard shipping methods. The API uses camelCase keys (methodType,
@@ -46,6 +47,8 @@ class ShippingMethodController extends Controller
         'rateDisplayType'              => 'rate_display_type',
         'useDiscountedSubtotal'        => 'use_discounted_subtotal',
         'excludeFixedShippingProducts' => 'exclude_fixed_shipping_products',
+        'handlingFeeAmount'            => 'handling_fee_amount',
+        'handlingFeeAmountType'        => 'handling_fee_amount_type',
         'ranges'                       => 'ranges',
     ];
 
@@ -117,6 +120,8 @@ class ShippingMethodController extends Controller
             'displayName' => 'required|string|max:255',
         ] + $this->sharedRules())->validate();
 
+        $this->validateMethodHandlingFee($validated, $validated['methodType']);
+
         try {
             $method = $this->manager->create($zone, $this->columns($validated));
         } catch (ShippingMethodRuleException $e) {
@@ -143,6 +148,8 @@ class ShippingMethodController extends Controller
         $validated = validator(ApiCase::camelInput($request->all()), [
             'displayName' => 'sometimes|string|max:255',
         ] + $this->sharedRules())->validate();
+
+        $this->validateMethodHandlingFee($validated, $method->method_type);
 
         // methodType cannot be changed after creation (unchanged behaviour).
         unset($validated['methodType']);
@@ -240,6 +247,8 @@ class ShippingMethodController extends Controller
             'rateDisplayType' => 'sometimes|nullable|string|in:fixed,percentage',
             'useDiscountedSubtotal' => 'sometimes|boolean',
             'excludeFixedShippingProducts' => 'sometimes|boolean',
+            'handlingFeeAmount' => 'sometimes|nullable|numeric|min:0',
+            'handlingFeeAmountType' => 'sometimes|nullable|string|in:fixed,percentage',
             // Ranges array
             'ranges' => 'sometimes|nullable|array',
             'ranges.*.from' => 'required_with:ranges|numeric|min:0',
@@ -266,5 +275,19 @@ class ShippingMethodController extends Controller
         }
 
         return $columns;
+    }
+
+    private function validateMethodHandlingFee(array &$validated, string $methodType): void
+    {
+        if ($methodType === 'pickup_in_store') {
+            if (($validated['handlingFeeAmountType'] ?? null) === 'percentage') {
+                throw ValidationException::withMessages([
+                    'handlingFeeAmountType' => ['Pickup handling fees must be a fixed amount.'],
+                ]);
+            }
+            if (array_key_exists('handlingFeeAmount', $validated) || array_key_exists('handlingFeeAmountType', $validated)) {
+                $validated['handlingFeeAmountType'] = 'fixed';
+            }
+        }
     }
 }

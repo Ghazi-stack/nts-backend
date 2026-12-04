@@ -136,7 +136,7 @@ class ShippingRateService
                     // and Pickup in Store charge nothing at all.
                     $fixedCharge = $method->chargesFixedProductShipping() ? $rules['fixed_charge'] : 0.0;
                     $shippingBase = round($methodCharge + $fixedCharge, 2);
-                    $feeBase = $method->isNoChargeMethod() ? 0.0 : $zone->handlingFee($shippingBase);
+                    $feeBase = $method->isNoChargeMethod() ? 0.0 : $this->handlingFee($zone, $method, $methodCharge);
                     $totalBase = round($shippingBase + $feeBase, 2);
 
                     try {
@@ -211,14 +211,11 @@ class ShippingRateService
             $fedexResult = $this->fedexRateService->getRates($fedexConfig, $shipmentData, $currency);
 
             if ($fedexResult['success']) {
-                // Base-currency extras (fixed product charges, a fixed or
-                // subtotal-based handling fee) converted once per method.
-                // A percentage fee is a percentage of each service's own
-                // charge; a fixed fee is the same amount on every service.
-                $relativeFee = $zone->getAttribute('handling_fee_amount_type') === 'percentage';
+                // Fixed product charges are configured in the store base
+                // currency. Percentage handling fees use each carrier service
+                // charge in its response currency.
                 try {
                     $fixed = $this->convertExtra($rules['fixed_charge'], $targetCurrency, $baseCurrency, $storeCurrencies);
-                    $absoluteFee = $relativeFee ? 0.0 : $this->convertExtra($zone->handlingFee(0.0), $targetCurrency, $baseCurrency, $storeCurrencies);
                 } catch (\Throwable $e) {
                     Log::error('Shipping extras currency conversion failed', [
                         'method_id' => $method->id,
@@ -248,7 +245,16 @@ class ShippingRateService
                         }
                         $rate['currency'] = $targetCurrency;
                     }
-                    $fee = $relativeFee ? $zone->handlingFee($carrierCharge + $fixed) : $absoluteFee;
+                    try {
+                        $fee = $this->fedexHandlingFee($zone, $method, $carrierCharge, $targetCurrency, $baseCurrency, $storeCurrencies);
+                    } catch (\Throwable $e) {
+                        Log::error('FedEx handling fee currency conversion failed', [
+                            'method_id' => $method->id,
+                            'currency' => $targetCurrency,
+                            'error' => $e->getMessage(),
+                        ]);
+                        return $conversionFailed();
+                    }
 
                     $allRates[] = $this->withCharges(array_merge($rate, [
                         'method_id'   => $method->id,
@@ -365,6 +371,48 @@ class ShippingRateService
         return $charge === null ? null : max(0.0, (float) $charge);
     }
 
+    /** The active UI mode selects one shared zone fee or independent method fees. */
+    protected function handlingFee(ShippingZone $zone, ShippingMethod $method, float $methodShippingCharge): float
+    {
+        if (in_array($method->method_type, ['free_shipping', 'custom_label'], true)) {
+            return 0.0;
+        }
+
+        if ($method->method_type === 'pickup_in_store') {
+            return $method->handlingFee($methodShippingCharge, (string) $zone->getAttribute('handling_fee_type'));
+        }
+
+        if ($zone->getAttribute('handling_fee_type') === 'single') {
+            return $zone->handlingFee($methodShippingCharge);
+        }
+
+        return $method->handlingFee($methodShippingCharge, (string) $zone->getAttribute('handling_fee_type'));
+    }
+
+    /** FedEx carrier amounts are already in target currency; fixed extras are converted separately. */
+    protected function fedexHandlingFee(ShippingZone $zone, ShippingMethod $method, float $carrierCharge, string $targetCurrency, string $baseCurrency, array $storeCurrencies): float
+    {
+        if (in_array($method->method_type, ['free_shipping', 'custom_label', 'pickup_in_store'], true)) {
+            return 0.0;
+        }
+
+        if ($zone->getAttribute('handling_fee_type') === 'single') {
+            $amount = $zone->getAttribute('handling_fee_amount');
+            $type = $zone->getAttribute('handling_fee_amount_type');
+        } else {
+            $amount = $method->getAttribute('handling_fee_amount');
+            $type = $method->getAttribute('handling_fee_amount_type');
+        }
+
+        if (!is_numeric($amount) || (float) $amount <= 0) {
+            return 0.0;
+        }
+
+        return $type === 'percentage'
+            ? round(max(0.0, $carrierCharge) * (float) $amount / 100, 2)
+            : $this->convertExtra((float) $amount, $targetCurrency, $baseCurrency, $storeCurrencies);
+    }
+
     /** Base-currency amount in the target currency (no call for zero). */
     protected function convertExtra(float $amount, string $targetCurrency, string $baseCurrency = 'USD', array $storeCurrencies = []): float
     {
@@ -458,7 +506,19 @@ class ShippingRateService
             return array_map(fn ($item) => self::responseRate($item), $rate);
         }
 
-        return array_diff_key($rate, array_flip(self::RECORD_ONLY_KEYS));
+        $response = array_diff_key($rate, array_flip(self::RECORD_ONLY_KEYS));
+
+        // Keep the legacy total_charge key and expose a camelCase split for
+        // storefronts that opt into separate checkout display.
+        if (array_key_exists('total_charge', $rate)) {
+            $separate = (bool) ($rate['show_handling_fee_separately'] ?? false);
+            $handlingFee = $separate ? (float) ($rate['handling_fee'] ?? 0) : 0.0;
+            $response['shippingCharge'] = round((float) $rate['total_charge'] - $handlingFee, 2);
+            $response['handlingFee'] = round($handlingFee, 2);
+            $response['showHandlingFeeSeparately'] = $separate;
+        }
+
+        return $response;
     }
 
     protected function withCharges(array $rate, float $total, float $fixedCharge, float $handlingFee, bool $separate): array

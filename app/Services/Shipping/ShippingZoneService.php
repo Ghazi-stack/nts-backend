@@ -104,6 +104,15 @@ class ShippingZoneService
             $attributes['show_handling_fee_separately'] = filter_var($input['showHandlingFeeSeparately'], FILTER_VALIDATE_BOOLEAN);
         }
 
+        // The UI's handling-fee modes are mutually exclusive. A disabled
+        // zone fee and method-owned fees must not retain an old shared zone
+        // amount that could be applied on later quotes.
+        if (array_key_exists('handlingFeeType', $input)
+            && in_array($input['handlingFeeType'], ['none', 'per_method'], true)) {
+            $attributes['handling_fee_amount'] = null;
+            $attributes['handling_fee_amount_type'] = null;
+        }
+
         if (!$locationChanged) {
             return $attributes;
         }

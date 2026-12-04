@@ -29,6 +29,8 @@ class ShippingMethod extends Model
         'ranges',
         'use_discounted_subtotal',
         'exclude_fixed_shipping_products',
+        'handling_fee_amount',
+        'handling_fee_amount_type',
     ];
 
     protected $casts = [
@@ -41,6 +43,7 @@ class ShippingMethod extends Model
         'ranges' => 'array',
         'use_discounted_subtotal' => 'boolean',
         'exclude_fixed_shipping_products' => 'boolean',
+        'handling_fee_amount' => 'decimal:2',
     ];
 
     public function shippingZone()
@@ -189,16 +192,43 @@ class ShippingMethod extends Model
      */
     public function chargesFixedProductShipping(): bool
     {
-        if ($this->isNoChargeMethod()) {
+        if ($this->isNoChargeMethod() || $this->method_type === 'pickup_in_store') {
             return false;
         }
 
         return $this->method_type !== 'free_shipping' || (bool) $this->exclude_fixed_shipping_products;
     }
 
-    /** Ship on my own (custom_label) and Pickup in Store: always 0.00, no fees. */
+    /** Ship on my own (custom_label) has no shipping charge or handling fee. */
     public function isNoChargeMethod(): bool
     {
-        return in_array($this->method_type, ['custom_label', 'pickup_in_store'], true);
+        return $this->method_type === 'custom_label';
+    }
+
+    public function handlingFee(float $shippingCharge, string $zoneFeeType): float
+    {
+        if (in_array($this->method_type, ['free_shipping', 'custom_label'], true)) {
+            return 0.0;
+        }
+
+        // Pickup accepts an amount only; its fee is always fixed and never
+        // inherits a zone fee.
+        if ($this->method_type === 'pickup_in_store') {
+            return is_numeric($this->handling_fee_amount) ? round(max(0.0, (float) $this->handling_fee_amount), 2) : 0.0;
+        }
+
+        if ($zoneFeeType === 'single') {
+            return 0.0; // The caller applies the zone's single fee.
+        }
+
+        $amount = $this->getAttribute('handling_fee_amount');
+        $amountType = $this->getAttribute('handling_fee_amount_type');
+        if (is_numeric($amount) && (float) $amount > 0) {
+            return $amountType === 'percentage'
+                ? round(max(0.0, $shippingCharge) * (float) $amount / 100, 2)
+                : round((float) $amount, 2);
+        }
+
+        return 0.0;
     }
 }
