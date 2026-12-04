@@ -248,7 +248,7 @@ class ShippingSettingsCalculationTest extends TestCase
         $this->assertSame(['method_charge' => 4.0, 'fixed_product_charge' => 5.0, 'handling_fee' => 0.0], $rate['breakdown']);
     }
 
-    public function test_excluding_fixed_shipping_products_from_the_condition_subtotal_keeps_their_charges(): void
+    public function test_fixed_cost_products_count_toward_the_free_threshold_and_the_flag_keeps_their_charges(): void
     {
         $zone = $this->zone();
         $including = $this->method($zone, ['method_type' => 'free_shipping', 'free_shipping_min_order' => 50]);
@@ -256,13 +256,13 @@ class ShippingSettingsCalculationTest extends TestCase
         $normal = $this->product(['price' => 30]);
         $fixed = $this->product(['price' => 30, 'fixed_shipping_cost' => 4]);
 
-        $response = $this->rates([[$normal, 1], [$fixed, 1]]); // subtotal 60, fixed value 30
-        $rate = $this->rateFor($response, $including->id);
-        $this->assertSame(4.0, $rate['total_charge'], 'Free method shipping, fixed product still charged.');
-        $this->assertNull($this->rateFor($response, $excluding->id), 'Without the fixed product the subtotal is 30 < 50.');
+        // Subtotal 60 (both products' prices count) >= 50: both methods qualify.
+        $response = $this->rates([[$normal, 1], [$fixed, 1]]);
+        $this->assertSame(0.0, $this->rateFor($response, $including->id)['total_charge'], 'The whole cart ships free.');
+        $this->assertSame(4.0, $this->rateFor($response, $excluding->id)['total_charge'], 'Fixed-cost product is excluded from free shipping and pays its fixed cost.');
     }
 
-    public function test_discounted_and_excluded_subtotal_combine_proportionally(): void
+    public function test_discounted_subtotal_includes_fixed_cost_products(): void
     {
         $zone = $this->zone();
         $ranges = [['from' => 0, 'up_to' => 24.99, 'cost' => 8], ['from' => 25, 'up_to' => 1000, 'cost' => 3]];
@@ -273,9 +273,9 @@ class ShippingSettingsCalculationTest extends TestCase
         $normal = $this->product(['price' => 40]);
         $fixed = $this->product(['price' => 40, 'fixed_shipping_cost' => 1]);
 
-        // Subtotal 80, discount 40 => 40; minus the fixed product's half => 20 => range 8, plus fixed 1.
+        // Subtotal 80, discount 40 => 40 => range 3, plus the fixed product's 1.
         $rate = $this->rateFor($this->rates([[$normal, 1], [$fixed, 1]], 40.0), $both->id);
-        $this->assertSame(9.0, $rate['total_charge']);
+        $this->assertSame(4.0, $rate['total_charge']);
     }
 
     // -------------------------------------------------- product free shipping
@@ -368,16 +368,17 @@ class ShippingSettingsCalculationTest extends TestCase
         $this->assertSame(33.0, $this->rateFor($response, $dear->id)['total_charge']);
     }
 
-    public function test_single_percentage_fee_is_a_share_of_the_merchandise_subtotal(): void
+    public function test_single_percentage_fee_is_a_share_of_each_methods_shipping_charge(): void
     {
         $zone = $this->zone(['handling_fee_type' => 'single', 'handling_fee_amount' => 5, 'handling_fee_amount_type' => 'percentage']);
         $a = $this->flat($zone, 5);
         $b = $this->flat($zone, 20);
         $p = $this->product(['price' => 30]);
 
-        $response = $this->rates([[$p, 2]]); // 5% of 60 = 3 on both
-        $this->assertSame(8.0, $this->rateFor($response, $a->id)['total_charge']);
-        $this->assertSame(23.0, $this->rateFor($response, $b->id)['total_charge']);
+        // 5% of each method's own charge; the 60 subtotal never leaks in.
+        $response = $this->rates([[$p, 2]]);
+        $this->assertSame(5.25, $this->rateFor($response, $a->id)['total_charge']);
+        $this->assertSame(21.0, $this->rateFor($response, $b->id)['total_charge']);
     }
 
     public function test_missing_invalid_or_zero_handling_configuration_adds_nothing(): void
@@ -514,5 +515,170 @@ class ShippingSettingsCalculationTest extends TestCase
         // A merchandise discount can make the discounted-subtotal method unavailable.
         $this->expectException(RuntimeException::class);
         $quote->quote(self::STORE_ID, 'USD', [['product_id' => $p, 'quantity' => 2]], ['countryCode' => 'US'], $free->id, null, 20.0);
+    }
+
+    // ------------------------------------- BigCommerce-style rule scenarios
+
+    public function test_free_shipping_over_100_is_inclusive_at_the_threshold(): void
+    {
+        $zone = $this->zone();
+        $free = $this->method($zone, ['method_type' => 'free_shipping', 'free_shipping_min_order' => 100]);
+        $p = $this->product(['price' => 25]);
+        $cent = $this->product(['price' => 99.99]);
+
+        $this->assertNull($this->rateFor($this->rates([[$cent, 1]]), $free->id), '99.99 < 100');
+        $this->assertSame(0.0, $this->rateFor($this->rates([[$p, 4]]), $free->id)['total_charge'], 'exactly 100 qualifies');
+        $this->assertSame(0.0, $this->rateFor($this->rates([[$p, 6]]), $free->id)['total_charge'], '150 qualifies');
+    }
+
+    public function test_free_shipping_on_the_discounted_subtotal(): void
+    {
+        $zone = $this->zone();
+        $discounted = $this->method($zone, ['method_type' => 'free_shipping', 'free_shipping_min_order' => 100, 'use_discounted_subtotal' => true]);
+        $gross = $this->method($zone, ['method_type' => 'free_shipping', 'free_shipping_min_order' => 100]);
+        $p = $this->product(['price' => 60]);
+
+        $response = $this->rates([[$p, 2]], 30.0); // 120 - 30 = 90
+        $this->assertNull($this->rateFor($response, $discounted->id), '90 after discount < 100');
+        $this->assertSame(0.0, $this->rateFor($response, $gross->id)['total_charge'], '120 before discount >= 100');
+    }
+
+    public function test_fixed_cost_product_price_reaches_the_threshold_but_its_cost_is_still_charged_when_excluded(): void
+    {
+        $zone = $this->zone();
+        $free = $this->method($zone, ['method_type' => 'free_shipping', 'free_shipping_min_order' => 100, 'exclude_fixed_shipping_products' => true]);
+        $normal = $this->product(['price' => 40]);
+        $fixed = $this->product(['price' => 70, 'fixed_shipping_cost' => 12]);
+
+        // 40 alone does not qualify; 40 + 2 x 70 = 180 does, the fixed product pays 12 x 2.
+        $this->assertNull($this->rateFor($this->rates([[$normal, 1]]), $free->id));
+        $rate = $this->rateFor($this->rates([[$normal, 1], [$fixed, 2]]), $free->id);
+        $this->assertSame(24.0, $rate['total_charge']);
+        $this->assertSame(['method_charge' => 0.0, 'fixed_product_charge' => 24.0, 'handling_fee' => 0.0], $rate['breakdown']);
+    }
+
+    public function test_flat_rate_per_item_and_per_order_are_independent(): void
+    {
+        $zone = $this->zone();
+        $perItem = $this->flat($zone, 34, 'per_item');
+        $perOrder = $this->flat($zone, 34);
+        $p = $this->product(['price' => 75.61]);
+
+        $one = $this->rates([[$p, 1]]);
+        $this->assertSame(34.0, $this->rateFor($one, $perItem->id)['total_charge']);
+        $this->assertSame(34.0, $this->rateFor($one, $perOrder->id)['total_charge']);
+        $three = $this->rates([[$p, 3]]);
+        $this->assertSame(102.0, $this->rateFor($three, $perItem->id)['total_charge']);
+        $this->assertSame(34.0, $this->rateFor($three, $perOrder->id)['total_charge']);
+    }
+
+    public function test_order_total_ranges_up_to_but_not_including_with_default(): void
+    {
+        $zone = $this->zone();
+        $method = $this->method($zone, [
+            'method_type' => 'flat_rate_weight', 'charge_shipping_by' => 'by_order_total', 'default_shipping_cost' => 30,
+            'ranges' => [['from' => 601, 'up_to' => 701, 'cost' => 600]],
+        ]);
+        $cases = ['601' => 600.0, '700.99' => 600.0, '701' => 30.0, '600.99' => 30.0, '50' => 30.0];
+        foreach ($cases as $price => $expected) {
+            $p = $this->product(['price' => (float) $price]);
+            $this->assertSame($expected, $this->rateFor($this->rates([[$p, 1]]), $method->id)['total_charge'], "subtotal {$price}");
+        }
+    }
+
+    public function test_order_total_range_default_as_a_percentage_of_the_discounted_subtotal(): void
+    {
+        $zone = $this->zone();
+        $method = $this->method($zone, [
+            'method_type' => 'flat_rate_weight', 'charge_shipping_by' => 'by_order_total', 'use_discounted_subtotal' => true,
+            'default_shipping_cost' => 10, 'rate_display_type' => 'percentage',
+            'ranges' => [['from' => 601, 'up_to' => 701, 'cost' => 600]],
+        ]);
+        $p = $this->product(['price' => 800]);
+
+        // 800 - 100 = 700 -> range 600; 800 without discount -> 10% default = 80.
+        $this->assertSame(600.0, $this->rateFor($this->rates([[$p, 1]], 100.0), $method->id)['total_charge']);
+        $this->assertSame(80.0, $this->rateFor($this->rates([[$p, 1]]), $method->id)['total_charge']);
+    }
+
+    public function test_invalid_ranges_are_ignored(): void
+    {
+        $zone = $this->zone();
+        $method = $this->method($zone, [
+            'method_type' => 'flat_rate_weight', 'charge_shipping_by' => 'by_order_total', 'default_shipping_cost' => 30,
+            'ranges' => [
+                ['from' => 0, 'cost' => 1],                         // no upper bound
+                ['from' => 100, 'up_to' => 50, 'cost' => 2],        // inverted
+                ['from' => 0, 'up_to' => 1000, 'cost' => 'abc'],    // non-numeric cost
+            ],
+        ]);
+        $p = $this->product(['price' => 75]);
+
+        $this->assertSame(30.0, $this->rateFor($this->rates([[$p, 1]]), $method->id)['total_charge']);
+    }
+
+    public function test_pickup_and_ship_on_my_own_are_zero_and_pickup_respects_is_active(): void
+    {
+        $zone = $this->zone(['handling_fee_type' => 'single', 'handling_fee_amount' => 10, 'handling_fee_amount_type' => 'percentage']);
+        $label = $this->method($zone, ['method_type' => 'custom_label', 'display_name' => 'Ship on my own']);
+        $pickup = $this->method($zone, ['method_type' => 'pickup_in_store', 'display_name' => 'Pickup']);
+        $disabledPickup = $this->method($zone, ['method_type' => 'pickup_in_store', 'display_name' => 'Pickup 2', 'is_active' => false]);
+        $normal = $this->product(['price' => 75.61]);
+        $fixed = $this->product(['price' => 20, 'fixed_shipping_cost' => 9]);
+
+        $response = $this->rates([[$normal, 10], [$fixed, 1]]);
+        $this->assertSame(0.0, $this->rateFor($response, $label->id)['total_charge']);
+        $this->assertSame(0.0, $this->rateFor($response, $pickup->id)['total_charge']);
+        $this->assertNull($this->rateFor($response, $disabledPickup->id), 'A disabled pickup method is not offered.');
+
+        // Fixed zone fee: still no charge on the no-charge methods.
+        ShippingZone::query()->whereKey($zone->id)->update(['handling_fee_amount_type' => 'fixed']);
+        $response = $this->rates([[$normal, 1]]);
+        $this->assertSame(0.0, $this->rateFor($response, $label->id)['total_charge']);
+        $this->assertSame(0.0, $this->rateFor($response, $pickup->id)['total_charge']);
+    }
+
+    /** The reported bug: a percentage zone fee added a share of the subtotal to every method. */
+    public function test_the_subtotal_is_never_added_to_any_method(): void
+    {
+        $zone = $this->zone(['handling_fee_type' => 'single', 'handling_fee_amount' => 10, 'handling_fee_amount_type' => 'percentage']);
+        $label = $this->method($zone, ['method_type' => 'custom_label']);
+        $freight = $this->method($zone, [
+            'method_type' => 'flat_rate_weight', 'charge_shipping_by' => 'by_order_total', 'default_shipping_cost' => 30,
+            'ranges' => [['from' => 601, 'up_to' => 701, 'cost' => 600]],
+        ]);
+        $flat = $this->flat($zone, 34);
+        $fedexMethod = $this->method($zone, ['method_type' => 'fedex_realtime']);
+        FedexConfiguration::unguarded(fn () => FedexConfiguration::create(['shipping_method_id' => $fedexMethod->id, 'client_id' => 'x', 'account_number' => 'x', 'is_connected' => true]));
+        $this->fedex->shouldReceive('getRates')->once()->andReturn(['success' => true, 'rates' => [
+            ['service_type' => 'FEDEX_GROUND', 'display_name' => 'Ground', 'total_charge' => 19.11, 'currency' => 'USD'],
+            ['service_type' => 'PRIORITY_OVERNIGHT', 'display_name' => 'Priority', 'total_charge' => 116.99, 'currency' => 'USD'],
+        ]]);
+        $p = $this->product(['price' => 75.61]);
+
+        $response = $this->rates([[$p, 10]]); // subtotal 756.10: no range (>= 701), default 30
+        $this->assertSame(0.0, $this->rateFor($response, $label->id)['total_charge']);
+        $this->assertSame(33.0, $this->rateFor($response, $freight->id)['total_charge'], '30 + 10% of 30');
+        $this->assertSame(37.4, $this->rateFor($response, $flat->id)['total_charge'], '34 + 10% of 34');
+
+        $fedex = array_values(array_filter($response['rates'], fn ($r) => (int) $r['method_id'] === $fedexMethod->id));
+        $this->assertCount(2, $fedex, 'Each FedEx service stays a separate option.');
+        $this->assertSame(['FEDEX_GROUND', 'PRIORITY_OVERNIGHT'], array_column($fedex, 'service_type'));
+        $this->assertSame([21.02, 128.69], array_column($fedex, 'total_charge'), 'carrier charge + 10% of it');
+    }
+
+    public function test_fedex_services_without_fees_return_the_carrier_charge_only(): void
+    {
+        $zone = $this->zone();
+        $fedexMethod = $this->method($zone, ['method_type' => 'fedex_realtime']);
+        FedexConfiguration::unguarded(fn () => FedexConfiguration::create(['shipping_method_id' => $fedexMethod->id, 'client_id' => 'x', 'account_number' => 'x', 'is_connected' => true]));
+        $this->fedex->shouldReceive('getRates')->once()->andReturn(['success' => true, 'rates' => [
+            ['service_type' => 'FEDEX_GROUND', 'display_name' => 'Ground', 'total_charge' => 19.11, 'currency' => 'USD'],
+            ['service_type' => 'FEDEX_2_DAY', 'display_name' => '2Day', 'total_charge' => 48.5, 'currency' => 'USD'],
+        ]]);
+        $p = $this->product(['price' => 75.61]);
+
+        $fedex = array_values(array_filter($this->rates([[$p, 1]])['rates'], fn ($r) => (int) $r['method_id'] === $fedexMethod->id));
+        $this->assertSame([19.11, 48.5], array_column($fedex, 'total_charge'));
     }
 }

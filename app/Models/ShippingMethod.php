@@ -107,9 +107,16 @@ class ShippingMethod extends Model
                         $from = isset($range['from']) ? (float) $range['from'] : 0;
                         $upTo = isset($range['up_to']) ? (float) $range['up_to'] : 0;
 
-                        // value range ke andar (from se up_to tak, dono inclusive)
-                        if ($value >= $from && $value <= $upTo) {
-                            return (float) $range['cost'];
+                        // "From" is inclusive, "Up to (but not including)"
+                        // exclusive, as the dashboard labels it: 601 up to
+                        // 701 matches 601 .. 700.99, not 701. A range without
+                        // a valid upper limit or cost never matches.
+                        if (!isset($range['up_to'], $range['cost']) || !is_numeric($range['up_to'])
+                            || !is_numeric($range['cost']) || $upTo <= $from) {
+                            continue;
+                        }
+                        if ($value >= $from && $value < $upTo) {
+                            return max(0.0, (float) $range['cost']);
                         }
                     }
                     // No range matched: the default shipping cost applies
@@ -153,23 +160,45 @@ class ShippingMethod extends Model
 
     /**
      * Subtotal this method evaluates its conditions on (free-shipping
-     * minimum, order-total ranges, percentage default cost):
-     *  - use_discounted_subtotal: after the merchandise discount;
-     *  - exclude_fixed_shipping_products: without the value of products
-     *    that carry their own fixed shipping cost (their discount share is
-     *    removed too when the discounted subtotal is used).
+     * minimum, order-total ranges, percentage default cost): the order's
+     * merchandise subtotal at selling prices, after the merchandise discount
+     * when use_discounted_subtotal is on. Products with a fixed shipping
+     * cost always count toward it; exclude_fixed_shipping_products only
+     * decides whether they still pay that cost under free shipping
+     * (chargesFixedProductShipping()).
+     *
+     * $fixedProductsValue is no longer used; kept for callers.
      */
-    public function conditionSubtotal(float $subtotal, float $discountedSubtotal, float $fixedProductsValue): float
+    public function conditionSubtotal(float $subtotal, float $discountedSubtotal, float $fixedProductsValue = 0.0): float
     {
         $subtotal = max(0.0, $subtotal);
         $discountedSubtotal = min($subtotal, max(0.0, $discountedSubtotal));
         $basis = $this->use_discounted_subtotal ? $discountedSubtotal : $subtotal;
 
-        if ($this->exclude_fixed_shipping_products && $fixedProductsValue > 0 && $subtotal > 0) {
-            $share = min(1.0, $fixedProductsValue / $subtotal);
-            $basis -= $this->use_discounted_subtotal ? $discountedSubtotal * $share : min($fixedProductsValue, $subtotal);
+        return round(max(0.0, $basis), 2);
+    }
+
+    /**
+     * Whether this method charges the products' own fixed shipping costs.
+     *  - Ship on my own (custom_label) and Pickup in Store never charge
+     *    anything: the shopper provides the label or collects the order.
+     *  - Free shipping charges them only with "Make products with a fixed
+     *    shipping cost ineligible for free shipping"; otherwise those
+     *    products ship free too.
+     *  - Every other method charges them.
+     */
+    public function chargesFixedProductShipping(): bool
+    {
+        if ($this->isNoChargeMethod()) {
+            return false;
         }
 
-        return round(max(0.0, $basis), 2);
+        return $this->method_type !== 'free_shipping' || (bool) $this->exclude_fixed_shipping_products;
+    }
+
+    /** Ship on my own (custom_label) and Pickup in Store: always 0.00, no fees. */
+    public function isNoChargeMethod(): bool
+    {
+        return in_array($this->method_type, ['custom_label', 'pickup_in_store'], true);
     }
 }

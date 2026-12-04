@@ -59,14 +59,16 @@ class ShippingZone extends Model
      * Zone handling fee for one shipment, in the base currency of the
      * configured amounts. Added once to each method's quote:
      *  - none (or missing/invalid configuration, or amount <= 0): 0;
-     *  - single: one fee for every method of the zone; "percentage" is a
-     *    percentage of the shipment's merchandise subtotal, so it is the
-     *    same whichever method is chosen;
-     *  - per_method: the fee follows each method; "percentage" is a
-     *    percentage of that method's own shipping charge.
-     * "fixed" (or no amount type) is the amount itself.
+     *  - single / per_method: "fixed" (or no amount type) is the amount
+     *    itself; "percentage" is that percentage of the method's own
+     *    shipping charge (BigCommerce percentage_surcharge: "applied to
+     *    shipping cost"), never of the order subtotal: a percentage of the
+     *    subtotal put (part of) the product subtotal inside every method's
+     *    total_charge, and a 0.00 method was charged it too.
+     *
+     * $merchandiseSubtotal is no longer used; kept for callers.
      */
-    public function handlingFee(float $methodShippingCharge, float $merchandiseSubtotal): float
+    public function handlingFee(float $methodShippingCharge, float $merchandiseSubtotal = 0.0): float
     {
         $type = (string) ($this->getAttribute('handling_fee_type') ?? 'none');
         $amount = $this->getAttribute('handling_fee_amount');
@@ -79,9 +81,7 @@ class ShippingZone extends Model
             return round($amount, 2);
         }
 
-        $base = $type === 'single' ? $merchandiseSubtotal : $methodShippingCharge;
-
-        return round(max(0.0, $base) * $amount / 100, 2);
+        return round(max(0.0, $methodShippingCharge) * $amount / 100, 2);
     }
 
     /** Whether the storefront shows the handling fee as its own line. */

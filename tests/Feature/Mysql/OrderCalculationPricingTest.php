@@ -258,9 +258,9 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
     public function test_every_active_method_of_the_store_is_offered_from_the_selling_price(): void
     {
         // 75.61 < 80: no free shipping (msrp 100 would have qualified).
-        $this->assertSame([self::FLAT, self::PER_ITEM], $this->offeredMethods([[self::PRODUCT_ID, 1]]));
+        $this->assertSame([self::PER_ITEM, self::FLAT], $this->offeredMethods([[self::PRODUCT_ID, 1]])); // 3.00, 12.50
         // 151.22 >= 80: free shipping is offered too.
-        $this->assertSame([self::FREE, self::FLAT, self::PER_ITEM], $this->offeredMethods([[self::PRODUCT_ID, 2]]));
+        $this->assertSame([self::FREE, self::PER_ITEM, self::FLAT], $this->offeredMethods([[self::PRODUCT_ID, 2]])); // 0, 6.00, 12.50
         // Canada has its own method only.
         $this->assertSame([self::CANADA], $this->offeredMethods([[self::PRODUCT_ID, 1]], self::CA));
     }
@@ -368,9 +368,9 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
             ->assertJsonPath('calculated', 18372);
 
         // The calculated amount is accepted; manipulated prices and costs are ignored.
-        $this->placeOrder([[self::PRODUCT_ID, 2], [$this->mug, 1]], $calculated['amount'], 'po-ok', [
+        $this->ok($this->placeOrder([[self::PRODUCT_ID, 2], [$this->mug, 1]], $calculated['amount'], 'po-ok', [
             'shippingCost' => 0.01, 'discountAmount' => 99, 'manualDiscount' => 99,
-        ])->assertOk()->assertJsonPath('status', true);
+        ]))->assertJsonPath('status', true);
 
         $order = DB::table('orders')->where('is_draft', 0)->latest('id')->first();
         $this->assertEquals(183.72, (float) $order->total_amount);
@@ -387,9 +387,9 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
         $calculated = $this->calculate([[self::PRODUCT_ID, 1]], self::FLAT, self::US, $this->eur);
         $this->assertSame(7930, $calculated['amount']);
 
-        $this->placeOrder([[self::PRODUCT_ID, 1]], $calculated['amount'], 'po-eur', [
+        $this->ok($this->placeOrder([[self::PRODUCT_ID, 1]], $calculated['amount'], 'po-eur', [
             'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '5.000000'],
-        ])->assertOk()->assertJsonPath('status', true);
+        ]))->assertJsonPath('status', true);
 
         $order = DB::table('orders')->where('is_draft', 0)->latest('id')->first();
         $this->assertSame('EUR', $order->currency_code);
@@ -430,9 +430,9 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
         $this->assertEquals(9.0, $calculated['manualDiscount']);
         $this->assertEquals(70.30, $calculated['amountDecimal']);
 
-        $this->placeOrder([[self::PRODUCT_ID, 1]], $calculated['amount'], 'po-draft', [
+        $this->ok($this->placeOrder([[self::PRODUCT_ID, 1]], $calculated['amount'], 'po-draft', [
             'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => 0.9],
-        ])->assertOk()->assertJsonPath('status', true);
+        ]))->assertJsonPath('status', true);
         $this->assertEquals(70.30, (float) DB::table('orders')->where('is_draft', 0)->latest('id')->value('total_amount'));
     }
 
@@ -452,17 +452,24 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
         ]))->getData(true)['data'];
         $this->assertSame(15811, $calculated['amount']);
 
-        $this->postJson('/api/web/orders/place-order', [
+        $this->ok($this->postJson('/api/web/orders/place-order', [
             'paymentMethod' => 'Cash on delivery', 'paymentMethodCode' => 'cash_on_delivery',
             'email' => 'ada@example.test', 'isMultiAddress' => true,
             'amount' => $calculated['amount'],
             'selectedCurrency' => ['id' => $this->usd, 'exchangeRate' => 1],
             'destinations' => array_map(fn ($d) => $d + ['shippingCost' => 0.01], $destinations),
         ], ['X-Store-Hash' => self::STORE_HASH, 'Idempotency-Key' => 'po-multi'])
-            ->assertOk()->assertJsonPath('status', true);
+            )->assertJsonPath('status', true);
     }
 
     // ------------------------------------------------------------ helpers
+
+    private function ok($response)
+    {
+        $this->assertSame(200, $response->status(), $response->getContent());
+
+        return $response;
+    }
 
     private function calculate(array $lines, ?int $methodId = null, ?array $destination = null, ?int $currencyId = null, array $extra = []): array
     {
@@ -527,7 +534,11 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
         DB::table('store_payment_methods')->insert([
             'store_id' => self::STORE_ID, 'method_code' => 'cash_on_delivery', 'category' => 'offline',
             'display_name' => 'Cash on delivery', 'is_enabled' => true, 'is_configured' => true,
-            'available_currencies' => json_encode(['*']), 'configuration' => json_encode(['delivery_information' => 'Pay the courier.']),
+            'available_currencies' => json_encode(['*']), 'configuration' => json_encode([
+                'delivery_information' => 'Pay the courier.',
+                // Offered for EUR too (a non-default currency needs its own entry).
+                'currencySettings' => ['EUR' => ['isEnabled' => true, 'isConfigured' => true, 'delivery_information' => 'Pay the courier.']],
+            ]),
             'created_at' => now(), 'updated_at' => now(),
         ]);
     }

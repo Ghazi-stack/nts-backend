@@ -113,7 +113,9 @@ class ShippingRateService
         ];
 
         foreach ($methods as $method) {
-            $conditionSubtotal = $method->conditionSubtotal($subtotal, $discountedSubtotal, $rules['fixed_value']);
+            // Inputs only: the subtotal decides eligibility and ranges; it is
+            // never part of the charge.
+            $conditionSubtotal = $method->conditionSubtotal($subtotal, $discountedSubtotal);
 
             // Static methods, and carrier methods when no product needs a
             // carrier shipment (every product ships free or at its fixed cost).
@@ -129,8 +131,12 @@ class ShippingRateService
                 }
 
                 if ($methodCharge !== null) {
-                    $shippingBase = round($methodCharge + $rules['fixed_charge'], 2);
-                    $feeBase = $zone->handlingFee($shippingBase, $subtotal);
+                    // Charge = method charge + the fixed product charges this
+                    // method applies + the zone handling fee. Ship on my own
+                    // and Pickup in Store charge nothing at all.
+                    $fixedCharge = $method->chargesFixedProductShipping() ? $rules['fixed_charge'] : 0.0;
+                    $shippingBase = round($methodCharge + $fixedCharge, 2);
+                    $feeBase = $method->isNoChargeMethod() ? 0.0 : $zone->handlingFee($shippingBase);
                     $totalBase = round($shippingBase + $feeBase, 2);
 
                     try {
@@ -159,7 +165,7 @@ class ShippingRateService
                     // Split the converted total in the same proportions, so
                     // the parts always add up to the charged total.
                     $fee = $totalBase > 0 ? round($convertedRate * $feeBase / $totalBase, 2) : 0.0;
-                    $fixed = $totalBase > 0 ? round($convertedRate * $rules['fixed_charge'] / $totalBase, 2) : 0.0;
+                    $fixed = $totalBase > 0 ? round($convertedRate * $fixedCharge / $totalBase, 2) : 0.0;
 
                     $allRates[] = $this->withCharges([
                         'method_id'     => $method->id,
@@ -207,11 +213,12 @@ class ShippingRateService
             if ($fedexResult['success']) {
                 // Base-currency extras (fixed product charges, a fixed or
                 // subtotal-based handling fee) converted once per method.
-                $relativeFee = $zone->getAttribute('handling_fee_type') === 'per_method'
-                    && $zone->getAttribute('handling_fee_amount_type') === 'percentage';
+                // A percentage fee is a percentage of each service's own
+                // charge; a fixed fee is the same amount on every service.
+                $relativeFee = $zone->getAttribute('handling_fee_amount_type') === 'percentage';
                 try {
                     $fixed = $this->convertExtra($rules['fixed_charge'], $targetCurrency, $baseCurrency, $storeCurrencies);
-                    $absoluteFee = $relativeFee ? 0.0 : $this->convertExtra($zone->handlingFee(0.0, $subtotal), $targetCurrency, $baseCurrency, $storeCurrencies);
+                    $absoluteFee = $relativeFee ? 0.0 : $this->convertExtra($zone->handlingFee(0.0), $targetCurrency, $baseCurrency, $storeCurrencies);
                 } catch (\Throwable $e) {
                     Log::error('Shipping extras currency conversion failed', [
                         'method_id' => $method->id,
@@ -241,7 +248,7 @@ class ShippingRateService
                         }
                         $rate['currency'] = $targetCurrency;
                     }
-                    $fee = $relativeFee ? $zone->handlingFee($carrierCharge + $fixed, $subtotal) : $absoluteFee;
+                    $fee = $relativeFee ? $zone->handlingFee($carrierCharge + $fixed) : $absoluteFee;
 
                     $allRates[] = $this->withCharges(array_merge($rate, [
                         'method_id'   => $method->id,

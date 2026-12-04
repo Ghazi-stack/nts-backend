@@ -520,7 +520,7 @@ Product settings (Products API `freeShipping`, `fixedShippingCost`):
 | Product | Effect |
 | --- | --- |
 | `freeShipping: true` | Ships free: adds no weight, item count or charge to any method. Its price still counts in the order subtotal. |
-| `fixedShippingCost > 0` | Charged `fixedShippingCost x quantity` on every method (the `fixedProductCharge`). The method itself does not charge for it (no weight or item count). |
+| `fixedShippingCost > 0` | Charged `fixedShippingCost x quantity` (the `fixedProductCharge`) on every charging method, except a free-shipping method without `excludeFixedShippingProducts` (the whole cart ships free) and the no-charge methods (`custom_label`, `pickup_in_store`). The method itself does not charge for it (no weight or item count). Its price always counts in the order subtotal. |
 | Other products | Charged by the method. |
 
 If every product is free-shipping or fixed-cost, methods add no charge of their own (`methodCharge: 0`); a free-shipping minimum still applies. FedEx is then not called, and each connected FedEx method returns one rate with `serviceType: "fedex_realtime"`.
@@ -529,24 +529,26 @@ Method settings:
 
 | Setting | Effect |
 | --- | --- |
-| `freeShippingMinOrder` | Free shipping is offered only when the order subtotal (see below) reaches it. |
+| `freeShippingMinOrder` | Free shipping is offered only when the order subtotal (see below) reaches it: the threshold is inclusive (a subtotal equal to the minimum qualifies). |
 | `flatRateType` | `per_order`: charged once; `per_item`: multiplied by the number of method-charged items. |
-| `chargeShippingBy` + `ranges` | Range matched on the method-charged weight (`by_weight`) or the order subtotal (`by_order_total`). |
+| `chargeShippingBy` + `ranges` | Range matched on the method-charged weight (`by_weight`) or the order subtotal (`by_order_total`). A range matches `from <= value < upTo` ("up to, but not including"). Ranges without a numeric `upTo`/`cost`, or with `upTo <= from`, are ignored. |
 | `defaultShippingCost` + `rateDisplayType` | Used when no range matches: a fixed amount, or with `rateDisplayType: "percentage"` that percentage of the order subtotal. Without it the method is not offered when no range matches. |
 | `useDiscountedSubtotal` | The order subtotal used above is after the merchandise discount (coupon item discount and manual discount; never a shipping discount). |
-| `excludeFixedShippingProducts` | The order subtotal used above leaves out fixed-shipping-cost products (with their share of the discount). Their fixed charges are still added. |
+| `excludeFixedShippingProducts` | Free-shipping methods only: fixed-shipping-cost products are excluded from free shipping and still pay their fixed cost. Their prices still count toward `freeShippingMinOrder`. Without it, the free method ships the whole cart free. |
+
+`custom_label` ("ship on my own") and `pickup_in_store` (offered only when the method is active) are always `0`: no fixed product charges and no handling fee. The order subtotal is never added to any rate.
 
 Zone handling fee (zone settings):
 
 | `handlingFeeType` | `handlingFeeAmountType: fixed` | `handlingFeeAmountType: percentage` |
 | --- | --- | --- |
 | `none` | no fee | no fee |
-| `single` | the amount, on every method | that % of the shipment's merchandise subtotal, the same on every method |
+| `single` | the amount, on every method | that % of each method's shipping charge (method + fixed product charges) |
 | `per_method` | the amount, on every method | that % of each method's shipping charge (method + fixed product charges) |
 
-The fee is added once per shipment (per destination for multi-address orders), to every method including free shipping. A missing, zero or invalid configuration adds nothing. There is one fee amount per zone; per-method amounts are not stored.
+The fee is added once per shipment (per destination for multi-address orders), to every charging method. A fixed fee also applies to free shipping; a percentage fee of a free rate is 0. A missing, zero or invalid configuration adds nothing. There is one fee amount per zone; per-method amounts are not stored.
 
-Currency: configured amounts (method, fixed product, fixed handling fee) are in the store's base currency (USD) and are converted to the checkout currency; FedEx rates come in the checkout currency. A conversion failure returns `SHIPPING_CURRENCY_CONVERSION_FAILED` with no rates. Amounts are rounded to 2 decimals, and the parts always add up to `total_charge`.
+Currency: configured amounts (method, fixed product, fixed handling fee) are in the store's default currency and are converted to the checkout currency; FedEx rates come in the checkout currency. A conversion failure returns `SHIPPING_CURRENCY_CONVERSION_FAILED` with no rates. Amounts are rounded to 2 decimals, and the parts always add up to `total_charge`.
 
 ### 3.5 Saving the selected rate (storefront cart)
 
@@ -703,6 +705,7 @@ Re-request rates whenever the country, state or postcode changes. A different po
 - **camelCase API (breaking for response readers):** the dashboard shipping responses have camelCase keys only. That covers zones, methods, the origin address and FedEx configuration. **Checkout rates were restored to their established snake_case response** (section 3.2); only their requests also accept camelCase. The old snake_case response keys (`zone_type`, `is_active`, `shipping_methods`, `display_name`, `total_charge`, `method_id`, `created_at`, ...) are no longer returned. Zone `zip_ranges` is now returned as `zipCodes`. Clients must read the camelCase keys. Old snake_case request keys are still accepted.
 - **Not changed:** database columns, stored enum values, endpoints, and the Orders and Cart API **responses** (`/web/orders/*`, `/web/cart/*shipping-by-rate`). Those still use their existing keys. The cart save-rate request also accepts the camelCase rate keys (section 3.5).
 - **Shipping settings now affect the charge** (section 3.4): `useDiscountedSubtotal`, `excludeFixedShippingProducts`, `defaultShippingCost` / `rateDisplayType`, the zone handling-fee settings, and the product `freeShipping` / `fixedShippingCost` fields. Stores that configured these values will see different quotes. The rate response shape did not change: `total_charge` is the amount charged and includes every part; the breakdown is stored with the order (section 3.6).
+- **Shipping rule corrections (BigCommerce rules):** a percentage handling fee is now always a percentage of each method's own shipping charge (it was a percentage of the merchandise subtotal for `single` fees, which added the subtotal-based amount to every method, FedEx included); range upper bounds are exclusive; `excludeFixedShippingProducts` now means "fixed-cost products are not shipped free by a free-shipping method" and no longer removes their prices from the subtotal; `custom_label` and `pickup_in_store` are always `0`. Request and response keys did not change.
 - **Validation errors:** dashboard endpoints key them by the camelCase field (`zoneType`, `zipCodes`, `displayName`, `ranges.0.upTo`, `addressLine1`, …) even when legacy snake_case keys were sent. Checkout rates key them in snake_case (`destination.country_code`).
 - **Checkout when no shipping is available:** now HTTP 422 with `status: false` and `errorCode`, instead of HTTP 200 with `status: true` and `data.rates.success: false`. Success responses also gained `data.rates.zone.type`.
 - **Matching:**
