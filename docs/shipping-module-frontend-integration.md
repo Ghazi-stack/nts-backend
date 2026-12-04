@@ -565,7 +565,7 @@ Currency: configured amounts (method, fixed product, fixed handling fee) are in 
 ```json
 {
   "countryCode": "US", "state": "CA", "city": "Los Angeles", "zip": "90210",
-  "rate": { "methodId": 33, "serviceType": "flat_rate" },
+  "rate": { "methodId": 33, "serviceType": "flat_rate", "currency": "PKR" },
   "couponCode": "SAVE10"
 }
 ```
@@ -576,6 +576,7 @@ Currency: configured amounts (method, fixed product, fixed handling fee) are in 
 | `methodId` or `rate.methodId` | Required: the rate's `methodId`. Legacy `method_id` / `rate.method_id` accepted. Another store's method is rejected (422). |
 | `serviceType` / `rate.serviceType` | Needed for FedEx (several services per method). Legacy `service_type` accepted. |
 | `methodType`, `totalCharge` | Accepted for compatibility but ignored: the charge is the server quote. |
+| `currency` or `rate.currency` | The currency the rates were requested in (3.1), ISO 4217. Send the rate's `currency` back. When both are sent they must match (422 otherwise). Without it, the store default currency is used. |
 | `couponCode` | Optional, as in 3.1. |
 
 The whole rate object from 3.2 may be sent as `rate`. Response `201` (existing Cart API keys, unchanged):
@@ -587,12 +588,26 @@ The whole rate object from 3.2 may be sent as `rate`. Response `201` (existing C
   "data": {
     "id": 296, "storeId": 4, "cartIds": [10, 11], "method_id": 33,
     "country": "US", "state": "CA", "city": "Los Angeles", "zip": "90210",
-    "rate": { "method_id": 33, "service_type": "flat_rate", "method_type": "flat_rate", "total_charge": "8.00" }
+    "rate": {
+      "method_id": 13, "service_type": "FEDEX_GROUND", "method_type": "fedex_realtime",
+      "total_charge": 5300.47, "currency": "PKR", "chargeTotal": 19.14, "chargeCurrency": "USD"
+    }
   }
 }
 ```
 
-`GET /api/web/cart/get/shipping-by-rate` returns the same `data`. `rate.total_charge` is the full charge (handling fee included). Errors: `422` (validation, unavailable method, conversion failure) and `404` "Cart not found.".
+The saved rate is quoted exactly like the rates list (3.2), in the selected currency:
+
+| Key | Meaning |
+| --- | --- |
+| `total_charge` | Amount in `currency`, the one the shopper selected and saw (stored with 2 decimals). |
+| `currency` | The selected / display currency. |
+| `chargeTotal` | The quoted amount in `chargeCurrency`. |
+| `chargeCurrency` | The currency the order is charged in: the store default for a display-only currency, otherwise the same as `currency`. |
+
+The submitted amount is never used. Order calculate and order placement re-quote by `methodId` in the order's currency, so the saved amount is never converted a second time; a draft order's shipping cost is updated with the amount in the store default currency. Rates saved before this change have no `currency`, `chargeTotal` or `chargeCurrency` keys.
+
+`GET /api/web/cart/get/shipping-by-rate` returns the same `data`. `rate.total_charge` is the full charge (handling fee included). Errors: `422` (validation, unavailable method or FedEx service, currency mismatch, conversion failure) and `404` "Cart not found.".
 
 ### 3.6 Order placement
 

@@ -22,12 +22,16 @@ class CartShippingRate extends Model
         'zip',
         'service_type', // ← new
         'method_type',
-        'total_charge',
+        'total_charge',  // in `currency` (the selected/display currency)
+        'currency',
+        'charge_total',  // quoted amount in `charge_currency`
+        'charge_currency',
     ];
 
     protected $casts = [
         'cart_ids'     => 'array',
         'shipping_method_id' => 'integer',
         'total_charge' => 'float',
+        'charge_total' => 'float',
     ];
 }

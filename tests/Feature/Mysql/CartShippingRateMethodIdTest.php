@@ -114,7 +114,11 @@ class CartShippingRateMethodIdTest extends MysqlIntegrationTestCase
         foreach (['id', 'storeId', 'cartIds', 'country', 'state', 'city', 'zip'] as $key) {
             $this->assertArrayHasKey($key, $fetched);
         }
-        $this->assertSame(['method_id', 'service_type', 'method_type', 'total_charge'], array_keys($fetched['rate']));
+        // Existing rate keys first; the currency of the amount is added.
+        $this->assertSame(
+            ['method_id', 'service_type', 'method_type', 'total_charge', 'currency', 'chargeTotal', 'chargeCurrency'],
+            array_keys($fetched['rate'])
+        );
 
         $this->assertOrderCalculateMatches($fetched['method_id']);
     }

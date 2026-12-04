@@ -9806,7 +9806,10 @@ class OrderController extends Controller
                     ?? $rate?->total_charge
                     ?? $order->shipping_cost,
 
+                // The currency of the total_charge above: the saved rate's
+                // when the amount comes from it.
                 'currency'      => $savedShipping['currency']
+                    ?? (isset($savedShipping['total_charge']) ? null : $rate?->currency)
                     ?? 'USD',
 
                 'transit_days'  => $savedShipping['transit_days']

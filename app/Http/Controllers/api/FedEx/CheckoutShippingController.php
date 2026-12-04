@@ -1452,42 +1452,14 @@ class CheckoutShippingController extends Controller
      */
     private function resolveShippingCurrencies($storeId, string $currency): array
     {
-        try {
-            return $this->findShippingCurrencies($storeId, $currency);
-        } catch (\Throwable $e) {
-            // Currency lookup must never block shipping rates: keep the old behaviour.
-            Log::warning('Shipping currency lookup failed', ['store_id' => $storeId, 'currency' => $currency, 'error' => $e->getMessage()]);
-            return [$currency, null, null];
-        }
-    }
-
-    private function findShippingCurrencies($storeId, string $currency): array
-    {
-        $selected = \App\Models\Currency::where('store_id', $storeId)
-            ->where('code', $currency)
-            ->where('enabled', true)
-            ->first();
-
-        if (!$selected || !$selected->isDisplayOnly()) {
-            return [$currency, null, null];
-        }
-
-        $default = \App\Models\Currency::where('store_id', $storeId)
-            ->where('is_default', true)
-            ->where('enabled', true)
-            ->first();
-
-        if (!$default) {
-            return [$currency, null, null];
-        }
-
-        return [$default->code, $selected, $default];
+        return app(\App\Services\Shipping\ShippingDisplayCurrency::class)->resolve($storeId, $currency);
     }
 
     /**
      * Convert charge-currency rates to the display currency with the store's
      * saved rate (same rate the order and order-detail use). The charged
-     * amount stays available in chargeTotal / chargeCurrency.
+     * amount stays available in chargeTotal / chargeCurrency. The saved cart
+     * rate applies the same conversion (ShippingDisplayCurrency).
      */
     private function convertRatesForDisplay($rates, \App\Models\Currency $display, \App\Models\Currency $charge)
     {
@@ -1495,24 +1467,11 @@ class CheckoutShippingController extends Controller
             return $rates;
         }
 
-        $chargeRate = (float) $charge->exchange_rate > 0 ? (float) $charge->exchange_rate : 1.0;
-        $ratio = (float) $display->exchange_rate / $chargeRate;
-        $decimals = (int) ($display->decimal_places ?? 2);
-
-        $rates['rates'] = array_map(function ($rate) use ($display, $charge, $ratio, $decimals) {
-            if (!is_array($rate) || !isset($rate['total_charge'])) {
-                return $rate;
-            }
-
-            $chargeTotal = (float) $rate['total_charge'];
-
-            $rate['chargeTotal'] = $chargeTotal;
-            $rate['chargeCurrency'] = $charge->code;
-            $rate['total_charge'] = round($chargeTotal * $ratio, $decimals);
-            $rate['currency'] = $display->code;
-
-            return $rate;
-        }, $rates['rates']);
+        $converter = app(\App\Services\Shipping\ShippingDisplayCurrency::class);
+        $rates['rates'] = array_map(
+            fn ($rate) => is_array($rate) ? $converter->convertRate($rate, $display, $charge) : $rate,
+            $rates['rates']
+        );
 
         $rates['isDisplayOnlyCurrency'] = true;
         $rates['chargeCurrency'] = $charge->code;

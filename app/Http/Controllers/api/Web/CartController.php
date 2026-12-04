@@ -2508,9 +2508,29 @@ class CartController extends Controller
                 'rate.method_type' => 'nullable|string',
                 'rate.total_charge' => 'nullable|numeric',
                 'rate.method_id' => 'required_without:method_id|integer|min:1',
+                // Currency the rate was requested and shown in (the rates
+                // request's currency); top level or inside rate.
+                'currency' => 'nullable|string|size:3',
+                'rate.currency' => 'nullable|string|size:3',
                 // Optional, for methods that use the discounted subtotal.
                 'couponCode' => 'nullable|string|max:255',
             ]);
+
+            $topCurrency = isset($validated['currency']) ? strtoupper($validated['currency']) : null;
+            $rateCurrencyInput = data_get($validated, 'rate.currency');
+            $rateCurrencyInput = is_string($rateCurrencyInput) ? strtoupper($rateCurrencyInput) : null;
+            if ($topCurrency !== null && $rateCurrencyInput !== null && $topCurrency !== $rateCurrencyInput) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Validation failed',
+                    'errors'  => ['currency' => ['The currency does not match the selected rate\'s currency.']],
+                ], 422);
+            }
+            $displayCurrencies = app(\App\Services\Shipping\ShippingDisplayCurrency::class);
+            // Without a currency: the store default (the old fallback was USD).
+            $selectedCurrency = $topCurrency
+                ?? $rateCurrencyInput
+                ?? strtoupper((string) ($displayCurrencies->defaultCurrency($storeId)?->code ?: 'USD'));
 
             // The method must be one of this store's shipping methods.
             $requestedMethodId = $validated['method_id']
@@ -2595,10 +2615,14 @@ class CartController extends Controller
                 ->get(['product_id', 'quantity'])
                 ->map(fn ($item) => ['product_id' => (int) $item->product_id, 'quantity' => (int) $item->quantity])
                 ->all();
+            // Quote exactly as the rates endpoint does: a display-only
+            // currency is quoted in the store default and converted for
+            // display; any other currency is quoted directly.
+            [$quoteCurrency, $displayCurrency, $chargeCurrency] = $displayCurrencies->resolve($storeId, $selectedCurrency);
             try {
                 $matchedRate = app(\App\Services\CheckoutShippingQuoteService::class)->quote(
                     (int) $storeId,
-                    strtoupper((string) ($request->input('currency') ?: 'USD')),
+                    $quoteCurrency,
                     $cartItemsForQuote,
                     $destination,
                     $shippingMethodId,
@@ -2617,7 +2641,18 @@ class CartController extends Controller
             }
             $serviceType = $matchedRate['service_type'] ?? $serviceType;
             $methodType = $matchedRate['method_type'] ?? $methodType;
+            // The server quote, never the submitted amount: total_charge in
+            // the selected currency, chargeTotal in the charge currency.
+            $quotedTotal = (float) $matchedRate['total_charge'];
+            if ($displayCurrency && $chargeCurrency) {
+                $matchedRate = $displayCurrencies->convertRate($matchedRate, $displayCurrency, $chargeCurrency);
+            }
             $totalCharge = (float) $matchedRate['total_charge'];
+            $currencyFields = [
+                'currency'        => strtoupper((string) ($matchedRate['currency'] ?? $quoteCurrency)),
+                'charge_total'    => $quotedTotal,
+                'charge_currency' => strtoupper($chargeCurrency?->code ?? $quoteCurrency),
+            ];
 
             /*
             |--------------------------------------------------------------------------
@@ -2671,19 +2706,27 @@ class CartController extends Controller
                 'method_type'  => $methodType,
                 'total_charge' => (float) ($totalCharge ?? 0),
             ];
+            if ($this->cartShippingRateHasCurrency()) {
+                $shippingData += $currencyFields;
+            }
 
             if ($shippingRate) {
                 $shippingRate->update($shippingData);
             } else {
                 $shippingRate = CartShippingRate::create($shippingData);
             }
+            // Return the stored values (column precision), as the GET does.
+            $shippingRate->refresh();
 
             if (!empty($quoteToken) && $user) {
+                // The draft order is totalled in the store default currency
+                // (product prices): pass the charge amount in that currency,
+                // never the display amount.
                 $this->syncDraftShippingToOrder(
                     $storeId,
                     $user,
                     $quoteToken,
-                    (float) ($shippingRate->total_charge ?? 0)
+                    $this->defaultCurrencyAmount((int) $storeId, $quotedTotal, $currencyFields['charge_currency'])
                 );
             }
 
@@ -2900,6 +2943,20 @@ class CartController extends Controller
     {
         $methodId = $shippingRate->shipping_method_id;
 
+        $rate = [
+            'method_id'    => $methodId,
+            'service_type' => $shippingRate->service_type,
+            'method_type'  => $shippingRate->method_type,
+            'total_charge' => $shippingRate->total_charge,
+        ];
+        // Currency of total_charge and the charged amount, as in the rates
+        // list. Absent for rates saved before the currency was recorded.
+        if ($shippingRate->currency) {
+            $rate['currency'] = $shippingRate->currency;
+            $rate['chargeTotal'] = $shippingRate->charge_total;
+            $rate['chargeCurrency'] = $shippingRate->charge_currency;
+        }
+
         return [
             'id'        => $shippingRate->id,
             'storeId'   => $shippingRate->store_id,
@@ -2909,13 +2966,34 @@ class CartController extends Controller
             'state'     => $shippingRate->state,
             'city'      => $shippingRate->city,
             'zip'       => $shippingRate->zip,
-            'rate'      => [
-                'method_id'    => $methodId,
-                'service_type' => $shippingRate->service_type,
-                'method_type'  => $shippingRate->method_type,
-                'total_charge' => $shippingRate->total_charge,
-            ],
+            'rate'      => $rate,
         ];
+    }
+
+    /** Whether this tenant's cart_shipping_rates has the currency columns (migration applied). */
+    private function cartShippingRateHasCurrency(): bool
+    {
+        return \Illuminate\Support\Facades\Schema::connection('tenant')
+            ->hasColumns('cart_shipping_rates', ['currency', 'charge_total', 'charge_currency']);
+    }
+
+    /**
+     * An amount in the store default currency: unchanged when it already is,
+     * else converted with the store's saved exchange rates. Unchanged when
+     * either currency is not set up for the store.
+     */
+    private function defaultCurrencyAmount(int $storeId, float $amount, ?string $currencyCode): float
+    {
+        $default = app(\App\Services\Shipping\ShippingDisplayCurrency::class)->defaultCurrency($storeId);
+        if (!$default || !$currencyCode || strtoupper((string) $default->code) === strtoupper($currencyCode)) {
+            return $amount;
+        }
+
+        $source = \App\Models\Currency::where('store_id', $storeId)->where('code', strtoupper($currencyCode))->first();
+
+        return $source
+            ? (float) app(\App\Services\CurrencyConverter::class)->between($amount, $source, $default)
+            : $amount;
     }
 
 
