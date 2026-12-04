@@ -203,7 +203,7 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
             'destination' => self::DEST,
             'selectedCurrency' => ['id' => $this->currencyId, 'exchangeRate' => 1],
             'products' => [['product_id' => $this->widgetId, 'quantity' => 1], ['product_id' => $this->fixedId, 'quantity' => 1]],
-        ], ['X-Store-Hash' => 'store-abcdefghijkl', 'Idempotency-Key' => 'shipping-snapshot-1']);
+        ], ['X-Store-Hash' => 'store-abcdefghijkl', 'X-Session-ID' => 'shipping-guest-session', 'Idempotency-Key' => 'shipping-snapshot-1']);
         $response->assertOk()->assertJsonPath('status', true);
 
         $order = DB::table('orders')->first();

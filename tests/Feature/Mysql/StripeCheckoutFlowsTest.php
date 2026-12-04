@@ -157,6 +157,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame('pi_ok', $payment->stripe_session_id);
         $this->assertNull($payment->stripe_account_id);
         $this->assertSame('authorized', $payment->payment_status);
+        $this->assertSame('guest-session-from-test', DB::table('orders')->value('session_id'));
         $this->assertSame('Awaiting Payment', DB::table('orders')->value('status'));
         $this->assertSame(9, (int) DB::table('products')->value('current_stock'));
     }
@@ -510,6 +511,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $this->assertSame(200, $response->status(), $response->getContent());
         $this->assertTrue($response->getData(true)['status']);
+        $this->assertNull(DB::table('orders')->value('session_id'), 'Dashboard orders must not inherit a guest session.');
         $payment = DB::table('payments')->first();
         $this->assertSame('acct_gb', $payment->stripe_account_id);
         $this->assertSame('authorized', $payment->payment_status);
@@ -626,6 +628,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $this->assertSame(200, $response->status(), $response->getContent());
         $payment = DB::table('payments')->first();
+        $this->assertNull(DB::table('orders')->value('session_id'), 'New-customer dashboard orders must not inherit a guest session.');
         $this->assertNull($payment->stripe_account_id);
         $this->assertSame('authorized', $payment->payment_status);
         $this->assertNull($this->stripeApi->stripeAccountHeaderFor(1));
@@ -654,7 +657,10 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         if ($send) {
             $payload['paymentMethodId'] = $paymentMethodId;
         }
-        $response = $this->postJson('/api/web/orders/place-order', $payload, ['X-Store-Hash' => self::STORE_HASH]);
+        $response = $this->postJson('/api/web/orders/place-order', $payload, [
+            'X-Store-Hash' => self::STORE_HASH,
+            'X-Session-ID' => 'guest-session-from-test',
+        ]);
 
         $response->assertOk()
             ->assertJsonPath('status', true)
@@ -1129,6 +1135,53 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame(0, $this->stripeRequestCount('POST', '/v1/customers'));
     }
 
+    public function test_guest_order_session_header_is_normalized_and_controls_order_detail_access(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'), headers: [
+            'X-Session-ID' => '  "guest-session-normalized"  ',
+        ])->assertOk();
+
+        $orderNumber = DB::table('orders')->value('order_number');
+        $this->assertSame('guest-session-normalized', DB::table('orders')->value('session_id'));
+        $this->getJson('/api/web/order-detail?orderId=' . $orderNumber, [
+            'X-Store-Hash' => self::STORE_HASH,
+            'X-Session-ID' => 'guest-session-normalized',
+        ])->assertOk()->assertJsonPath('status', true);
+        $this->getJson('/api/web/order-detail?orderId=' . $orderNumber, [
+            'X-Store-Hash' => self::STORE_HASH,
+            'X-Session-ID' => 'another-guest-session',
+        ])->assertNotFound();
+    }
+
+    public function test_guest_order_requires_a_valid_session_header_before_writing_or_charging(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'), headers: [
+            'X-Session-ID' => '   "  ',
+        ])->assertStatus(422)->assertJsonValidationErrors('sessionId');
+
+        $this->assertSame(0, DB::table('orders')->count());
+        $this->assertSame(0, DB::table('payments')->count());
+        $this->assertSame([], $this->stripeApi->requests);
+    }
+
+    public function test_authenticated_order_does_not_store_the_guest_session_header(): void
+    {
+        $this->customerWithUser('ada@example.test');
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_ok', 'requires_capture'));
+
+        $this->placeOrder()->assertOk();
+
+        $order = DB::table('orders')->first();
+        $this->assertSame((int) DB::table('users')->where('email', 'ada@example.test')->value('id'), (int) $order->user_id);
+        $this->assertNull($order->session_id);
+    }
+
     // ================================================================
     // Stripe Checkout Sessions
     // ================================================================
@@ -1209,6 +1262,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame(9, (int) DB::table('products')->value('current_stock'));
         $pending = DB::table('stripe_checkout_sessions')->first();
         $this->assertSame(['completed', (int) DB::table('orders')->value('id'), 'pi_gb'], [$pending->status, (int) $pending->order_id, $pending->payment_intent_id]);
+        $this->assertSame('guest-session-from-test', DB::table('orders')->value('session_id'));
         $this->assertNull($pending->payload);
 
         // Retried place-order and a late webhook return the same order.
@@ -1233,6 +1287,8 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject())->assertOk();
         $this->assertSame(1, DB::table('orders')->count());
+        $this->assertSame('guest-session-from-test', DB::table('stripe_checkout_sessions')->value('cart_session_id'));
+        $this->assertSame('guest-session-from-test', DB::table('orders')->value('session_id'));
         $orderNumber = DB::table('orders')->value('order_number');
         $this->assertSame('cs_test_1', DB::table('payments')->value('stripe_checkout_session_id'));
         $this->assertSame('completed', DB::table('stripe_checkout_sessions')->value('status'));
@@ -1379,7 +1435,10 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
     private function createSession(array $overrides = [], ?int $currencyId = null)
     {
-        return $this->postJson('/api/web/checkout/stripe-session', $this->sessionPayload($overrides, $currencyId), ['X-Store-Hash' => self::STORE_HASH]);
+        return $this->postJson('/api/web/checkout/stripe-session', $this->sessionPayload($overrides, $currencyId), [
+            'X-Store-Hash' => self::STORE_HASH,
+            'X-Session-ID' => 'guest-session-from-test',
+        ]);
     }
 
     private function sessionObject(array $overrides = []): array
@@ -1495,6 +1554,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $order = DB::table('orders')->first();
         $this->assertNotNull($order, 'The offline order was not saved.');
         $this->assertSame('1001', (string) $order->order_number);
+        $this->assertSame('guest-session-from-test', $order->session_id);
         $this->assertSame('Awaiting Payment', $order->status);
         $this->assertSame(0, (int) $order->is_draft);
         $this->assertSame(1, DB::table('order_items')->where('order_id', $order->id)->count());
@@ -1505,7 +1565,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame([], $this->stripeApi->requests, 'An offline order must not call Stripe.');
     }
 
-    private function placeOrder(array $overrides = [], string $idempotencyKey = 'checkout-attempt-1')
+    private function placeOrder(array $overrides = [], string $idempotencyKey = 'checkout-attempt-1', array $headers = [])
     {
         return $this->postJson('/api/web/orders/place-order', array_replace([
             'paymentMethodId' => 'pm_card',
@@ -1526,16 +1586,18 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             'destination' => ['country_code' => 'GB'],
             'selectedCurrency' => ['id' => $this->usdId, 'exchangeRate' => 1],
             'products' => [['product_id' => $this->productId, 'quantity' => 1]],
-        ], $overrides), [
+        ], $overrides), array_replace([
             'X-Store-Hash' => self::STORE_HASH,
+            'X-Session-ID' => 'guest-session-from-test',
             'Idempotency-Key' => $idempotencyKey,
-        ]);
+        ], $headers));
     }
 
     private function dashboard(string $action, array $payload)
     {
         $request = Request::create('/api/dashboard/orders', 'POST', $payload);
         $request->headers->set('Idempotency-Key', 'dashboard-attempt-1');
+        $request->headers->set('X-Session-ID', 'unrelated-dashboard-session');
         $request->attributes->set('resolved_store', DB::connection('central')->table('stores')->where('id', 1)->first());
         $this->app->instance('request', $request);
 

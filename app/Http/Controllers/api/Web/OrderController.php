@@ -4387,6 +4387,13 @@ class OrderController extends Controller
         ]);
     }
 
+    private function normalizeGuestSessionId(?string $sessionId): ?string
+    {
+        $sessionId = trim((string) $sessionId, " \t\n\r\0\x0B\"'");
+
+        return $sessionId === '' ? null : $sessionId;
+    }
+
    public function store(Request $request)
     {
         // Stripe Checkout Session flow: the order comes from the payload
@@ -4394,6 +4401,28 @@ class OrderController extends Controller
         // changes (PaymentIntent and offline checkout).
         if ($this->checkoutSessionStage === null && $request->filled('checkoutSessionId')) {
             return $this->completeStripeCheckoutSession($request);
+        }
+
+        // A guest checkout must carry the same stable identifier used for its
+        // cart. Stripe Checkout Session webhooks replay this header from the
+        // tenant's pending-checkout record before calling this method.
+        $currentUser = $request->user('sanctum') ?? auth('sanctum')->user();
+        if (!$currentUser && $request->bearerToken()) {
+            $token = \Laravel\Sanctum\PersonalAccessToken::findToken($request->bearerToken());
+            $currentUser = $token?->tokenable;
+        }
+
+        $sessionId = $this->normalizeGuestSessionId($request->header('X-Session-ID'));
+        if (!$currentUser) {
+            validator(
+                ['sessionId' => $sessionId],
+                ['sessionId' => ['required', 'string', 'max:255', 'regex:/\A[^\x00-\x20\x7F]+\z/D']]
+            )->validate();
+        }
+        if ($sessionId !== null) {
+            $request->headers->set('X-Session-ID', $sessionId);
+        } else {
+            $request->headers->remove('X-Session-ID');
         }
 
         try {
@@ -4762,13 +4791,6 @@ class OrderController extends Controller
             // only trusted source of a manual discount (ECOMAPI-05).
 
             $orderEmail = strtolower(trim($validated['email']));
-            $currentUser = $request->user('sanctum') ?? auth('sanctum')->user();
-
-            if (!$currentUser && $request->bearerToken()) {
-                $sanctumToken = \Laravel\Sanctum\PersonalAccessToken::findToken($request->bearerToken());
-                $currentUser = $sanctumToken?->tokenable;
-            }
-
             $currentQuoteToken = null;
             $existingDraft = null;
 
@@ -5200,6 +5222,9 @@ class OrderController extends Controller
             $totalOrderAmount = 0;
 
             $commonOrderFields = [
+                // Existing drafts keep their original context. New authenticated
+                // orders stay unassociated with a guest session.
+                'session_id'                    => $existingDraft?->session_id ?? ($currentUser ? null : $sessionId),
                 'ip_address'                    => $validated['ipAddress'] ?? $request->ip(),
                 'order_place_country'           => $validated['orderPlaceCountry'] ?? null,
                 'is_save_address_for_shipping'  => $validated['isSaveAddressForShipping'] ?? false,

@@ -458,8 +458,12 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
             'amount' => $calculated['amount'],
             'selectedCurrency' => ['id' => $this->usd, 'exchangeRate' => 1],
             'destinations' => array_map(fn ($d) => $d + ['shippingCost' => 0.01], $destinations),
-        ], ['X-Store-Hash' => self::STORE_HASH, 'Idempotency-Key' => 'po-multi'])
+        ], ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'order-calc-guest-session', 'Idempotency-Key' => 'po-multi'])
             )->assertJsonPath('status', true);
+        $this->assertSame(
+            ['order-calc-guest-session', 'order-calc-guest-session'],
+            DB::table('orders')->orderBy('id')->pluck('session_id')->all()
+        );
     }
 
     // ------------------------------------------------------------ helpers
@@ -510,7 +514,7 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
             'destination' => self::US,
             'selectedCurrency' => ['id' => $this->usd, 'exchangeRate' => 1],
             'products' => array_map(fn ($l) => ['product_id' => $l[0], 'quantity' => $l[1]], $lines),
-        ], ['X-Store-Hash' => self::STORE_HASH, 'Idempotency-Key' => $idempotencyKey]);
+        ], ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'order-calc-guest-session', 'Idempotency-Key' => $idempotencyKey]);
     }
 
     /** @return int[] method ids offered for these lines, cheapest first */
