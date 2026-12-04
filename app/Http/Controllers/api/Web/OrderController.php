@@ -481,26 +481,205 @@ class OrderController extends Controller
         }
     }
 
+    // public function detail(Request $request)
+    // {
+    //     try {
+
+    //         $request->validate([
+    //             'orderId' => 'required|string',
+    //             'email'   => 'nullable|email',
+    //         ]);
+
+    //         // Order numbers are sequential and guessable: a signed-in shopper
+    //         // sees only their own orders; anyone else must also give the
+    //         // email on the order (as track-order requires).
+    //         $shopper = auth('sanctum')->user();
+            
+    //         $email = strtolower(trim((string) $request->input('email', '')));
+    //         if (!$shopper && $email === '') {
+    //             return response()->json([
+    //                 'status' => false,
+    //                 'message' => 'Order not found.',
+    //             ], 404);
+    //         }
+
+    //         $storeId = current_store_id();
+
+    //         if (!$storeId) {
+    //             return response()->json([
+    //                 'status' => false,
+    //                 'message' => 'Store not found or unauthorized.',
+    //             ], 403);
+    //         }
+
+    //         $order = Order::with([
+    //             'items.product.images',
+    //             'items.product.brand',
+    //             'items.product.categories.parent',
+    //             'items.product.content',
+    //             'items.product.seo',
+    //             'items.product.identifiers',
+    //             'items.product.reviews.user',
+    //             'customer',
+    //             'billingInformation',
+    //             'payment',
+    //         ])
+    //             ->withCount('messages')
+    //             ->where('store_id', $storeId)
+    //             ->where('is_draft', 0)
+    //             ->where('order_number', $request->orderId)
+    //             ->when($shopper, fn ($q) => $q->where('user_id', $shopper->id))
+    //             ->when(!$shopper, fn ($q) => $q->whereHas('billingInformation', fn ($b) => $b->whereRaw('LOWER(email) = ?', [$email])))
+    //             ->first();
+
+    //         if (!$order) {
+    //             return response()->json([
+    //                 'status' => false,
+    //                 'message' => 'Order not found.',
+    //             ], 404);
+    //         }
+
+    //         // ===== ORDER CALCULATION MATCH =====
+    //         $calculation = \App\Models\OrderCalculation::where('order_id', $request->orderId)
+    //             ->where('store_id', $storeId)
+    //             ->latest()
+    //             ->first();
+    //         // ===================================
+
+    //         // ===== DISPLAY CURRENCY (BigCommerce display-only) =====
+    //         // The order is charged/stored in currency_code. If the shopper
+    //         // browsed in a display-only currency, show the same values they
+    //         // saw at checkout. Legacy orders fall back to the charged currency.
+    //         $chargeRate = (float) ($order->exchange_rate ?: 1);
+    //         $displayCode = $order->display_currency_code ?: $order->currency_code;
+    //         $displaySymbol = $order->display_currency_symbol ?: $order->currency_symbol;
+    //         $displayRate = $order->display_exchange_rate !== null
+    //             ? (float) $order->display_exchange_rate
+    //             : $chargeRate;
+    //         $isDisplayOnlyCurrency = $displayCode !== $order->currency_code;
+    //         $displayRatio = ($isDisplayOnlyCurrency && $chargeRate > 0) ? $displayRate / $chargeRate : 1.0;
+    //         $displayDecimals = (int) (\App\Models\Currency::where('store_id', $storeId)
+    //             ->where('code', $displayCode)
+    //             ->value('decimal_places') ?? 2);
+    //         $toDisplay = fn($amount) => $amount === null
+    //             ? null
+    //             : round((float) $amount * $displayRatio, $displayDecimals);
+    //         // =======================================================
+
+    //         return response()->json([
+    //             'status' => true,
+    //             'message' => 'Order retrieved successfully.',
+    //             'data' => [
+
+    //                 'id' => $order->public_id,
+    //                 'orderNumber' => $order->order_number,
+    //                 'status' => $order->status,
+    //                 'shippingCost' => $order->shipping_cost,
+    //                 'staffNotes' => null, // internal merchant notes are not shown to shoppers
+    //                 'trackingNumber' => $order->tracking_number,
+    //                 'shippedAt' => $order->shipped_at,
+    //                 'discountAmount' => $order->discountAmount,
+    //                 'manualDiscount' => $order->manual_discount,
+    //                 'couponCode'     => $order->coupon_code,
+    //                 'totalAmount' => $order->total_amount,
+    //                 'amountDecimal' => $calculation ? (float) $calculation->amount_decimal : null,  // ← yeh add kiya
+    //                 'currencyCode' => $order->currency_code,
+    //                 'currencySymbol' => $order->currency_symbol,
+    //                 'exchangeRate' => $order->exchange_rate,
+    //                 'displayCurrencyCode' => $displayCode,
+    //                 'displayCurrencySymbol' => $displaySymbol,
+    //                 'displayExchangeRate' => number_format($displayRate, 6, '.', ''),
+    //                 'isDisplayOnlyCurrency' => $isDisplayOnlyCurrency,
+    //                 'displayTotalAmount' => $toDisplay($order->total_amount),
+    //                 'displayShippingCost' => $toDisplay($order->shipping_cost),
+    //                 'createdAt' => $order->created_at,
+    //                 'updatedAt' => $order->updated_at,
+
+    //                 // order table ka JSON column — poora array/object yahan aayega
+    //                 'billingAddress' => $order->billing_address,
+
+    //                 'customer' => $order->customer ? [
+    //                     'id' => $order->customer->id,
+    //                     'storeId' => $order->customer->store_id,
+    //                     'firstName' => $order->customer->first_name,
+    //                     'lastName' => $order->customer->last_name,
+    //                     'companyName' => $order->customer->company_name,
+    //                     'email' => $order->customer->email,
+    //                     'customerGroup' => $order->customer->customer_group,
+    //                     'phone' => $order->customer->phone,
+    //                     'storeCredit' => $order->customer->store_credit,
+    //                     'receiveReviewEmails' => (bool) $order->customer->receive_review_emails,
+    //                     'forcePasswordReset' => (bool) $order->customer->force_password_reset,
+    //                     'taxExemptCode' => $order->customer->tax_exempt_code,
+    //                     'country' => $order->customer->country,
+    //                     'addressLine1' => $order->customer->address_line_1,
+    //                     'addressLine2' => $order->customer->address_line_2,
+    //                     'state' => $order->customer->state,
+    //                     'createdAt' => $order->customer->created_at,
+    //                     'updatedAt' => $order->customer->updated_at,
+    //                 ] : null,
+
+    //                 'products' => $order->items
+    //                     ->filter(fn($item) => $item->product)
+    //                     ->map(function ($item) use ($order, $toDisplay) {
+
+    //                         $override = \App\Models\OrderCartItemProduct::query()
+    //                             ->where('order_id', $order->id)
+    //                             ->where('product_id', $item->product_id)
+    //                             ->latest('id')
+    //                             ->first();
+
+    //                         $qty   = $override ? $override->qty : $item->quantity;
+    //                         $price = $override ? $override->price : $item->price;
+
+    //                         $product = (new ProductResource($item->product))->toArray(request());
+
+    //                         $product['quantity'] = $qty;
+    //                         $product['price']    = $price;
+    //                         $product['displayPrice'] = $toDisplay($price);
+
+    //                         return $product;
+    //                     })->values(),
+
+    //             ],
+    //         ]);
+    //     } catch (Exception $e) {
+
+    //         return response()->json([
+    //             'status' => false,
+    //             'message' => 'Failed to retrieve order.',
+    //             'error' => $e->getMessage(),
+    //         ], 500);
+    //     }
+    // }
+
+
     public function detail(Request $request)
     {
         try {
-
             $request->validate([
                 'orderId' => 'required|string',
                 'email'   => 'nullable|email',
             ]);
 
-            // Order numbers are sequential and guessable: a signed-in shopper
-            // sees only their own orders; anyone else must also give the
-            // email on the order (as track-order requires).
-            // $shopper = auth('sanctum')->user();
-            // $email = strtolower(trim((string) $request->input('email', '')));
-            // if (!$shopper && $email === '') {
-            //     return response()->json([
-            //         'status' => false,
-            //         'message' => 'Order not found.',
-            //     ], 404);
-            // }
+            $shopper = auth('sanctum')->user();
+
+            // Normalize guest session ID.
+            $sessionId = trim(
+                (string) $request->header('X-Session-ID', ''),
+                " \t\n\r\0\x0B\"'"
+            );
+
+            // Normalize guest email.
+            $email = strtolower(trim((string) $request->input('email', '')));
+
+            // Guests must provide either a session ID or email.
+            if (!$shopper && empty($sessionId) && empty($email)) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Order not found.',
+                ], 404);
+            }
 
             $storeId = current_store_id();
 
@@ -511,7 +690,7 @@ class OrderController extends Controller
                 ], 403);
             }
 
-            $order = Order::with([
+            $orderQuery = Order::with([
                 'items.product.images',
                 'items.product.brand',
                 'items.product.categories.parent',
@@ -526,10 +705,24 @@ class OrderController extends Controller
                 ->withCount('messages')
                 ->where('store_id', $storeId)
                 ->where('is_draft', 0)
-                ->where('order_number', $request->orderId)
-                ->when($shopper, fn ($q) => $q->where('user_id', $shopper->id))
-                ->when(!$shopper, fn ($q) => $q->whereHas('billingInformation', fn ($b) => $b->whereRaw('LOWER(email) = ?', [$email])))
-                ->first();
+                ->where('order_number', $request->orderId);
+
+            // Authorization:
+            // Authenticated shopper: own orders only.
+            // Guest with session ID: order associated with that session.
+            // Legacy guest: billing email must match.
+            if ($shopper) {
+                $orderQuery->where('user_id', $shopper->id);
+            } elseif (!empty($sessionId)) {
+                $orderQuery->where('session_id', $sessionId);
+            } else {
+                $orderQuery->whereHas(
+                    'billingInformation',
+                    fn ($b) => $b->whereRaw('LOWER(email) = ?', [$email])
+                );
+            }
+
+            $order = $orderQuery->first();
 
             if (!$order) {
                 return response()->json([
@@ -539,7 +732,11 @@ class OrderController extends Controller
             }
 
             // ===== ORDER CALCULATION MATCH =====
-            $calculation = \App\Models\OrderCalculation::where('order_id', $request->orderId)
+            // Use the public order number as requested.
+            $calculation = \App\Models\OrderCalculation::where(
+                'order_id',
+                $order->order_number
+            )
                 ->where('store_id', $storeId)
                 ->latest()
                 ->first();
@@ -549,20 +746,32 @@ class OrderController extends Controller
             // The order is charged/stored in currency_code. If the shopper
             // browsed in a display-only currency, show the same values they
             // saw at checkout. Legacy orders fall back to the charged currency.
+
             $chargeRate = (float) ($order->exchange_rate ?: 1);
+
             $displayCode = $order->display_currency_code ?: $order->currency_code;
             $displaySymbol = $order->display_currency_symbol ?: $order->currency_symbol;
+
             $displayRate = $order->display_exchange_rate !== null
                 ? (float) $order->display_exchange_rate
                 : $chargeRate;
+
             $isDisplayOnlyCurrency = $displayCode !== $order->currency_code;
-            $displayRatio = ($isDisplayOnlyCurrency && $chargeRate > 0) ? $displayRate / $chargeRate : 1.0;
-            $displayDecimals = (int) (\App\Models\Currency::where('store_id', $storeId)
-                ->where('code', $displayCode)
-                ->value('decimal_places') ?? 2);
-            $toDisplay = fn($amount) => $amount === null
+
+            $displayRatio = ($isDisplayOnlyCurrency && $chargeRate > 0)
+                ? $displayRate / $chargeRate
+                : 1.0;
+
+            $displayDecimals = (int) (
+                \App\Models\Currency::where('store_id', $storeId)
+                    ->where('code', $displayCode)
+                    ->value('decimal_places') ?? 2
+            );
+
+            $toDisplay = fn ($amount) => $amount === null
                 ? null
                 : round((float) $amount * $displayRatio, $displayDecimals);
+
             // =======================================================
 
             return response()->json([
@@ -574,14 +783,16 @@ class OrderController extends Controller
                     'orderNumber' => $order->order_number,
                     'status' => $order->status,
                     'shippingCost' => $order->shipping_cost,
-                    'staffNotes' => null, // internal merchant notes are not shown to shoppers
+                    'staffNotes' => null,
                     'trackingNumber' => $order->tracking_number,
                     'shippedAt' => $order->shipped_at,
                     'discountAmount' => $order->discountAmount,
                     'manualDiscount' => $order->manual_discount,
-                    'couponCode'     => $order->coupon_code,
+                    'couponCode' => $order->coupon_code,
                     'totalAmount' => $order->total_amount,
-                    'amountDecimal' => $calculation ? (float) $calculation->amount_decimal : null,  // ← yeh add kiya
+                    'amountDecimal' => $calculation
+                        ? (float) $calculation->amount_decimal
+                        : null,
                     'currencyCode' => $order->currency_code,
                     'currencySymbol' => $order->currency_symbol,
                     'exchangeRate' => $order->exchange_rate,
@@ -594,7 +805,7 @@ class OrderController extends Controller
                     'createdAt' => $order->created_at,
                     'updatedAt' => $order->updated_at,
 
-                    // order table ka JSON column — poora array/object yahan aayega
+                    // Order table JSON column.
                     'billingAddress' => $order->billing_address,
 
                     'customer' => $order->customer ? [
@@ -619,7 +830,7 @@ class OrderController extends Controller
                     ] : null,
 
                     'products' => $order->items
-                        ->filter(fn($item) => $item->product)
+                        ->filter(fn ($item) => $item->product)
                         ->map(function ($item) use ($order, $toDisplay) {
 
                             $override = \App\Models\OrderCartItemProduct::query()
@@ -628,13 +839,14 @@ class OrderController extends Controller
                                 ->latest('id')
                                 ->first();
 
-                            $qty   = $override ? $override->qty : $item->quantity;
+                            $qty = $override ? $override->qty : $item->quantity;
                             $price = $override ? $override->price : $item->price;
 
-                            $product = (new ProductResource($item->product))->toArray(request());
+                            $product = (new ProductResource($item->product))
+                                ->toArray(request());
 
                             $product['quantity'] = $qty;
-                            $product['price']    = $price;
+                            $product['price'] = $price;
                             $product['displayPrice'] = $toDisplay($price);
 
                             return $product;
@@ -642,7 +854,16 @@ class OrderController extends Controller
 
                 ],
             ]);
-        } catch (Exception $e) {
+
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            throw $e;
+        } catch (\Exception $e) {
+
+            \Illuminate\Support\Facades\Log::error('Order detail retrieval failed', [
+                'orderId' => $request->input('orderId'),
+                'storeId' => current_store_id(),
+                'error' => $e->getMessage(),
+            ]);
 
             return response()->json([
                 'status' => false,
@@ -651,6 +872,7 @@ class OrderController extends Controller
             ], 500);
         }
     }
+
 
     public function show(Request $request, $id)
     {
