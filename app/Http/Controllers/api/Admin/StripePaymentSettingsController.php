@@ -111,6 +111,10 @@ class StripePaymentSettingsController extends Controller
                     config('services.stripe.dynamic_settings_enabled', false)
                 ),
                 'configuration' => $this->toCamelCase($configuration),
+                // Settings that are stored but have no effect on payments.
+                'unsupportedSettings' => [
+                    'adaptivePricingEnabled' => 'Stripe Adaptive Pricing works only with Stripe Checkout Sessions. This store charges PaymentIntents in its own currencies, so it is never applied.',
+                ],
                 'resolvedSettings' => app(
                     \App\Services\PaymentSettingsService::class
                 )->getResolvedStripeSettings($storeId, $currency),
@@ -139,7 +143,7 @@ class StripePaymentSettingsController extends Controller
             'displayName' => ['sometimes', 'string', 'max:150'],
             'configuration' => [
                 'required',
-                'array:transactionType,testMode,statementDescriptor,createCustomerOnPaymentAttempt,sendReceiptEmail,sortPaymentMethodsFirst,stripeLinkEnabled,adaptivePricingEnabled,savedCardsEnabled,paymentMethods',
+                'array:transactionType,testMode,statementDescriptor,createCustomerOnPaymentAttempt,sendReceiptEmail,sortPaymentMethodsFirst,stripeLinkEnabled,adaptivePricingEnabled,savedCardsEnabled,paymentMethods,paymentMethodConfigurationId',
             ],
             'configuration.paymentMethods' => [
                 'sometimes',
@@ -151,8 +155,13 @@ class StripePaymentSettingsController extends Controller
 
             'configuration.testMode' => 'sometimes|boolean',
 
-            'configuration.statementDescriptor' =>
-                'sometimes|nullable|string|max:22',
+            // Sent as statement_descriptor_suffix (card payments). Stripe:
+            // at most 22 characters, at least one letter, none of < > \ ' " *.
+            'configuration.statementDescriptor' => [
+                'sometimes', 'nullable', 'string', 'max:22',
+                'regex:/[A-Za-z]/',
+                'not_regex:/[<>\\\\\'"*]/',
+            ],
 
             'configuration.createCustomerOnPaymentAttempt' =>
                 'sometimes|boolean',
@@ -164,8 +173,14 @@ class StripePaymentSettingsController extends Controller
 
             'configuration.stripeLinkEnabled' => 'sometimes|boolean',
 
+            // Stored for compatibility but never applied: see
+            // unsupportedSettings in the response.
             'configuration.adaptivePricingEnabled' =>
                 'sometimes|boolean',
+
+            'configuration.paymentMethodConfigurationId' => [
+                'sometimes', 'nullable', 'string', 'max:255', 'regex:/^pmc_[A-Za-z0-9]+$/',
+            ],
 
             'configuration.savedCardsEnabled' => 'sometimes|boolean',
 
@@ -176,6 +191,12 @@ class StripePaymentSettingsController extends Controller
             'configuration.paymentMethods.applePay' => 'sometimes|boolean',
             'configuration.paymentMethods.googlePay' => 'sometimes|boolean',
             'configuration.paymentMethods.link' => 'sometimes|boolean',
+        ]);
+
+        $validator->setCustomMessages([
+            'configuration.statementDescriptor.regex' => 'The statement descriptor must contain at least one letter.',
+            'configuration.statementDescriptor.not_regex' => 'The statement descriptor cannot contain < > \\ \' " or *.',
+            'configuration.paymentMethodConfigurationId.regex' => 'The payment method configuration ID must look like pmc_....',
         ]);
 
         if ($validator->fails()) {
@@ -199,6 +220,7 @@ class StripePaymentSettingsController extends Controller
             'adaptivePricingEnabled' => 'adaptive_pricing_enabled',
             'savedCardsEnabled' => 'saved_cards_enabled',
             'paymentMethods' => 'payment_methods',
+            'paymentMethodConfigurationId' => 'payment_method_configuration_id',
             'applePay' => 'apple_pay',
             'googlePay' => 'google_pay',
         ];
@@ -218,6 +240,37 @@ class StripePaymentSettingsController extends Controller
                     'configuration.testMode' => ['Choose the environment used by the connected Stripe account.'],
                 ],
             ], 422);
+        }
+
+        // Platform mode: the environment is the platform key pair's own mode.
+        if (array_key_exists('testMode', $input)
+            && !\App\Services\StripeConnectAccountResolver::connectEnabled()) {
+            $platform = \App\Services\StripePlatformKeys::legacy();
+            if ($platform['environment'] !== null
+                && (bool) $input['testMode'] === ($platform['environment'] === 'live')) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Stripe test mode must match the platform Stripe account environment.',
+                    'errors' => [
+                        'configuration.testMode' => ['Choose the environment of the platform Stripe keys.'],
+                    ],
+                ], 422);
+            }
+        }
+
+        if (!empty($input['paymentMethodConfigurationId'])) {
+            $pmcError = $this->paymentMethodConfigurationError(
+                $request,
+                (string) $input['paymentMethodConfigurationId'],
+                $currency
+            );
+            if ($pmcError !== null) {
+                return response()->json([
+                    'status' => false,
+                    'message' => $pmcError,
+                    'errors' => ['configuration.paymentMethodConfigurationId' => [$pmcError]],
+                ], 422);
+            }
         }
 
         $currentConfiguration = array_replace_recursive(
@@ -273,6 +326,45 @@ class StripePaymentSettingsController extends Controller
         return $this->showConfiguration($request);
     }
 
+    /**
+     * A Payment Method Configuration belongs to one Stripe account, so it
+     * is read from the account this currency is charged on (the connected
+     * account, or the platform in platform mode / sandbox fallback). Null
+     * when it exists and is active; otherwise the reason.
+     */
+    private function paymentMethodConfigurationError(Request $request, string $id, ?string $currency): ?string
+    {
+        $connect = \App\Services\StripeConnectAccountResolver::connectEnabled();
+        if ($connect && $currency === null) {
+            return 'Select a currency: a payment method configuration belongs to that currency\'s Stripe account.';
+        }
+
+        try {
+            $options = app(\App\Services\StripeConnectAccountResolver::class)
+                ->optionsForRequest($request, false, $currency);
+            $pmc = \Stripe\PaymentMethodConfiguration::retrieve($id, $options);
+        } catch (\App\Exceptions\StripeAccountUnavailableException) {
+            return 'Connect a Stripe account that can take payments for this currency first.';
+        } catch (\Stripe\Exception\InvalidRequestException $e) {
+            return ($e->getError()->code ?? null) === 'resource_missing'
+                ? 'This payment method configuration does not exist on the Stripe account for this currency.'
+                : 'Stripe rejected this payment method configuration.';
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning('Stripe payment method configuration could not be verified.', [
+                'currency' => $currency,
+                'exception_type' => get_class($e),
+            ]);
+
+            return 'The payment method configuration could not be verified with Stripe. Try again.';
+        }
+
+        if (!($pmc->active ?? false)) {
+            return 'This payment method configuration is not active in Stripe.';
+        }
+
+        return null;
+    }
+
     private function normalizeKeys(array $data, array $keyMap): array
     {
         $result = [];
@@ -300,15 +392,26 @@ class StripePaymentSettingsController extends Controller
             ->orderBy('environment')
             ->get();
 
+        $requiredEvents = array_values(config('stripe_payment.initial_webhook_events', []));
+
         $data = collect(config('stripe_payment.environments', ['test', 'live']))
-            ->map(function ($environment) use ($endpoints) {
+            ->map(function ($environment) use ($endpoints, $requiredEvents) {
                 $endpoint = $endpoints->firstWhere(
                     'environment',
                     $environment
                 );
+                $notificationUrl = $this->webhookNotificationUrl($environment);
 
                 return [
                     'environment' => $environment,
+                    // The URL to register in Stripe for this store and
+                    // environment, and the events this backend processes.
+                    'notificationUrl' => $notificationUrl,
+                    'requiredEvents' => $requiredEvents,
+                    'missingEvents' => array_values(array_diff($requiredEvents, $endpoint?->enabled_events ?? [])),
+                    'endpointUrlMatches' => $endpoint?->endpoint_url !== null
+                        && $notificationUrl !== null
+                        && rtrim((string) $endpoint->endpoint_url, '/') === $notificationUrl,
                     'endpointId' => $endpoint?->stripe_endpoint_id,
                     'endpointUrl' => $endpoint?->endpoint_url,
                     'enabledEvents' => $endpoint?->enabled_events ?? [],
@@ -347,8 +450,10 @@ class StripePaymentSettingsController extends Controller
 
         $validated = $request->validate([
             'endpointId' => 'nullable|string|max:255',
-            'endpointUrl' => 'required|url|max:2048',
-            'signingSecret' => 'nullable|string|max:500',
+            // Defaults to this store's notification URL.
+            'endpointUrl' => 'nullable|url|max:2048',
+            // Stripe endpoint signing secrets always start with whsec_.
+            'signingSecret' => 'nullable|string|max:500|starts_with:whsec_',
             'enabledEvents' => 'required|array|min:1',
             'enabledEvents.*' => 'required|string|max:150',
             'isEnabled' => 'sometimes|boolean',
@@ -403,7 +508,8 @@ class StripePaymentSettingsController extends Controller
                 $endpoint->stripe_endpoint_id =
                     $validated['endpointId'] ?? null;
 
-                $endpoint->endpoint_url = $validated['endpointUrl'];
+                $endpoint->endpoint_url = $validated['endpointUrl']
+                    ?? $this->webhookNotificationUrl($environment);
 
                 $endpoint->enabled_events =
                     array_values(array_unique($validated['enabledEvents']));
@@ -417,8 +523,11 @@ class StripePaymentSettingsController extends Controller
                     $endpoint->is_enabled = $validated['isEnabled'];
                 }
 
-                // Saving a secret is not proof that Stripe verified it.
-                $endpoint->is_verified = false;
+                // Saving a secret is not proof that Stripe verified it: it is
+                // verified by the next event signed with it (handleWebhook).
+                if (!empty($validated['signingSecret'])) {
+                    $endpoint->is_verified = false;
+                }
 
                 $endpoint->last_error = null;
 
@@ -439,7 +548,19 @@ class StripePaymentSettingsController extends Controller
                 'isEnabled' => $endpoint->is_enabled,
                 'isVerified' => $endpoint->is_verified,
                 'hasSigningSecret' => !empty($endpoint->signing_secret),
+                'notificationUrl' => $this->webhookNotificationUrl($environment),
             ],
         ]);
+    }
+
+    /** POST /api/stripe/webhook/{storeHash}/{test|live} for this store. */
+    private function webhookNotificationUrl(string $environment): ?string
+    {
+        $storeHash = function_exists('current_store_hash') ? current_store_hash() : null;
+        if (!is_string($storeHash) || preg_match('/^store-[a-z0-9]{12}$/', $storeHash) !== 1) {
+            return null;
+        }
+
+        return url("/api/stripe/webhook/{$storeHash}/{$environment}");
     }
 }

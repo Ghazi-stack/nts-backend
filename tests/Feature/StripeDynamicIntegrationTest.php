@@ -1092,6 +1092,7 @@ class StripeDynamicIntegrationTest extends TestCase
         $this->assertSame([
             'stripeAccountId' => 'acct_gb', 'publishableKey' => 'pk_test_connect_platform', 'stripeAccountMode' => 'connect',
             'stripeEnvironment' => 'sandbox', 'stripeCurrency' => 'GBP', 'sandboxPlatformFallback' => false,
+            'savedCardsEnabled' => false, 'paymentMethodConfigurationId' => null, 'sortPaymentMethodsFirst' => false,
         ], $availability['context']);
     }
 
@@ -1109,6 +1110,7 @@ class StripeDynamicIntegrationTest extends TestCase
         $this->assertSame([
             'stripeAccountId' => null, 'publishableKey' => 'pk_test_connect_platform', 'stripeAccountMode' => 'platform',
             'stripeEnvironment' => 'sandbox', 'stripeCurrency' => 'GBP', 'sandboxPlatformFallback' => true,
+            'savedCardsEnabled' => false, 'paymentMethodConfigurationId' => null, 'sortPaymentMethodsFirst' => false,
         ], $availability['context']);
         $this->assertTrue($availability['paymentOptions']['card']);
 
@@ -1186,6 +1188,336 @@ class StripeDynamicIntegrationTest extends TestCase
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    // ------------------------------------------------------------------
+    // Publishable key resolution
+    // ------------------------------------------------------------------
+
+    public function test_storefront_publishes_the_platform_key_of_each_connections_own_environment(): void
+    {
+        $this->connect('GBP', 'acct_gb_test', status: $this->chargeable('GBP'));
+        $this->connect('EUR', 'acct_eu_live', livemode: true, status: $this->chargeable('EUR'));
+
+        $gbp = $this->storefrontAvailability('GBP');
+        $eur = $this->storefrontAvailability('EUR');
+        $this->assertTrue($gbp['available']);
+        $this->assertTrue($eur['available']);
+        // Direct charges: platform key of the connection's environment plus
+        // that currency's connected account.
+        $this->assertSame(['acct_gb_test', 'pk_test_connect_platform', 'sandbox', 'connect'], [
+            $gbp['context']['stripeAccountId'], $gbp['context']['publishableKey'],
+            $gbp['context']['stripeEnvironment'], $gbp['context']['stripeAccountMode'],
+        ]);
+        $this->assertSame(['acct_eu_live', 'pk_live_connect_platform', 'live', 'connect'], [
+            $eur['context']['stripeAccountId'], $eur['context']['publishableKey'],
+            $eur['context']['stripeEnvironment'], $eur['context']['stripeAccountMode'],
+        ]);
+
+        // No secret key, OAuth access token or signing secret is published.
+        $published = json_encode([$gbp, $eur]);
+        foreach (['sk_test_', 'sk_live_', 'sk_access', 'whsec_', 'access_token'] as $secret) {
+            $this->assertStringNotContainsString($secret, $published);
+        }
+    }
+
+    public function test_a_platform_key_of_the_other_mode_is_never_published_or_charged(): void
+    {
+        $this->connect('GBP', 'acct_gb_test', status: $this->chargeable('GBP'));
+
+        // STRIPE_SANDBOX_KEY unset: the sandbox key fell back to a live key.
+        config(['services.stripe.connect.sandbox.key' => 'pk_live_wrong_mode']);
+        $gbp = $this->storefrontAvailability('GBP');
+        $this->assertFalse($gbp['available']);
+        $this->assertSame('platform_keys_environment_mismatch', $gbp['reason']);
+        $this->assertNull($gbp['context']);
+        $overview = $this->dashboardCall('currencies')->getData(true);
+        $this->assertNull(collect($overview['data']['currencies'])->firstWhere('currency', 'GBP')['stripe']['publishableKey']);
+        $this->assertStringNotContainsString('pk_live_wrong_mode', json_encode($overview));
+
+        // A live connection is never charged with a test secret.
+        config([
+            'services.stripe.connect.sandbox.key' => 'pk_test_connect_platform',
+            'services.stripe.connect.live.secret' => 'sk_test_wrong_mode',
+        ]);
+        $this->connect('EUR', 'acct_eu_live', livemode: true, status: $this->chargeable('EUR'));
+        try {
+            app(StripeConnectAccountResolver::class)->optionsForRequest($this->storeRequest(), true, 'EUR');
+            $this->fail('A live connection was prepared with a test secret.');
+        } catch (StripeAccountUnavailableException $e) {
+            $this->assertSame('platform_keys_environment_mismatch', $e->reason);
+        }
+        $this->assertSame('platform_keys_environment_mismatch', $this->storefrontAvailability('EUR')['reason']);
+        // The sandbox currency is unaffected.
+        $this->assertTrue($this->storefrontAvailability('GBP')['available']);
+    }
+
+    public function test_platform_mode_publishes_only_a_consistent_platform_key_pair(): void
+    {
+        config(['services.stripe.connect.connect_enabled' => false]);
+        $this->stripeMethod();
+
+        $usd = $this->storefrontAvailability('USD');
+        $this->assertTrue($usd['available']);
+        $this->assertSame([null, 'pk_test_legacy_platform', 'platform', 'sandbox'], [
+            $usd['context']['stripeAccountId'], $usd['context']['publishableKey'],
+            $usd['context']['stripeAccountMode'], $usd['context']['stripeEnvironment'],
+        ]);
+
+        // A test publishable key paired with a live secret: unusable.
+        config(['services.stripe.secret' => 'sk_live_wrong_mode']);
+        $this->assertSame('platform_keys_environment_mismatch', $this->storefrontAvailability('USD')['reason']);
+        $this->assertNull($this->dashboardCall('currencies')->getData(true)['data']['platformPublishableKey']);
+        $this->assertFalse(app(StripePaymentSettingsResolver::class)->resolve(self::STORE_ID, 'USD')['active']);
+
+        // Missing key: reported, never replaced by another key.
+        config(['services.stripe.secret' => 'sk_test_legacy_platform', 'services.stripe.key' => null]);
+        $this->assertSame('platform_publishable_key_missing', $this->storefrontAvailability('USD')['reason']);
+    }
+
+    // ------------------------------------------------------------------
+    // Dashboard settings: validation and runtime values
+    // ------------------------------------------------------------------
+
+    public function test_settings_are_validated_and_resolved_for_the_currencys_account(): void
+    {
+        $this->connect('GBP', 'acct_gb', status: $this->chargeable('GBP'));
+        $resolved = fn () => app(StripePaymentSettingsResolver::class)->resolve(self::STORE_ID, 'GBP')['settings'];
+
+        // Statement descriptor (statement_descriptor_suffix rules).
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => '12345']])
+            ->assertStatus(422)->assertJsonValidationErrors(['configuration.statementDescriptor']);
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'SHOP*SALE']])
+            ->assertStatus(422)->assertJsonValidationErrors(['configuration.statementDescriptor']);
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => str_repeat('A', 23)]])
+            ->assertStatus(422);
+
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => [
+            'statementDescriptor' => 'ACME STORE',
+            'transactionType' => 'authorize_capture',
+            'createCustomerOnPaymentAttempt' => true,
+            'sendReceiptEmail' => true,
+            'savedCardsEnabled' => true,
+            'sortPaymentMethodsFirst' => true,
+            'adaptivePricingEnabled' => true,
+        ]])->assertOk()
+            // Stored (existing contract) but reported as having no effect.
+            ->assertJsonPath('data.configuration.adaptivePricingEnabled', true)
+            ->assertJsonPath('data.unsupportedSettings.adaptivePricingEnabled', fn ($reason) => is_string($reason) && $reason !== '');
+
+        $settings = $resolved();
+        $this->assertSame('ACME STORE', $settings['statementDescriptor']);
+        $this->assertSame('authorize_capture', $settings['transactionType']);
+        $this->assertTrue($settings['createCustomerOnPaymentAttempt']);
+        $this->assertTrue($settings['sendReceiptEmail']);
+        $this->assertTrue($settings['savedCardsEnabled']);
+        $this->assertFalse($settings['adaptivePricingEnabled']);
+        $this->assertNull($settings['paymentMethodConfigurationId']);
+
+        $context = $this->storefrontAvailability('GBP')['context'];
+        $this->assertTrue($context['savedCardsEnabled']);
+        $this->assertTrue($context['sortPaymentMethodsFirst']);
+
+        // Test mode must match the connected account's environment.
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['testMode' => false]])->assertStatus(422);
+    }
+
+    public function test_payment_method_configuration_is_verified_on_the_currencys_account(): void
+    {
+        $this->connect('GBP', 'acct_gb', status: $this->chargeable('GBP'));
+
+        // Belongs to one account, so a currency is required in Connect mode.
+        $this->saveSettings(['configuration' => ['paymentMethodConfigurationId' => 'pmc_gb']])
+            ->assertStatus(422)->assertJsonPath('errors', fn ($errors) => isset($errors['configuration.paymentMethodConfigurationId']));
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethodConfigurationId' => 'not-a-pmc']])
+            ->assertStatus(422)->assertJsonValidationErrors(['configuration.paymentMethodConfigurationId']);
+
+        // Not on this account.
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethodConfigurationId' => 'pmc_other']])
+            ->assertStatus(422)->assertJsonPath('message', 'This payment method configuration does not exist on the Stripe account for this currency.');
+
+        // Inactive.
+        $this->stripeApi->on('GET', '/v1/payment_method_configurations/pmc_off', ['id' => 'pmc_off', 'object' => 'payment_method_configuration', 'active' => false]);
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethodConfigurationId' => 'pmc_off']])
+            ->assertStatus(422)->assertJsonPath('message', 'This payment method configuration is not active in Stripe.');
+
+        $this->stripeApi->on('GET', '/v1/payment_method_configurations/pmc_gb', ['id' => 'pmc_gb', 'object' => 'payment_method_configuration', 'active' => true]);
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethodConfigurationId' => 'pmc_gb']])->assertOk();
+
+        $reads = array_values(array_filter(
+            array_keys($this->stripeApi->requests),
+            fn ($i) => $this->stripeApi->requests[$i]['path'] === '/v1/payment_method_configurations/pmc_gb'
+        ));
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($reads[0]));
+        $this->assertSame('pmc_gb', app(StripePaymentSettingsResolver::class)->resolve(self::STORE_ID, 'GBP')['settings']['paymentMethodConfigurationId']);
+        $this->assertSame('pmc_gb', $this->storefrontAvailability('GBP')['context']['paymentMethodConfigurationId']);
+        // Never applied to another currency's account.
+        $this->connect('EUR', 'acct_eu', status: $this->chargeable('EUR'));
+        $this->assertNull(app(StripePaymentSettingsResolver::class)->resolve(self::STORE_ID, 'EUR')['settings']['paymentMethodConfigurationId']);
+    }
+
+    public function test_unsaved_transaction_type_is_shown_as_the_authorize_only_checkout_uses(): void
+    {
+        $this->stripeMethod();
+
+        $this->saveSettings([], method: 'show')
+            ->assertOk()->assertJsonPath('data.configuration.transactionType', 'authorize_only');
+    }
+
+    // ------------------------------------------------------------------
+    // Webhook settings
+    // ------------------------------------------------------------------
+
+    public function test_webhook_settings_give_this_stores_url_and_the_secret_is_verified_by_a_signed_event(): void
+    {
+        $this->stripeMethod();
+        $url = url('/api/stripe/webhook/' . self::STORE_HASH . '/test');
+        $events = config('stripe_payment.initial_webhook_events');
+        $this->assertContains('charge.refunded', $events);
+
+        $this->saveWebhook('test', ['signingSecret' => 'not_a_signing_secret', 'enabledEvents' => $events])
+            ->assertStatus(422);
+        $this->saveWebhook('test', ['enabledEvents' => ['customer.created']])->assertStatus(422);
+
+        $this->saveWebhook('test', ['signingSecret' => self::WEBHOOK_SECRET, 'enabledEvents' => $events, 'isEnabled' => true])
+            ->assertOk()
+            ->assertJsonPath('data.endpointUrl', $url)
+            ->assertJsonPath('data.notificationUrl', $url)
+            ->assertJsonPath('data.isVerified', false)
+            ->assertJsonPath('data.hasSigningSecret', true);
+
+        $shown = $this->saveWebhook('test', [], method: 'show')->assertOk();
+        $test = collect($shown->json('data'))->firstWhere('environment', 'test');
+        $this->assertSame($url, $test['notificationUrl']);
+        $this->assertSame([], $test['missingEvents']);
+        $this->assertTrue($test['endpointUrlMatches']);
+        $this->assertFalse($test['isVerified']);
+        $this->assertStringNotContainsString(self::WEBHOOK_SECRET, $shown->getContent());
+        $live = collect($shown->json('data'))->firstWhere('environment', 'live');
+        $this->assertSame(url('/api/stripe/webhook/' . self::STORE_HASH . '/live'), $live['notificationUrl']);
+        $this->assertSame($events, $live['missingEvents']);
+
+        // The first event signed with the saved secret verifies it.
+        $this->platformWebhook($this->event('evt_verify', 'charge.refunded', ['id' => 'ch_none', 'object' => 'charge']))->assertOk();
+        $this->assertTrue((bool) DB::connection('tenant')->table('store_stripe_webhook_endpoints')->where('environment', 'test')->value('is_verified'));
+    }
+
+    // ------------------------------------------------------------------
+    // Saved cards
+    // ------------------------------------------------------------------
+
+    public function test_saved_cards_are_listed_and_removed_only_for_their_own_shopper(): void
+    {
+        $this->savedCardsSchema();
+        $this->connect('GBP', 'acct_gb', status: $this->chargeable('GBP'));
+        StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first()->update([
+            'configuration' => ['payment_methods' => ['card' => true], 'saved_cards_enabled' => true],
+        ]);
+        $grace = $this->shopper('grace@example.test');
+        $alan = $this->shopper('alan@example.test');
+        $staff = $this->shopper('staff@example.test', role: 1);
+        $elsewhere = $this->shopper('other@example.test', storeId: self::OTHER_STORE_ID);
+
+        // No saved card yet.
+        $this->savedCards($grace)->assertOk()->assertJsonPath('data.savedCardsEnabled', true)->assertJsonPath('data.paymentMethods', []);
+
+        DB::connection('tenant')->table('stripe_customers')->insert([
+            ['store_id' => self::STORE_ID, 'user_id' => $grace->id, 'account_key' => 'acct_gb', 'livemode' => false, 'stripe_customer_id' => 'cus_grace'],
+            ['store_id' => self::STORE_ID, 'user_id' => $alan->id, 'account_key' => 'acct_gb', 'livemode' => false, 'stripe_customer_id' => 'cus_alan'],
+        ]);
+        $this->stripeApi->on('GET', '/v1/customers/cus_grace/payment_methods', ['object' => 'list', 'data' => [[
+            'id' => 'pm_grace', 'object' => 'payment_method', 'type' => 'card', 'customer' => 'cus_grace',
+            'card' => ['brand' => 'visa', 'last4' => '4242', 'exp_month' => 12, 'exp_year' => 2030, 'fingerprint' => 'fp_secret'],
+        ]], 'has_more' => false]);
+
+        $listed = $this->savedCards($grace)->assertOk()->assertJsonPath('data.paymentMethods', [[
+            'id' => 'pm_grace', 'brand' => 'visa', 'last4' => '4242', 'expMonth' => 12, 'expYear' => 2030, 'wallet' => null,
+        ]]);
+        $this->assertStringNotContainsString('fp_secret', $listed->getContent());
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor(array_key_last($this->stripeApi->requests)));
+
+        // Only this store's own customers.
+        $this->savedCards($staff)->assertForbidden();
+        $this->savedCards($elsewhere)->assertForbidden();
+
+        // Another shopper's card is "not found" and never detached.
+        $this->stripeApi->on('GET', '/v1/payment_methods/pm_grace', [
+            'id' => 'pm_grace', 'object' => 'payment_method', 'type' => 'card', 'customer' => 'cus_grace',
+        ]);
+        $this->savedCards($alan, 'pm_grace')->assertNotFound();
+        $this->assertEmpty(array_filter($this->stripeApi->requests, fn ($r) => str_ends_with($r['path'], '/detach')));
+
+        $this->stripeApi->on('POST', '/v1/payment_methods/pm_grace/detach', ['id' => 'pm_grace', 'object' => 'payment_method', 'customer' => null]);
+        $this->savedCards($grace, 'pm_grace')->assertOk()->assertJsonPath('status', true);
+        $this->assertCount(1, array_filter($this->stripeApi->requests, fn ($r) => $r['path'] === '/v1/payment_methods/pm_grace/detach'));
+    }
+
+    private function saveSettings(array $body, string $method = 'update')
+    {
+        $request = Request::create('/api/dashboard/payment-settings/stripe/configuration', $method === 'show' ? 'GET' : 'PUT', $method === 'show' ? [] : $body);
+        $request->attributes->set('resolved_store', DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->first());
+        $request->attributes->set('store_hash', self::STORE_HASH);
+        $this->app->instance('request', $request);
+        $controller = app(\App\Http\Controllers\api\Admin\StripePaymentSettingsController::class);
+
+        try {
+            $response = $method === 'show' ? $controller->showConfiguration($request) : $controller->updateConfiguration($request);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            $response = response()->json(['message' => $e->getMessage(), 'errors' => $e->errors()], 422);
+        }
+
+        return $this->createTestResponse($response, $request);
+    }
+
+    private function saveWebhook(string $environment, array $body, string $method = 'update')
+    {
+        $request = Request::create('/api/dashboard/payment-settings/stripe/webhook/' . $environment, $method === 'show' ? 'GET' : 'PUT', $body);
+        $request->attributes->set('resolved_store', DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->first());
+        $request->attributes->set('store_hash', self::STORE_HASH);
+        $this->app->instance('request', $request);
+        $controller = app(\App\Http\Controllers\api\Admin\StripePaymentSettingsController::class);
+
+        try {
+            $response = $method === 'show' ? $controller->showWebhook() : $controller->saveWebhook($request, $environment);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            $response = response()->json(['message' => $e->getMessage(), 'errors' => $e->errors()], 422);
+        }
+
+        return $this->createTestResponse($response, $request);
+    }
+
+    private function savedCardsSchema(): void
+    {
+        Schema::connection('tenant')->create('users', function (Blueprint $table) {
+            $table->id(); $table->unsignedBigInteger('store_id')->nullable(); $table->string('name')->nullable();
+            $table->string('email'); $table->string('password')->nullable(); $table->integer('userRole')->default(2);
+            $table->timestamps();
+        });
+        (require database_path('migrations/tenant/2026_12_03_200000_create_stripe_customers_table.php'))->up();
+    }
+
+    private function shopper(string $email, int $role = 2, int $storeId = self::STORE_ID): \App\Models\User
+    {
+        $id = DB::connection('tenant')->table('users')->insertGetId([
+            'store_id' => $storeId, 'name' => $email, 'email' => $email, 'userRole' => $role,
+        ]);
+
+        return \App\Models\User::on('tenant')->findOrFail($id);
+    }
+
+    private function savedCards(\App\Models\User $user, ?string $removePaymentMethodId = null)
+    {
+        $path = '/api/web/stripe/saved-payment-methods' . ($removePaymentMethodId ? '/' . $removePaymentMethodId : '');
+        $request = Request::create($path . '?currency=GBP', $removePaymentMethodId ? 'DELETE' : 'GET');
+        $request->attributes->set('resolved_store', DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->first());
+        $this->app->instance('request', $request);
+        $request->setUserResolver(fn () => $user);
+        $controller = app(\App\Http\Controllers\api\Web\StripeSavedPaymentMethodController::class);
+
+        return $this->createTestResponse(
+            $removePaymentMethodId ? $controller->destroy($request, $removePaymentMethodId) : $controller->index($request),
+            $request
+        );
+    }
 
     private function chargeable(string $currency): array
     {
@@ -1325,6 +1657,7 @@ class StripeDynamicIntegrationTest extends TestCase
             $table->id(); $table->unsignedBigInteger('store_id'); $table->string('environment', 10);
             $table->string('stripe_endpoint_id')->nullable(); $table->text('endpoint_url')->nullable();
             $table->text('signing_secret')->nullable(); $table->boolean('is_enabled')->default(true);
+            $table->json('enabled_events')->nullable(); $table->boolean('is_verified')->default(false);
             $table->timestamp('last_event_at')->nullable(); $table->string('last_event_type')->nullable();
             $table->string('last_event_status')->nullable(); $table->text('last_error')->nullable(); $table->timestamps();
         });

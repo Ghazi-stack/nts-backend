@@ -3878,6 +3878,9 @@ class OrderController extends Controller
                 // Set when resubmitting after Stripe.js completed 3D Secure
                 // (requires_action) for an intent created by this endpoint.
                 'paymentIntentId' => 'nullable|string|starts_with:pi_|max:255',
+                // Saved cards (signed-in shoppers, when the store enables
+                // them): keep this card on the shopper's Stripe customer.
+                'savePaymentMethod' => 'sometimes|boolean',
                 'userType'          => 'nullable|string|max:100',
                 'deviceType'        => 'nullable|string|max:1000',
                 'firstName'         => 'required_if:isMultiAddress,false|string|max:255',
@@ -4063,7 +4066,8 @@ class OrderController extends Controller
                 : null;
 
             $connectedStripe = app(\App\Services\StripeConnectedPaymentService::class);
-            if (!$connectedStripe->isPaymentMethodAvailable($validated['paymentMethodId'], $stripeOptions)) {
+            $stripePaymentMethod = $connectedStripe->findPaymentMethod($validated['paymentMethodId'], $stripeOptions);
+            if ($stripePaymentMethod === null) {
                 return response()->json([
                     'status' => false,
                     'message' => $stripeConnectEnabled
@@ -4109,6 +4113,39 @@ class OrderController extends Controller
                         'message' => 'No Stripe payment methods are enabled for this currency.',
                     ], 422);
                 }
+            }
+
+            // Stripe Customer for this payment (same account context).
+            // A card saved on a Customer is usable only by the signed-in
+            // shopper it was saved for, and only while saved cards are on.
+            $stripeCustomers = app(\App\Services\StripeCheckoutCustomers::class);
+            $savedCardsEnabled = $stripeSettings['active'] && ($stripeSettings['settings']['savedCardsEnabled'] ?? false);
+            $storeShopper = auth('sanctum')->user();
+            if ($storeShopper && ((int) $storeShopper->store_id !== (int) $storeId || (int) $storeShopper->userRole !== 2)) {
+                $storeShopper = null;
+            }
+            $stripeCustomerId = null;
+            $saveStripePaymentMethod = false;
+            $paymentMethodCustomer = \App\Services\StripeCheckoutCustomers::customerOf($stripePaymentMethod);
+            if ($paymentMethodCustomer !== null) {
+                $ownCustomer = $savedCardsEnabled && $storeShopper
+                    ? $stripeCustomers->savedCustomerId((int) $storeId, (int) $storeShopper->id, $stripeOptions)
+                    : null;
+                if ($ownCustomer === null || !hash_equals($ownCustomer, $paymentMethodCustomer)) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'This saved card cannot be used for this checkout.',
+                    ], 422);
+                }
+                $stripeCustomerId = $ownCustomer;
+            } elseif (!empty($validated['savePaymentMethod'])) {
+                if (!$savedCardsEnabled || !$storeShopper) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'Saving cards is available only to signed-in customers when the store enables saved cards.',
+                    ], 422);
+                }
+                $saveStripePaymentMethod = true;
             }
             } // end Stripe-only checks
 
@@ -4729,12 +4766,51 @@ class OrderController extends Controller
                     ], 422);
                 }
             } else {
-            $intent = $connectedStripe->createPaymentIntent([
+            // ECOMAPI-20 scoping for every Stripe object of this attempt.
+            $stripeAttemptOwner = $user?->id ? 'u' . $user->id : 'e' . $orderEmail;
+            $stripeAttemptParts = [$validated['paymentMethodId'] ?? null, $calculatedCents, strtolower((string) $currencyCode)];
+            $stripeCustomerName = trim(($validated['firstName'] ?? '') . ' ' . ($validated['lastName'] ?? '')) ?: null;
+
+            if ($saveStripePaymentMethod) {
+                $stripeCustomerId = $stripeCustomers->ensureSavedCustomer((int) $storeId, (int) $storeShopper->id, [
+                    'email' => $storeShopper->email ?? $validated['email'],
+                    'name' => $stripeCustomerName,
+                ], $stripeOptions);
+            } elseif ($stripeCustomerId === null
+                && $stripeSettings['active']
+                && ($stripeSettings['settings']['createCustomerOnPaymentAttempt'] ?? false)) {
+                $stripeCustomerId = $stripeCustomers->createAttemptCustomer([
+                    'email' => $validated['email'],
+                    'name' => $stripeCustomerName,
+                    'storeId' => (int) $storeId,
+                ], $stripeOptions, $this->scopedIdempotencyKey(
+                    'customer_',
+                    (int) $storeId,
+                    $stripeAttemptOwner,
+                    $request,
+                    $stripeAttemptParts
+                ));
+            }
+
+            $paymentMethodConfigurationId = $stripeSettings['active']
+                ? ($stripeSettings['settings']['paymentMethodConfigurationId'] ?? null)
+                : null;
+
+            $intentParameters = array_filter([
                 'amount' => $calculatedCents,
                 'currency' => strtolower($currencyCode),
                 'payment_method' => $validated['paymentMethodId'],
                 'confirmation_method' => 'manual',
-                'payment_method_types' => $stripeMethodTypes,
+                // A Payment Method Configuration decides the methods itself
+                // (Stripe rejects it together with payment_method_types).
+                // Confirmation happens here, so no redirect-based methods.
+                'payment_method_types' => $paymentMethodConfigurationId ? null : $stripeMethodTypes,
+                'automatic_payment_methods' => $paymentMethodConfigurationId
+                    ? ['enabled' => true, 'allow_redirects' => 'never']
+                    : null,
+                'payment_method_configuration' => $paymentMethodConfigurationId,
+                'customer' => $stripeCustomerId,
+                'setup_future_usage' => $saveStripePaymentMethod ? 'on_session' : null,
                 'confirm' => true,
                 'capture_method' => $captureMethod,
                 'receipt_email' => $stripeSettings['active']
@@ -4744,6 +4820,9 @@ class OrderController extends Controller
                 'statement_descriptor_suffix' => $stripeSettings['active']
                     ? ($stripeSettings['settings']['statementDescriptor'] ?? null)
                     : null,
+            ], fn ($value) => $value !== null);
+
+            $intent = $connectedStripe->createPaymentIntent($intentParameters + [
                 'metadata' => [
                     'user_id'      => $user?->id,
                     'order_number' => $generatedOrderNumber,
@@ -4759,9 +4838,9 @@ class OrderController extends Controller
                 'idempotency_key' => $this->scopedIdempotencyKey(
                     'payment_',
                     (int) $storeId,
-                    $user?->id ? 'u' . $user->id : 'e' . $orderEmail,
+                    $stripeAttemptOwner,
                     $request,
-                    [$validated['paymentMethodId'] ?? null, $calculatedCents, strtolower((string) $currencyCode)]
+                    $stripeAttemptParts
                 ),
             ]));
             }

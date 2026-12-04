@@ -144,6 +144,10 @@ Route::prefix('web')->middleware([
     'auth:sanctum',
 ])->group(function () {
     Route::post('/customer/logout', [AuthController::class, 'customerLogout']);
+
+    // Signed-in shopper's saved Stripe cards (per currency).
+    Route::get('/stripe/saved-payment-methods', [\App\Http\Controllers\api\Web\StripeSavedPaymentMethodController::class, 'index']);
+    Route::delete('/stripe/saved-payment-methods/{paymentMethodId}', [\App\Http\Controllers\api\Web\StripeSavedPaymentMethodController::class, 'destroy']);
 });
  
 

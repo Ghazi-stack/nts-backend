@@ -275,8 +275,8 @@ class StorefrontPaymentMethodsTest extends TestCase
     {
         config([
             'services.stripe.connect.connect_enabled' => false,
-            'services.stripe.key' => 'pk_legacy_platform',
-            'services.stripe.secret' => 'sk_legacy_platform',
+            'services.stripe.key' => 'pk_test_legacy_platform',
+            'services.stripe.secret' => 'sk_test_legacy_platform',
             'services.stripe.connect.sandbox.key' => 'pk_test_connect',
         ]);
         DB::connection('central')->table('stores')
@@ -300,9 +300,9 @@ class StorefrontPaymentMethodsTest extends TestCase
         ])->assertOk()
             ->assertJsonPath('data.paymentMethods.0.methodCode', 'stripe')
             ->assertJsonPath('data.paymentMethods.0.stripeAccountId', null)
-            ->assertJsonPath('data.paymentMethods.0.publishableKey', 'pk_legacy_platform')
+            ->assertJsonPath('data.paymentMethods.0.publishableKey', 'pk_test_legacy_platform')
             ->assertDontSee('acct_public_id')
-            ->assertDontSee('sk_legacy_platform');
+            ->assertDontSee('sk_test_legacy_platform');
     }
 
     public function test_stripe_storefront_context_matches_each_currency_and_environment(): void
@@ -1692,7 +1692,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         config([
             'services.stripe.connect.connect_enabled' => $connect,
             'services.stripe.connect.dynamic_settings_enabled' => $dynamic,
-            'services.stripe.key' => 'pk_legacy_platform',
+            'services.stripe.key' => 'pk_test_legacy_platform',
             'services.stripe.connect.sandbox.key' => 'pk_test_platform',
             'services.stripe.connect.sandbox.secret' => 'sk_test_platform',
             'services.stripe.connect.sandbox.client_id' => 'ca_sandbox',
@@ -2746,7 +2746,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         config([
             'services.stripe.connect.connect_enabled' => false,
             'services.stripe.connect.dynamic_settings_enabled' => false,
-            'services.stripe.key' => 'pk_legacy_platform',
+            'services.stripe.key' => 'pk_test_legacy_platform',
             'services.stripe.connect.sandbox.secret' => 'sk_test_platform',
             'services.stripe.connect.sandbox.client_id' => 'ca_sandbox',
         ]);
@@ -2762,7 +2762,7 @@ class StorefrontPaymentMethodsTest extends TestCase
         }
         $this->assertSame(['bank_deposit'], array_column($this->providersFor($response, 'GBP'), 'methodCode'));
         $this->assertSame([], $this->providersFor($response, 'ZAR'));
-        $response->assertDontSee('acct_legacy_usd')->assertDontSee('pk_legacy_platform');
+        $response->assertDontSee('acct_legacy_usd')->assertDontSee('pk_test_legacy_platform');
 
         // The same eligibility drives the storefront checkout list.
         $this->storefrontStripe('USD')

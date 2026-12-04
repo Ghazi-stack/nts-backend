@@ -181,6 +181,14 @@ class StorefrontPaymentMethodController extends Controller
             }
         }
 
+        // "Sort payment methods first": the store lists Stripe before its
+        // other payment methods (otherwise the usual category order).
+        if (($stripeResolved['active'] ?? false)
+            && ($stripeResolved['settings']['sortPaymentMethodsFirst'] ?? false)) {
+            usort($available, fn (array $a, array $b) => (int) ($b['method']->method_code === 'stripe')
+                <=> (int) ($a['method']->method_code === 'stripe'));
+        }
+
         return $available;
     }
 
@@ -293,16 +301,18 @@ class StorefrontPaymentMethodController extends Controller
 
         if (!StripeConnectAccountResolver::connectEnabled()) {
             // Legacy platform mode: Stripe.js must use the platform
-            // publishable key with no connected-account context.
-            $publishableKey = config('services.stripe.key');
-            if (!is_string($publishableKey) || $publishableKey === '') {
-                return $unavailable('platform_publishable_key_missing');
+            // publishable key with no connected-account context. The key and
+            // secret must be of the same mode (never test mixed with live).
+            $platform = \App\Services\StripePlatformKeys::legacy();
+            if ($platform['key'] === null) {
+                return $unavailable($platform['reason']);
             }
+            $publishableKey = $platform['key'];
             $context = [
                 'stripeAccountId' => null,
                 'publishableKey' => $publishableKey,
                 'stripeAccountMode' => 'platform',
-                'stripeEnvironment' => str_starts_with($publishableKey, 'pk_live_') ? 'live' : 'sandbox',
+                'stripeEnvironment' => $platform['environment'],
                 'stripeCurrency' => $stripeCurrency,
             ];
         } else {
@@ -326,10 +336,14 @@ class StorefrontPaymentMethodController extends Controller
             if (!$connection) {
                 return $unavailable('not_connected');
             }
-            $publishableKey = config("services.stripe.connect.{$connection['environment']}.key");
-            if (!is_string($publishableKey) || $publishableKey === '') {
-                return $unavailable('platform_publishable_key_missing');
+            // Direct charges: Stripe.js uses the PLATFORM publishable key of
+            // the connection's environment together with the connected
+            // account ID (stripeAccount). Never a key of the other mode.
+            $platform = \App\Services\StripePlatformKeys::connect((string) $connection['environment']);
+            if ($platform['key'] === null) {
+                return $unavailable($platform['reason']);
             }
+            $publishableKey = $platform['key'];
 
             // No connected-account context: the sandbox platform fallback
             // (a test account Stripe has not enabled yet). Payments go to the
@@ -385,6 +399,14 @@ class StorefrontPaymentMethodController extends Controller
         if (!in_array(true, $paymentOptions, true)) {
             return $unavailable('no_payment_options_enabled');
         }
+
+        // Public Stripe.js options (no credentials): saved cards for
+        // signed-in shoppers, and the Payment Method Configuration that the
+        // Payment Element must use so it matches the server's PaymentIntent.
+        $context['savedCardsEnabled'] = (bool) ($settings['savedCardsEnabled'] ?? false);
+        $context['paymentMethodConfigurationId'] = $settings['paymentMethodConfigurationId'] ?? null;
+        // Show Stripe's payment methods before the store's other methods.
+        $context['sortPaymentMethodsFirst'] = (bool) ($settings['sortPaymentMethodsFirst'] ?? false);
 
         return [
             'available' => true, 'reason' => null, 'currency' => $stripeCurrency,

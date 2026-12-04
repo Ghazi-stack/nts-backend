@@ -1231,6 +1231,12 @@ class StripePaymentController extends Controller
                 ], 400);
             }
 
+            // The first event signed with the store's own secret proves the
+            // secret saved in the dashboard matches the endpoint in Stripe.
+            if ($endpoint && !$endpoint->is_verified && !empty($endpoint->signing_secret)) {
+                $endpoint->forceFill(['is_verified' => true])->save();
+            }
+
             // Prevent test events from being processed by live endpoints
             // and live events from being processed by test endpoints.
             $eventIsLive = (bool) ($event->livemode ?? false);
@@ -1802,9 +1808,19 @@ class StripePaymentController extends Controller
                     ], 422);
                 }
 
-                $paymentIntentParameters['payment_method_types'] = $paymentMethodTypes;
-                $paymentIntentParameters['statement_descriptor_suffix'] =
-                    $stripeSettings['settings']['statementDescriptor'] ?? null;
+                $paymentMethodConfigurationId = $stripeSettings['settings']['paymentMethodConfigurationId'] ?? null;
+                if ($paymentMethodConfigurationId) {
+                    // The configuration decides the methods (Stripe rejects
+                    // it together with payment_method_types).
+                    $paymentIntentParameters['automatic_payment_methods'] = ['enabled' => true];
+                    $paymentIntentParameters['payment_method_configuration'] = $paymentMethodConfigurationId;
+                } else {
+                    $paymentIntentParameters['payment_method_types'] = $paymentMethodTypes;
+                }
+                if (!empty($stripeSettings['settings']['statementDescriptor'])) {
+                    $paymentIntentParameters['statement_descriptor_suffix'] =
+                        $stripeSettings['settings']['statementDescriptor'];
+                }
             } else {
                 $paymentIntentParameters['automatic_payment_methods'] = [
                     'enabled' => true,

@@ -418,7 +418,7 @@ Errors:
 - `422 This currency still uses the legacy store-wide Stripe connection. Run stripe:backfill-currency-connections first.`
 - `502 Unable to refresh the Stripe account status.` when Stripe cannot be reached
 
-### C.7 Existing payment settings APIs (unchanged)
+### C.7 Existing payment settings APIs
 
 All under `/api/dashboard/payment-settings`. Pass `?currency=XXX` (GET) or `"currency"` (body) to work on one currency:
 
@@ -453,6 +453,40 @@ All under `/api/dashboard/payment-settings`. Pass `?currency=XXX` (GET) or `"cur
 - `transactionType`: `authorize_capture` (charge immediately) or `authorize_only` (capture later).
 - `testMode` must match the connection's environment. Otherwise you get `422 "Stripe test mode must match the connected account environment."`
 - `authorize_only` requires card, Apple Pay or Google Pay to be enabled.
+
+#### C.7.1 Stripe settings: runtime behavior and validation
+
+Each setting below changes payment processing. Settings are per currency in Connect mode, because each currency is charged on its own connected account.
+
+| Setting (`configuration.*`) | Validation | Effect |
+|---|---|---|
+| `transactionType` | `authorize_capture` \| `authorize_only` | `capture_method` `automatic` / `manual` on checkout and express-checkout PaymentIntents. **Default when never saved: `authorize_only`.** That is what checkout has always done; the dashboard used to show `authorize_capture` by mistake. |
+| `testMode` | boolean | Read-only in practice: it must match the connection's environment (Connect) or the platform keys' mode (platform mode). Otherwise `422`. |
+| `statementDescriptor` | ≤ 22 chars, at least one letter, none of `< > \ ' " *` | Sent as `statement_descriptor_suffix` (card payments). It is not sent when empty. |
+| `createCustomerOnPaymentAttempt` | boolean | Storefront checkout creates a new Stripe Customer (email, name) on the charged account for each new payment attempt and attaches it to the PaymentIntent. A retry of the same attempt reuses it. Express checkout has no email yet, so it does not create one. |
+| `sendReceiptEmail` | boolean | `receipt_email` = the checkout email. |
+| `sortPaymentMethodsFirst` | boolean | Stripe is listed before the store's other methods in `GET /api/web/payment-methods`. With the current catalog Stripe is already first. The flag is also returned to the storefront as `sortPaymentMethodsFirst`, to place Stripe's widget first. |
+| `stripeLinkEnabled` + `paymentMethods.link` | boolean | Both must be true to add `link` to the PaymentIntent's method types. |
+| `adaptivePricingEnabled` | boolean | **Not supported.** It is stored for compatibility but never applied: Adaptive Pricing works only with Stripe Checkout Sessions, and this store charges PaymentIntents in its own currencies. `GET …/configuration` reports it in `unsupportedSettings` and `resolvedSettings.adaptivePricingEnabled` is always `false`. |
+| `savedCardsEnabled` | boolean | Lets signed-in customers save cards and pay with them (see D.7). |
+| `paymentMethodConfigurationId` | `pmc_…`, **currency required in Connect mode** | Checked with Stripe on save: it must exist and be active **on that currency's charged account**. Otherwise `422`. When set, PaymentIntents use `automatic_payment_methods` + `payment_method_configuration` instead of `payment_method_types`, and the storefront receives it as `paymentMethodConfigurationId`. Send `null` to clear it. |
+| `paymentMethods.googlePay` / `applePay` | boolean | Offered only when this flag is on **and** the wallet's Stripe provider is enabled, available and connected. |
+
+`GET /payment-settings/stripe/configuration` also returns `unsupportedSettings` (an object of setting → reason).
+
+#### C.7.2 Webhook settings
+
+`GET /payment-settings/stripe/webhook` adds these fields for each environment:
+- `notificationUrl`: the URL to register in Stripe (`POST /api/stripe/webhook/{storeHash}/{test|live}`);
+- `requiredEvents`: the events this backend processes, including `charge.refunded`;
+- `missingEvents`: required events the saved endpoint does not list;
+- `endpointUrlMatches`.
+
+`PUT /payment-settings/stripe/webhook/{test|live}` changes:
+- `endpointUrl` is now optional and defaults to `notificationUrl`.
+- `signingSecret` must start with `whsec_`.
+- `charge.refunded` is accepted.
+- `isVerified` becomes `true` when the first event signed with the saved secret arrives. Saving a new secret resets it to `false`.
 
 ### C.8 Capture — `POST /api/dashboard/stripe/capture`
 
@@ -532,6 +566,17 @@ Rules:
   - `currency` omitted: the store default currency.
 - A method is listed only when it is enabled and configured for the charge currency, allowed for `country`, and (for Stripe) passes the account checks above. An empty `paymentMethods` array means no payment method is available.
 - Call this again **every time** the currency or country changes, and compare `publishableKey` + `stripeAccountId` with the current Stripe.js instance (see F.2).
+
+#### D.1.1 Publishable key and new Stripe fields
+
+- **Which key.** Checkout makes **direct charges** on the currency's connected account: the PaymentIntent is created with the platform secret key and the `Stripe-Account` header. For that model Stripe requires Stripe.js to be initialised with the **platform** publishable key of the same environment plus `{ stripeAccount }`. So `publishableKey` is the platform key of the connection's environment (test or live). The connected account's own publishable key is not used.
+- **Mode check.** The backend publishes a key only when the key and its secret are of the connection's mode (`pk_test_`/`sk_test_` for sandbox, `pk_live_`/`sk_live_` for live).
+  - Example: the sandbox key falls back to a live `STRIPE_KEY`. Stripe is then omitted with reason `platform_keys_environment_mismatch` instead of mixing modes.
+  - A missing key gives `platform_publishable_key_missing`.
+- **New fields** on the Stripe entry:
+  - `savedCardsEnabled`;
+  - `paymentMethodConfigurationId` (pass it to `stripe.elements({ paymentMethodConfiguration })` when it is set, so the Payment Element matches the server's PaymentIntent);
+  - `sortPaymentMethodsFirst`.
 
 ### D.2 Transactional vs display-only currencies
 
@@ -640,6 +685,34 @@ Note that `status` is the **string** `"requires_action"`, not a boolean.
 After **any** failure, nothing is saved. The shopper can correct the problem and try again with a **new** `Idempotency-Key` and, for card problems, a new PaymentMethod.
 
 ---
+
+### D.7 Saved cards (signed-in customers)
+
+Saved cards are available when `savedCardsEnabled` is `true` and the shopper is signed in (Sanctum token of a customer of this store).
+- Each currency's Stripe account keeps its own saved cards.
+- Only brand, last 4 digits and expiry are returned.
+
+**Save while paying.** Send `"savePaymentMethod": true` with `POST /api/web/orders/place-order`.
+- The card is attached to the shopper's Stripe Customer on the charged account (`setup_future_usage: on_session`).
+- A guest, or a store with saved cards off, gets `422`.
+
+**Pay with a saved card.** Send its `id` as `paymentMethodId`. A card saved by another shopper gets `422 "This saved card cannot be used for this checkout."`
+
+**List saved cards:** `GET /api/web/stripe/saved-payment-methods?currency=GBP`
+
+```json
+{ "status": true, "message": "Saved cards retrieved successfully.",
+  "data": { "currency": "GBP", "savedCardsEnabled": true,
+            "paymentMethods": [ { "id": "pm_…", "brand": "visa", "last4": "4242", "expMonth": 12, "expYear": 2030, "wallet": null } ] } }
+```
+
+**Remove a saved card:** `DELETE /api/web/stripe/saved-payment-methods/{paymentMethodId}?currency=GBP` returns `200`.
+- A card that is not the shopper's own returns `404`.
+- Removing still works after the store turns saved cards off.
+
+**Errors:**
+- `403`: not signed in as a customer of this store.
+- `422`: Stripe is not available for the currency.
 
 ## E. Dashboard manual-order payments
 

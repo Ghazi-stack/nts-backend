@@ -659,10 +659,13 @@ class PaymentSettingsService
         }
 
         if (!StripeConnectAccountResolver::connectEnabled()) {
-            $key = config('services.stripe.key');
+            $platform = StripePlatformKeys::legacy();
             $secret = config('services.stripe.secret');
+            if ($platform['reason'] === StripePlatformKeys::MISMATCH) {
+                return ['configured' => false, 'reason' => StripePlatformKeys::MISMATCH];
+            }
 
-            return is_string($key) && $key !== '' && is_string($secret) && $secret !== ''
+            return $platform['key'] !== null && is_string($secret) && $secret !== ''
                 ? ['configured' => true, 'reason' => null]
                 : ['configured' => false, 'reason' => 'platform_not_configured'];
         }

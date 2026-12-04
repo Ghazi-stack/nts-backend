@@ -37,6 +37,7 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
         'product_extra_product_id_foreign' => ['product_extra', 'product_id', 'products', 'id', 'CASCADE'],
         'reviews_product_id_foreign' => ['reviews', 'product_id', 'products', 'id', 'CASCADE'],
         'reviews_user_id_foreign' => ['reviews', 'user_id', 'users', 'id', 'CASCADE'],
+        'stripe_customers_user_id_foreign' => ['stripe_customers', 'user_id', 'users', 'id', 'CASCADE'],
         'transactional_email_phrases_template_id_foreign' => ['transactional_email_phrases', 'template_id', 'transactional_email_templates', 'id', 'CASCADE'],
     ];
 
@@ -54,6 +55,8 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
         ['payments', 'stripe_session_id', 'stripe_session_id'],
         ['personal_access_tokens', 'personal_access_tokens_token_unique', 'token'],
         ['url_settings', 'url_settings_store_id_entity_type_unique', 'store_id,entity_type'],
+        // One saved-cards Stripe customer per shopper, account and mode.
+        ['stripe_customers', 'stripe_customers_owner_account_unique', 'store_id,user_id,account_key,livemode'],
     ];
 
     public function test_fresh_tenant_schema_has_primary_keys_unique_keys_and_foreign_keys(): void

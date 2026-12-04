@@ -778,6 +778,138 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
     // Helpers
     // ================================================================
 
+    public function test_customer_is_created_for_each_attempt_and_settings_reach_the_payment_intent(): void
+    {
+        $this->enableDynamicMode();
+        $this->connect('GBP', 'acct_gb');
+        $this->stripeSettingsFor('GBP', [
+            'transaction_type' => 'authorize_capture',
+            'create_customer_on_payment_attempt' => true,
+            'send_receipt_email' => true,
+            'statement_descriptor' => 'ACME STORE',
+        ]);
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/customers', ['id' => 'cus_attempt', 'object' => 'customer'])
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_gb', 'succeeded', 'gbp'));
+
+        $this->placeOrder(['selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1]])
+            ->assertOk()->assertJsonPath('status', true);
+
+        [$customerIndex, $customer] = $this->stripeRequestTo('POST', '/v1/customers');
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($customerIndex));
+        $this->assertSame('ada@example.test', $customer['params']['email']);
+        [$intentIndex, $intent] = $this->stripeRequestTo('POST', '/v1/payment_intents');
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($intentIndex));
+        $this->assertSame('cus_attempt', $intent['params']['customer']);
+        $this->assertSame('automatic', $intent['params']['capture_method']);
+        $this->assertSame('ada@example.test', $intent['params']['receipt_email']);
+        $this->assertSame('ACME STORE', $intent['params']['statement_descriptor_suffix']);
+        $this->assertSame(['card'], $intent['params']['payment_method_types']);
+        $this->assertArrayNotHasKey('setup_future_usage', $intent['params']);
+        $this->assertSame('completed', DB::table('payments')->value('payment_status'));
+        $this->assertSame('Awaiting Fulfillment', DB::table('orders')->value('status'));
+        // A per-attempt customer is not a saved-cards customer.
+        $this->assertSame(0, DB::table('stripe_customers')->count());
+    }
+
+    public function test_authorize_only_and_no_customer_by_default(): void
+    {
+        $this->enableDynamicMode();
+        $this->connect('GBP', 'acct_gb');
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_gb', 'requires_capture', 'gbp'));
+
+        $this->placeOrder(['selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1]])->assertOk();
+
+        [, $intent] = $this->stripeRequestTo('POST', '/v1/payment_intents');
+        $this->assertSame('manual', $intent['params']['capture_method']);
+        foreach (['customer', 'receipt_email', 'statement_descriptor_suffix', 'setup_future_usage', 'payment_method_configuration'] as $absent) {
+            $this->assertArrayNotHasKey($absent, $intent['params']);
+        }
+        $this->assertNull($this->stripeRequestTo('POST', '/v1/customers', required: false));
+        $this->assertSame('authorized', DB::table('payments')->value('payment_status'));
+    }
+
+    public function test_a_saved_card_belongs_to_its_shopper_and_account_only(): void
+    {
+        $this->enableDynamicMode();
+        $this->connect('GBP', 'acct_gb');
+        $this->stripeSettingsFor('GBP', ['saved_cards_enabled' => true]);
+        $gbp = ['selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1]];
+
+        // Guests cannot save cards.
+        $this->stripeApi->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'));
+        $this->placeOrder($gbp + ['savePaymentMethod' => true])->assertStatus(422)->assertJsonPath('status', false);
+        $this->assertSame(0, DB::table('orders')->count());
+
+        // A signed-in shopper saves the card on their own customer.
+        $this->customerWithUser('grace@example.test');
+        $graceId = (int) DB::table('users')->where('email', 'grace@example.test')->value('id');
+        $this->stripeApi
+            ->on('POST', '/v1/customers', ['id' => 'cus_grace', 'object' => 'customer'])
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_gb', 'requires_capture', 'gbp'));
+        $this->placeOrder($gbp + ['savePaymentMethod' => true, 'email' => 'grace@example.test'])->assertOk()->assertJsonPath('status', true);
+
+        [$intentIndex, $intent] = $this->stripeRequestTo('POST', '/v1/payment_intents');
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($intentIndex));
+        $this->assertSame('cus_grace', $intent['params']['customer']);
+        $this->assertSame('on_session', $intent['params']['setup_future_usage']);
+        $saved = DB::table('stripe_customers')->get();
+        $this->assertCount(1, $saved);
+        $this->assertSame([$graceId, 'acct_gb', 0, 'cus_grace'], [(int) $saved[0]->user_id, $saved[0]->account_key, (int) $saved[0]->livemode, $saved[0]->stripe_customer_id]);
+
+        // Another shopper cannot pay with Grace's saved card.
+        $this->customerWithUser('alan@example.test');
+        $this->stripeApi->on('GET', '/v1/payment_methods/pm_saved', $this->paymentMethod('pm_saved') + ['customer' => 'cus_grace']);
+        $requestsBefore = count($this->stripeApi->requests);
+        $this->placeOrder($gbp + ['paymentMethodId' => 'pm_saved', 'email' => 'alan@example.test'])
+            ->assertStatus(422)->assertJsonPath('message', 'This saved card cannot be used for this checkout.');
+        $this->assertCount($requestsBefore + 1, $this->stripeApi->requests, 'Only the card lookup may reach Stripe.');
+        $this->assertSame(1, DB::table('orders')->count());
+    }
+
+    public function test_payment_method_configuration_replaces_the_method_type_list(): void
+    {
+        $this->enableDynamicMode();
+        $this->connect('GBP', 'acct_gb');
+        $this->stripeSettingsFor('GBP', ['payment_method_configuration_id' => 'pmc_gb']);
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_gb', 'requires_capture', 'gbp'));
+
+        $this->placeOrder(['selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1]])->assertOk();
+
+        [, $intent] = $this->stripeRequestTo('POST', '/v1/payment_intents');
+        $this->assertSame('pmc_gb', $intent['params']['payment_method_configuration']);
+        $this->assertArrayNotHasKey('payment_method_types', $intent['params']);
+        $this->assertSame('never', $intent['params']['automatic_payment_methods']['allow_redirects']);
+        $this->assertTrue(in_array($intent['params']['automatic_payment_methods']['enabled'], [true, 'true'], true));
+    }
+
+    private function stripeSettingsFor(string $currency, array $configuration): void
+    {
+        $connection = \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency($currency)->firstOrFail();
+        $connection->update(['configuration' => array_replace($connection->configuration ?? [], $configuration)]);
+    }
+
+    /** @return array{0: int, 1: array}|null the last request to this route */
+    private function stripeRequestTo(string $method, string $path, bool $required = true): ?array
+    {
+        $found = null;
+        foreach ($this->stripeApi->requests as $i => $request) {
+            if ($request['method'] === $method && $request['path'] === $path) {
+                $found = [$i, $request];
+            }
+        }
+        if ($required && $found === null) {
+            $this->fail("No Stripe request {$method} {$path}.");
+        }
+
+        return $found;
+    }
+
     private function offlinePayload(string $code, string $label, array $overrides = []): array
     {
         $payload = array_replace([

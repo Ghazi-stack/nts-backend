@@ -12,15 +12,22 @@ class StripeConnectedPaymentService
 {
     public function isPaymentMethodAvailable(string $paymentMethodId, array $stripeOptions): bool
     {
+        return $this->findPaymentMethod($paymentMethodId, $stripeOptions) !== null;
+    }
+
+    /**
+     * The PaymentMethod as seen from this account context, or null when it
+     * does not exist there (created for another account or environment).
+     */
+    public function findPaymentMethod(string $paymentMethodId, array $stripeOptions): ?PaymentMethod
+    {
         $this->requireConnectedAccount($stripeOptions);
 
         try {
-            PaymentMethod::retrieve($paymentMethodId, $stripeOptions);
-
-            return true;
+            return PaymentMethod::retrieve($paymentMethodId, $stripeOptions);
         } catch (InvalidRequestException $exception) {
             if (($exception->getError()->code ?? null) === 'resource_missing') {
-                return false;
+                return null;
             }
 
             throw $exception;

@@ -204,6 +204,14 @@ class StripeConnectAccountResolver
         if (!$platformSecret) {
             throw new RuntimeException("Stripe {$environment} API secret is not configured.");
         }
+        // A live connection is never charged with a test secret (or the
+        // reverse): the payment would be created in the wrong environment.
+        if (!StripePlatformKeys::secretMatches($platformSecret, $environment === 'live')) {
+            throw new \App\Exceptions\StripeAccountUnavailableException(
+                'Stripe is not available for this currency.',
+                StripePlatformKeys::MISMATCH
+            );
+        }
         \Stripe\Stripe::setApiKey($platformSecret);
         return [
             'stripe_account' => $connection['stripeAccountId'],

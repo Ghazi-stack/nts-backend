@@ -4,7 +4,10 @@ return [
 
     'defaults' => [
 
-        'transaction_type' => 'authorize_capture',
+        // Checkout falls back to manual capture (authorize only) for a store
+        // that never saved this setting (StripePaymentSettingsResolver), so
+        // the dashboard shows that same value as the default.
+        'transaction_type' => 'authorize_only',
 
         'test_mode' => true,
 
@@ -21,6 +24,10 @@ return [
         'adaptive_pricing_enabled' => false,
 
         'saved_cards_enabled' => false,
+
+        // Stripe Payment Method Configuration (pmc_...) of the account that
+        // is charged (per currency in Connect mode). Null = none.
+        'payment_method_configuration_id' => null,
 
         'payment_methods' => [
             'card' => true,
@@ -46,6 +53,8 @@ return [
         'payment_intent.succeeded',
         'payment_intent.canceled',
         'payment_intent.payment_failed',
+        // Refunds made in the Stripe Dashboard (StripeRefundWebhookRecorder).
+        'charge.refunded',
     ],
 
 ];

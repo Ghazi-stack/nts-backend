@@ -809,8 +809,10 @@ class StripeConnectController extends Controller
                             'connectionType' => $connection['connectionType'] ?? null,
                             // Stripe.js context for creating cards on this
                             // currency's account (e.g. dashboard manual orders).
+                            // Platform key of the connection's environment;
+                            // null when it is missing or of the other mode.
                             'publishableKey' => $connected
-                                ? (config("services.stripe.connect.{$connection['environment']}.key") ?: null)
+                                ? \App\Services\StripePlatformKeys::connect((string) ($connection['environment'] ?? ''))['key']
                                 : null,
                             'isEnabled' => (bool) ($connection['isEnabled'] ?? false),
                             'isConfigured' => (bool) ($connection['isConfigured'] ?? false),
@@ -849,7 +851,7 @@ class StripeConnectController extends Controller
                     'paymentAccountMode' => $connectEnabled ? 'connect' : 'platform',
                     // Platform mode: every currency is charged on this key's
                     // account, with no connected-account context.
-                    'platformPublishableKey' => $connectEnabled ? null : (config('services.stripe.key') ?: null),
+                    'platformPublishableKey' => $connectEnabled ? null : \App\Services\StripePlatformKeys::legacy()['key'],
                     'connectEnabled' => $connectEnabled,
                     'dynamicSettingsEnabled' => filter_var(
                         config('services.stripe.connect.dynamic_settings_enabled', false),

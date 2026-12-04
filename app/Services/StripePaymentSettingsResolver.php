@@ -82,11 +82,15 @@ class StripePaymentSettingsResolver
         }
 
         if ($platformMode) {
-            $platformKey = config('services.stripe.key');
-            if (!is_string($platformKey) || $platformKey === '') {
-                return $inactive('stripe_platform_not_configured');
+            // The environment is the platform key pair's own mode; a pair
+            // mixing test and live is never used.
+            $platform = StripePlatformKeys::legacy();
+            if ($platform['key'] === null) {
+                return $inactive($platform['reason'] === StripePlatformKeys::MISMATCH
+                    ? StripePlatformKeys::MISMATCH
+                    : 'stripe_platform_not_configured');
             }
-            $credentials = ['livemode' => str_starts_with($platformKey, 'pk_live_')];
+            $credentials = ['livemode' => $platform['environment'] === 'live'];
         } else {
             $credentials = $connection['credentials'] ?? ($method->credentials ?? []);
             if (
@@ -137,11 +141,15 @@ class StripePaymentSettingsResolver
                 'stripeLinkEnabled' => (bool) (
                     $configuration['stripe_link_enabled'] ?? false
                 ),
-                'adaptivePricingEnabled' => (bool) (
-                    $configuration['adaptive_pricing_enabled'] ?? false
-                ),
+                // Stripe Adaptive Pricing only works with Stripe Checkout
+                // Sessions; this integration charges PaymentIntents in the
+                // store's own currencies, so it is never in effect.
+                'adaptivePricingEnabled' => false,
                 'savedCardsEnabled' => (bool) (
                     $configuration['saved_cards_enabled'] ?? false
+                ),
+                'paymentMethodConfigurationId' => self::paymentMethodConfigurationId(
+                    $configuration['payment_method_configuration_id'] ?? null
                 ),
                 'paymentMethods' => [
                     'card' => (bool) ($paymentMethods['card'] ?? true),
@@ -151,6 +159,12 @@ class StripePaymentSettingsResolver
                 ],
             ],
         ];
+    }
+
+    /** A well-formed Payment Method Configuration ID, or null. */
+    public static function paymentMethodConfigurationId(mixed $value): ?string
+    {
+        return is_string($value) && preg_match('/^pmc_[A-Za-z0-9]+$/', $value) === 1 ? $value : null;
     }
 
     /**
