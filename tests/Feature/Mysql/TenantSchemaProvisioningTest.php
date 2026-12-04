@@ -57,6 +57,8 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
         ['url_settings', 'url_settings_store_id_entity_type_unique', 'store_id,entity_type'],
         // One saved-cards Stripe customer per shopper, account and mode.
         ['stripe_customers', 'stripe_customers_owner_account_unique', 'store_id,user_id,account_key,livemode'],
+        // A Stripe Customer belongs to one shopper per account and mode.
+        ['stripe_customers', 'stripe_customers_account_customer_unique', 'account_key,livemode,stripe_customer_id'],
     ];
 
     public function test_fresh_tenant_schema_has_primary_keys_unique_keys_and_foreign_keys(): void

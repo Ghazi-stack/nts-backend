@@ -34,6 +34,27 @@ class StripeConnectedPaymentService
         }
     }
 
+    /**
+     * Customer of a PaymentIntent in this account context, or null when it
+     * has none or does not exist here (resumePaymentIntent then rejects it).
+     */
+    public function paymentIntentCustomer(string $paymentIntentId, array $stripeOptions): ?string
+    {
+        $this->requireConnectedAccount($stripeOptions);
+
+        try {
+            $intent = PaymentIntent::retrieve($paymentIntentId, $this->withoutIdempotencyKey($stripeOptions));
+        } catch (InvalidRequestException $exception) {
+            if (($exception->getError()->code ?? null) === 'resource_missing') {
+                return null;
+            }
+
+            throw $exception;
+        }
+
+        return StripeCheckoutCustomers::customerOf($intent);
+    }
+
     public function createPaymentIntent(array $parameters, array $stripeOptions): PaymentIntent
     {
         $this->requireConnectedAccount($stripeOptions);

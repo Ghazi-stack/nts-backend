@@ -4,28 +4,52 @@ namespace App\Services;
 
 use App\Models\StripeCustomer;
 use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\Log;
 use Stripe\Customer;
 use Stripe\PaymentMethod;
 
 /**
  * Stripe Customers used by checkout, always in the same account context as
- * the payment (the request options of StripeConnectAccountResolver):
+ * the payment (the request options of StripeConnectAccountResolver).
  *
+ * - Saved cards: one persistent Customer per shopper, Stripe account context
+ *   and mode (stripe_customers). A signed-in shopper of a store with saved
+ *   cards enabled always pays with that Customer, so every card they save
+ *   is reusable on later purchases. The link is recorded before the
+ *   checkout transaction starts, so a 3D Secure step, a decline or a retry
+ *   never loses it.
  * - "Create Stripe customer on every payment attempt": a new Customer for
- *   each new PaymentIntent (retries of the same attempt reuse it through the
- *   idempotency key).
- * - Saved cards: one persistent Customer per shopper, account and mode
- *   (stripe_customers). A saved card is usable only by the shopper whose
- *   Customer it is attached to.
+ *   each new PaymentIntent of a guest (or of a store with saved cards off).
+ *   Retries of the same attempt reuse it through the idempotency key.
+ *
+ * Creation requests carry only stable owner data (metadata), so a retry with
+ * a changed name or email can reuse the same idempotency key; contact
+ * details are set by a separate update.
  */
 class StripeCheckoutCustomers
 {
-    /** Account context of the request options: acct_... or "platform". */
+    /** Legacy platform mode: the platform account of STRIPE_SECRET. */
+    public const PLATFORM_LEGACY = 'platform:legacy';
+
+    /** Connect mode sandbox fallback: the platform account of STRIPE_SANDBOX_SECRET. */
+    public const PLATFORM_SANDBOX_FALLBACK = 'platform:sandbox_fallback';
+
+    /**
+     * Account context of the request options: the connected account
+     * (acct_...), or which platform account is charged without one. The two
+     * platform contexts use different secret keys and may be different
+     * Stripe accounts, so they never share Customers.
+     */
     public static function accountKey(array $stripeOptions): string
     {
         $account = $stripeOptions['stripe_account'] ?? null;
+        if (is_string($account) && $account !== '') {
+            return $account;
+        }
 
-        return is_string($account) && $account !== '' ? $account : 'platform';
+        return StripeConnectAccountResolver::connectEnabled()
+            ? self::PLATFORM_SANDBOX_FALLBACK
+            : self::PLATFORM_LEGACY;
     }
 
     /** Mode of the secret key the options were prepared with. */
@@ -45,9 +69,25 @@ class StripeCheckoutCustomers
     }
 
     /**
+     * Shopper (users.id) a saved-cards Customer is linked to in this
+     * account context, or null when it is nobody's saved-cards Customer.
+     */
+    public function ownerOf(int $storeId, string $customerId, array $stripeOptions): ?int
+    {
+        $owner = StripeCustomer::query()
+            ->where('store_id', $storeId)
+            ->where('account_key', self::accountKey($stripeOptions))
+            ->where('livemode', self::livemode())
+            ->where('stripe_customer_id', $customerId)
+            ->value('user_id');
+
+        return $owner !== null ? (int) $owner : null;
+    }
+
+    /**
      * The shopper's saved-cards Customer on this account, created once.
-     * Concurrent first requests share one Customer: the Stripe call uses a
-     * key stable for the owner, and the unique index keeps one mapping row.
+     * Must be called outside the checkout transaction: the link is kept
+     * whatever happens to the payment.
      *
      * @param array{email?: ?string, name?: ?string} $details
      */
@@ -60,56 +100,83 @@ class StripeCheckoutCustomers
 
         $accountKey = self::accountKey($stripeOptions);
         $livemode = self::livemode();
-        $customer = Customer::create(array_filter([
-            'email' => $details['email'] ?? null,
-            'name' => $details['name'] ?? null,
-            'metadata' => ['store_id' => (string) $storeId, 'user_id' => (string) $userId, 'purpose' => 'saved_cards'],
-        ], fn ($value) => $value !== null && $value !== ''), $this->withKey($stripeOptions, 'saved_customer_' . hash(
+        // Stable parameters only: the same owner always sends the same
+        // request, so the idempotency key can never conflict.
+        $customer = Customer::create([
+            'metadata' => self::savedCustomerMetadata($storeId, $userId),
+        ], $this->withKey($stripeOptions, 'saved_customer_' . hash(
             'sha256',
             implode('|', [$storeId, $userId, $accountKey, $livemode ? 'live' : 'test'])
         )));
 
-        try {
-            StripeCustomer::create([
-                'store_id' => $storeId,
-                'user_id' => $userId,
-                'account_key' => $accountKey,
-                'livemode' => $livemode,
-                'stripe_customer_id' => $customer->id,
-            ]);
-        } catch (QueryException $e) {
-            // Another request recorded it first: use that one.
-            $winner = $this->savedCustomerId($storeId, $userId, $stripeOptions);
-            if ($winner === null) {
-                throw $e;
-            }
-
-            return $winner;
+        $recorded = $this->record($storeId, $userId, $customer->id, $stripeOptions);
+        if ($recorded === $customer->id) {
+            $this->updateDetails($customer->id, $details, $stripeOptions);
         }
 
-        return $customer->id;
+        return $recorded;
     }
 
     /**
-     * A new Customer for one payment attempt.
+     * A saved-cards Customer the request refers to (a saved card's Customer,
+     * or the Customer of a PaymentIntent being resumed), checked to be this
+     * shopper's own. A link lost before it was recorded is restored only
+     * when Stripe's own record of the Customer names this store and shopper.
+     * Null when it is not theirs.
+     */
+    public function confirmSavedCustomer(int $storeId, int $userId, string $customerId, array $stripeOptions): ?string
+    {
+        $own = $this->savedCustomerId($storeId, $userId, $stripeOptions);
+        if ($own !== null) {
+            return hash_equals($own, $customerId) ? $own : null;
+        }
+
+        try {
+            $customer = Customer::retrieve($customerId, $stripeOptions);
+        } catch (\Stripe\Exception\InvalidRequestException) {
+            return null;
+        }
+
+        $metadata = $customer->metadata ?? null;
+        $matches = empty($customer->deleted)
+            && $metadata !== null
+            && ($metadata['purpose'] ?? null) === 'saved_cards'
+            && (string) ($metadata['store_id'] ?? '') === (string) $storeId
+            && (string) ($metadata['user_id'] ?? '') === (string) $userId;
+        if (!$matches) {
+            return null;
+        }
+
+        $recorded = $this->record($storeId, $userId, $customerId, $stripeOptions);
+        Log::info('Saved-cards Stripe customer link restored.', [
+            'store_id' => $storeId,
+            'user_id' => $userId,
+            'account_key' => self::accountKey($stripeOptions),
+        ]);
+
+        return hash_equals($recorded, $customerId) ? $recorded : null;
+    }
+
+    /**
+     * A new Customer for one payment attempt (guests, or saved cards off).
      *
      * @param array{email?: ?string, name?: ?string, storeId: int} $details
      */
     public function createAttemptCustomer(array $details, array $stripeOptions, string $idempotencyKey): string
     {
-        $customer = Customer::create(array_filter([
-            'email' => $details['email'] ?? null,
-            'name' => $details['name'] ?? null,
+        $customer = Customer::create([
             'metadata' => ['store_id' => (string) $details['storeId'], 'purpose' => 'payment_attempt'],
-        ], fn ($value) => $value !== null && $value !== ''), $this->withKey($stripeOptions, $idempotencyKey));
+        ], $this->withKey($stripeOptions, $idempotencyKey));
+
+        $this->updateDetails($customer->id, $details, $stripeOptions);
 
         return $customer->id;
     }
 
-    /** Customer a PaymentMethod is attached to, if any. */
-    public static function customerOf(PaymentMethod $paymentMethod): ?string
+    /** Customer a PaymentMethod (or PaymentIntent) is attached to, if any. */
+    public static function customerOf(object $stripeObject): ?string
     {
-        $customer = $paymentMethod->customer ?? null;
+        $customer = $stripeObject->customer ?? null;
         if (is_string($customer)) {
             return $customer !== '' ? $customer : null;
         }
@@ -140,6 +207,61 @@ class StripeCheckoutCustomers
         }
 
         return $result;
+    }
+
+    public static function savedCustomerMetadata(int $storeId, int $userId): array
+    {
+        return ['store_id' => (string) $storeId, 'user_id' => (string) $userId, 'purpose' => 'saved_cards'];
+    }
+
+    /**
+     * Records the link and returns the Customer linked to this owner: the
+     * given one, or the one another request recorded first.
+     */
+    private function record(int $storeId, int $userId, string $customerId, array $stripeOptions): string
+    {
+        try {
+            StripeCustomer::create([
+                'store_id' => $storeId,
+                'user_id' => $userId,
+                'account_key' => self::accountKey($stripeOptions),
+                'livemode' => self::livemode(),
+                'stripe_customer_id' => $customerId,
+            ]);
+        } catch (QueryException $e) {
+            // Unique keys: this owner already has a Customer here (a
+            // concurrent request won), or the Customer is someone else's.
+            $winner = $this->savedCustomerId($storeId, $userId, $stripeOptions);
+            if ($winner === null) {
+                throw $e;
+            }
+
+            return $winner;
+        }
+
+        return $customerId;
+    }
+
+    /** Contact details, set separately from creation. Never fails checkout. */
+    private function updateDetails(string $customerId, array $details, array $stripeOptions): void
+    {
+        $update = array_filter([
+            'email' => $details['email'] ?? null,
+            'name' => $details['name'] ?? null,
+        ], fn ($value) => is_string($value) && $value !== '');
+        if ($update === []) {
+            return;
+        }
+
+        unset($stripeOptions['idempotency_key']);
+        try {
+            Customer::update($customerId, $update, $stripeOptions);
+        } catch (\Throwable $e) {
+            Log::warning('Stripe customer details could not be updated.', [
+                'account_key' => self::accountKey($stripeOptions),
+                'exception_type' => get_class($e),
+            ]);
+        }
     }
 
     private function withKey(array $stripeOptions, string $idempotencyKey): array

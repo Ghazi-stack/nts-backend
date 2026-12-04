@@ -463,7 +463,7 @@ Each setting below changes payment processing. Settings are per currency in Conn
 | `transactionType` | `authorize_capture` \| `authorize_only` | `capture_method` `automatic` / `manual` on checkout and express-checkout PaymentIntents. **Default when never saved: `authorize_only`.** That is what checkout has always done; the dashboard used to show `authorize_capture` by mistake. |
 | `testMode` | boolean | Read-only in practice: it must match the connection's environment (Connect) or the platform keys' mode (platform mode). Otherwise `422`. |
 | `statementDescriptor` | ≤ 22 chars, at least one letter, none of `< > \ ' " *` | Sent as `statement_descriptor_suffix` (card payments). It is not sent when empty. |
-| `createCustomerOnPaymentAttempt` | boolean | Storefront checkout creates a new Stripe Customer (email, name) on the charged account for each new payment attempt and attaches it to the PaymentIntent. A retry of the same attempt reuses it. Express checkout has no email yet, so it does not create one. |
+| `createCustomerOnPaymentAttempt` | boolean | For **guests** (and for stores with saved cards off), storefront checkout creates a new Stripe Customer on the charged account for each new payment attempt and attaches it to the PaymentIntent. A retry of the same attempt reuses it. Signed-in customers of a store with saved cards on always use their own persistent Customer instead (D.7). Express checkout has no email yet, so it does not create one. |
 | `sendReceiptEmail` | boolean | `receipt_email` = the checkout email. |
 | `sortPaymentMethodsFirst` | boolean | Stripe is listed before the store's other methods in `GET /api/web/payment-methods`. With the current catalog Stripe is already first. The flag is also returned to the storefront as `sortPaymentMethodsFirst`, to place Stripe's widget first. |
 | `stripeLinkEnabled` + `paymentMethods.link` | boolean | Both must be true to add `link` to the PaymentIntent's method types. |
@@ -692,11 +692,13 @@ Saved cards are available when `savedCardsEnabled` is `true` and the shopper is 
 - Each currency's Stripe account keeps its own saved cards.
 - Only brand, last 4 digits and expiry are returned.
 
-**Save while paying.** Send `"savePaymentMethod": true` with `POST /api/web/orders/place-order`.
+**One Customer per shopper.** Each signed-in shopper has one Stripe Customer per Stripe account and mode (sandbox or live). It is created on their first payment and used for every later payment, whether or not they save the card. The link is stored before the payment starts, so it is kept through 3D Secure, declines and retries.
+
+**Save while paying.** Send `"savePaymentMethod": true` with `POST /api/web/orders/place-order`. After a 3D Secure step, resubmit with `paymentIntentId` as usual; the card is still saved.
 - The card is attached to the shopper's Stripe Customer on the charged account (`setup_future_usage: on_session`).
 - A guest, or a store with saved cards off, gets `422`.
 
-**Pay with a saved card.** Send its `id` as `paymentMethodId`. A card saved by another shopper gets `422 "This saved card cannot be used for this checkout."`
+**Pay with a saved card.** Send its `id` as `paymentMethodId`. A card saved by another shopper gets `422 "This saved card cannot be used for this checkout."` Resubmitting another shopper's PaymentIntent gets `422 "This payment does not match the current checkout. Start the payment again."`
 
 **List saved cards:** `GET /api/web/stripe/saved-payment-methods?currency=GBP`
 

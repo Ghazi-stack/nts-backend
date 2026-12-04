@@ -4116,36 +4116,69 @@ class OrderController extends Controller
             }
 
             // Stripe Customer for this payment (same account context).
-            // A card saved on a Customer is usable only by the signed-in
-            // shopper it was saved for, and only while saved cards are on.
+            // Everything here runs BEFORE the checkout transaction, so the
+            // shopper's saved-cards Customer link survives 3D Secure,
+            // declines and retries.
             $stripeCustomers = app(\App\Services\StripeCheckoutCustomers::class);
             $savedCardsEnabled = $stripeSettings['active'] && ($stripeSettings['settings']['savedCardsEnabled'] ?? false);
             $storeShopper = auth('sanctum')->user();
             if ($storeShopper && ((int) $storeShopper->store_id !== (int) $storeId || (int) $storeShopper->userRole !== 2)) {
                 $storeShopper = null;
             }
+            $savedCardsShopper = $savedCardsEnabled && $storeShopper;
             $stripeCustomerId = null;
             $saveStripePaymentMethod = false;
+
+            // A card saved on a Customer: only the signed-in shopper it was
+            // saved for, and only while saved cards are on.
             $paymentMethodCustomer = \App\Services\StripeCheckoutCustomers::customerOf($stripePaymentMethod);
             if ($paymentMethodCustomer !== null) {
-                $ownCustomer = $savedCardsEnabled && $storeShopper
-                    ? $stripeCustomers->savedCustomerId((int) $storeId, (int) $storeShopper->id, $stripeOptions)
+                $stripeCustomerId = $savedCardsShopper
+                    ? $stripeCustomers->confirmSavedCustomer((int) $storeId, (int) $storeShopper->id, $paymentMethodCustomer, $stripeOptions)
                     : null;
-                if ($ownCustomer === null || !hash_equals($ownCustomer, $paymentMethodCustomer)) {
+                if ($stripeCustomerId === null) {
                     return response()->json([
                         'status' => false,
                         'message' => 'This saved card cannot be used for this checkout.',
                     ], 422);
                 }
-                $stripeCustomerId = $ownCustomer;
-            } elseif (!empty($validated['savePaymentMethod'])) {
-                if (!$savedCardsEnabled || !$storeShopper) {
+            }
+
+            if (!empty($validated['savePaymentMethod'])) {
+                if (!$savedCardsShopper) {
                     return response()->json([
                         'status' => false,
                         'message' => 'Saving cards is available only to signed-in customers when the store enables saved cards.',
                     ], 422);
                 }
-                $saveStripePaymentMethod = true;
+                // Already saved: nothing to save again.
+                $saveStripePaymentMethod = $paymentMethodCustomer === null;
+            }
+
+            if (!empty($validated['paymentIntentId'])) {
+                // 3D Secure resubmission: the intent's Customer must not be
+                // another shopper's saved-cards Customer. A link lost before
+                // it was recorded is restored only from Stripe's own record.
+                $resumeCustomer = $connectedStripe->paymentIntentCustomer($validated['paymentIntentId'], $stripeOptions);
+                if ($resumeCustomer !== null) {
+                    $resumeOwner = $stripeCustomers->ownerOf((int) $storeId, $resumeCustomer, $stripeOptions);
+                    if ($resumeOwner !== null && (!$storeShopper || $resumeOwner !== (int) $storeShopper->id)) {
+                        return response()->json([
+                            'status' => false,
+                            'message' => 'This payment does not match the current checkout. Start the payment again.',
+                        ], 422);
+                    }
+                    if ($resumeOwner === null && $savedCardsShopper) {
+                        $stripeCustomers->confirmSavedCustomer((int) $storeId, (int) $storeShopper->id, $resumeCustomer, $stripeOptions);
+                    }
+                }
+            } elseif ($savedCardsShopper && $stripeCustomerId === null) {
+                // Signed-in shopper with saved cards on: always their own
+                // persistent Customer, so any card they save is reusable.
+                $stripeCustomerId = $stripeCustomers->ensureSavedCustomer((int) $storeId, (int) $storeShopper->id, [
+                    'email' => $storeShopper->email ?? $validated['email'],
+                    'name' => trim(($validated['firstName'] ?? '') . ' ' . ($validated['lastName'] ?? '')) ?: null,
+                ], $stripeOptions);
             }
             } // end Stripe-only checks
 
@@ -4771,12 +4804,10 @@ class OrderController extends Controller
             $stripeAttemptParts = [$validated['paymentMethodId'] ?? null, $calculatedCents, strtolower((string) $currencyCode)];
             $stripeCustomerName = trim(($validated['firstName'] ?? '') . ' ' . ($validated['lastName'] ?? '')) ?: null;
 
-            if ($saveStripePaymentMethod) {
-                $stripeCustomerId = $stripeCustomers->ensureSavedCustomer((int) $storeId, (int) $storeShopper->id, [
-                    'email' => $storeShopper->email ?? $validated['email'],
-                    'name' => $stripeCustomerName,
-                ], $stripeOptions);
-            } elseif ($stripeCustomerId === null
+            // Per-attempt Customers are for guests and stores with saved
+            // cards off; a saved-cards shopper already has $stripeCustomerId.
+            if ($stripeCustomerId === null
+                && !$savedCardsShopper
                 && $stripeSettings['active']
                 && ($stripeSettings['settings']['createCustomerOnPaymentAttempt'] ?? false)) {
                 $stripeCustomerId = $stripeCustomers->createAttemptCustomer([

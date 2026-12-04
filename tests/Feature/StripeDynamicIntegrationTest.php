@@ -1451,6 +1451,70 @@ class StripeDynamicIntegrationTest extends TestCase
         $this->assertCount(1, array_filter($this->stripeApi->requests, fn ($r) => $r['path'] === '/v1/payment_methods/pm_grace/detach'));
     }
 
+    public function test_switching_a_connection_between_sandbox_and_live_switches_the_published_key(): void
+    {
+        $this->connect('GBP', 'acct_gb', status: $this->chargeable('GBP'));
+        $this->assertSame('pk_test_connect_platform', $this->storefrontAvailability('GBP')['context']['publishableKey']);
+
+        // Reconnected in live mode: the live platform key, never the
+        // previous environment's.
+        StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first()->update([
+            'livemode' => true,
+            'credentials' => ['stripe_user_id' => 'acct_gb', 'access_token' => 'sk_access', 'livemode' => true],
+        ]);
+        DB::connection('central')->table('stripe_currency_accounts')->where('stripe_account_id', 'acct_gb')->update(['livemode' => true]);
+
+        $live = $this->storefrontAvailability('GBP');
+        $this->assertTrue($live['available']);
+        $this->assertSame(['pk_live_connect_platform', 'live', 'acct_gb'], [
+            $live['context']['publishableKey'], $live['context']['stripeEnvironment'], $live['context']['stripeAccountId'],
+        ]);
+        app(StripeConnectAccountResolver::class)->optionsForRequest($this->storeRequest(), true, 'GBP');
+        $this->assertSame('sk_live_connect_platform', Stripe::getApiKey());
+    }
+
+    public function test_each_store_and_currency_gets_its_own_account_with_the_key_of_its_mode(): void
+    {
+        $this->connect('GBP', 'acct_store_one_gb', status: $this->chargeable('GBP'));
+        $this->connect('EUR', 'acct_store_one_eu', livemode: true, status: $this->chargeable('EUR'));
+        // The other store uses GBP too, on its own (live) account.
+        StoreStripeCurrencyConnection::create([
+            'store_id' => self::OTHER_STORE_ID, 'currency' => 'GBP', 'stripe_account_id' => 'acct_store_two_gb',
+            'connection_type' => 'standard', 'livemode' => true, 'is_connected' => true, 'is_enabled' => true, 'is_configured' => true,
+            'configuration' => ['payment_methods' => ['card' => true]], 'account_status' => $this->chargeable('GBP'),
+            'credentials' => ['stripe_user_id' => 'acct_store_two_gb', 'access_token' => 'sk_access_two', 'livemode' => true],
+        ]);
+        DB::connection('central')->table('stripe_currency_accounts')->insert([
+            'store_id' => self::OTHER_STORE_ID, 'currency' => 'GBP', 'stripe_account_id' => 'acct_store_two_gb',
+            'connection_type' => 'standard', 'livemode' => true, 'is_active' => true, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        $gbp = $this->storefrontAvailability('GBP')['context'];
+        $eur = $this->storefrontAvailability('EUR')['context'];
+        $this->assertSame(['acct_store_one_gb', 'pk_test_connect_platform'], [$gbp['stripeAccountId'], $gbp['publishableKey']]);
+        $this->assertSame(['acct_store_one_eu', 'pk_live_connect_platform'], [$eur['stripeAccountId'], $eur['publishableKey']]);
+        $this->assertStringNotContainsString('acct_store_two_gb', json_encode([$gbp, $eur]));
+    }
+
+    public function test_dashboard_responses_never_expose_secret_keys_tokens_or_signing_secrets(): void
+    {
+        $this->connect('GBP', 'acct_gb', status: $this->chargeable('GBP'));
+        $this->saveWebhook('test', ['signingSecret' => self::WEBHOOK_SECRET, 'enabledEvents' => config('stripe_payment.initial_webhook_events')])->assertOk();
+
+        $responses = [
+            $this->saveSettings([], method: 'show')->getContent(),
+            $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'ACME']])->getContent(),
+            $this->saveWebhook('test', [], method: 'show')->getContent(),
+            json_encode($this->dashboardCall('currencies')->getData(true)),
+            json_encode($this->storefrontAvailability('GBP')),
+        ];
+        foreach ($responses as $body) {
+            foreach (['sk_test_', 'sk_live_', 'sk_access', 'access_token', self::WEBHOOK_SECRET, 'whsec_'] as $secret) {
+                $this->assertStringNotContainsString($secret, $body);
+            }
+        }
+    }
+
     private function saveSettings(array $body, string $method = 'update')
     {
         $request = Request::create('/api/dashboard/payment-settings/stripe/configuration', $method === 'show' ? 'GET' : 'PUT', $method === 'show' ? [] : $body);
