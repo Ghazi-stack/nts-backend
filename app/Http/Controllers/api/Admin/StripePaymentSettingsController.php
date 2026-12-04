@@ -71,6 +71,12 @@ class StripePaymentSettingsController extends Controller
         $currency = $request->query('currency');
         $currency = $currency !== null ? strtoupper(trim($currency)) : null;
         $method = $this->stripeMethod($storeId);
+        // A connection saved while Stripe could not be read activates once
+        // its account is verified (throttled, read-only).
+        if ($currency !== null
+            && app(\App\Services\StripeConnectAccountResolver::class)->verifyAwaitingActivation($storeId, $currency)) {
+            $method->refresh();
+        }
         $paymentSettings = app(\App\Services\PaymentSettingsService::class);
         $effective = $paymentSettings->getEffectiveSettings($method, $currency);
 

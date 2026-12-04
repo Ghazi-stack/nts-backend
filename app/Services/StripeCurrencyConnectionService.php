@@ -361,8 +361,12 @@ class StripeCurrencyConnectionService
      *   (webhook, refresh command, storefront status check). Only a user
      *   action lifts it: an explicit enable, or completing OAuth again for
      *   this currency (connecting = true).
-     * - Accounts that cannot charge yet (TEST or LIVE) wait as
-     *   awaiting_account; there is no platform fallback (chargeability()).
+     * - Activation follows StripeConnectAccountResolver::activationReadiness():
+     *   a chargeable account, or a verified TEST account Stripe has not
+     *   enabled for charges yet, is activated; anything else (unverified
+     *   status, LIVE account that cannot charge) waits as awaiting_account.
+     *   Payments still need a chargeable account; there is no platform
+     *   fallback.
      *
      * Only this currency's records change.
      *
@@ -400,11 +404,11 @@ class StripeCurrencyConnectionService
             if (!empty($lifecycle['disabledByUser'])) {
                 $outcome = 'disabled_by_user';
                 $connection->is_enabled = false;
-            } elseif (!StripeConnectAccountResolver::chargeability(
+            } elseif (!StripeConnectAccountResolver::activationReadiness(
                 $accountStatus,
                 $connection->livemode === null ? null : (bool) $connection->livemode,
                 $currency
-            )['available']) {
+            )['ready']) {
                 $outcome = 'awaiting_account';
                 // The connection's own flags keep it unavailable; the stored
                 // currencySettings are left as they are.

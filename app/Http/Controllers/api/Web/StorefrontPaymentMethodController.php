@@ -158,6 +158,12 @@ class StorefrontPaymentMethodController extends Controller
         ?string $currency,
         ?string $country = null
     ): array {
+        if ($currency !== null) {
+            // A connection saved while Stripe could not be read activates
+            // here once its account is verified (throttled, read-only).
+            $this->stripeConnect->verifyAwaitingActivation($storeId, $currency);
+        }
+
         $methods = $this->paymentSettings->getStorefrontMethods(
             $storeId,
             $currency,

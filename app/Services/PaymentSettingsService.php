@@ -674,15 +674,17 @@ class PaymentSettingsService
         if (!$connection || !$connection->is_connected) {
             return ['configured' => false, 'reason' => 'not_connected'];
         }
-        $evaluation = StripeConnectAccountResolver::chargeability(
+        // Same rule as activation on connect (syncActivation). Taking a
+        // payment still requires a chargeable account (optionsForRequest).
+        $readiness = StripeConnectAccountResolver::activationReadiness(
             $connection->account_status,
             $connection->livemode === null ? null : (bool) $connection->livemode,
             $currency
         );
 
-        return $evaluation['available']
+        return $readiness['ready']
             ? ['configured' => true, 'reason' => null]
-            : ['configured' => false, 'reason' => $evaluation['reason']];
+            : ['configured' => false, 'reason' => $readiness['reason']];
     }
 
     /** Save configuration for one currency without modifying global state. */

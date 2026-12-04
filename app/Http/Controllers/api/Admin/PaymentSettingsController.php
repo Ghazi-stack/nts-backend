@@ -194,6 +194,15 @@ class PaymentSettingsController extends Controller
 
     private function formatMethod($method, ?string $currency = null): array
     {
+        // A Stripe connection saved while Stripe could not be read activates
+        // once its account is verified (throttled, read-only); show the
+        // result in this response.
+        if ($method->method_code === 'stripe' && $currency !== null
+            && app(\App\Services\StripeConnectAccountResolver::class)
+                ->verifyAwaitingActivation((int) $method->store_id, strtoupper($currency))) {
+            $method->refresh();
+        }
+
         $effective = $this->paymentSettings->getEffectiveSettings(
             $method,
             $currency

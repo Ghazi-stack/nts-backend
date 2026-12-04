@@ -2662,24 +2662,53 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->assertDontSee('client-secret');
     }
 
+    /**
+     * Saving settings uses the same activation rule as connecting
+     * (activationReadiness): a chargeable account, or a verified TEST
+     * account Stripe has not enabled for charges yet, is configured and
+     * enabled; an unverified account or a LIVE account that cannot charge is
+     * not. Checkout always needs a chargeable account (no platform fallback).
+     */
     public function test_stripe_settings_save_activates_only_when_the_account_can_charge_in_that_currency(): void
     {
         $this->configureStripeConnectPlatform();
-        config(['services.stripe.connect.sandbox_platform_fallback' => false]);
         $this->method('stripe', false, false, ['currencySettings' => []], [], null, ['*']);
         $headers = ['X-Store-Hash' => self::STORE_HASH];
         $save = fn () => $this->dashboard()->postJson('/api/dashboard/payment-settings/stripe', [
             'currency' => 'USD',
             'configuration' => ['transactionType' => 'authorize_capture', 'paymentMethods' => ['card' => true]],
         ], $headers)->assertOk();
+        $setStatus = fn (?array $status) => \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')
+            ->update(['account_status' => $status === null ? null : json_encode($status)]);
 
         // No connected account: saved, not configured (credentials are not enough either).
         $save()->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isConfigured', false);
 
-        // Connected but Stripe has not enabled charges.
+        // Connected TEST account whose status Stripe never confirmed: not configured.
         $this->currencyConnection('USD', 'acct_usd_save', false, false, []);
-        \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')
-            ->update(['account_status' => json_encode(['chargesEnabled' => false, 'cardPayments' => 'inactive'])]);
+        $setStatus(null);
+        $save()->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isConfigured', false);
+
+        // Verified TEST account Stripe has not enabled for charges yet:
+        // configured and enabled, but checkout stays unavailable.
+        $setStatus(['chargesEnabled' => false, 'cardPayments' => 'inactive', 'supportedCurrencies' => ['USD']]);
+        $save()->assertJsonPath('data.isEnabled', true)->assertJsonPath('data.isConfigured', true);
+        try {
+            app(\App\Services\StripeConnectAccountResolver::class)->optionsForRequest($this->storefrontRequest(), true, 'USD');
+            $this->fail('A test account that cannot charge must not produce checkout options.');
+        } catch (\App\Exceptions\StripeAccountUnavailableException $e) {
+            $this->assertSame('charges_disabled', $e->reason);
+        }
+
+        // Account that does not support the currency: never configured.
+        $setStatus(['chargesEnabled' => true, 'cardPayments' => 'active', 'supportedCurrencies' => ['GBP']]);
+        $save()->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isConfigured', false);
+
+        // LIVE account Stripe has not enabled for charges: not configured.
+        \App\Models\StoreStripeCurrencyConnection::query()->delete();
+        DB::connection('central')->table('stripe_currency_accounts')->delete();
+        $this->currencyConnection('USD', 'acct_usd_save_live', false, false, [], true);
+        $setStatus(['chargesEnabled' => false, 'cardPayments' => 'inactive', 'supportedCurrencies' => ['USD']]);
         $save()->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isConfigured', false);
 
         // Stripe confirms the account can charge USD: configured and enabled.
@@ -3256,6 +3285,160 @@ class StorefrontPaymentMethodsTest extends TestCase
         foreach (array_diff(['USD', 'GBP', 'EUR'], [$currency]) as $other) {
             $this->assertNull(\App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency($other)->first(), $other);
         }
+    }
+
+    /**
+     * Regression (reported): a valid TEST account connected through OAuth
+     * showed connected/hasCredentials but isEnabled/isConfigured false and
+     * not_enabled_or_configured_for_currency. A successful connection of an
+     * account that can charge enables and configures Stripe for that
+     * currency only, and the dashboard and storefront show the connected
+     * account in sandbox mode. Reconnecting the same account, and connecting
+     * again after a disconnect, keep that behavior.
+     */
+    public function test_oauth_connected_chargeable_test_account_is_enabled_configured_and_offered(): void
+    {
+        $this->oauthCallbackSetup();
+        $this->method('stripe', false, false, ['currencySettings' => []], [], null, ['*']);
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+        $account = 'acct_1RegressionUsd';
+        $this->stripeAccountReadable($account, 'USD');
+        Http::fake([
+            'https://connect.stripe.com/oauth/token' => Http::response(['stripe_user_id' => $account, 'access_token' => 'tok_usd', 'livemode' => false]),
+            'https://connect.stripe.com/oauth/deauthorize' => Http::response([]),
+        ]);
+        $connect = function (string $state) {
+            $this->cacheStripeState($state, self::STORE_HASH, 'sandbox', 'USD');
+            $this->get("/api/web/stripe/connect/callback?code=c&state={$state}")
+                ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=success&currency=USD');
+        };
+        $dashboard = fn () => collect($this->dashboard()->getJson('/api/dashboard/payment-settings?currency=USD', $headers)
+            ->assertOk()->json('data.online'))->firstWhere('methodCode', 'stripe');
+        $assertActive = function () use ($dashboard, $account) {
+            $stripe = $dashboard();
+            $this->assertSame([true, $account, false], [$stripe['connection']['connected'], $stripe['connection']['accountId'], $stripe['connection']['livemode']]);
+            $this->assertSame([true, true, true], [$stripe['hasCredentials'], $stripe['isEnabled'], $stripe['isConfigured']]);
+            $this->assertTrue($stripe['storefrontAvailability']['isAvailable']);
+            $this->assertNull($stripe['storefrontAvailability']['unavailableReason']);
+            $this->assertSame([$account, 'connect', 'sandbox'], [
+                $stripe['storefrontAvailability']['stripeAccountId'], $stripe['storefrontAvailability']['stripeAccountMode'],
+                $stripe['storefrontAvailability']['stripeEnvironment'],
+            ]);
+
+            $storefront = collect($this->storefrontStripe('USD')->json('data.paymentMethods'))->firstWhere('methodCode', 'stripe');
+            $this->assertNotNull($storefront);
+            $this->assertSame([$account, 'connect', 'sandbox', false, 'pk_test_platform'], [
+                $storefront['stripeAccountId'], $storefront['stripeAccountMode'], $storefront['stripeEnvironment'],
+                $storefront['sandboxPlatformFallback'], $storefront['publishableKey'],
+            ]);
+            $this->assertSame(['stripe_account' => $account], app(\App\Services\StripeConnectAccountResolver::class)
+                ->optionsForRequest($this->storefrontRequest(), true, 'USD'));
+        };
+
+        $connect('first');
+        $assertActive();
+        // Only the connected currency is affected.
+        $this->assertSame(['USD'], \App\Models\StoreStripeCurrencyConnection::pluck('currency')->all());
+        $this->assertNotContains('stripe', array_column($this->storefrontStripe('GBP')->json('data.paymentMethods'), 'methodCode'));
+
+        // Reconnecting the same, already connected account.
+        $connect('again');
+        $assertActive();
+
+        // Disconnected: no longer enabled or offered. Connected again: active.
+        app(\App\Services\StripeCurrencyConnectionService::class)->disconnect(self::STORE_ID, 'USD');
+        $this->assertFalse($dashboard()['isEnabled']);
+        $this->assertNotContains('stripe', array_column($this->storefrontStripe('USD')->json('data.paymentMethods'), 'methodCode'));
+        $connect('after-disconnect');
+        $assertActive();
+    }
+
+    /**
+     * A TEST account Stripe verified but has not enabled for charges yet
+     * (new or blank test account): the connection is enabled and configured
+     * as before, but checkout stays unavailable with the real reason and is
+     * never sent to the platform account. Once Stripe enables the account
+     * (account.updated), the storefront offers it on the connected account.
+     */
+    public function test_oauth_connected_test_account_not_yet_charging_is_configured_but_never_charged_on_the_platform(): void
+    {
+        $this->oauthCallbackSetup();
+        $this->method('stripe', false, false, ['currencySettings' => []], [], null, ['*']);
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+        $account = 'acct_test_not_charging';
+        $this->stripeApi
+            ->on('GET', "/v1/accounts/{$account}", [
+                'id' => $account, 'object' => 'account', 'country' => 'US', 'charges_enabled' => false,
+                'details_submitted' => false, 'capabilities' => ['card_payments' => 'inactive'],
+            ])
+            ->on('GET', '/v1/country_specs/US', ['id' => 'US', 'object' => 'country_spec', 'supported_payment_currencies' => ['usd']]);
+        Http::fake(['https://connect.stripe.com/oauth/token' => Http::response(['stripe_user_id' => $account, 'access_token' => 'tok_t', 'livemode' => false])]);
+        $this->cacheStripeState('state-not-charging', self::STORE_HASH, 'sandbox', 'USD');
+        $this->get('/api/web/stripe/connect/callback?code=c&state=state-not-charging')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=success&currency=USD');
+        $dashboard = fn () => collect($this->dashboard()->getJson('/api/dashboard/payment-settings?currency=USD', $headers)
+            ->assertOk()->json('data.online'))->firstWhere('methodCode', 'stripe');
+
+        $stripe = $dashboard();
+        $this->assertSame([true, true, true, $account], [$stripe['hasCredentials'], $stripe['isEnabled'], $stripe['isConfigured'], $stripe['connection']['accountId']]);
+        $this->assertFalse($stripe['storefrontAvailability']['isAvailable']);
+        $this->assertSame('charges_disabled', $stripe['storefrontAvailability']['unavailableReason']);
+        $this->assertNotContains('stripe', array_column($this->storefrontStripe('USD')->json('data.paymentMethods'), 'methodCode'));
+        try {
+            app(\App\Services\StripeConnectAccountResolver::class)->optionsForRequest($this->storefrontRequest(), true, 'USD');
+            $this->fail('A test account that cannot charge must not produce checkout options.');
+        } catch (\App\Exceptions\StripeAccountUnavailableException $e) {
+            $this->assertSame('charges_disabled', $e->reason);
+        }
+
+        // Stripe enables the account (account.updated records the status).
+        app(\App\Services\StripeCurrencyConnectionService::class)->recordAccountStatus(self::STORE_ID, $account, $this->verifiedStatus('USD'));
+        $stripe = $dashboard();
+        $this->assertTrue($stripe['storefrontAvailability']['isAvailable']);
+        $this->assertSame([$account, 'connect', 'sandbox'], [
+            $stripe['storefrontAvailability']['stripeAccountId'], $stripe['storefrontAvailability']['stripeAccountMode'],
+            $stripe['storefrontAvailability']['stripeEnvironment'],
+        ]);
+        $this->assertSame($account, collect($this->storefrontStripe('USD')->json('data.paymentMethods'))
+            ->firstWhere('methodCode', 'stripe')['stripeAccountId']);
+    }
+
+    /**
+     * Stripe could not be read during OAuth: the connection is saved but not
+     * enabled (unverified). The next payment-settings or storefront request
+     * reads the account once (throttled); a valid account then activates
+     * automatically. While Stripe stays unreadable it remains disabled.
+     */
+    public function test_oauth_connection_saved_without_account_status_activates_once_stripe_verifies_it(): void
+    {
+        $this->oauthCallbackSetup();
+        $this->method('stripe', false, false, ['currencySettings' => []], [], null, ['*']);
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+        $account = 'acct_status_later';
+        Http::fake(['https://connect.stripe.com/oauth/token' => Http::response(['stripe_user_id' => $account, 'access_token' => 'tok_l', 'livemode' => false])]);
+        $this->cacheStripeState('state-later', self::STORE_HASH, 'sandbox', 'USD');
+        // No Stripe route: the account read fails during the callback.
+        $this->get('/api/web/stripe/connect/callback?code=c&state=state-later')
+            ->assertRedirect(self::STRIPE_PAGE . '?stripe_status=success&currency=USD');
+        $connection = fn () => \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->first();
+        $this->assertNull($connection()->account_status);
+        $this->assertFalse($connection()->is_enabled);
+
+        // Still unreadable: stays disabled, nothing is enabled on a guess.
+        $stripe = collect($this->dashboard()->getJson('/api/dashboard/payment-settings?currency=USD', $headers)
+            ->assertOk()->json('data.online'))->firstWhere('methodCode', 'stripe');
+        $this->assertSame([false, false], [$stripe['isEnabled'], $stripe['isConfigured']]);
+        $this->assertNotContains('stripe', array_column($this->storefrontStripe('USD')->json('data.paymentMethods'), 'methodCode'));
+
+        // Stripe readable again (after the throttle window): activated.
+        Cache::flush();
+        $this->stripeAccountReadable($account, 'USD');
+        $stripe = collect($this->dashboard()->getJson('/api/dashboard/payment-settings?currency=USD', $headers)
+            ->assertOk()->json('data.online'))->firstWhere('methodCode', 'stripe');
+        $this->assertSame([true, true, true], [$stripe['isEnabled'], $stripe['isConfigured'], $stripe['storefrontAvailability']['isAvailable']]);
+        $this->assertSame($account, $stripe['storefrontAvailability']['stripeAccountId']);
+        $this->assertTrue($connection()->is_enabled);
+        $this->assertTrue($connection()->account_status['chargesEnabled']);
     }
 
     public function test_ready_test_account_uses_connect_and_not_ready_live_or_disabled_fallback_stays_pending(): void
