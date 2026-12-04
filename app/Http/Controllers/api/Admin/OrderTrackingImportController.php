@@ -32,14 +32,30 @@ class OrderTrackingImportController extends Controller
     // POST /api/admin/orders/tracking/import
     public function import(Request $request)
     {
+        $limits = \App\Support\ImportLimits::for('tracking');
         $validated = $request->validate([
-            'file'              => 'required|file|mimes:csv,txt,xlsx|max:512000',
+            'file'              => ['required', 'file', 'mimes:csv,txt,xlsx', $limits->fileSizeRule()],
             'statusToSet'       => 'nullable|string|in:' . implode(',', self::VALID_STATUSES),
             'overrideExisting'  => 'nullable|boolean',
             'hasHeaders'        => 'nullable|boolean',
             'separator'         => 'nullable|string',
             'enclosure'         => 'nullable|string',
+        ], [
+            'file.max' => $limits->fileSizeMessage(),
         ]);
+
+        // This import loads the whole file in the request: check its rows
+        // and columns first without loading it (IC-04).
+        $file = $request->file('file');
+        $dimensions = \App\Support\ImportRowCounter::inspectOrNull(
+            $file->getRealPath(),
+            $file->getClientOriginalExtension(),
+            (bool) ($validated['hasHeaders'] ?? true) ? 1 : 0,
+            ['delimiter' => $validated['separator'] ?? ',', 'enclosure' => $validated['enclosure'] ?? '"']
+        );
+        if ($dimensions !== null && ($limitError = $limits->dimensionsError($dimensions)) !== null) {
+            throw \Illuminate\Validation\ValidationException::withMessages(['file' => [$limitError]]);
+        }
 
         $import = new OrderTrackingImport(
             storeId: current_store_id(),

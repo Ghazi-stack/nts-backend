@@ -3006,10 +3006,14 @@ class ProductController extends Controller
 
     public function importCSV(Request $request)
     {
+        $limits = \App\Support\ImportLimits::for('products');
+
         $request->validate([
-            'file' => 'required|file|mimes:xlsx,xls,csv',
+            'file' => ['required', 'file', 'mimes:xlsx,xls,csv', $limits->fileSizeRule()],
             'ignored_fields' => 'nullable|array', // optional array from frontend
             'ignored_fields.*' => 'string',
+        ], [
+            'file.max' => $limits->fileSizeMessage(),
         ]);
 
         $file = $request->file('file');
@@ -3023,12 +3027,48 @@ class ProductController extends Controller
             return response()->json(['error' => 'Store not selected.'], 400);
         }
 
+        // Unique progress key
+        $progressKey = 'import_progress_s' . (int) $storeId . '_' . Str::uuid(); // bound to this store
+
+        // One product import per store (IC-02): the progress key owns the
+        // store's lock until the last queued chunk finishes or fails.
+        if (!\App\Services\ProductImportLock::acquire($storeHash, $progressKey)) {
+            return response()->json([
+                'error' => 'A product import is already running for this store. Wait for it to finish, then try again.',
+            ], 409);
+        }
+
+        $storedFilePath = null;
+        // Until the import is queued, any way out of this request frees the
+        // lock and removes what it created.
+        $abandon = function () use ($storeHash, $progressKey, &$storedFilePath): void {
+            \App\Services\ProductImportLock::release($storeHash, $progressKey);
+            foreach (['', '_cancel', '_count', '_total'] as $suffix) {
+                Cache::forget($progressKey . $suffix);
+            }
+            if ($storedFilePath !== null) {
+                \Illuminate\Support\Facades\Storage::delete($storedFilePath);
+            }
+        };
+
+        try {
+            return $this->queueProductImport($file, $ignoredFields, $storeId, $storeHash, $progressKey, $limits, $storedFilePath, $abandon);
+        } catch (\Throwable $e) {
+            $abandon();
+            throw $e;
+        }
+    }
+
+    /**
+     * importCSV() after the store's import lock is held: count, check the
+     * limits, queue. Returns the response; $abandon undoes the upload when
+     * the import is not queued.
+     */
+    private function queueProductImport($file, array $ignoredFields, $storeId, string $storeHash, string $progressKey, \App\Support\ImportLimits $limits, ?string &$storedFilePath, callable $abandon)
+    {
         // Save the uploaded file permanently
         $storedFilePath = $file->store('imports'); // e.g., imports/file.xlsx
         $fullPath = storage_path('app/' . $storedFilePath);
-
-        // Unique progress key
-        $progressKey = 'import_progress_s' . (int) $storeId . '_' . Str::uuid(); // bound to this store
 
         // Initialize progress tracking
         Cache::put($progressKey, [
@@ -3070,59 +3110,42 @@ class ProductController extends Controller
         // Cache::put($progressKey . "_total", $totalRows, 7200);
 
         // --- Calculate total non-empty rows before queuing ---
+        // Streams the file (IC-01: loading the whole workbook here needed
+        // over 1.8 GB for 20,003 x 55 cells). Counts exactly the rows the
+        // import will process: every sheet, blank rows skipped as
+        // SkipsEmptyRows skips them. The same pass gives the widest column
+        // for the limits below.
         $totalRows = 0;
 
         try {
-            $spreadsheet = IOFactory::load($fullPath);
-            $worksheet = $spreadsheet->getActiveSheet();
-
-            $highestRow = $worksheet->getHighestDataRow();
-            $highestColumn = $worksheet->getHighestDataColumn();
-
-            // Row 1 contains the headings, so start at row 2.
-            for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
-                $hasData = false;
-
-                foreach (
-                    $worksheet->getRowIterator($rowNumber, $rowNumber) as $row
-                ) {
-                    $cellIterator = $row->getCellIterator('A', $highestColumn);
-                    $cellIterator->setIterateOnlyExistingCells(false);
-
-                    foreach ($cellIterator as $cell) {
-                        $value = $cell->getValue();
-
-                        if (
-                            $value !== null &&
-                            trim((string) $value) !== ''
-                        ) {
-                            $hasData = true;
-                            break;
-                        }
-                    }
-                }
-
-                if ($hasData) {
-                    $totalRows++;
-                }
-            }
-
-            $spreadsheet->disconnectWorksheets();
-            unset($spreadsheet);
+            $dimensions = \App\Support\ImportRowCounter::inspect(
+                $fullPath,
+                pathinfo($fullPath, PATHINFO_EXTENSION)
+            );
+            $totalRows = $dimensions['rows'];
         } catch (\Throwable $e) {
             Log::error('Failed to count import rows', [
                 'file' => $fullPath,
                 'error' => $e->getMessage(),
             ]);
+            $abandon();
 
             return response()->json([
                 'error' => 'Unable to read the uploaded spreadsheet.',
             ], 422);
         }
 
+        // IC-04: too many rows or columns for one import.
+        if (($limitError = $limits->dimensionsError($dimensions)) !== null) {
+            // importCSV() abandons the upload when this propagates.
+            throw \Illuminate\Validation\ValidationException::withMessages(['file' => [$limitError]]);
+        }
+
         Cache::put($progressKey . '_total', $totalRows, 7200);
 
-        // Queue the import and pass ignored fields
+        // Queue the import and pass ignored fields. Laravel Excel pushes one
+        // job carrying the whole chain of chunk jobs, so the import is either
+        // queued in full or not at all (then the caller releases the lock).
         Excel::queueImport(
             new ProductImport(
                 $storeId,

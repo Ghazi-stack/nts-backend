@@ -22,5 +22,12 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         Sanctum::usePersonalAccessTokenModel(PersonalAccessToken::class);
+
+        // Queued import chunk jobs read only their own rows of an .xlsx
+        // instead of the whole sheet (IC-03). Other reads are unchanged.
+        \PhpOffice\PhpSpreadsheet\IOFactory::registerReader(
+            \PhpOffice\PhpSpreadsheet\IOFactory::READER_XLSX,
+            \App\Support\ChunkedXlsxReader::class
+        );
     }
 }
