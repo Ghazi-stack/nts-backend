@@ -93,6 +93,8 @@ class MigrateAllTenants extends Command
 
                 $this->info("SUCCESS: Store ID {$store->id}");
 
+                $this->ensureDefaultCurrency($store);
+
                 Log::info('Tenant migrations completed', [
                     'store_id' => $store->id,
                     'database' => $databaseName,
@@ -129,5 +131,31 @@ class MigrateAllTenants extends Command
         $this->info("Migration run finished. Successful: {$succeeded}; Failed: {$failed}.");
 
         return $failed > 0 ? self::FAILURE : self::SUCCESS;
+    }
+
+    /**
+     * Deployment coverage for stores created before default currencies were
+     * seeded: a store with no currency gets USD (currencies:ensure-default-usd
+     * rules). One existence check per store; existing currencies are never
+     * changed. Not fatal: a failure is reported and the migration result
+     * stands (rerun `php artisan currencies:ensure-default-usd --tenant=<id>`).
+     */
+    private function ensureDefaultCurrency(object $store): void
+    {
+        $legacyStoreId = (int) ($store->legacy_store_id ?? 0);
+        if ($legacyStoreId < 1) {
+            return;
+        }
+
+        try {
+            $result = app(\Database\Seeders\DefaultCurrencySeeder::class)->run($legacyStoreId);
+
+            if ($result === \Database\Seeders\DefaultCurrencySeeder::CREATED) {
+                $this->info("Default USD currency created for store ID {$store->id}.");
+            }
+        } catch (Throwable $e) {
+            report($e);
+            $this->warn("Default currency check failed for store ID {$store->id}: {$e->getMessage()}");
+        }
     }
 }

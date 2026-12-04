@@ -148,6 +148,35 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
                 $this->assertSame(1, $this->scalar("SELECT COUNT(*) FROM `{$store->tenant_database}`.`roles` WHERE user_role_id = 2"));
                 $this->assertGreaterThan(0, $this->scalar("SELECT COUNT(*) FROM `{$store->tenant_database}`.`store_payment_methods` WHERE store_id = ?", [$store->legacy_store_id]));
                 $this->assertSame(0, $this->scalar("SELECT COUNT(*) FROM `{$store->tenant_database}`.`store_payment_methods` WHERE store_id <> ?", [$store->legacy_store_id]));
+
+                // Default USD currency in this tenant, for its own store ID (legacy_store_id, not stores.id).
+                $currencies = $this->rows("SELECT * FROM `{$store->tenant_database}`.`currencies`");
+                $this->assertCount(1, $currencies);
+                $usd = (object) $currencies[0];
+                $this->assertSame((int) $store->legacy_store_id, (int) $usd->store_id);
+                $this->assertNotSame((int) $registryId, (int) $usd->store_id);
+                $this->assertSame(['USD', 'US Dollars', '$', 'left', '.', ',', 2, '1.000000', 'manual', 1, 1, 0, 1], [
+                    $usd->code, $usd->name, $usd->symbol, $usd->symbol_location, $usd->decimal_token, $usd->thousands_token,
+                    (int) $usd->decimal_places, (string) $usd->exchange_rate, $usd->rate_source,
+                    (int) $usd->is_default, (int) $usd->is_transactional, (int) $usd->auto_update, (int) $usd->enabled,
+                ]);
+                $this->assertSame(['US'], json_decode($usd->default_for_countries, true));
+                $this->assertNotNull($usd->rate_updated_at);
+                $this->assertNull($usd->rate_last_attempt_at);
+                $this->assertNull($usd->rate_last_error);
+            }
+
+            // Never created in the central database.
+            $centralHasCurrencies = $this->scalar(
+                "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'currencies'",
+                [self::CENTRAL_DB]
+            ) > 0;
+            if ($centralHasCurrencies) {
+                $legacyIds = array_map(fn ($store) => (int) $store->legacy_store_id, array_values($stores));
+                $this->assertSame(0, $this->scalar(
+                    'SELECT COUNT(*) FROM `' . self::CENTRAL_DB . '`.`currencies` WHERE store_id IN (?, ?)',
+                    $legacyIds
+                ));
             }
         } finally {
             $this->dropProvisionedResources($created);

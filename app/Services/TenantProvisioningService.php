@@ -10,6 +10,7 @@ use Database\Seeders\TenantRoleSeeder;
 use Database\Seeders\PaymentMethodsSeeder;
 use Database\Seeders\PaymentMethodsCurrencyBackfillSeeder;
 use Database\Seeders\ShippingSeeder;
+use Database\Seeders\DefaultCurrencySeeder;
 
 class TenantProvisioningService
 {
@@ -20,7 +21,8 @@ class TenantProvisioningService
         private TenantRoleSeeder $tenantRoleSeeder,
         private PaymentMethodsSeeder $paymentMethodsSeeder,
         private PaymentMethodsCurrencyBackfillSeeder $paymentMethodsCurrencyBackfillSeeder,
-        private ShippingSeeder $shippingSeeder
+        private ShippingSeeder $shippingSeeder,
+        private DefaultCurrencySeeder $defaultCurrencySeeder
     ) {}
 
     public function provisionDatabase(int $registryStoreId): object
@@ -195,6 +197,18 @@ class TenantProvisioningService
                 'tables' => $result['tables'],
                 'rows' => $result['rows'],
             ]);
+
+            // Default USD currency, after the import for the same reason as
+            // shipping below: the importer refuses non-empty tables, and a
+            // store whose legacy data has currencies keeps them (skipped).
+            // Required: the store is not activated without a currency.
+            $currencyResult = $this->defaultCurrencySeeder->run($tenantStoreId);
+
+            if ($currencyResult === DefaultCurrencySeeder::NO_TABLE) {
+                throw new RuntimeException(
+                    'Tenant schema has no currencies table; the default currency was not created.'
+                );
+            }
 
             // Default shipping runs after the import: the importer refuses
             // tables that already contain data, and a store whose legacy data

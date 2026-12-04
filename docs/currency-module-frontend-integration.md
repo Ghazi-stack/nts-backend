@@ -67,7 +67,11 @@ sequenceDiagram
 - A failed or invalid provider value never replaces a saved rate. The failure is recorded in `rateLastError` and `rateLastAttemptAt`.
 - Not every currency is supported by the provider. For example, AFN has no live rate. Those currencies need a manual (static) rate.
 
-### A.5 Decimal precision
+### A.5 Default currency for every store
+
+Every store starts with USD as its default, transactional currency (rate `1.000000`, 2 decimals, default for `US`). New stores get it when they are provisioned; existing stores with no currency get it on deployment (`php artisan currencies:ensure-default-usd`). Stores that already have currencies keep their own settings. The API is unchanged: USD is returned by the existing endpoints like any other currency.
+
+### A.6 Decimal precision
 
 Every money amount uses the `decimalPlaces` of the currency it is in, read from the store's currency settings. Changing `decimalPlaces` changes rounding, stored amounts and formatting with no code change. Nothing assumes 2 decimals any more.
 
