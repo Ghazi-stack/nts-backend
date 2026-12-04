@@ -430,7 +430,8 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $this->placeOrder(['selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1]])
             ->assertStatus(422)->assertJsonPath('status', false);
-        $this->postJson('/api/web/checkout/stripe-session', $this->sessionPayload(['currency' => 'GBP', 'stripeCurrency' => 'GBP']), ['X-Store-Hash' => self::STORE_HASH])
+        // A valid guest session, so the refusal is about the account, not validation.
+        $this->createSession(['currency' => 'GBP', 'stripeCurrency' => 'GBP'])
             ->assertStatus(422)->assertJsonPath('status', false);
 
         // Nothing was created anywhere: no PaymentIntent, Checkout Session

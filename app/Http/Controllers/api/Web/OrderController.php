@@ -657,6 +657,11 @@ class OrderController extends Controller
     public function detail(Request $request)
     {
         try {
+            // Trim before validating: " Ada@Example.com " is a valid email.
+            $request->merge([
+                'orderId' => trim((string) $request->input('orderId', '')),
+                'email'   => trim((string) $request->input('email', '')) ?: null,
+            ]);
             $request->validate([
                 'orderId' => 'required|string',
                 'email'   => 'nullable|email',
@@ -664,14 +669,12 @@ class OrderController extends Controller
 
             $shopper = auth('sanctum')->user();
 
-            // Normalize guest session ID.
-            $sessionId = trim(
-                (string) $request->header('X-Session-ID', ''),
-                " \t\n\r\0\x0B\"'"
-            );
+            // Same normalization as place-order (surrounding whitespace and
+            // quotes); the value itself is never changed or generated here.
+            $sessionId = $this->normalizeGuestSessionId($request->header('X-Session-ID'));
 
-            // Normalize guest email.
-            $email = strtolower(trim((string) $request->input('email', '')));
+            // Guest email, compared case-insensitively without surrounding spaces.
+            $email = strtolower((string) $request->input('email', ''));
 
             // Guests must provide either a session ID or email.
             if (!$shopper && empty($sessionId) && empty($email)) {
@@ -707,19 +710,33 @@ class OrderController extends Controller
                 ->where('is_draft', 0)
                 ->where('order_number', $request->orderId);
 
-            // Authorization:
-            // Authenticated shopper: own orders only.
-            // Guest with session ID: order associated with that session.
-            // Legacy guest: billing email must match.
+            // Authorization, always on top of store, not-draft and order number:
+            // - authenticated shopper: own orders only (user_id);
+            // - guest: the order's session OR its billing email. Either
+            //   credential is enough, so an order whose session_id is NULL
+            //   (placed before guest sessions were saved) or belongs to
+            //   another browser is still found by its billing email.
             if ($shopper) {
                 $orderQuery->where('user_id', $shopper->id);
-            } elseif (!empty($sessionId)) {
-                $orderQuery->where('session_id', $sessionId);
             } else {
-                $orderQuery->whereHas(
-                    'billingInformation',
-                    fn ($b) => $b->whereRaw('LOWER(email) = ?', [$email])
-                );
+                $orderQuery->where(function ($guest) use ($sessionId, $email) {
+                    if (!empty($sessionId)) {
+                        // Orders placed before place-order normalized the
+                        // header stored it as sent, possibly quoted: the
+                        // same session value. Exact matches only.
+                        $guest->orWhereIn('session_id', [
+                            $sessionId,
+                            '"' . $sessionId . '"',
+                            "'" . $sessionId . "'",
+                        ]);
+                    }
+                    if (!empty($email)) {
+                        $guest->orWhereHas(
+                            'billingInformation',
+                            fn ($b) => $b->whereRaw('LOWER(TRIM(email)) = ?', [$email])
+                        );
+                    }
+                });
             }
 
             $order = $orderQuery->first();
@@ -732,7 +749,10 @@ class OrderController extends Controller
             }
 
             // ===== ORDER CALCULATION MATCH =====
-            // Use the public order number as requested.
+            // order_calculations.order_id holds the public order number:
+            // order-calculate saves the client's orderId (the number this
+            // endpoint receives) and every reader looks it up by
+            // order_number (showByOrderId, CustomerController).
             $calculation = \App\Models\OrderCalculation::where(
                 'order_id',
                 $order->order_number
