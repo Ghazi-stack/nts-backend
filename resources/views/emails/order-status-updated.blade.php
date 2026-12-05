@@ -433,7 +433,7 @@
                                                                                 ];
                                                                                 $bgColor = $statusColors[$newStatus] ?? '#555';
                                                                                 @endphp
-                                                                                <span class="status-badge" style="background-color: {{ $bgColor }};">{{ $newStatus }}</span>
+                                                                                <span class="status-badge" style="background-color: {{ $statusColors[$newStatus] ?? '#555' }};">{{ $newStatus }}</span>
                                                                             </p>
                                                                         </th>
                                                                     </tr>
