@@ -1910,7 +1910,7 @@ class ProductController extends Controller
             $pageSize = (int) $request->input('pageSize', 50);
 
             // Cache key with query + page
-            $cacheKey = \App\Services\ProductCache::key($storeId, "product_search_store_{$storeId}_query_" . md5($queryStr) . "_page_{$page}_size_{$pageSize}");
+            $cacheKey = \App\Services\ProductCache::key($storeId, "product_search_store_{$storeId}_query_" . md5($queryStr) . "_page_{$page}_size_{$pageSize}_v2");
 
             // Cache results for 30 seconds
             $products = Cache::remember($cacheKey, 30, function () use ($queryStr, $storeId, $page, $pageSize) {
@@ -1947,7 +1947,7 @@ class ProductController extends Controller
                             $q->orWhereHas('categories', fn($q2) => $q2->whereIn('categories.id', $matchingCategoryIds));
                         }
                     })
-                    ->select('id', 'name', 'sku', 'price', 'slug', 'brand_id', 'purchasability_status')
+                    ->select('id', 'name', 'sku', 'price', 'msrp', 'slug', 'brand_id', 'store_id', 'purchasability_status')
                     ->with([
                         'categories:id,name',
                         'images:id,product_id,path,is_primary',

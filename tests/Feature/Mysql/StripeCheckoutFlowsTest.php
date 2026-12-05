@@ -1156,6 +1156,50 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         ])->assertNotFound();
     }
 
+    public function test_guest_card_order_is_readable_right_after_place_order_with_the_same_session(): void
+    {
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_ok', 'requires_capture'));
+
+        $orderNumber = $this->placeOrder()->assertOk()->json('order_number');
+
+        $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
+            'X-Store-Hash' => self::STORE_HASH,
+            'X-Session-ID' => 'guest-session-from-test',
+        ])->assertOk()->assertJsonPath('data.orderNumber', (string) $orderNumber);
+    }
+
+    public function test_guest_order_with_a_registered_email_is_readable_by_the_guest_session(): void
+    {
+        // The email belongs to an account, but the shopper is not signed in.
+        $this->customerWithUser('ada@example.test');
+        $this->app['auth']->forgetGuards();
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+
+        $orderNumber = $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk()->json('order_number');
+        $this->assertSame('guest-session-from-test', DB::table('orders')->value('session_id'));
+
+        $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
+            'X-Store-Hash' => self::STORE_HASH,
+            'X-Session-ID' => 'guest-session-from-test',
+        ])->assertOk();
+    }
+
+    public function test_guest_order_detail_with_a_placeholder_bearer_token_is_still_a_guest_request(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+        $orderNumber = $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk()->json('order_number');
+
+        foreach (['Bearer null', 'Bearer undefined', 'Bearer '] as $authorization) {
+            $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
+                'X-Store-Hash' => self::STORE_HASH,
+                'X-Session-ID' => 'guest-session-from-test',
+                'Authorization' => $authorization,
+            ])->assertOk();
+        }
+    }
+
     public function test_guest_session_of_another_store_cannot_read_the_order(): void
     {
         $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);

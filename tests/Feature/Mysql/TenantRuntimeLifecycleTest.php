@@ -250,6 +250,62 @@ class TenantRuntimeLifecycleTest extends MysqlIntegrationTestCase
         $this->assertSame(0, DB::connection('central')->table(self::TENANT_B_DB . '.product_searches')->count());
     }
 
+    public function test_storefront_product_search_and_retrieval_return_the_database_msrp(): void
+    {
+        $productId = $this->product(self::TENANT_DB, 4, 'MSRP Search Widget', '/msrp-search/');
+        $otherTenantProductId = $this->product(self::TENANT_B_DB, 9, 'MSRP Search Widget', '/msrp-search-b/');
+        DB::table(self::TENANT_DB . '.products')->where('id', $productId)->update([
+            'sku' => 'BXG16185', 'price' => 236.43, 'msrp' => 300.00,
+            'cost_price' => 51.25, 'sale_price' => 199.99,
+        ]);
+        // Same public SKU in another tenant must not affect this store's response.
+        DB::table(self::TENANT_B_DB . '.products')->where('id', $otherTenantProductId)->update([
+            'sku' => 'BXG16185', 'price' => 9.99, 'msrp' => 999.00,
+        ]);
+
+        $search = $this->getJson('/api/web/products/search-product?query=BXG16185', ['X-Store-Hash' => self::HASH_A])
+            ->assertOk();
+        $searchProduct = $search->json('data.data.0');
+        $this->assertSame($productId, (int) $searchProduct['id']);
+        $this->assertEquals(300.00, (float) $searchProduct['msrp']);
+        $this->assertEquals(63.57, (float) $searchProduct['retailPrice']);
+        $this->assertEquals(236.43, (float) $searchProduct['price']);
+        $this->assertEquals(51.25, (float) $searchProduct['costPrice']);
+        $this->assertEquals(199.99, (float) $searchProduct['salePrice']);
+
+        $detail = $this->getJson('/api/web/products/get-product/BXG16185', ['X-Store-Hash' => self::HASH_A])
+            ->assertOk()->json('data');
+        $this->assertEquals(300.00, (float) $detail['msrp']);
+        $this->assertEquals(63.57, (float) $detail['retailPrice']);
+
+        $list = $this->getJson('/api/web/products/products', ['X-Store-Hash' => self::HASH_A])
+            ->assertOk()->json('data.data');
+        $listedProduct = collect($list)->firstWhere('id', $productId);
+        $this->assertNotNull($listedProduct);
+        $this->assertEquals(300.00, (float) $listedProduct['msrp']);
+    }
+
+    public function test_storefront_search_preserves_zero_and_null_msrp_without_using_other_price_columns(): void
+    {
+        $zeroId = $this->product(self::TENANT_DB, 4, 'Zero MSRP Widget', '/zero-msrp/');
+        $nullId = $this->product(self::TENANT_DB, 4, 'Null MSRP Widget', '/null-msrp/');
+        DB::table(self::TENANT_DB . '.products')->where('id', $zeroId)->update([
+            'sku' => 'MSRP-ZERO', 'price' => 75, 'msrp' => 0, 'cost_price' => 20, 'sale_price' => 30,
+        ]);
+        DB::table(self::TENANT_DB . '.products')->where('id', $nullId)->update([
+            'sku' => 'MSRP-NULL', 'price' => 80, 'msrp' => null, 'cost_price' => 25, 'sale_price' => 35,
+        ]);
+
+        foreach ([[$zeroId, 'MSRP-ZERO'], [$nullId, 'MSRP-NULL']] as [$id, $sku]) {
+            $response = $this->getJson('/api/web/products/search-product?query=' . $sku, ['X-Store-Hash' => self::HASH_A])
+                ->assertOk();
+            $product = $response->json('data.data.0');
+            $this->assertSame($id, (int) $product['id']);
+            $this->assertEquals(0, (float) $product['msrp']);
+            $this->assertEquals(0, (float) $product['retailPrice']);
+        }
+    }
+
     // ---------------------------------------------------------------
     // RT-07: carousel and blog media on persistent storage
     // ---------------------------------------------------------------
