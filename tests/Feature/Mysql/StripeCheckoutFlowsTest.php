@@ -1428,6 +1428,155 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertGuestCheckoutKept($guest);
     }
 
+    // ================================================================
+    // order_calculations: one row per placed order, keyed by order number
+    // ================================================================
+
+    public function test_offline_order_records_its_calculation_by_order_number_and_store_id(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+
+        $orderNumber = $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk()->json('order_number');
+
+        $order = DB::table('orders')->first();
+        $this->assertSame('1001', $orderNumber);
+        $this->assertNotSame(1001, (int) $order->id);
+        $calculation = $this->onlyCalculation();
+        // The public order number and stores.legacy_store_id, never orders.id or stores.id.
+        $this->assertSame([1001, self::STORE_ID], [(int) $calculation->order_id, (int) $calculation->store_id]);
+        $this->assertSame(['25.000000', 2500, '0.000000', $this->usdId], [$calculation->amount_decimal, (int) $calculation->amount_cents, $calculation->shipping_cost, (int) $calculation->currency_id]);
+        $this->assertSame('USD', json_decode($calculation->currency, true)['code']);
+        $items = json_decode($calculation->items, true);
+        $this->assertSame([$this->productId, 1], [$items[0]['productId'], (int) $items[0]['quantity']]);
+        $this->assertSame('GROUND', json_decode($calculation->matched_rate, true)['service_type']);
+        $this->assertSame('cash_on_delivery', json_decode($calculation->payload, true)['paymentMethodCode']);
+
+        $this->getJson('/api/web/orders/order-detail?orderId=1001', [
+            'X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-session-from-test',
+        ])->assertOk()->assertJsonPath('data.amountDecimal', 25);
+    }
+
+    public function test_card_order_records_one_calculation_and_retries_or_failed_attempts_add_none(): void
+    {
+        // Declined: nothing recorded.
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', ['error' => ['type' => 'card_error', 'code' => 'card_declined', 'message' => 'Declined.']], 402);
+        $this->placeOrder(idempotencyKey: 'attempt-declined')->assertStatus(500);
+        // 3D Secure pending: rolled back with the order.
+        $this->stripeApi->on('POST', '/v1/payment_intents', $this->intent('pi_3ds', 'requires_action'));
+        $this->placeOrder(idempotencyKey: 'attempt-3ds')->assertOk()->assertJsonPath('status', 'requires_action');
+        $this->assertSame(0, DB::table('order_calculations')->count());
+
+        $this->stripeApi->on('POST', '/v1/payment_intents', $this->intent('pi_once', 'requires_capture'));
+        $this->placeOrder()->assertOk()->assertJsonPath('status', true);
+        // Retried checkout returns the same order and records nothing more.
+        $this->stripeApi
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_once', 'requires_capture'), 200, ['Idempotent-Replayed' => 'true'])
+            ->on('GET', '/v1/payment_intents/pi_once', $this->intent('pi_once', 'requires_capture'));
+        $this->placeOrder()->assertOk()->assertJsonPath('message', 'Order already placed successfully.');
+
+        $calculation = $this->onlyCalculation();
+        $this->assertSame([1001, self::STORE_ID, '25.000000', 2500], [(int) $calculation->order_id, (int) $calculation->store_id, $calculation->amount_decimal, (int) $calculation->amount_cents]);
+
+        // The storefront's later order-calculate call for the placed order adds no duplicate.
+        $this->calculate(['orderId' => '1001'])->assertOk()->assertJsonPath('data.amountDecimal', 25);
+        $this->assertSame(1, DB::table('order_calculations')->count());
+    }
+
+    public function test_checkout_session_webhook_records_one_calculation_despite_redelivery_and_the_browser_call(): void
+    {
+        $this->sessionStore(['transaction_type' => 'authorize_capture']);
+        $this->createSession()->assertOk();
+        $this->assertSame(0, DB::table('order_calculations')->count());
+        $this->paidSessionRoutes();
+
+        $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject())->assertOk();
+        $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject(), 'evt_cs_again')->assertOk();
+        $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])->assertOk();
+
+        $order = DB::table('orders')->first();
+        $calculation = $this->onlyCalculation();
+        $this->assertSame([(int) $order->order_number, self::STORE_ID], [(int) $calculation->order_id, (int) $calculation->store_id]);
+        $this->assertSame('GBP', json_decode($calculation->currency, true)['code']);
+        $this->assertSame(2500, (int) $calculation->amount_cents);
+    }
+
+    public function test_zero_padded_order_numbers_keep_their_calculation_in_detail_my_orders_and_order_calculate(): void
+    {
+        DB::table('store_settings')->update(['miscellaneous' => json_encode(['startingOrderNumber' => '0004'])]);
+        $this->customerWithUser('ada@example.test');
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk()->assertJsonPath('order_number', '0004');
+
+        $this->assertSame(4, (int) $this->onlyCalculation()->order_id);
+        $this->getJson('/api/web/orders/order-detail?orderId=0004', ['X-Store-Hash' => self::STORE_HASH])
+            ->assertOk()->assertJsonPath('data.amountDecimal', 25);
+        $myOrders = $this->getJson('/api/web/customers/my-orders', ['X-Store-Hash' => self::STORE_HASH])->assertOk()->json('orders');
+        $this->assertCount(1, $myOrders);
+        $this->assertEquals(25.0, $myOrders[0]['amountDecimal']);
+
+        // order-calculate accepts the padded number (it used to fail validation) and adds no duplicate.
+        $this->calculate(['orderId' => '0004'])->assertOk();
+        $this->assertSame(1, DB::table('order_calculations')->count());
+    }
+
+    public function test_an_existing_order_without_a_calculation_is_reported_as_missing_not_filled_in(): void
+    {
+        $this->customerWithUser('ada@example.test');
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk();
+        // Placed before this fix: no row.
+        DB::table('order_calculations')->delete();
+
+        $this->getJson('/api/web/orders/order-detail?orderId=1001', ['X-Store-Hash' => self::STORE_HASH])
+            ->assertOk()->assertJsonPath('data.amountDecimal', null);
+        $myOrders = $this->getJson('/api/web/customers/my-orders', ['X-Store-Hash' => self::STORE_HASH])->assertOk()->json('orders');
+        $this->assertNull($myOrders[0]['amountDecimal']);
+        $this->assertSame(0, DB::table('order_calculations')->count(), 'Reading never creates a row.');
+    }
+
+    public function test_recorder_refuses_an_order_without_a_number_and_keeps_one_row_per_order_number(): void
+    {
+        $recorder = app(\App\Services\OrderCalculationRecorder::class);
+        $order = new \App\Models\Order(['order_number' => null]);
+        try {
+            $recorder->recordPlacedOrder($order, self::STORE_ID, ['amount_decimal' => 1]);
+            $this->fail('An order without a number must not be recorded.');
+        } catch (\RuntimeException) {
+        }
+
+        $order->order_number = '0007';
+        $recorder->recordPlacedOrder($order, self::STORE_ID, ['amount_decimal' => 1.5, 'amount_cents' => 150]);
+        $recorder->recordPlacedOrder($order, self::STORE_ID, ['amount_decimal' => 2.5, 'amount_cents' => 250]);
+        $recorder->recordPlacedOrder($order, self::STORE_ID + 1, ['amount_decimal' => 9, 'amount_cents' => 900]);
+
+        $this->assertSame(1, DB::table('order_calculations')->where('order_id', 7)->where('store_id', self::STORE_ID)->count());
+        $this->assertSame('2.500000', DB::table('order_calculations')->where('order_id', 7)->where('store_id', self::STORE_ID)->value('amount_decimal'));
+        $this->assertSame('7', \App\Services\OrderCalculationRecorder::orderNumberKey('0007'));
+        $this->assertSame('7', \App\Services\OrderCalculationRecorder::orderNumberKey(7));
+    }
+
+    private function onlyCalculation(): object
+    {
+        $this->assertSame(1, DB::table('order_calculations')->count());
+
+        return DB::table('order_calculations')->first();
+    }
+
+    private function calculate(array $overrides = [])
+    {
+        return $this->postJson('/api/web/orders/order-calculate', array_replace([
+            'isMultiAddress' => false,
+            'selectedCurrency' => ['id' => $this->usdId, 'exchangeRate' => 1],
+            'method_id' => 1,
+            'service_type' => 'GROUND',
+            'destination' => ['country_code' => 'GB'],
+            'products' => [['product_id' => $this->productId, 'quantity' => 1]],
+        ], $overrides), ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-session-from-test']);
+    }
+
     /** A guest's cart item, its shipping selection and its saved checkout form. */
     private function guestCheckoutData(string $sessionId, int $storeId = self::STORE_ID, $createdAt = null): array
     {

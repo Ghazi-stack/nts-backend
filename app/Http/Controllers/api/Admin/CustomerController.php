@@ -1096,11 +1096,14 @@ class CustomerController extends Controller
 
             // ===== LOAD CALCULATIONS FOR ALL ORDERS =====
             $orderNumbers = $orders->pluck('order_number')->filter()->values();
+            // order_id is an integer column ("0004" is stored as 4): match it
+            // to order_number by the same key, newest row first.
             $calculations = \App\Models\OrderCalculation::whereIn('order_id', $orderNumbers)
                 ->where('store_id', current_store_id())
-                ->latest()
+                ->orderByDesc('id')
                 ->get()
-                ->keyBy('order_id');
+                ->groupBy(fn ($calculation) => \App\Services\OrderCalculationRecorder::orderNumberKey($calculation->order_id))
+                ->map->first();
             // ============================================
 
             $result = [];
@@ -1110,7 +1113,7 @@ class CustomerController extends Controller
                     $resource = (new MyOrderResource($order))->resolve();
 
                     // calculatedAmount add karo
-                    $calc = $calculations->get($order->order_number);
+                    $calc = $calculations->get(\App\Services\OrderCalculationRecorder::orderNumberKey($order->order_number));
                     $resource['amountDecimal'] = $calc ? (float) $calc->amount_decimal : null;
 
                     $result[] = $resource;

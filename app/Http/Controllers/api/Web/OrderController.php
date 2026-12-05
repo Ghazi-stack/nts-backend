@@ -4940,6 +4940,7 @@ class OrderController extends Controller
             // once items and shipping are known.
             $convertedDiscount = 0;
             $couponLines = [];
+            $calculationItems = [];
             $couponUser = auth('sanctum')->user();
             $couponContext = [
                 'exchangeRate'       => $exchangeRate,
@@ -4960,6 +4961,7 @@ class OrderController extends Controller
                     $line = $pricing->line($product, (int) $item['quantity'], $currency);
                     $calculatedTotal += $line['lineTotal'];
                     $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $line['convertedPrice']];
+                    $calculationItems[] = ['productId' => $product->id, 'name' => $product->name, 'sku' => $product->sku, 'basePrice' => $product->price, 'convertedPrice' => $line['convertedPrice'], 'quantity' => $item['quantity'], 'lineTotal' => $line['lineTotal']];
                 }
 
                 if (!empty($validated['method_id']) && !empty($validated['destination'])) {
@@ -5046,6 +5048,7 @@ class OrderController extends Controller
                         $line = $pricing->line($product, (int) $item['quantity'], $currency);
                         $calculatedTotal += $line['lineTotal'];
                         $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $line['convertedPrice']];
+                        $calculationItems[] = ['productId' => $product->id, 'name' => $product->name, 'sku' => $product->sku, 'basePrice' => $product->price, 'convertedPrice' => $line['convertedPrice'], 'quantity' => $item['quantity'], 'lineTotal' => $line['lineTotal']];
                     }
                     $calculatedTotal += ($dest['shippingCost'] ?? 0);
                     $multiShipping += (float) ($dest['shippingCost'] ?? 0);
@@ -5072,6 +5075,8 @@ class OrderController extends Controller
             }
 
             if ($calculatedTotal < 0) $calculatedTotal = 0;
+            // Calculation record: the total in the currency's own precision, as order-calculate saves it.
+            $calculationAmountDecimal = round($calculatedTotal, $decimalPlaces);
 
             // Rounded once, to the charge currency's precision; a card
             // payment is capped at the provider's minor unit (GBP configured
@@ -5791,6 +5796,37 @@ class OrderController extends Controller
                     'amount'         => $currencySymbol . app(\App\Services\CurrencyPrecision::class)->number($ord->total_amount, $ord->store_id, $ord->currency_code),
                     'payment_intent' => $paymentIntentId,
                 ], 'payment');
+            }
+
+            // Every placed order gets its order_calculations row (order number +
+            // legacy store ID) in this transaction: committed with the order,
+            // rolled back with a failed checkout. Same values as order-calculate.
+            $calculationRecorder = app(\App\Services\OrderCalculationRecorder::class);
+            foreach ($orders as $ord) {
+                $calculationRecorder->recordPlacedOrder($ord, (int) $storeId, [
+                    'currency_id'               => $currency->id ?? null,
+                    'amount_decimal'            => $calculationAmountDecimal,
+                    'amount_cents'              => $calculatedCents,
+                    'shipping_cost'             => round((float) $shippingCost, $decimalPlaces),
+                    'manual_discount'           => $manualDiscount,
+                    'converted_coupon_discount' => $convertedDiscount ?? 0,
+                    'currency'                  => [
+                        'id'           => $currency->id,
+                        'code'         => $currency->code,
+                        'name'         => $currency->name,
+                        'symbol'       => $currency->symbol,
+                        'exchangeRate' => number_format((float) $exchangeRate, 6, '.', ''),
+                    ],
+                    'coupon'                    => !empty($coupon) ? [
+                        'id'             => $coupon->id,
+                        'couponCode'     => $coupon->couponCode,
+                        'discountAmount' => (float) $coupon->discountAmount,
+                        'discountType'   => $coupon->discountType,
+                    ] : null,
+                    'matched_rate'              => $matchedRate,
+                    'items'                     => $calculationItems,
+                    'payload'                   => $request->all(),
+                ]);
             }
 
             // Payment verified and recorded: keep the orders.
@@ -6541,8 +6577,9 @@ class OrderController extends Controller
                 'products.*.product_id' => 'required|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
 
-                // Optional orderId
-                'orderId'          => 'nullable|integer',
+                // Optional orderId: a draft's ID or a placed order's number,
+                // which may have leading zeros ("0004").
+                'orderId'          => ['nullable', 'regex:/\A\d{1,20}\z/'],
             ]);
 
             $validated['method_id'] = $validated['method_id'] ?? $validated['methodId'] ?? null;
@@ -6849,7 +6886,13 @@ class OrderController extends Controller
             );
 
             // ===== ORDER CALCULATION SAVE (only when orderId present) =====
-            if ($request->filled('orderId')) {
+            // A placed order already has its row from place-order; another
+            // one would duplicate it. Drafts keep a new row per calculation.
+            $calculationOrderId = trim((string) $request->input('orderId'));
+            $placedOrderRecorded = $calculationOrderId !== ''
+                && Order::where('store_id', $storeId)->where('is_draft', 0)->where('order_number', $calculationOrderId)->exists()
+                && \App\Services\OrderCalculationRecorder::forOrderNumber($calculationOrderId, (int) $storeId)->exists();
+            if ($request->filled('orderId') && !$placedOrderRecorded) {
                 \App\Models\OrderCalculation::create([
                     'order_id'                    => $request->input('orderId'),
                     'store_id'                    => $storeId,
