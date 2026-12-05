@@ -1453,7 +1453,7 @@ Route::prefix('sitemap')
 //     ]);
 // });
 
-Route::middleware(['auth:sanctum'])
+Route::middleware(['auth:sanctum', 'store.hash', 'tenant.database'])
     ->prefix('dashboard')
     ->group(function () {
         Route::post(

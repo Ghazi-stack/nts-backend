@@ -83,14 +83,20 @@ class OrderDiagnosticController extends Controller
 
             $query = $connection->table('order_calculations');
 
-            // Check both possible relationships without assuming
-            // whether order_id stores orders.id or order_number.
-            $query->where(function ($q) use ($order, $columns) {
-                if (in_array('order_id', $columns)) {
-                    $q->where('order_id', (string) $order->id)
-                      ->orWhere('order_id', (string) $order->order_number);
-                }
+            if (!in_array('order_id', $columns, true)) {
+                throw new \RuntimeException(
+                    'order_calculations.order_id column is missing.'
+                );
+            }
+
+            $query->where(function ($q) use ($order) {
+                $q->where('order_id', $order->id)
+                ->orWhere('order_id', $order->order_number);
             });
+
+            if (in_array('store_id', $columns, true)) {
+                $query->where('store_id', $order->store_id);
+            }
 
             $records = $query->orderByDesc('id')->get();
 
