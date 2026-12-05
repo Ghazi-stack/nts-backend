@@ -3,6 +3,7 @@
 use App\Http\Controllers\api\Admin\CommentSettingController;
 use App\Http\Controllers\api\Admin\PermissionController;
 use App\Http\Controllers\api\Web\VisitorSessionController;
+use App\Http\Controllers\Dashboard\OrderDiagnosticController;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
@@ -1451,3 +1452,12 @@ Route::prefix('sitemap')
 //         'secretbox_open_exists' => function_exists('sodium_crypto_secretbox_open'),
 //     ]);
 // });
+
+Route::middleware(['auth:sanctum'])
+    ->prefix('dashboard')
+    ->group(function () {
+        Route::post(
+            '/diagnostics/order-calculation',
+            [OrderDiagnosticController::class, 'inspect']
+        );
+    });
