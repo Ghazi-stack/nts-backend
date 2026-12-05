@@ -736,6 +736,17 @@ Route::prefix('dashboard')->middleware([
     Route::prefix('currencies')->middleware([
         'store.hash',
         'tenant.dashboard',
+        'staff.settings.log:Currency',
+    ])->group(function () {
+
+        Route::get('/default', [CurrencyController::class, 'getDefault']);
+        // List
+        Route::get('/', [CurrencyController::class, 'index']);
+    });
+
+    Route::prefix('currencies')->middleware([
+        'store.hash',
+        'tenant.dashboard',
         'permission:settings',
         'staff.settings.log:Currency',
     ])->group(function () {
@@ -744,12 +755,9 @@ Route::prefix('dashboard')->middleware([
         Route::get('/options', [CurrencyController::class, 'options']);
         Route::get('/countries', [CurrencyController::class, 'countries']);
         Route::get('/current-rate', [CurrencyController::class, 'getCurrentRate']);
-        Route::get('/default', [CurrencyController::class, 'getDefault']);
+        
         Route::get('/convert-preview', [CurrencyController::class, 'convertPreview']);
         Route::post('/refresh-rates', [CurrencyController::class, 'refreshRates']);
-
-        // List
-        Route::get('/', [CurrencyController::class, 'index']);
 
         // CRUD
         Route::post('/', [CurrencyController::class, 'store']);
