@@ -94,6 +94,7 @@ class MigrateAllTenants extends Command
                 $this->info("SUCCESS: Store ID {$store->id}");
 
                 $this->ensureDefaultCurrency($store);
+                $this->ensureDefaultUrlSettings($store);
 
                 Log::info('Tenant migrations completed', [
                     'store_id' => $store->id,
@@ -156,6 +157,32 @@ class MigrateAllTenants extends Command
         } catch (Throwable $e) {
             report($e);
             $this->warn("Default currency check failed for store ID {$store->id}: {$e->getMessage()}");
+        }
+    }
+
+    /** Add only missing URL defaults; customized entity records are preserved. */
+    private function ensureDefaultUrlSettings(object $store): void
+    {
+        $legacyStoreId = (int) ($store->legacy_store_id ?? 0);
+        if ($legacyStoreId < 1) {
+            return;
+        }
+
+        try {
+            $result = app(\Database\Seeders\DefaultUrlSettingsSeeder::class)->run($legacyStoreId);
+
+            foreach ($result['inserted'] as $entity) {
+                $this->info("Default {$entity} URL setting created for store ID {$store->id}.");
+            }
+            foreach ($result['existing'] as $entity) {
+                $this->line("Existing {$entity} URL setting preserved for store ID {$store->id}.");
+            }
+            if ($result['status'] === \Database\Seeders\DefaultUrlSettingsSeeder::NO_TABLE) {
+                $this->warn("URL settings table missing for store ID {$store->id}; run tenant migrations first.");
+            }
+        } catch (Throwable $e) {
+            report($e);
+            $this->warn("Default URL settings check failed for store ID {$store->id}: {$e->getMessage()}");
         }
     }
 }

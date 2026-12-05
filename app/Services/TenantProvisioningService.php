@@ -11,6 +11,7 @@ use Database\Seeders\PaymentMethodsSeeder;
 use Database\Seeders\PaymentMethodsCurrencyBackfillSeeder;
 use Database\Seeders\ShippingSeeder;
 use Database\Seeders\DefaultCurrencySeeder;
+use Database\Seeders\DefaultUrlSettingsSeeder;
 
 class TenantProvisioningService
 {
@@ -22,7 +23,8 @@ class TenantProvisioningService
         private PaymentMethodsSeeder $paymentMethodsSeeder,
         private PaymentMethodsCurrencyBackfillSeeder $paymentMethodsCurrencyBackfillSeeder,
         private ShippingSeeder $shippingSeeder,
-        private DefaultCurrencySeeder $defaultCurrencySeeder
+        private DefaultCurrencySeeder $defaultCurrencySeeder,
+        private DefaultUrlSettingsSeeder $defaultUrlSettingsSeeder
     ) {}
 
     public function provisionDatabase(int $registryStoreId): object
@@ -196,6 +198,19 @@ class TenantProvisioningService
                 'legacy_store_id' => $result['legacy_store_id'],
                 'tables' => $result['tables'],
                 'rows' => $result['rows'],
+            ]);
+
+            // Seed after imported tenant data so any customized legacy URL
+            // records remain intact; only missing entity types are inserted.
+            $urlSettingsResult = $this->defaultUrlSettingsSeeder->run($tenantStoreId);
+            if ($urlSettingsResult['status'] === DefaultUrlSettingsSeeder::NO_TABLE) {
+                throw new RuntimeException('Tenant schema has no url_settings table; URL defaults were not created.');
+            }
+            logger()->info('Default tenant URL settings ensured.', [
+                'registry_store_id' => $registryStoreId,
+                'legacy_store_id' => $tenantStoreId,
+                'inserted_entities' => $urlSettingsResult['inserted'],
+                'preserved_entities' => $urlSettingsResult['existing'],
             ]);
 
             // Default USD currency, after the import for the same reason as
