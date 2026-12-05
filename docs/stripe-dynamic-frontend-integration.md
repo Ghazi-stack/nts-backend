@@ -741,6 +741,22 @@ Response: `{ "status": true, "message": "Checkout session created.", "data": { "
 - Not paid yet: `409` with `reason` (`session_not_complete`, `awaiting_payment`). Expired/failed: `409`. Stripe unreachable: `503`. Tell the shopper not to pay again; the webhook creates the order.
 - If the store rejects a paid checkout for good (out of stock, coupon limit, price changed), the payment is released (authorization cancelled / payment refunded) and the `422` is returned.
 
+**2a. `GET /api/web/checkout/stripe-session/{sessionId}`** (read-only status; same headers). Use it on a return page, or to tell the shopper whether a payment went through when place-order could not be completed. It never creates or changes an order.
+
+- Only the shopper who started the checkout can read it: the same signed-in customer, a guest with the same `X-Session-ID` (quotes and spaces are ignored), or `?email=` equal to the checkout email. Anyone else gets `404`, as for an unknown session.
+- Until the order exists, the backend asks Stripe each time (on the account the session was created on). A session Stripe reports as expired is marked `expired`.
+- Response `data` (camelCase):
+  - `sessionId`.
+  - `checkoutStatus`: `pending` | `awaiting_payment` | `completed` | `failed` | `expired`.
+  - `reason`: `session_not_complete`, `awaiting_payment`, `session_expired`, `payment_not_successful`, `amount_mismatch`, `session_mismatch` or `session_not_found`; null when paid.
+  - `stripeStatus`, `paymentStatus`, `paymentIntentStatus`: Stripe's own values; null once the order exists.
+  - `paid`: paid, or authorized for authorize-only stores, and matching the checkout.
+  - `orderCreated`, `orderNumber`, `paymentIntentId`.
+  - `currency`, `amount` (Stripe minor units), `amountDecimal`.
+  - `presentmentCurrency` / `presentmentAmount`: what the shopper paid with Adaptive Pricing; null otherwise.
+  - `captureMethod`, `livemode`, `expiresAt`, `completedAt`.
+- `503` with `data` = the stored state when Stripe cannot be reached.
+
 **3. Records.** `payments.stripe_session_id` = PaymentIntent ID (as before), `payments.stripe_checkout_session_id` = session ID (unique: one order per session), `presentment_currency` / `presentment_amount` = what the shopper actually paid (`presentment_details`; differs with Adaptive Pricing). Order status: `Awaiting Fulfillment` (automatic capture) or `Awaiting Payment` (authorize-only, capture later as today).
 
 **4. Pending checkouts** (tenant table `stripe_checkout_sessions`): the payload is stored encrypted and cleared once the order exists, the session expires or fails. Rows without an order are deleted 24 hours after the session expired (Stripe's default lifetime is 24 hours); paid or awaiting-payment rows are never deleted.

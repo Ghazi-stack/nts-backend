@@ -30,8 +30,13 @@ class CurrencyConverter
      * in the provider's minor unit, whatever decimal_places the store
      * configured for display and storage.
      */
-    private const PROVIDER_ZERO_DECIMAL = ['BIF', 'CLP', 'DJF', 'GNF', 'JPY', 'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'];
+    private const PROVIDER_ZERO_DECIMAL = ['BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'];
     private const PROVIDER_THREE_DECIMAL = ['BHD', 'JOD', 'KWD', 'OMR', 'TND'];
+    /**
+     * Charged in whole units only, but sent to Stripe as two-decimal values
+     * whose decimals are always 00 (5 ISK = 500), for backward compatibility.
+     */
+    private const PROVIDER_WHOLE_UNITS_SENT_AS_TWO_DECIMAL = ['ISK', 'UGX'];
 
     /** Configured decimal places of a currency (0..6). */
     public function decimals(Currency $currency): int
@@ -48,6 +53,18 @@ class CurrencyConverter
         }
 
         return in_array($code, self::PROVIDER_THREE_DECIMAL, true) ? 3 : 2;
+    }
+
+    /**
+     * Decimal point shift of the integer amount sent to Stripe. Equals
+     * providerExponent() except for ISK and UGX: charged in whole units
+     * (exponent 0) but sent as two-decimal values (5 UGX = 500).
+     */
+    public static function apiExponent(?string $code): int
+    {
+        return in_array(strtoupper((string) $code), self::PROVIDER_WHOLE_UNITS_SENT_AS_TWO_DECIMAL, true)
+            ? 2
+            : self::providerExponent($code);
     }
 
     /**
@@ -135,18 +152,20 @@ class CurrencyConverter
      */
     public function toMinorUnits($amount, Currency|string $currency): int
     {
-        $exponent = self::providerExponent($currency instanceof Currency ? $currency->code : $currency);
+        $code = $currency instanceof Currency ? $currency->code : $currency;
 
+        // Rounded to what can be charged, then shifted to Stripe's unit
+        // (ISK/UGX: whole units, sent ×100).
         return BigDecimal::of($this->normalize($amount))
-            ->toScale($exponent, RoundingMode::HALF_UP)
-            ->withPointMovedRight($exponent)
+            ->toScale(self::providerExponent($code), RoundingMode::HALF_UP)
+            ->withPointMovedRight(self::apiExponent($code))
             ->toInt();
     }
 
     /** Provider minor units back to a decimal amount (exact). */
     public function fromMinorUnits(int|string|null $minor, Currency|string $currency): string
     {
-        $exponent = self::providerExponent($currency instanceof Currency ? $currency->code : $currency);
+        $exponent = self::apiExponent($currency instanceof Currency ? $currency->code : $currency);
 
         return (string) BigDecimal::of($this->normalize($minor ?? 0))
             ->withPointMovedLeft($exponent)

@@ -210,6 +210,27 @@ class CurrencyPrecisionTest extends TestCase
         $this->assertSame('12.345', $converter->fromMinorUnits(12345, 'KWD'));
     }
 
+    public function test_isk_and_ugx_are_charged_in_whole_units_sent_as_two_decimal_values(): void
+    {
+        $converter = app(CurrencyConverter::class);
+
+        // docs.stripe.com/currencies: 5 ISK / 5 UGX is sent as 500; no fractions.
+        foreach (['ISK', 'UGX'] as $code) {
+            $this->assertSame(0, CurrencyConverter::providerExponent($code));
+            $this->assertSame(2, CurrencyConverter::apiExponent($code));
+            $this->assertSame(500, $converter->toMinorUnits('5', $code));
+            $this->assertSame(500, $converter->toMinorUnits('5.4', $code));
+            $this->assertSame(600, $converter->toMinorUnits('5.5', $code));
+            $this->assertSame('5.00', $converter->fromMinorUnits(500, $code));
+        }
+        // Every other currency: the exponent of what is charged.
+        foreach (['USD' => 2, 'EUR' => 2, 'GBP' => 2, 'PKR' => 2, 'HUF' => 2, 'TWD' => 2, 'JPY' => 0, 'KRW' => 0, 'KWD' => 3] as $code => $exponent) {
+            $this->assertSame($exponent, CurrencyConverter::apiExponent($code), $code);
+            $this->assertSame($exponent, CurrencyConverter::providerExponent($code), $code);
+        }
+        $this->assertSame(1250, $converter->toMinorUnits('12.5', 'HUF'));
+    }
+
     // ------------------------------------------------------ precision helper
 
     public function test_precision_helper_reads_the_stores_own_settings(): void

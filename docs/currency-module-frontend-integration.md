@@ -80,11 +80,11 @@ Every money amount uses the `decimalPlaces` of the currency it is in, read from 
 | Catalog prices, shipping settings, coupon amounts | Store default currency's `decimalPlaces` |
 | Converted prices, cart and order totals, shipping rates, discounts, fees | The order (charge) currency's `decimalPlaces`, rounded half-up once per amount |
 | Display-only currency amounts | The display currency's `decimalPlaces`. Display only: the order is charged and stored in the default currency |
-| Card (Stripe) payments | The currency's `decimalPlaces`, capped at what Stripe can charge in that currency: 0 for JPY, KRW and the other zero-decimal currencies; 3 for BHD, JOD, KWD, OMR, TND; 2 for all others. The stored order total equals the amount charged. Example: GBP set to 6 decimals is charged and stored at 2. |
+| Card (Stripe) payments | The currency's `decimalPlaces`, capped at what Stripe can charge in that currency: 0 for JPY, KRW, ISK, UGX and the other zero-decimal currencies; 3 for BHD, JOD, KWD, OMR, TND; 2 for all others. The stored order total equals the amount charged. Example: GBP set to 6 decimals is charged and stored at 2. |
 | Offline payments (bank transfer, cash on delivery, ...) | The currency's `decimalPlaces` with no cap. Example: PKR set to 3 decimals stores `1234.568`. |
 | A currency code the store has not configured | Stripe's minor unit for the code (2 for most) |
 
-`amount` / `amountCents` values sent to or returned from checkout are in **Stripe's minor unit for the currency**: ×100 for USD, EUR, GBP and PKR (unchanged); ×1 for zero-decimal currencies such as JPY (`1000` means ¥1000, not ¥10); ×1000 for three-decimal currencies such as KWD. Before this change every currency used ×100.
+`amount` / `amountCents` values sent to or returned from checkout are in **Stripe's minor unit for the currency**: ×100 for USD, EUR, GBP and PKR (unchanged); ×1 for zero-decimal currencies such as JPY (`1000` means ¥1000, not ¥10); ×1000 for three-decimal currencies such as KWD. ISK and UGX are the exception Stripe requires: charged in whole units but sent ×100 (`500` means 5 UGX). Before this change every currency used ×100.
 
 Money columns keep up to 6 decimals. Money strings in responses that used to have exactly 2 decimals (`"12.50"`) still have at least 2, and show more only when the amount has them (`"5.125"`).
 

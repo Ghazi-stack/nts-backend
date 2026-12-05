@@ -4192,6 +4192,130 @@ class OrderController extends Controller
     }
 
     /**
+     * GET web/checkout/stripe-session/{sessionId}: the Checkout Session's
+     * state as Stripe reports it now, for the return page and support.
+     *
+     * Read-only: it never creates or changes an order (place-order with
+     * checkoutSessionId or the webhook does). Only the shopper who started
+     * the checkout can read it: the signed-in customer, or a guest with the
+     * same X-Session-ID or the checkout email. Anything else is a 404.
+     */
+    public function showStripeCheckoutSession(Request $request, string $sessionId)
+    {
+        $storeId = current_store_id();
+        if (!$storeId) {
+            return response()->json(['status' => false, 'message' => 'Store not selected'], 400);
+        }
+        if (!preg_match('/\Acs_[A-Za-z0-9_]{1,250}\z/', $sessionId)) {
+            return response()->json(['status' => false, 'message' => 'Checkout session not found.'], 404);
+        }
+
+        $pending = \App\Models\StripeCheckoutSession::where('store_id', $storeId)
+            ->where('stripe_session_id', $sessionId)
+            ->first();
+        if (!$pending || !$this->ownsCheckoutSession($request, $pending, (int) $storeId)) {
+            return response()->json(['status' => false, 'message' => 'Checkout session not found.'], 404);
+        }
+
+        $sessions = app(\App\Services\StripeCheckoutSessionService::class);
+        $verification = null;
+        if ($pending->order_id === null && $pending->status !== \App\Models\StripeCheckoutSession::FAILED) {
+            try {
+                $verification = $sessions->verifyPaid($pending);
+            } catch (\Throwable $exception) {
+                Log::warning('Stripe Checkout Session status could not be read.', [
+                    'store_id' => $storeId,
+                    'checkout_session_id' => $pending->stripe_session_id,
+                    'exception_type' => get_class($exception),
+                ]);
+
+                return response()->json([
+                    'status' => false,
+                    'message' => 'The payment status could not be read from Stripe. Try again shortly.',
+                    'data' => $this->checkoutSessionStatusData($pending->fresh(), null),
+                ], 503);
+            }
+
+            // Same bookkeeping as completion; never an order from here.
+            if ($verification['reason'] === 'session_expired') {
+                $sessions->mark($pending, \App\Models\StripeCheckoutSession::EXPIRED, 'session_expired');
+            } elseif ($verification['reason'] === 'awaiting_payment') {
+                $sessions->mark($pending, \App\Models\StripeCheckoutSession::AWAITING_PAYMENT);
+            }
+        }
+
+        return response()->json([
+            'status' => true,
+            'data' => $this->checkoutSessionStatusData($pending->fresh(), $verification),
+        ]);
+    }
+
+    /** The shopper who started this checkout (signed-in customer, or guest by session or email). */
+    private function ownsCheckoutSession(Request $request, \App\Models\StripeCheckoutSession $pending, int $storeId): bool
+    {
+        $user = $request->user('sanctum') ?? auth('sanctum')->user();
+        if ($pending->user_id !== null) {
+            return $user && (int) $user->id === (int) $pending->user_id;
+        }
+
+        $requestSession = $this->normalizeGuestSessionId($request->header('X-Session-ID'));
+        if ($requestSession !== null && $requestSession === $this->normalizeGuestSessionId($pending->cart_session_id)) {
+            return true;
+        }
+
+        $email = trim((string) $request->query('email', ''));
+        if ($email === '') {
+            return false;
+        }
+        $checkoutEmail = is_array($pending->payload) ? ($pending->payload['email'] ?? null) : null;
+        if ($checkoutEmail === null && $pending->order_id !== null) {
+            $checkoutEmail = optional(Order::with('billingInformation')->where('store_id', $storeId)->find($pending->order_id)?->billingInformation)->email;
+        }
+
+        return is_string($checkoutEmail) && strcasecmp(trim($checkoutEmail), $email) === 0;
+    }
+
+    /** camelCase status of a pending checkout, with Stripe's live state when read. */
+    private function checkoutSessionStatusData(\App\Models\StripeCheckoutSession $pending, ?array $verification): array
+    {
+        $session = $verification['session'] ?? null;
+        $intent = $verification['intent'] ?? null;
+        $presentment = $session->presentment_details ?? null;
+        $orderNumber = $pending->order_id !== null
+            ? Order::where('store_id', $pending->store_id)->whereKey($pending->order_id)->value('order_number')
+            : null;
+
+        return [
+            'sessionId' => $pending->stripe_session_id,
+            // pending | awaiting_payment | completed | failed | expired
+            'checkoutStatus' => $pending->status,
+            'reason' => $verification['reason'] ?? $pending->failure_reason,
+            // Stripe's own values, when Stripe was asked (null otherwise).
+            'stripeStatus' => $session->status ?? null,
+            'paymentStatus' => $session->payment_status ?? null,
+            'paymentIntentStatus' => $intent->status ?? null,
+            // Paid (or authorized, for authorize-only stores) and matching the checkout.
+            'paid' => $pending->order_id !== null || (bool) ($verification['paid'] ?? false),
+            'orderCreated' => $pending->order_id !== null,
+            'orderNumber' => $orderNumber !== null ? (string) $orderNumber : null,
+            'paymentIntentId' => $pending->payment_intent_id ?? ($intent->id ?? null),
+            // The charge: currency and Stripe minor units of the re-priced order total.
+            'currency' => $pending->currency,
+            'amount' => (int) $pending->amount,
+            'amountDecimal' => app(\App\Services\CurrencyConverter::class)->fromMinorUnits((int) $pending->amount, $pending->currency),
+            // What the shopper paid with Adaptive Pricing (null when it was not used).
+            'presentmentCurrency' => $pending->presentment_currency
+                ?? (isset($presentment->presentment_currency) ? strtoupper((string) $presentment->presentment_currency) : null),
+            'presentmentAmount' => $pending->presentment_amount
+                ?? (isset($presentment->presentment_amount) ? (int) $presentment->presentment_amount : null),
+            'captureMethod' => $pending->capture_method,
+            'livemode' => (bool) $pending->livemode,
+            'expiresAt' => $pending->expires_at?->toIso8601String(),
+            'completedAt' => $pending->completed_at?->toIso8601String(),
+        ];
+    }
+
+    /**
      * place-order with checkoutSessionId: create the order of a paid Checkout
      * Session from its stored payload (or return it if it already exists).
      */

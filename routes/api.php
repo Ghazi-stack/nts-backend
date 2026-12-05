@@ -1279,6 +1279,10 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     // created by place-order with checkoutSessionId, or by the webhook).
     Route::post('/checkout/stripe-session', [OrderController::class, 'createStripeCheckoutSession'])
         ->middleware('throttle:60,1');
+    // Read-only status of that session (never creates the order).
+    Route::get('/checkout/stripe-session/{sessionId}', [OrderController::class, 'showStripeCheckoutSession'])
+        ->where('sessionId', 'cs_[A-Za-z0-9_]+')
+        ->middleware('throttle:60,1');
 
     // â”€â”€ Checkout Shipping Rates (public) â”€â”€
     Route::prefix('checkout')->controller(CheckoutShippingController::class)->group(function () {
