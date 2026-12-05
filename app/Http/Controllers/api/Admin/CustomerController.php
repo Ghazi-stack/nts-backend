@@ -45,26 +45,19 @@ class CustomerController extends Controller
                 'orders.billingInformation',
                 'orders.notes',
                 'orders.payment',
-            ])->where('store_id', $storeId);
+            ])->where('store_id', $storeId)
+
+            // Always exclude guest records, regardless of search filters
+            ->where(function ($q) {
+                $q->where('user_type', '!=', 'guest')
+                ->orWhereNull('user_type');
+            });
 
             $search = $request->input('searchKeywords', $request->input('search'));
 
             if (!empty($search)) {
-                // $query->where(function ($q) use ($search) {
-                //     $q->where(DB::raw("CONCAT(first_name,' ',last_name)"), 'like', "%{$search}%")
-                //         ->orWhere('first_name', 'like', "%{$search}%")
-                //         ->orWhere('last_name', 'like', "%{$search}%")
-                //         ->orWhere('email', 'like', "%{$search}%")
-                //         ->orWhere('phone', 'like', "%{$search}%")
-                //         ->orWhere('customer_group', 'like', "%{$search}%")
-                //         ->orWhere('company_name', 'like', "%{$search}%");
-                // });
-
-                $query->where(function ($q) {
-                    $q->where('user_type', '!=', 'guest')
-                    ->orWhereNull('user_type');
-                })->where(function ($q) use ($search) {
-                    $q->where(DB::raw("CONCAT(first_name, ' ', last_name)"), 'like', "%{$search}%")
+                $query->where(function ($q) use ($search) {
+                    $q->where(DB::raw("CONCAT(first_name,' ',last_name)"), 'like', "%{$search}%")
                         ->orWhere('first_name', 'like', "%{$search}%")
                         ->orWhere('last_name', 'like', "%{$search}%")
                         ->orWhere('email', 'like', "%{$search}%")
@@ -72,6 +65,7 @@ class CustomerController extends Controller
                         ->orWhere('customer_group', 'like', "%{$search}%")
                         ->orWhere('company_name', 'like', "%{$search}%");
                 });
+
             }
 
             if ($request->filled('startsWith')) {
