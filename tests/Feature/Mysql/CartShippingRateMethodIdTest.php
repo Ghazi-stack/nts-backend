@@ -117,8 +117,11 @@ class CartShippingRateMethodIdTest extends MysqlIntegrationTestCase
         // Existing rate keys first; the currency of the amount is added.
         $this->assertSame(
             ['method_id', 'service_type', 'method_type', 'total_charge', 'currency', 'chargeTotal', 'chargeCurrency'],
-            array_keys($fetched['rate'])
+            array_slice(array_keys($fetched['rate']), 0, 7)
         );
+        // camelCase aliases appended after the existing keys (same values).
+        $this->assertSame(['methodId', 'serviceType', 'methodType', 'totalCharge'], array_slice(array_keys($fetched['rate']), 7));
+        $this->assertSame(self::METHOD_ID, $fetched['methodId']);
 
         $this->assertOrderCalculateMatches($fetched['method_id']);
     }

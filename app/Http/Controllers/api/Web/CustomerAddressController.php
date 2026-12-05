@@ -63,13 +63,32 @@ class CustomerAddressController extends Controller
                 'is_default'       => (bool) $address->is_default,
                 'created_at'       => optional($address->created_at)->toDateTimeString(),
                 'updated_at'       => optional($address->updated_at)->toDateTimeString(),
+
+                // camelCase keys (additive; the snake_case keys above stay).
+                // `type` above is the record kind ("customer_address");
+                // Residential/Commercial is `addressType` (= address_type,
+                // and = `type` in customer-address/store|update).
+                'recordType'       => 'customer_address',
+                'storeId'          => $address->store_id,
+                'customerId'       => $address->customer_id,
+                'firstName'        => $address->first_name,
+                'lastName'         => $address->last_name,
+                'companyName'      => $address->company_name,
+                'phoneNumber'      => $address->phone_number,
+                'addressLine1'     => $address->address_line_1,
+                'addressLine2'     => $address->address_line_2,
+                'addressType'      => $address->type,
+                'isDefault'        => (bool) $address->is_default,
+                'createdAt'        => optional($address->created_at)->toDateTimeString(),
+                'updatedAt'        => optional($address->updated_at)->toDateTimeString(),
             ];
         }
 
         return response()->json([
             'status' => true,
             'data'   => [
-                'customer_addresses' => $result
+                'customer_addresses' => $result,
+                'customerAddresses'  => $result,
             ]
         ]);
     }

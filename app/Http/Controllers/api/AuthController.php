@@ -42,6 +42,23 @@ use App\Services\TransactionalEmailService;
 
 class AuthController extends Controller
 {
+    /**
+     * Sanctum token names that authenticate a storefront customer: login
+     * (`customerToken`), dashboard "login as customer" (`customer_login`)
+     * and registration (`auth_token`).
+     */
+    private const CUSTOMER_TOKEN_NAMES = ['customerToken', 'customer_login', 'auth_token'];
+
+    /**
+     * Central registry columns a storefront may see. Everything else (tenant
+     * database name, DB host/user/password/port, provisioning status, Stripe
+     * account data) stays on the server.
+     */
+    private const STOREFRONT_STORE_COLUMNS = [
+        'id', 'legacy_store_id', 'user_id', 'name', 'store_hash', 'base_url',
+        'store_address', 'store_address_full', 'address_type', 'email', 'phone',
+        'created_at', 'updated_at',
+    ];
 
 
     // public function registerOwner(Request $request)
@@ -1391,14 +1408,18 @@ class AuthController extends Controller
                 'email'         => $emailRules,
                 'phoneNumber'   => $phoneRules,
 
+                // Customers: the same rule as every other new customer
+                // password (reset, account settings): at least 8 characters.
                 'password'      => $isStaffRegistration
                     ? 'nullable|string|min:6'
-                    : 'required|string|min:6',
+                    : 'required|string|min:8',
 
                 'companyName'   => 'nullable|string|max:255',
                 'addressLine1'  => 'nullable|string|max:255',
                 'addressLine2'  => 'nullable|string|max:255',
                 'suburb'        => 'nullable|string|max:255',
+                // camelCase alias of `suburb` (the city); `suburb` wins when both are sent.
+                'city'          => 'nullable|string|max:255',
                 'country'       => 'nullable|string|max:100',
                 'state'         => 'nullable|string|max:100',
                 'zip'           => 'nullable|string|max:20',
@@ -1652,9 +1673,17 @@ class AuthController extends Controller
 
             DB::connection('tenant')->beginTransaction();
 
+            $city = $request->input('suburb') ?? $request->input('city');
+
+            // Only the oldest guest row is converted and only its orders are
+            // linked (deterministic). Linking more guest checkouts by an
+            // unverified email would let anyone who registers with someone
+            // else's address read that person's guest orders, so this is
+            // deliberately not widened until email verification exists.
             $existingGuestCustomer = Customer::where('store_id', $legacyStoreId)
                 ->where('email', $request->email)
                 ->where('user_type', 'guest')
+                ->orderBy('id')
                 ->first();
 
             $user = User::create([
@@ -1677,7 +1706,7 @@ class AuthController extends Controller
                     'company_name'    => $request->companyName,
                     'address'         => $request->addressLine1,
                     'address_line_2'  => $request->addressLine2,
-                    'city'            => $request->suburb,
+                    'city'            => $city,
                     'country'         => $request->country,
                     'state'           => $request->state,
                     'zip'             => $request->zip,
@@ -1703,7 +1732,7 @@ class AuthController extends Controller
                     'company_name'          => $request->companyName,
                     'address'               => $request->addressLine1,
                     'address_line_2'        => $request->addressLine2,
-                    'city'                  => $request->suburb,
+                    'city'                  => $city,
                     'country'               => $request->country,
                     'state'                 => $request->state,
                     'zip'                   => $request->zip,
@@ -1746,7 +1775,7 @@ class AuthController extends Controller
                 'message'     => 'Customer registered successfully',
                 'token'       => $token,
                 'expireAt'    => $expireAt,
-                'store'       => Store::find($registryStoreId),
+                'store'       => $this->storefrontStorePayload(Store::find($registryStoreId)),
                 'user'        => new UserResource($user),
                 'customer'    => new CustomerResource($customer),
                 'permissions' => null,
@@ -1801,6 +1830,45 @@ class AuthController extends Controller
             'message' => 'Validation errors',
             'errors'  => [$field => [$text]],
         ], 422);
+    }
+
+    /**
+     * The store as returned to a storefront (register, check-token): the
+     * existing snake_case keys, whitelisted, plus camelCase aliases.
+     * `id` is the central registry id (unchanged contract); `storeId` is the
+     * operational id (legacy_store_id when set).
+     */
+    private function storefrontStorePayload(object|array|null $store): ?array
+    {
+        if (!$store) {
+            return null;
+        }
+
+        $attributes = $store instanceof \Illuminate\Database\Eloquent\Model
+            ? $store->attributesToArray()
+            : (array) $store;
+
+        $payload = [];
+        foreach (self::STOREFRONT_STORE_COLUMNS as $column) {
+            $payload[$column] = $attributes[$column] ?? null;
+        }
+
+        if (is_string($payload['store_address'])) {
+            $decoded = json_decode($payload['store_address'], true);
+            $payload['store_address'] = json_last_error() === JSON_ERROR_NONE ? $decoded : $payload['store_address'];
+        }
+
+        return $payload + [
+            'storeId'          => $payload['legacy_store_id'] ?? $payload['id'],
+            'legacyStoreId'    => $payload['legacy_store_id'],
+            'storeHash'        => $payload['store_hash'],
+            'baseUrl'          => $payload['base_url'],
+            'storeAddress'     => $payload['store_address'],
+            'storeAddressFull' => $payload['store_address_full'],
+            'addressType'      => $payload['address_type'],
+            'createdAt'        => $payload['created_at'],
+            'updatedAt'        => $payload['updated_at'],
+        ];
     }
 
     // public function register(Request $request)
@@ -2993,12 +3061,14 @@ class AuthController extends Controller
 
     public function customerLogin(Request $request)
     {
-        try {
-            $request->validate([
-                'email'    => 'required|email',
-                'password' => 'required',
-            ]);
+        // Outside the try: a validation failure is a 422 {message, errors},
+        // not the generic 500 login error.
+        $request->validate([
+            'email'    => 'required|string|email',
+            'password' => 'required|string',
+        ]);
 
+        try {
             $email = $request->email;
             $password = $request->password;
 
@@ -3126,38 +3196,34 @@ class AuthController extends Controller
                 |--------------------------------------------------------------------------
                 | Two-factor authentication
                 |--------------------------------------------------------------------------
+                |
+                | Not supported for storefront customers: TwoFactorService and the
+                | /api/2fa/* routes work only with central (dashboard) users, so a
+                | tenant customer could never complete the OTP step (the old branch
+                | raised a TypeError: 500). Storefront customers have no supported
+                | way to enable 2FA, so a stale flag must not block password login.
+                |
                 */
 
                 if ($customer->two_factor_enabled) {
-                    if ($customer->two_factor_type === 'email') {
-                        $this->twoFactorService->sendEmailOtp($customer);
-                    }
-
-                    $pendingToken = $this->twoFactorService
-                        ->storePendingLogin($customer);
-
-                    return response()->json([
-                        'status'              => true,
-                        'two_factor_required' => true,
-                        'two_factor_type'     => $customer->two_factor_type,
-                        'pending_token'       => $pendingToken,
-                        'message'             => $customer->two_factor_type === 'email'
-                            ? 'OTP sent to your email. Please verify to continue.'
-                            : 'Please enter the code from your authenticator app.',
-                    ], 200);
+                    Log::warning('Customer 2FA flag ignored: storefront customer 2FA is not supported', [
+                        'user_id'  => $customer->getKey(),
+                        'store_id' => $storeId,
+                    ]);
                 }
 
                 /*
                 |--------------------------------------------------------------------------
                 | Single active customer session
                 |--------------------------------------------------------------------------
+                |
+                | Revokes every earlier storefront token of this customer, including
+                | the `auth_token` issued at registration.
+                |
                 */
 
                 $existingTokenIds = $customer->tokens()
-                    ->whereIn('name', [
-                        'customerToken',
-                        'customer_login',
-                    ])
+                    ->whereIn('name', self::CUSTOMER_TOKEN_NAMES)
                     ->pluck('id')
                     ->toArray();
 
@@ -3448,13 +3514,7 @@ class AuthController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $allowedTokenNames = [
-                'customerToken',
-                'customer_login',
-                'auth_token',
-            ];
-
-            if (!in_array($accessToken->name, $allowedTokenNames, true)) {
+            if (!in_array($accessToken->name, self::CUSTOMER_TOKEN_NAMES, true)) {
                 Log::warning('Customer token rejected', [
                     'reason' => 'token_name_not_allowed',
                     'token_id' => $accessToken->getKey(),
@@ -3575,7 +3635,9 @@ class AuthController extends Controller
             return response()->json([
                 'status' => true,
                 'message' => 'Already existed',
-                'store' => $store,
+                // Storefront-safe fields only: never the registry row's
+                // database credentials or provisioning data.
+                'store' => $this->storefrontStorePayload($store),
                 'customer' => $customerProfile
                     ? new CustomerResource($customerProfile)
                     : null,
@@ -5244,36 +5306,61 @@ class AuthController extends Controller
 
     public function resetPassword(Request $request)
     {
-        try {
-            $request->validate([
-                'email'    => 'required|email|exists:users,email',
-                'password' => 'required|min:8',
-                'token'    => 'required',
-            ]);
+        // Outside the try: a validation failure is a 422 {message, errors}.
+        // No `exists:users,email` rule: an unknown email must look exactly
+        // like a wrong token (no account enumeration).
+        $request->validate([
+            'email'    => 'required|string|email',
+            'password' => 'required|string|min:8',
+            'token'    => 'required|string',
+        ]);
 
+        try {
             $request->merge([
                 'password_confirmation' => $request->password,
             ]);
 
+            $resetUser = null;
+
+            // Scoped to this store's customers (the broker adds every
+            // non-password credential as a where clause).
             $status = Password::reset(
-                $request->only('email', 'password', 'password_confirmation', 'token'),
-                function ($user, $password) {
+                $request->only('email', 'password', 'password_confirmation', 'token') + [
+                    'store_id' => current_store_id(),
+                    'userRole' => 2,
+                ],
+                function ($user, $password) use (&$resetUser) {
                     $user->forceFill([
                         'password' => Hash::make($password),
                     ])->save();
 
                     // ECOMAPI-32: a reset ends every existing session.
                     $user->tokens()->delete();
+
+                    $resetUser = $user;
                 }
             );
 
+            if ($status !== Password::PASSWORD_RESET) {
+                // Unknown email and wrong/expired token give the same answer.
+                return response()->json([
+                    'status'  => false,
+                    'message' => __(Password::INVALID_TOKEN),
+                ], 400);
+            }
+
             if ($status === Password::PASSWORD_RESET) {
-                $user = \App\Models\User::where('email', $request->email)->first();
+                $user = $resetUser;
 
                 if ($user) {
                     // Confirmation email follows the store's "password_reset" template toggle.
-                    if (app(TransactionalEmailService::class)->isEnabled(current_store_id(), 'password_reset')) {
-                        Mail::to($user->email)->send(new PasswordResetSuccessMail($user));
+                    // A mail failure must not turn a completed reset into an error.
+                    try {
+                        if (app(TransactionalEmailService::class)->isEnabled(current_store_id(), 'password_reset')) {
+                            Mail::to($user->email)->send(new PasswordResetSuccessMail($user));
+                        }
+                    } catch (\Throwable $mailError) {
+                        Log::error('Password reset confirmation email failed', ['error' => $mailError->getMessage()]);
                     }
 
                     $customerId = $user->customer_id ?? null;
@@ -5296,10 +5383,12 @@ class AuthController extends Controller
                 'status'  => $status === Password::PASSWORD_RESET,
                 'message' => __($status),
             ], $status === Password::PASSWORD_RESET ? 200 : 400);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
+            Log::error('Customer password reset failed', ['error' => $e->getMessage()]);
+
             return response()->json([
                 'status'  => false,
-                'message' => $e->getMessage(),
+                'message' => 'Something went wrong while resetting the password.',
             ], 500);
         }
     }

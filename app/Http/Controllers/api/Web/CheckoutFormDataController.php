@@ -5,7 +5,10 @@ namespace App\Http\Controllers\Api\Web;
 use App\Http\Controllers\Controller;
 use App\Models\CheckoutFormData;
 use App\Services\CartContextService;
+use App\Support\ApiCase;
+use App\Support\GuestSession;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Validator;
 
 class CheckoutFormDataController extends Controller
 {
@@ -30,19 +33,30 @@ class CheckoutFormDataController extends Controller
             ], 400);
         }
 
-        $validated = $request->validate([
+        $validator = Validator::make($request->all(), [
             'billingFormData' => 'nullable|array',
             'shippingFormData' => 'nullable|array',
         ]);
+
+        if ($validator->fails()) {
+            // Same body as the cart endpoints (status + message + errors).
+            return response()->json([
+                'status' => false,
+                'message' => 'Validation failed.',
+                'errors' => $validator->errors(),
+            ], 422);
+        }
+
+        $validated = $validator->validated();
 
         $user = auth('sanctum')->user();
 
         /*
         |--------------------------------------------------------------------------
-        | Session ID from header
+        | Session ID from header (normalized: trimmed, surrounding quotes removed)
         |--------------------------------------------------------------------------
         */
-        $sessionId = $request->header('X-Session-ID');
+        $sessionId = GuestSession::fromRequest($request);
 
         /*
         |--------------------------------------------------------------------------
@@ -124,26 +138,64 @@ class CheckoutFormDataController extends Controller
         | Save checkout form
         |--------------------------------------------------------------------------
         */
-        $checkout = CheckoutFormData::updateOrCreate(
-            $conditions,
-            [
-                'user_id' => $user?->id,
-                'session_id' => $user ? null : $sessionId,
-                'quote_token' => $quoteToken,
+        $values = [
+            'user_id' => $user?->id,
+            'session_id' => $user ? null : $sessionId,
+            'quote_token' => $quoteToken,
 
-                'billing_form_data' =>
-                    $validated['billingFormData'] ?? null,
+            'billing_form_data' =>
+                $validated['billingFormData'] ?? null,
 
-                'shipping_form_data' =>
-                    $validated['shippingFormData'] ?? null,
-            ]
-        );
+            'shipping_form_data' =>
+                $validated['shippingFormData'] ?? null,
+        ];
+
+        // Upsert. A guest row saved before the session was normalized (for
+        // example with quotes) is found by any spelling of the same session
+        // and updated to the normalized value.
+        $lookupConditions = $conditions;
+        unset($lookupConditions['session_id']);
+        $checkout = CheckoutFormData::query()
+            ->where($lookupConditions)
+            ->when(!$user, fn ($query) => $query->whereIn(
+                'session_id',
+                GuestSession::spellings($sessionId, [$request->header('X-Session-ID')])
+            ))
+            ->first();
+
+        if ($checkout) {
+            $checkout->update($values);
+        } else {
+            $checkout = CheckoutFormData::create($conditions + $values);
+        }
 
         return response()->json([
             'status' => true,
             'message' => 'Checkout form saved successfully.',
-            'data' => $checkout
+            'data' => $this->formResponse($checkout)
         ]);
+    }
+
+    /**
+     * The saved form in the existing shape (model columns) plus camelCase
+     * aliases of the top-level keys (CLAUDE.md). The snake_case keys are kept
+     * for existing clients. The saved form JSON is returned as it was sent.
+     */
+    private function formResponse(?CheckoutFormData $checkout): ?array
+    {
+        if (!$checkout) {
+            return null;
+        }
+
+        $data = $checkout->toArray();
+        foreach ($data as $key => $value) {
+            $camelKey = ApiCase::camelKey((string) $key);
+            if ($camelKey !== $key && !array_key_exists($camelKey, $data)) {
+                $data[$camelKey] = $value;
+            }
+        }
+
+        return $data;
     }
 
     /**
@@ -160,7 +212,7 @@ class CheckoutFormDataController extends Controller
             ], 400);
         }
 
-        $sessionId = $request->header('X-Session-ID');
+        $sessionId = GuestSession::fromRequest($request);
         $user = auth('sanctum')->user();
 
         /*
@@ -207,11 +259,13 @@ class CheckoutFormDataController extends Controller
 
         } else {
 
+            // Every spelling of this guest session (rows saved before the
+            // session was normalized hold the header exactly as received).
             $checkoutQuery
                 ->whereNull('user_id')
-                ->where(
+                ->whereIn(
                     'session_id',
-                    $sessionId
+                    GuestSession::spellings($sessionId, [$request->header('X-Session-ID')])
                 );
         }
 
@@ -268,7 +322,7 @@ class CheckoutFormDataController extends Controller
 
         return response()->json([
             'status' => true,
-            'data' => $checkout
+            'data' => $this->formResponse($checkout)
         ]);
     }
 }

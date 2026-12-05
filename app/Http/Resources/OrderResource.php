@@ -211,6 +211,12 @@ class OrderResource extends JsonResource
 
             'createdAt' => $this->created_at?->toDateTimeString(),
             'updatedAt' => $this->updated_at?->toDateTimeString(),
+            // ISO-8601 (with offset), the same keys on every order endpoint.
+            'createdAtIso' => \App\Support\StorefrontOrderAccess::iso($this->created_at),
+            'updatedAtIso' => \App\Support\StorefrontOrderAccess::iso($this->updated_at),
+            'shippedAtIso' => \App\Support\StorefrontOrderAccess::iso(
+                $this->shipment?->date_shipped ?: $this->shipped_at
+            ),
         ];
     }
 

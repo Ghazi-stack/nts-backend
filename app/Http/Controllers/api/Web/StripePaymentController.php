@@ -1659,110 +1659,19 @@ class StripePaymentController extends Controller
                 return response()->json(['status' => false, 'message' => 'Express checkout does not support multi-destination orders.'], 422);
             }
 
-            $paymentCurrency = strtoupper($validated['currency'] ?? 'USD');
-
-            /*
-            |--------------------------------------------------------------------------
-            | Calculate product total from DATABASE
-            |--------------------------------------------------------------------------
-            |
-            | Never trust the price sent from Next.js.
-            |
-            */
-
-            $productTotal = 0;
-
-            foreach ($validated['products'] as $item) {
-
-                $product = Product::where('store_id', $storeId)
-                    ->find($item['product_id']);
-
-                if (!$product) {
-                    return response()->json([
-                        'status' => false,
-                        'message' => 'Product not found.',
-                        'product_id' => $item['product_id'],
-                    ], 404);
-                }
-
-                if ($product->current_stock < $item['quantity']) {
-                    return response()->json([
-                        'status' => false,
-                        'message' => "Insufficient stock for {$product->name}.",
-                    ], 422);
-                }
-
-                $unitPrice = \App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product);
-                $productTotal += $unitPrice * (int) $item['quantity'];
+            // Same currency and pricing as place-order (expressCheckoutQuote),
+            // so place-order can verify and record this intent.
+            $quote = $this->expressCheckoutQuote((int) $storeId, $validated);
+            if ($quote instanceof \Illuminate\Http\JsonResponse) {
+                return $quote;
             }
-
-            /*
-            |--------------------------------------------------------------------------
-            | Shipping
-            |--------------------------------------------------------------------------
-            */
-
-            try {
-                $shippingRate = app(\App\Services\CheckoutShippingQuoteService::class)->quote(
-                    (int) $storeId,
-                    $paymentCurrency,
-                    $validated['products'],
-                    $validated['destination'],
-                    $validated['methodId'],
-                    $validated['serviceType'] ?? null
-                );
-            } catch (\RuntimeException $e) {
-                return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
-            }
-            $shippingCost = (float) $shippingRate['total_charge'];
-
-            /*
-            |--------------------------------------------------------------------------
-            | Discounts
-            |--------------------------------------------------------------------------
-            */
-
-            // ECOMAPI-05: discounts sent by the storefront are not trusted.
-            // Express checkout has no server-side coupon/draft context, so
-            // no client discount is applied to the charged amount. The keys
-            // are still accepted (validated above) for compatibility.
+            $paymentCurrency = $quote['currencyCode'];
+            $shippingCost = $quote['shippingCost'];
+            $totalAmount = $quote['totalAmount'];
+            $stripeAmount = $quote['stripeAmount'];
+            // ECOMAPI-05: client discounts are never applied (see the quote).
             $discountAmount = 0.0;
-
             $manualDiscount = 0.0;
-
-            /*
-            |--------------------------------------------------------------------------
-            | Final amount
-            |--------------------------------------------------------------------------
-            */
-
-            $totalAmount =
-                $productTotal
-                + $shippingCost
-                - $discountAmount
-                - $manualDiscount;
-
-            $totalAmount = max($totalAmount, 0);
-
-            /*
-            |--------------------------------------------------------------------------
-            | Stripe amount
-            |--------------------------------------------------------------------------
-            */
-
-            // Provider minor units of the total in card precision (the
-            // currency's configured decimals, capped at Stripe's unit).
-            $cardDecimals = min(app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $paymentCurrency), \App\Services\CurrencyConverter::providerExponent($paymentCurrency));
-            // Card total at the precision Stripe can charge (amount = charge).
-            $totalAmount = round($totalAmount, $cardDecimals);
-            $stripeAmount = app(\App\Services\CurrencyConverter::class)->toMinorUnits($totalAmount, $paymentCurrency);
-
-            if ($stripeAmount <= 0) {
-                return response()->json([
-                    'status' => false,
-                    'message' => 'Payment amount must be greater than zero.',
-                ], 422);
-            }
 
             /*
             |--------------------------------------------------------------------------
@@ -1797,9 +1706,9 @@ class StripePaymentController extends Controller
             $paymentIntentParameters = [
                 'amount' => $stripeAmount,
 
-                'currency' => strtolower(
-                    $validated['currency'] ?? 'usd'
-                ),
+                // The charge currency resolved by the quote (store default
+                // when none is sent), never a hard-coded USD.
+                'currency' => strtolower($paymentCurrency),
 
                 /*
                 * Capture behavior comes from this store's Stripe settings.
@@ -1936,13 +1845,114 @@ class StripePaymentController extends Controller
     }
 
     /**
+     * Server price of an express checkout, identical to place-order's
+     * single-destination total so place-order (paymentIntentId) can verify
+     * the intent: the charge currency (the requested store currency, or the
+     * store default when none is sent), products at catalog price converted
+     * with CheckoutPricing, and the shipping rate re-quoted in that
+     * currency. Coupons and client discounts are not applied.
+     *
+     * @return array{currency: \App\Models\Currency, currencyCode: string, shippingCost: float, totalAmount: float, stripeAmount: int}|\Illuminate\Http\JsonResponse
+     */
+    private function expressCheckoutQuote(int $storeId, array $validated)
+    {
+        $requested = isset($validated['currency']) && is_string($validated['currency']) && $validated['currency'] !== ''
+            ? strtoupper($validated['currency'])
+            : null;
+        $currency = \App\Models\Currency::where('store_id', $storeId)
+            ->where('enabled', true)
+            ->when($requested !== null,
+                fn ($query) => $query->where('code', $requested),
+                fn ($query) => $query->where('is_default', true))
+            ->first();
+        if (!$currency) {
+            return $requested !== null
+                ? response()->json(['status' => false, 'message' => 'Currency not found'], 404)
+                : response()->json(['status' => false, 'message' => 'Store default currency is not configured.'], 422);
+        }
+        if (!$currency->is_default && !$currency->is_transactional) {
+            // place-order charges a display-only currency in the default
+            // currency; the wallet sheet must show the charged currency.
+            $default = \App\Models\Currency::where('store_id', $storeId)->where('enabled', true)->where('is_default', true)->first();
+
+            return response()->json(array_filter([
+                'status' => false,
+                'message' => 'This currency is display-only. Use the charge currency for express checkout.',
+                'chargeCurrency' => $default ? strtoupper((string) $default->code) : null,
+            ], fn ($value) => $value !== null), 422);
+        }
+        $currencyCode = strtoupper((string) $currency->code);
+
+        $pricing = app(\App\Services\CheckoutPricing::class);
+        $productTotal = 0.0;
+        try {
+            foreach ($validated['products'] as $item) {
+                $product = Product::where('store_id', $storeId)->find($item['product_id']);
+                if (!$product) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'Product not found.',
+                        'product_id' => $item['product_id'],
+                    ], 404);
+                }
+                if ($product->current_stock < $item['quantity']) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => "Insufficient stock for {$product->name}.",
+                    ], 422);
+                }
+                // Same line rounding and accumulation as place-order.
+                $productTotal += $pricing->line($product, (int) $item['quantity'], $currency)['lineTotal'];
+            }
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['status' => false, 'message' => 'The selected currency has no valid exchange rate.'], 422);
+        }
+
+        try {
+            $shippingRate = app(\App\Services\CheckoutShippingQuoteService::class)->quote(
+                $storeId,
+                $currencyCode,
+                $validated['products'],
+                $validated['destination'],
+                $validated['methodId'],
+                $validated['serviceType'] ?? null
+            );
+        } catch (\RuntimeException $e) {
+            return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+        }
+        $shippingCost = (float) $shippingRate['total_charge'];
+
+        // Rounded as place-order rounds a card total (amount = charge).
+        $converter = app(\App\Services\CurrencyConverter::class);
+        $total = max($productTotal + $shippingCost, 0);
+        $cardDecimals = $converter->cardDecimals($currency);
+        $stripeAmount = $converter->toMinorUnits($converter->roundTo($total, $cardDecimals), $currency);
+        if ($stripeAmount <= 0) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Payment amount must be greater than zero.',
+            ], 422);
+        }
+
+        return [
+            'currency' => $currency,
+            'currencyCode' => $currencyCode,
+            'shippingCost' => $shippingCost,
+            'totalAmount' => (float) $converter->roundTo($total, $cardDecimals),
+            'stripeAmount' => $stripeAmount,
+        ];
+    }
+
+    /**
      * Update Express Checkout PaymentIntent after
      * customer selects a shipping rate.
      */
     public function updateExpressCheckoutIntent(Request $request)
     {
         $validated = $request->validate([
-            'payment_intent_id' => 'required|string',
+            // paymentIntentId (camelCase) or the original payment_intent_id.
+            'paymentIntentId' => 'required_without:payment_intent_id|nullable|string|starts_with:pi_|max:255',
+            'payment_intent_id' => 'required_without:paymentIntentId|nullable|string|starts_with:pi_|max:255',
 
             'products' => 'required|array|min:1',
 
@@ -1988,7 +1998,15 @@ class StripePaymentController extends Controller
                 ], 400);
             }
 
-            $paymentCurrency = strtoupper($validated['currency'] ?? $request->input('currency', 'USD'));
+            $paymentIntentId = (string) ($validated['paymentIntentId'] ?? $validated['payment_intent_id']);
+
+            // Charge currency, products and shipping priced exactly as at
+            // create-intent and place-order. Client amounts are ignored.
+            $quote = $this->expressCheckoutQuote((int) $storeId, $validated);
+            if ($quote instanceof \Illuminate\Http\JsonResponse) {
+                return $quote;
+            }
+            $paymentCurrency = $quote['currencyCode'];
             $stripeOptions = $this->connectedStripeOptions($request, $paymentCurrency);
 
             /*
@@ -1997,11 +2015,17 @@ class StripePaymentController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            // retrieve($id, $opts): account context is the second argument.
-            $intent = PaymentIntent::retrieve(
-                $validated['payment_intent_id'],
-                $stripeOptions
-            );
+            // retrieve($id, $opts) on the charge currency's account: an
+            // intent of another account or environment is not found.
+            try {
+                $intent = PaymentIntent::retrieve($paymentIntentId, $stripeOptions);
+            } catch (\Stripe\Exception\InvalidRequestException $e) {
+                if (($e->getError()->code ?? null) === 'resource_missing') {
+                    return response()->json(['status' => false, 'message' => 'Invalid payment intent.'], 403);
+                }
+
+                throw $e;
+            }
 
             /*
             |--------------------------------------------------------------------------
@@ -2021,8 +2045,9 @@ class StripePaymentController extends Controller
                 ], 403);
             }
 
-            if (!empty($intent->metadata->currency)
-                && strtoupper((string) $intent->metadata->currency) !== $paymentCurrency) {
+            if (strtoupper((string) ($intent->currency ?? '')) !== $paymentCurrency
+                || (!empty($intent->metadata->currency)
+                    && strtoupper((string) $intent->metadata->currency) !== $paymentCurrency)) {
                 return response()->json(['status' => false, 'message' => 'PaymentIntent currency does not match the requested currency.'], 422);
             }
 
@@ -2043,88 +2068,9 @@ class StripePaymentController extends Controller
                 ], 422);
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Recalculate product total from database
-            |--------------------------------------------------------------------------
-            */
-
-            $productTotal = 0;
-
-            foreach ($validated['products'] as $item) {
-
-                $product = Product::where('store_id', $storeId)
-                    ->find($item['product_id']);
-
-                if (!$product) {
-                    return response()->json([
-                        'status' => false,
-                        'message' => 'Product not found.',
-                        'product_id' => $item['product_id'],
-                    ], 404);
-                }
-
-                if (
-                    $product->current_stock
-                    < $item['quantity']
-                ) {
-                    return response()->json([
-                        'status' => false,
-                        'message' => "Insufficient stock for {$product->name}.",
-                    ], 422);
-                }
-
-                $unitPrice = \App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product);
-                $productTotal += $unitPrice * (int) $item['quantity'];
-            }
-
-            /*
-            |--------------------------------------------------------------------------
-            | Calculate final total
-            |--------------------------------------------------------------------------
-            */
-
-            try {
-                $shippingRate = app(\App\Services\CheckoutShippingQuoteService::class)->quote(
-                    (int) $storeId,
-                    $paymentCurrency,
-                    $validated['products'],
-                    $validated['destination'],
-                    $validated['methodId'],
-                    $validated['serviceType'] ?? null
-                );
-            } catch (\RuntimeException $e) {
-                return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
-            }
-            $shippingCost = (float) $shippingRate['total_charge'];
-
-            // ECOMAPI-05: client-sent discounts are ignored (see create).
-            $discountAmount = 0.0;
-
-            $manualDiscount = 0.0;
-
-            $totalAmount =
-                $productTotal
-                + $shippingCost
-                - $discountAmount
-                - $manualDiscount;
-
-            $totalAmount = max(
-                $totalAmount,
-                0
-            );
-
-            $cardDecimals = min(app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $paymentCurrency), \App\Services\CurrencyConverter::providerExponent($paymentCurrency));
-            // Card total at the precision Stripe can charge (amount = charge).
-            $totalAmount = round($totalAmount, $cardDecimals);
-            $stripeAmount = app(\App\Services\CurrencyConverter::class)->toMinorUnits($totalAmount, $paymentCurrency);
-
-            if ($stripeAmount <= 0) {
-                return response()->json([
-                    'status' => false,
-                    'message' => 'Payment amount must be greater than zero.',
-                ], 422);
-            }
+            $shippingCost = $quote['shippingCost'];
+            $totalAmount = $quote['totalAmount'];
+            $stripeAmount = $quote['stripeAmount'];
 
             /*
             |--------------------------------------------------------------------------
@@ -2132,7 +2078,10 @@ class StripePaymentController extends Controller
             |--------------------------------------------------------------------------
             */
 
-            $updatedIntent = $intent->update([
+            // update() is static in stripe-php: update($id, $params, $opts).
+            // Calling it on the instance passed the params as the ID, so the
+            // amount was never updated (500). Same account as the retrieve.
+            $updatedIntent = PaymentIntent::update($intent->id, [
                 'amount' => $stripeAmount,
                 'metadata' => [
                     'store_id' => (string) $storeId,
@@ -2151,6 +2100,9 @@ class StripePaymentController extends Controller
                     'amount_cents' => $stripeAmount,
                     'currency' => $updatedIntent->currency,
                     'status' => $updatedIntent->status,
+                    // camelCase aliases (the snake_case keys are kept).
+                    'paymentIntentId' => $updatedIntent->id,
+                    'amountCents' => $stripeAmount,
                 ],
             ]);
         } catch (\Stripe\Exception\ApiErrorException $e) {

@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Services\FedEx\ShippingRateService;
 use App\Services\Shipping\ShippingPackageBuilder;
 use App\Support\ApiCase;
+use App\Support\GuestSession;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use App\Models\Cart;
@@ -790,9 +791,10 @@ class CheckoutShippingController extends Controller
             */
             $user = auth('sanctum')->user();
 
+            // Normalized as the Cart API stores it (trimmed, quotes removed).
             $sessionId = $user
                 ? null
-                : $request->header('X-Session-ID');
+                : GuestSession::fromRequest($request);
 
             /*
             |--------------------------------------------------------------------------
@@ -825,7 +827,10 @@ class CheckoutShippingController extends Controller
             ])->validate();
 
             $destination = array_intersect_key($validated['destination'], array_flip(self::DESTINATION_FIELDS));
-            $currency = strtoupper($validated['currency'] ?? 'USD');
+            // Without a currency: the store's enabled default currency, as
+            // shipping-by-rate and payment-methods do (USD only when the store
+            // has none).
+            $currency = strtoupper($validated['currency'] ?? $this->defaultCurrencyCode($storeId));
 
             // Display-only currency (BigCommerce): rates are quoted in the
             // store default (charge) currency, then shown in the selected
@@ -953,7 +958,7 @@ class CheckoutShippingController extends Controller
                     * Guest website customer.
                     */
                     $cartQuery
-                        ->where('session_id', $sessionId)
+                        ->whereIn('session_id', GuestSession::spellings($sessionId, [$request->header('X-Session-ID')]))
                         ->whereNull('user_id');
                 }
 
@@ -1341,11 +1346,7 @@ class CheckoutShippingController extends Controller
                     'data'      => [
                         'rates' => $this->legacyRatesResponse($rates),
 
-                        'package' => [
-                            'total_weight' => $packageInfo['total_weight'],
-                            'weight_unit'  => $packageInfo['weight_unit'],
-                            'item_count'   => $packageInfo['item_count'],
-                        ],
+                        'package' => self::packageResponse($packageInfo),
                     ],
                 ], 422);
             }
@@ -1364,11 +1365,7 @@ class CheckoutShippingController extends Controller
                 'data'    => [
                     'rates' => $this->legacyRatesResponse($rates),
 
-                    'package' => [
-                        'total_weight' => $packageInfo['total_weight'],
-                        'weight_unit'  => $packageInfo['weight_unit'],
-                        'item_count'   => $packageInfo['item_count'],
-                    ],
+                    'package' => self::packageResponse($packageInfo),
                 ],
             ], 200);
 
@@ -1442,7 +1439,63 @@ class CheckoutShippingController extends Controller
         }
         $rates['rates'] = ShippingRateService::responseRate($rates['rates']);
 
-        return $rates;
+        return self::withCamelAliases($rates);
+    }
+
+    /**
+     * The response with a camelCase alias next to every snake_case key, at
+     * any depth (total_charge → totalCharge, method_id → methodId,
+     * zone.type stays). The snake_case keys are kept for existing clients
+     * (CLAUDE.md: additive change at the HTTP boundary; the
+     * ShippingRateService array that OrderController reads is unchanged).
+     * Values are never changed: stored enum values such as rest_of_world and
+     * FedEx codes such as FEDEX_GROUND stay as they are.
+     */
+    private static function withCamelAliases(mixed $data): mixed
+    {
+        if (!is_array($data)) {
+            return $data;
+        }
+
+        $result = [];
+        foreach ($data as $key => $value) {
+            $result[$key] = self::withCamelAliases($value);
+        }
+        foreach ($data as $key => $value) {
+            if (!is_string($key)) {
+                continue;
+            }
+            $camelKey = ApiCase::camelKey($key);
+            if ($camelKey !== $key && !array_key_exists($camelKey, $result)) {
+                $result[$camelKey] = $result[$key];
+            }
+        }
+
+        return $result;
+    }
+
+    /** data.package in the established snake_case shape, with camelCase aliases. */
+    private static function packageResponse(array $packageInfo): array
+    {
+        return self::withCamelAliases([
+            'total_weight' => $packageInfo['total_weight'],
+            'weight_unit'  => $packageInfo['weight_unit'],
+            'item_count'   => $packageInfo['item_count'],
+        ]);
+    }
+
+    /** The store's enabled default currency code; USD when the store has none. */
+    private function defaultCurrencyCode($storeId): string
+    {
+        try {
+            $default = app(\App\Services\Shipping\ShippingDisplayCurrency::class)->defaultCurrency($storeId);
+        } catch (\Throwable $e) {
+            // A currency lookup must never block shipping rates.
+            Log::warning('Default currency lookup failed for shipping rates', ['store_id' => $storeId, 'error' => $e->getMessage()]);
+            $default = null;
+        }
+
+        return strtoupper((string) ($default?->code ?: 'USD'));
     }
 
     /**

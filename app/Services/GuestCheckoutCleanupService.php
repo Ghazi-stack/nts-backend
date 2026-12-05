@@ -14,10 +14,10 @@ use Throwable;
  * Clears a guest's normal cart, its shipping selection and its saved
  * checkout form after that guest's order has been placed and committed.
  *
- * The cart and checkout-form APIs store X-Session-ID exactly as the
- * storefront sends it (often wrapped in quotes), while place-order saves the
- * normalized value on the order. Rows are matched by the exact spellings of
- * that one session only, never by store or cart ID alone.
+ * The cart and checkout-form APIs store the normalized X-Session-ID
+ * (App\Support\GuestSession). Rows saved earlier hold the value exactly as the
+ * storefront sent it (often wrapped in quotes), so rows are matched by every
+ * spelling of that one session, never by store or cart ID alone.
  *
  * Deleting is idempotent: running it again (retried request, redelivered
  * webhook) finds nothing more to delete. A failure is logged and never
@@ -104,26 +104,7 @@ class GuestCheckoutCleanupService
      */
     public static function sessionValues(string $sessionId, array $receivedSessionValues = []): array
     {
-        $normalized = self::normalize($sessionId);
-        if ($normalized === null) {
-            return [];
-        }
-
-        $values = [$normalized, '"' . $normalized . '"', "'" . $normalized . "'"];
-        foreach ($receivedSessionValues as $value) {
-            if (is_string($value) && self::normalize($value) === $normalized) {
-                $values[] = $value;
-            }
-        }
-
-        return array_values(array_unique($values));
-    }
-
-    private static function normalize(string $sessionId): ?string
-    {
-        $sessionId = trim($sessionId, " \t\n\r\0\x0B\"'");
-
-        return $sessionId === '' ? null : $sessionId;
+        return \App\Support\GuestSession::spellings($sessionId, $receivedSessionValues);
     }
 
     /** Guest rows of this session in the normal (non-draft) cart context. */

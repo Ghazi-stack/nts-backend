@@ -332,7 +332,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
                 'message' => 'Your card was declined.',
             ]], 402);
 
-        $response = $this->placeOrder()->assertStatus(500)->assertJsonPath('status', false)
+        $response = $this->placeOrder()->assertStatus(402)->assertJsonPath('status', false)
             ->assertJsonPath('error', 'Your card was declined.')
             ->assertJsonPath('code', 'card_declined')
             ->assertJsonPath('decline_code', 'generic_decline');
@@ -374,6 +374,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             ->assertJsonPath('payment_intent_id', 'pi_3ds')
             ->assertJsonPath('order_number', '1001');
         $this->assertSame(1, DB::table('orders')->count());
+        $this->assertSame(1, DB::table('customers')->count(), 'The PaymentIntent retry must keep the original checkout customer.');
         $this->assertSame('pi_3ds', DB::table('payments')->value('stripe_session_id'));
         $this->assertSame(9, (int) DB::table('products')->value('current_stock'));
     }
@@ -406,6 +407,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             ->assertJsonPath('order_number', '1001');
         $this->assertSame(1, DB::table('orders')->count());
         $this->assertSame(1, DB::table('payments')->count());
+        $this->assertSame(1, DB::table('customers')->count(), 'A PaymentIntent idempotent retry must not add a checkout customer.');
         $this->assertSame(9, (int) DB::table('products')->value('current_stock'));
     }
 
@@ -1055,7 +1057,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             ]], 402);
 
         // Declined, then retried (same Idempotency-Key, same shopper email) with a corrected name.
-        $this->placeOrder($gbp + ['firstName' => 'Ada'])->assertStatus(500);
+        $this->placeOrder($gbp + ['firstName' => 'Ada'])->assertStatus(402);
         $this->stripeApi->on('POST', '/v1/payment_intents', $this->intent('pi_gb', 'requires_capture', 'gbp'));
         $this->placeOrder($gbp + ['firstName' => 'Augusta'])->assertOk()->assertJsonPath('status', true);
 
@@ -1336,7 +1338,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             ->on('POST', '/v1/payment_intents', ['error' => [
                 'type' => 'card_error', 'code' => 'card_declined', 'message' => 'Your card was declined.',
             ]], 402);
-        $this->placeOrder(headers: $headers)->assertStatus(500);
+        $this->placeOrder(headers: $headers)->assertStatus(402);
         $this->assertGuestCheckoutKept($mine);
 
         // 3D Secure still to complete: the payment is not done yet.
@@ -1464,7 +1466,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->stripeApi
             ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
             ->on('POST', '/v1/payment_intents', ['error' => ['type' => 'card_error', 'code' => 'card_declined', 'message' => 'Declined.']], 402);
-        $this->placeOrder(idempotencyKey: 'attempt-declined')->assertStatus(500);
+        $this->placeOrder(idempotencyKey: 'attempt-declined')->assertStatus(402);
         // 3D Secure pending: rolled back with the order.
         $this->stripeApi->on('POST', '/v1/payment_intents', $this->intent('pi_3ds', 'requires_action'));
         $this->placeOrder(idempotencyKey: 'attempt-3ds')->assertOk()->assertJsonPath('status', 'requires_action');
@@ -1498,6 +1500,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])->assertOk();
 
         $order = DB::table('orders')->first();
+        $this->assertSame(1, DB::table('customers')->count(), 'Webhook redelivery and browser completion share one checkout customer.');
         $calculation = $this->onlyCalculation();
         $this->assertSame([(int) $order->order_number, self::STORE_ID], [(int) $calculation->order_id, (int) $calculation->store_id]);
         $this->assertSame('GBP', json_decode($calculation->currency, true)['code']);
@@ -1558,6 +1561,405 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame('2.500000', DB::table('order_calculations')->where('order_id', 7)->where('store_id', self::STORE_ID)->value('amount_decimal'));
         $this->assertSame('7', \App\Services\OrderCalculationRecorder::orderNumberKey('0007'));
         $this->assertSame('7', \App\Services\OrderCalculationRecorder::orderNumberKey(7));
+    }
+
+    // ================================================================
+    // Audit fixes: place-order / order-calculate contracts and integrity
+    // ================================================================
+
+    public function test_place_order_validation_errors_are_422_with_field_errors_not_500(): void
+    {
+        $this->placeOrder(['email' => 'not-an-email', 'products' => []])
+            ->assertStatus(422)
+            ->assertJsonPath('status', false)
+            ->assertJsonValidationErrors(['email', 'products']);
+
+        $this->sessionStore();
+        $this->createSession(['email' => 'not-an-email'])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['email']);
+
+        $this->assertSame(0, DB::table('orders')->count());
+        $this->assertSame([], array_values(array_filter($this->stripeApi->requests, fn ($r) => $r['method'] === 'POST')));
+    }
+
+    public function test_declined_card_is_402_with_a_payment_declined_reason(): void
+    {
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', ['error' => [
+                'type' => 'card_error', 'code' => 'card_declined', 'decline_code' => 'insufficient_funds',
+                'message' => 'Your card has insufficient funds.',
+            ]], 402);
+
+        $this->placeOrder()->assertStatus(402)
+            ->assertJsonPath('status', false)
+            ->assertJsonPath('reason', 'payment_declined')
+            ->assertJsonPath('error', 'Your card has insufficient funds.')
+            ->assertJsonPath('decline_code', 'insufficient_funds')
+            ->assertJsonPath('declineCode', 'insufficient_funds');
+        $this->assertSame(0, DB::table('orders')->count());
+    }
+
+    public function test_three_d_secure_and_success_responses_share_one_structure(): void
+    {
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_3ds', 'requires_action'));
+
+        $this->placeOrder()->assertOk()
+            // Legacy keys kept.
+            ->assertJsonPath('status', 'requires_action')
+            ->assertJsonPath('payment_intent_client_secret', 'pi_3ds_secret')
+            ->assertJsonPath('payment_intent_id', 'pi_3ds')
+            // Same structure as the other responses.
+            ->assertJsonPath('requiresAction', true)
+            ->assertJsonPath('paymentIntentId', 'pi_3ds')
+            ->assertJsonPath('paymentIntentClientSecret', 'pi_3ds_secret')
+            ->assertJsonPath('orderNumber', null)
+            ->assertJsonPath('nextAction.type', 'handle_card_action')
+            ->assertJsonPath('nextAction.resubmitWith.paymentIntentId', 'pi_3ds');
+        $this->assertSame(0, DB::table('orders')->count());
+
+        $this->stripeApi
+            ->on('GET', '/v1/payment_intents/pi_3ds', $this->intent('pi_3ds', 'requires_capture'));
+        $this->placeOrder(['paymentIntentId' => 'pi_3ds'])->assertOk()
+            ->assertJsonPath('status', true)
+            ->assertJsonPath('requiresAction', false)
+            ->assertJsonPath('order_number', '1001')
+            ->assertJsonPath('orderNumber', '1001')
+            ->assertJsonPath('orderNumbers', ['1001'])
+            ->assertJsonPath('paymentIntentId', 'pi_3ds')
+            ->assertJsonPath('paymentStatus', 'requires_capture')
+            ->assertJsonPath('captureMethod', 'manual')
+            // Stripe fraud data is for the merchant only.
+            ->assertJsonPath('risk_score', null)
+            ->assertJsonPath('risk_level', null);
+        // The merchant still has it.
+        $this->assertSame(12, (int) DB::table('payments')->value('risk_score'));
+    }
+
+    public function test_selected_currency_exchange_rate_is_optional_and_never_prices_the_order(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+        $headers = ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-session-from-test'];
+
+        $this->calculate(['selectedCurrency' => ['id' => $this->usdId]])->assertOk()->assertJsonPath('data.amount', 2500);
+        $this->calculate(['selectedCurrency' => ['id' => $this->usdId, 'exchangeRate' => 999]])->assertOk()->assertJsonPath('data.amount', 2500);
+
+        $this->postJson('/api/web/orders/place-order', $this->offlinePayload('cash_on_delivery', 'Cash on delivery', [
+            'selectedCurrency' => ['id' => $this->usdId],
+        ]), $headers)->assertOk()->assertJsonPath('status', true);
+        $this->assertEquals(25.0, (float) DB::table('orders')->value('total_amount'));
+    }
+
+    public function test_retried_offline_order_with_the_same_idempotency_key_returns_the_first_order(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+        $headers = ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-session-from-test', 'Idempotency-Key' => 'offline-attempt-1'];
+        $payload = $this->offlinePayload('cash_on_delivery', 'Cash on delivery');
+
+        $this->postJson('/api/web/orders/place-order', $payload, $headers)->assertOk()
+            ->assertJsonPath('message', 'Order placed successfully.')
+            ->assertJsonPath('order_number', '1001');
+        $this->postJson('/api/web/orders/place-order', $payload, $headers)->assertOk()
+            ->assertJsonPath('message', 'Order already placed successfully.')
+            ->assertJsonPath('order_number', '1001')
+            ->assertJsonPath('data.0.orderNumber', '1001');
+
+        $this->assertSame(1, DB::table('orders')->count());
+        $this->assertSame(9, (int) DB::table('products')->value('current_stock'));
+
+        // The key belongs to that checkout: reusing it for another one is refused.
+        $this->postJson('/api/web/orders/place-order', $this->offlinePayload('cash_on_delivery', 'Cash on delivery', [
+            'products' => [['product_id' => $this->productId, 'quantity' => 2]], 'amount' => 5000,
+        ]), $headers)->assertStatus(409)->assertJsonPath('reason', 'idempotency_key_reused');
+        $this->assertSame(1, DB::table('orders')->count());
+
+        // Another shopper using the same key is a separate checkout.
+        $this->postJson('/api/web/orders/place-order', $this->offlinePayload('cash_on_delivery', 'Cash on delivery', [
+            'email' => 'someone.else@example.test',
+        ]), array_replace($headers, ['X-Session-ID' => 'another-guest']))->assertOk()
+            ->assertJsonPath('message', 'Order placed successfully.')
+            ->assertJsonPath('order_number', '1002');
+    }
+
+    public function test_offline_double_submit_without_a_key_is_one_order_but_the_cart_can_be_ordered_again_later(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+        $headers = ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-session-from-test'];
+        $payload = $this->offlinePayload('cash_on_delivery', 'Cash on delivery');
+
+        $this->postJson('/api/web/orders/place-order', $payload, $headers)->assertOk()->assertJsonPath('order_number', '1001');
+        $this->postJson('/api/web/orders/place-order', $payload, $headers)->assertOk()
+            ->assertJsonPath('message', 'Order already placed successfully.')
+            ->assertJsonPath('order_number', '1001');
+        $this->assertSame(1, DB::table('orders')->count());
+        $this->assertSame(1, DB::table('customers')->count());
+
+        $this->travel(\App\Services\OfflineCheckoutIdempotency::FINGERPRINT_WINDOW_SECONDS + 5)->seconds();
+        $this->postJson('/api/web/orders/place-order', $payload, $headers)->assertOk()
+            ->assertJsonPath('message', 'Order placed successfully.')
+            ->assertJsonPath('order_number', '1002');
+        $this->assertSame(2, DB::table('orders')->count());
+        $this->assertSame(1, DB::table('customers')->count(), 'A later offline order with the same email reuses the guest customer.');
+    }
+
+    public function test_a_failed_offline_checkout_does_not_block_its_retry(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+        $headers = ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-session-from-test', 'Idempotency-Key' => 'offline-stock'];
+        DB::table('products')->update(['current_stock' => 0, 'track_inventory' => 1]);
+
+        $this->postJson('/api/web/orders/place-order', $this->offlinePayload('cash_on_delivery', 'Cash on delivery'), $headers)
+            ->assertStatus(422);
+        $this->assertSame(0, DB::table('checkout_idempotency_keys')->count(), 'The claim is rolled back with the failed order.');
+
+        DB::table('products')->update(['current_stock' => 5]);
+        $this->postJson('/api/web/orders/place-order', $this->offlinePayload('cash_on_delivery', 'Cash on delivery'), $headers)
+            ->assertOk()->assertJsonPath('message', 'Order placed successfully.');
+    }
+
+    public function test_a_guest_checkout_is_never_attached_to_the_registered_account_with_that_email(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+        $accountCustomerId = DB::table('customers')->insertGetId([
+            'store_id' => self::STORE_ID, 'first_name' => 'Grace', 'last_name' => 'Hopper',
+            'email' => 'grace@example.test', 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $accountUserId = DB::table('users')->insertGetId([
+            'store_id' => self::STORE_ID, 'customer_id' => $accountCustomerId, 'name' => 'Grace Hopper',
+            'email' => 'grace@example.test', 'password' => bcrypt('secret123'), 'userRole' => 2,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $headers = ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-session-from-test'];
+
+        foreach (['guest-1', 'guest-2'] as $attempt) {
+            $this->postJson('/api/web/orders/place-order', $this->offlinePayload('cash_on_delivery', 'Cash on delivery', [
+                'email' => 'Grace@Example.test', 'comments' => $attempt,
+            ]), $headers + ['Idempotency-Key' => $attempt])->assertOk()->assertJsonPath('status', true);
+        }
+
+        $orders = DB::table('orders')->orderBy('id')->get();
+        $this->assertCount(2, $orders);
+        foreach ($orders as $order) {
+            $this->assertNull($order->user_id, 'A guest order must not belong to the account.');
+            $this->assertNotSame($accountCustomerId, (int) $order->customer_id);
+            $this->assertSame('guest', $order->user_type);
+        }
+        // One guest customer, reused for the same email.
+        $this->assertSame((int) $orders[0]->customer_id, (int) $orders[1]->customer_id);
+        $this->assertSame(2, DB::table('customers')->count());
+        $this->assertSame('guest', DB::table('customers')->where('id', $orders[0]->customer_id)->value('user_type'));
+        $this->assertSame($accountCustomerId, (int) DB::table('users')->where('id', $accountUserId)->value('customer_id'));
+    }
+
+    public function test_authenticated_checkout_uses_the_authenticated_customers_id_not_the_submitted_email(): void
+    {
+        $customerId = $this->customerWithUser('registered@example.test');
+        $userId = (int) DB::table('users')->where('customer_id', $customerId)->value('id');
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery', [
+            'email' => 'someone-else@example.test',
+        ]))->assertOk()->assertJsonPath('status', true);
+
+        $order = DB::table('orders')->first();
+        $this->assertSame($customerId, (int) $order->customer_id);
+        $this->assertSame($userId, (int) $order->user_id);
+        $this->assertSame(1, DB::table('customers')->count());
+    }
+
+    public function test_guest_checkout_normalizes_email_reuses_customer_and_preserves_existing_details(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+
+        $this->postJson('/api/web/orders/place-order', $this->offlinePayload('cash_on_delivery', 'Cash on delivery', [
+            'email' => '  ADA@Example.test  ', 'firstName' => 'Ada', 'phone' => '111-1111',
+        ]), ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-normalize', 'Idempotency-Key' => 'guest-normalize-1'])
+            ->assertOk()->assertJsonPath('status', true);
+
+        foreach ([['Ada@example.test', 'guest-normalize-2'], [' ada@example.test ', 'guest-normalize-3']] as [$email, $key]) {
+            $this->postJson('/api/web/orders/place-order', $this->offlinePayload('cash_on_delivery', 'Cash on delivery', [
+                'email' => $email, 'firstName' => 'Replacement', 'phone' => null, 'addressLine1' => '2 Changed Street',
+            ]), ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-normalize', 'Idempotency-Key' => $key])
+                ->assertOk()->assertJsonPath('status', true);
+        }
+
+        $this->postJson('/api/web/orders/place-order', $this->offlinePayload('cash_on_delivery', 'Cash on delivery', [
+            'email' => 'different@example.test',
+        ]), ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-normalize', 'Idempotency-Key' => 'guest-normalize-4'])
+            ->assertOk()->assertJsonPath('status', true);
+
+        $orders = DB::table('orders')->orderBy('id')->get();
+        $this->assertCount(4, $orders);
+        $this->assertSame($orders[0]->customer_id, $orders[1]->customer_id);
+        $this->assertSame($orders[0]->customer_id, $orders[2]->customer_id);
+        $this->assertNotSame((int) $orders[0]->customer_id, (int) $orders[3]->customer_id);
+        $this->assertSame(2, DB::table('customers')->count());
+
+        $customer = DB::table('customers')->where('id', $orders[0]->customer_id)->first();
+        $this->assertSame('ada@example.test', $customer->email);
+        $this->assertSame('Ada', $customer->first_name);
+        $this->assertSame('111-1111', $customer->phone);
+        $this->assertSame(self::STORE_ID, (int) $customer->store_id);
+    }
+
+    public function test_guest_customer_resolution_is_store_scoped_and_serializes_concurrent_creates(): void
+    {
+        $resolver = new \App\Services\GuestCheckoutCustomerResolver();
+        $first = $resolver->resolveOrCreate(self::STORE_ID, 'same@example.test', ['first_name' => 'First']);
+        $heldConnection = DB::connection('tenant');
+        $heldPdo = $heldConnection->getPdo();
+        $historicalDuplicate = DB::table('customers')->insertGetId([
+            'store_id' => self::STORE_ID, 'email' => ' SAME@EXAMPLE.TEST ', 'user_type' => 'guest',
+            'first_name' => 'Historical duplicate', 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        // A second MySQL session representing another worker cannot pass the
+        // same store/email lock while the first checkout has not completed.
+        DB::purge('tenant');
+        $competitor = new \App\Services\GuestCheckoutCustomerResolver(0);
+        $contended = false;
+        try {
+            $competitor->resolveOrCreate(self::STORE_ID, 'SAME@example.test', ['first_name' => 'Second']);
+        } catch (\RuntimeException) {
+            $contended = true;
+        } finally {
+            $heldPdo->prepare('SELECT RELEASE_LOCK(?)')->execute([
+                'nts_guest_customer_' . substr(hash('sha256', DB::connection('tenant')->getDatabaseName() . "\0" . self::STORE_ID . "\0same@example.test"), 0, 40),
+            ]);
+            $resolver->releaseLocks();
+        }
+        $this->assertTrue($contended, 'A concurrent worker must wait or fail safely rather than insert a second customer.');
+
+        $sameStore = $competitor->resolveOrCreate(self::STORE_ID, 'same@example.test', ['first_name' => 'Changed']);
+        $otherStore = $competitor->resolveOrCreate(self::STORE_ID + 1, 'same@example.test', ['first_name' => 'Other Store']);
+        $competitor->releaseLocks();
+
+        $this->assertSame($first->id, $sameStore->id);
+        $this->assertNotSame($sameStore->id, $otherStore->id);
+        $this->assertSame('First', DB::table('customers')->where('id', $first->id)->value('first_name'));
+        $this->assertSame(2, DB::table('customers')->where('store_id', self::STORE_ID)->whereRaw('LOWER(TRIM(email)) = ?', ['same@example.test'])->count());
+        $this->assertSame(1, DB::table('customers')->where('store_id', self::STORE_ID + 1)->whereRaw('LOWER(TRIM(email)) = ?', ['same@example.test'])->count());
+        $this->assertSame([self::STORE_ID, self::STORE_ID, self::STORE_ID + 1], DB::table('customers')->whereRaw('LOWER(TRIM(email)) = ?', ['same@example.test'])->orderBy('store_id')->orderBy('id')->pluck('store_id')->all());
+        $this->assertSame('Historical duplicate', DB::table('customers')->where('id', $historicalDuplicate)->value('first_name'), 'Historical duplicate rows remain untouched.');
+    }
+
+    public function test_multi_address_orders_store_their_own_totals_and_one_payment_for_the_charge(): void
+    {
+        $this->shippingCharge(5.0);
+        $destination = fn (string $name, int $quantity) => [
+            'firstName' => $name, 'lastName' => 'Lovelace', 'addressLine1' => '1 Test Street',
+            'city' => 'London', 'state' => 'LDN', 'zip' => 'N1', 'country' => 'GB',
+            'methodId' => 1, 'serviceType' => 'GROUND', 'destination' => ['countryCode' => 'GB', 'postalCode' => 'N1'],
+            'products' => [['product_id' => $this->productId, 'quantity' => $quantity]],
+        ];
+        $multi = [
+            'isMultiAddress' => true,
+            'destinations' => [$destination('Ada', 1), $destination('Byron', 2)],
+        ];
+        // 25 + 5 and 50 + 5: 85.00 charged once.
+        $this->calculate($multi)->assertOk()->assertJsonPath('data.amount', 8500);
+
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', array_replace($this->intent('pi_ok', 'requires_capture'), ['amount' => 8500]));
+        $this->placeOrder($multi + ['amount' => 8500])->assertOk()
+            ->assertJsonPath('orderNumbers', ['1001', '1002']);
+
+        $orders = DB::table('orders')->orderBy('id')->get();
+        $this->assertSame([30.0, 55.0], $orders->map(fn ($o) => (float) $o->total_amount)->all());
+        $this->assertSame([5.0, 5.0], $orders->map(fn ($o) => (float) $o->shipping_cost)->all());
+        $this->assertEquals(85.0, (float) DB::table('payments')->value('amount'));
+        $this->assertSame(1, DB::table('payments')->count());
+        $this->assertSame(8500, (int) $this->stripeRequestTo('POST', '/v1/payment_intents')[1]['params']['amount']);
+        // Each order's calculation row is its own share.
+        $this->assertSame(
+            [3000, 5500],
+            DB::table('order_calculations')->orderBy('id')->pluck('amount_cents')->map(fn ($v) => (int) $v)->all()
+        );
+    }
+
+    public function test_multi_address_discounts_are_shared_so_order_totals_add_up_to_the_charge(): void
+    {
+        $controller = app(OrderController::class);
+        $allocate = (new \ReflectionClass($controller))->getMethod('allocateDestinationTotals');
+        $allocate->setAccessible(true);
+
+        // 30 + 55 - 10 coupon - 0.01 manual = 74.99
+        $shares = $allocate->invoke($controller, [30.0, 55.0], 74.99, 10.0, 0.01, 2);
+        $this->assertEqualsWithDelta(74.99, $shares[0]['total'] + $shares[1]['total'], 0.00001);
+        $this->assertEqualsWithDelta(10.0, $shares[0]['coupon'] + $shares[1]['coupon'], 0.00001);
+        $this->assertEqualsWithDelta(0.01, $shares[0]['manual'] + $shares[1]['manual'], 0.00001);
+        $this->assertSame(3.53, $shares[0]['coupon']);
+
+        // Discount larger than the goods: every order is free.
+        $free = $allocate->invoke($controller, [30.0, 55.0], 0.0, 100.0, 0.0, 2);
+        $this->assertSame([0.0, 0.0], [$free[0]['total'], $free[1]['total']]);
+    }
+
+    public function test_postal_code_and_country_code_aliases_reach_the_shipping_quote(): void
+    {
+        $seen = [];
+        $shipping = Mockery::mock(ShippingRateService::class);
+        $shipping->shouldReceive('getCheckoutShippingRates')->andReturnUsing(function ($destination) use (&$seen) {
+            $seen[] = $destination;
+
+            return ['success' => true, 'rates' => [['method_id' => 1, 'service_type' => 'GROUND', 'display_name' => 'Ground', 'total_charge' => 0.0]]];
+        });
+        $this->app->instance(ShippingRateService::class, $shipping);
+
+        $this->calculate(['destination' => ['countryCode' => 'GB', 'postalCode' => 'N1 9GU', 'state' => 'LDN', 'city' => 'London']])->assertOk();
+        $this->assertSame('GB', $seen[0]['country_code']);
+        $this->assertSame('N1 9GU', $seen[0]['postal_code']);
+
+        // Multi-address: state, city and postal code are no longer dropped.
+        $this->calculate([
+            'isMultiAddress' => true,
+            'destinations' => [[
+                'methodId' => 1, 'destination' => ['countryCode' => 'GB', 'state' => 'LDN', 'city' => 'London', 'postalCode' => 'N1 9GU'],
+                'products' => [['product_id' => $this->productId, 'quantity' => 1]],
+            ]],
+        ])->assertOk();
+        $multi = end($seen);
+        $this->assertSame(['GB', 'LDN', 'London', 'N1 9GU'], [$multi['country_code'], $multi['state'], $multi['city'], $multi['postal_code']]);
+    }
+
+    public function test_order_calculate_records_only_the_callers_own_order(): void
+    {
+        $ownerId = DB::table('users')->insertGetId([
+            'store_id' => self::STORE_ID, 'name' => 'Owner', 'email' => 'owner@example.test',
+            'password' => bcrypt('secret123'), 'userRole' => 2, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $draftId = DB::table('orders')->insertGetId([
+            'store_id' => self::STORE_ID, 'user_id' => $ownerId, 'is_draft' => 1, 'status' => 'Draft',
+            'total_amount' => 25, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        // A guest (or anyone else) naming that draft writes nothing.
+        $this->calculate(['orderId' => (string) $draftId])->assertOk()->assertJsonPath('data.calculationRecorded', false);
+        $this->assertSame(0, DB::table('order_calculations')->count());
+
+        $this->actingAs(User::findOrFail($ownerId), 'sanctum');
+        $this->calculate(['orderId' => (string) $draftId])->assertOk()->assertJsonPath('data.calculationRecorded', true);
+        $this->assertSame(1, DB::table('order_calculations')->count());
+    }
+
+    public function test_a_quote_token_from_another_store_is_refused(): void
+    {
+        $userId = DB::table('users')->insertGetId([
+            'store_id' => self::STORE_ID, 'name' => 'Owner', 'email' => 'owner@example.test',
+            'password' => bcrypt('secret123'), 'userRole' => 2, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $this->actingAs(User::findOrFail($userId), 'sanctum');
+        $token = rtrim(strtr(base64_encode(\Illuminate\Support\Facades\Crypt::encryptString(json_encode([
+            'exp' => time() + 600, 'store_id' => 99, 'order_id' => 1, 'user_id' => $userId,
+        ]))), '+/', '-_'), '=');
+
+        $this->postJson('/api/web/cart/load-saved-quote', ['quoteToken' => $token], ['X-Store-Hash' => self::STORE_HASH])
+            ->assertStatus(403)
+            ->assertJsonPath('message', 'This quote belongs to another store.');
     }
 
     private function onlyCalculation(): object

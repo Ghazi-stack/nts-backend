@@ -149,6 +149,17 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
                 $this->assertGreaterThan(0, $this->scalar("SELECT COUNT(*) FROM `{$store->tenant_database}`.`store_payment_methods` WHERE store_id = ?", [$store->legacy_store_id]));
                 $this->assertSame(0, $this->scalar("SELECT COUNT(*) FROM `{$store->tenant_database}`.`store_payment_methods` WHERE store_id <> ?", [$store->legacy_store_id]));
 
+                $urlDefaults = $this->rows("SELECT entity_type, format_type, custom_format FROM `{$store->tenant_database}`.`url_settings` WHERE store_id = ? ORDER BY entity_type", [$store->legacy_store_id]);
+                $this->assertSame([
+                    ['entity_type' => 'category', 'format_type' => 'seo_optimized_short', 'custom_format' => '/%categoryname%/'],
+                    ['entity_type' => 'product', 'format_type' => 'seo_optimized_short', 'custom_format' => '/%sku%/'],
+                    ['entity_type' => 'webpage', 'format_type' => 'seo_optimized_short', 'custom_format' => '/%pagename%'],
+                ], array_map(fn ($row) => [
+                    'entity_type' => $row->entity_type,
+                    'format_type' => $row->format_type,
+                    'custom_format' => $row->custom_format,
+                ], $urlDefaults));
+
                 // Default USD currency in this tenant, for its own store ID (legacy_store_id, not stores.id).
                 $currencies = $this->rows("SELECT * FROM `{$store->tenant_database}`.`currencies`");
                 $this->assertCount(1, $currencies);

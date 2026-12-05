@@ -188,36 +188,19 @@ class Order extends Model
 
     /**
      * Resolve an order on an endpoint shared by drafts and placed orders.
-     * With a hint only that lookup runs. Without one, the identifier must
-     * match exactly one order; a draft id that equals a placed order's
-     * number is refused rather than guessed.
+     * With a hint only that lookup runs. Without one, the identifier is a
+     * placed order number; drafts always require an explicit isDraft=1 hint.
      *
      * @param  Builder  $query  already scoped (store, owner, ...)
      * @throws \Illuminate\Database\Eloquent\ModelNotFoundException
-     * @throws \App\Exceptions\AmbiguousOrderIdentifierException
      */
     public static function findByPublicIdOrFail(Builder $query, mixed $identifier, ?bool $isDraft): self
     {
-        if ($isDraft !== null) {
-            return (clone $query)
-                ->when($isDraft,
-                    fn (Builder $q) => $q->whereDraftId($identifier),
-                    fn (Builder $q) => $q->whereOrderNumber($identifier))
-                ->firstOrFail();
-        }
-
-        $placed = (clone $query)->whereOrderNumber($identifier)->first();
-        $draft = (clone $query)->whereDraftId($identifier)->first();
-
-        if ($placed && $draft) {
-            throw new \App\Exceptions\AmbiguousOrderIdentifierException();
-        }
-        $order = $placed ?? $draft;
-        if (!$order) {
-            throw (new \Illuminate\Database\Eloquent\ModelNotFoundException())->setModel(self::class, [$identifier]);
-        }
-
-        return $order;
+        return (clone $query)
+            ->when($isDraft === true,
+                fn (Builder $q) => $q->whereDraftId($identifier),
+                fn (Builder $q) => $q->whereOrderNumber($identifier))
+            ->firstOrFail();
     }
 
     public function items()

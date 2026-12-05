@@ -51,7 +51,7 @@ class ShipmentController extends Controller
                     'billingInformation',
                     'notes:id,order_id,note',
                     'payment',
-                    'shipment:id,order_id,tracking_number,date_shipped,shipping_method,shipped_by,packing_slip_note',
+                    'shipment:id,order_id,tracking_number,tracking_carrie,date_shipped,shipping_method,shipped_by,packing_slip_note',
                     'manualDiscounts:id,order_id,discount_amount',
                 ])->withCount('messages');
             },
@@ -59,10 +59,14 @@ class ShipmentController extends Controller
             ->where('store_id', $storeId);
 
         // Storefront: only shipments of the signed-in shopper's own orders
-        // (the same action lists every shipment on the dashboard).
-        if ($request->is('api/web/*')) {
-            $shopperId = (int) optional(auth('sanctum')->user())->id;
-            $query->whereHas('order', fn ($order) => $order->where('user_id', $shopperId));
+        // in this store (the same action lists every shipment on the
+        // dashboard). A token of another store's user matches nothing.
+        $isStorefront = $request->is('api/web/*');
+        if ($isStorefront) {
+            $shopperId = (int) optional(\App\Support\StorefrontOrderAccess::shopper($request, $storeId))->id;
+            $query->whereHas('order', fn ($order) => $order
+                ->where('user_id', $shopperId)
+                ->where('store_id', $storeId));
         }
 
         if ($keyword !== null && $keyword !== '') {
@@ -209,7 +213,9 @@ class ShipmentController extends Controller
         return response()->json([
             'status'  => true,
             'message' => 'Shipments fetched successfully.',
-            'data'    => ShipmentResource::collection($shipments),
+            'data'    => $isStorefront
+                ? \App\Http\Resources\StorefrontShipmentResource::collection($shipments)
+                : ShipmentResource::collection($shipments),
             'pagination' => [
                 'total'    => $shipments->total(),
                 'page'     => $shipments->currentPage(),
@@ -388,7 +394,9 @@ class ShipmentController extends Controller
             'shipped_to'           => $validated['shippedTo'] ?? $shipment->shipped_to,
             'date_shipped'         => $validated['dateShipped'] ?? $shipment->date_shipped,
             'shipping_method'      => $validated['shippingMethod'] ?? $shipment->shipping_method,
-            'tracking_carrier'     => $validated['trackingCarrier'] ?? $shipment->tracking_carrier,  // typo fixed
+            // The column is shipments.tracking_carrie (tenant schema); the
+            // former 'tracking_carrier' key was dropped by $fillable.
+            'tracking_carrie'      => $validated['trackingCarrier'] ?? $shipment->tracking_carrie,
             'shipped_by'           => $validated['shippedBy'] ?? $shipment->shipped_by,
             'packing_slip_notes'   => $validated['packingSlipNotes'] ?? $shipment->packing_slip_notes, // consistent name
             'tracking_number'      => $validated['trackingId'],
@@ -397,7 +405,7 @@ class ShipmentController extends Controller
         // ===================== TIMELINE =====================
         OrderTimeline::addEvent($shipment->order_id, $storeId, 'tracking_updated', 'Tracking information updated', [
             'tracking_number'    => $shipment->tracking_number,
-            'tracking_carrier'   => $shipment->tracking_carrier,
+            'tracking_carrier'   => $shipment->tracking_carrie,
             'shipped_by'         => $shipment->shipped_by,
             'packing_slip_notes' => $shipment->packing_slip_notes,
             'shipping_method'    => $shipment->shipping_method,

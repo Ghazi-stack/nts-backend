@@ -14,6 +14,7 @@ use App\Services\CartContextService;
 use App\Services\DraftQuoteService;
 use App\Models\Order;
 use App\Models\Product;
+use App\Support\GuestSession;
 
 class CouponCodeController extends Controller
 {
@@ -869,7 +870,30 @@ class CouponCodeController extends Controller
             'total_amount'   => $totalAmount,
         ]);
     }
+    /**
+     * GET /api/web/coupons/get-couponcode: checks a coupon code. Read-only:
+     * it never creates coupon_usages rows and never changes a draft order.
+     */
     public function showWebCouponCode(Request $request, $id = null)
+    {
+        return $this->webCouponCode($request, $id, false);
+    }
+
+    /**
+     * POST /api/web/coupons/apply-couponcode: the same checks, then records
+     * the coupon as the shopper's pending coupon (a coupon_usages row with
+     * user_used = 0, reused when one is already pending) and, for an active
+     * draft quote, applies it to the draft order. The storefront restores the
+     * applied coupon from GET my-coupon-usage and removes it with DELETE
+     * my-coupon-usage. The checkout discount itself is always computed from
+     * the coupon code sent to order-calculate / place-order.
+     */
+    public function applyWebCouponCode(Request $request, $id = null)
+    {
+        return $this->webCouponCode($request, $id, true);
+    }
+
+    private function webCouponCode(Request $request, $id, bool $recordUsage)
     {
         try {
             $storeId = $this->getStoreId();
@@ -940,9 +964,10 @@ class CouponCodeController extends Controller
 
             $userId = $user?->id;
 
+            // Normalized guest session (trimmed, surrounding quotes removed).
             $sessionId = $user
                 ? null
-                : $request->header('X-Session-ID');
+                : GuestSession::fromRequest($request);
 
             /*
             |--------------------------------------------------------------------------
@@ -1096,6 +1121,30 @@ class CouponCodeController extends Controller
                 ], 400);
             }
 
+            if (!$user && !$sessionId) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Token or X-Session-ID is required',
+                ], 400);
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | CHECK ONLY (GET)
+            |--------------------------------------------------------------------------
+            |
+            | The check never writes: no coupon_usages row, no draft order
+            | change. Applying is POST apply-couponcode.
+            |
+            */
+            if (!$recordUsage) {
+                return response()->json([
+                    'status'  => true,
+                    'message' => 'Coupon is valid.',
+                    'data'    => $coupon,
+                ]);
+            }
+
             /*
             |--------------------------------------------------------------------------
             | CHECK EXISTING COUPON USAGE
@@ -1150,7 +1199,7 @@ class CouponCodeController extends Controller
                     $storeId
                 )
                     ->where('coupon_id', $coupon->id)
-                    ->where('session_id', $sessionId)
+                    ->whereIn('session_id', GuestSession::spellings($sessionId, [$request->header('X-Session-ID')]))
                     ->where('is_draft', 0)
                     ->where('is_delete', 0)
                     ->orderBy('id', 'desc')
@@ -2015,7 +2064,7 @@ class CouponCodeController extends Controller
 
             $sessionId = $user
                 ? null
-                : $request->header('X-Session-ID');
+                : GuestSession::fromRequest($request);
 
             /*
             |--------------------------------------------------------------------------
@@ -2143,7 +2192,7 @@ class CouponCodeController extends Controller
                 });
             } elseif ($sessionId) {
 
-                $query->where('session_id', $sessionId);
+                $query->whereIn('session_id', GuestSession::spellings($sessionId, [$request->header('X-Session-ID')]));
             } else {
 
                 return response()->json([
@@ -2269,7 +2318,7 @@ class CouponCodeController extends Controller
 
             $sessionId = $user
                 ? null
-                : $request->header('X-Session-ID');
+                : GuestSession::fromRequest($request);
 
             /*
             |--------------------------------------------------------------------------
@@ -2322,7 +2371,7 @@ class CouponCodeController extends Controller
             } elseif ($sessionId) {
 
                 $query
-                    ->where('session_id', $sessionId)
+                    ->whereIn('session_id', GuestSession::spellings($sessionId, [$request->header('X-Session-ID')]))
                     ->where('is_draft', 0);
             } else {
 

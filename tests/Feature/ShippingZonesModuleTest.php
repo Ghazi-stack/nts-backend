@@ -1063,16 +1063,25 @@ class ShippingZonesModuleTest extends TestCase
             $this->assertTrue($json['status']);
             $this->assertSame('Shipping rates retrieved successfully.', $json['message']);
             $this->assertSame(['rates', 'package'], array_keys($json['data']), $label);
+            // The established keys come first, unchanged; camelCase aliases
+            // (same values) are appended after them (additive, CLAUDE.md).
             $this->assertSame(['success', 'zone', 'origin', 'rates'], array_keys($json['data']['rates']), $label);
             $this->assertTrue($json['data']['rates']['success']);
             $this->assertSame(['id', 'name', 'type'], array_keys($json['data']['rates']['zone']));
-            $this->assertSame(['postal_code', 'country_code', 'state', 'city'], array_keys($json['data']['rates']['origin']));
-            $this->assertSame(['total_weight' => 2, 'weight_unit' => 'LB', 'item_count' => 1], $json['data']['package'], $label);
+            $this->assertSame(['postal_code', 'country_code', 'state', 'city'], array_slice(array_keys($json['data']['rates']['origin']), 0, 4));
+            $this->assertSame(['postalCode', 'countryCode'], array_slice(array_keys($json['data']['rates']['origin']), 4));
+            $this->assertSame(['total_weight' => 2, 'weight_unit' => 'LB', 'item_count' => 1], array_slice($json['data']['package'], 0, 3), $label);
+            $this->assertSame(['totalWeight' => 2, 'weightUnit' => 'LB', 'itemCount' => 1], array_slice($json['data']['package'], 3), $label);
 
             $rate = $json['data']['rates']['rates'][0];
-            $keys = array_keys($rate);
+            $keys = array_values(array_filter(array_keys($rate), fn ($key) => !in_array($key, ['deliveryDate', 'displayName', 'isFedex', 'methodId', 'methodType', 'serviceType', 'totalCharge', 'transitDays'], true)));
             sort($keys);
             $this->assertSame($rateKeys, $keys, "{$label}: legacy keys plus explicit camelCase fee display fields");
+            foreach (['method_id' => 'methodId', 'method_type' => 'methodType', 'service_type' => 'serviceType', 'display_name' => 'displayName',
+                'total_charge' => 'totalCharge', 'transit_days' => 'transitDays', 'delivery_date' => 'deliveryDate', 'is_fedex' => 'isFedex'] as $snake => $camel) {
+                $this->assertArrayHasKey($camel, $rate, "{$label}: camelCase alias of {$snake}");
+                $this->assertSame($rate[$snake], $rate[$camel], "{$label}: {$camel} equals {$snake}");
+            }
             $this->assertIsInt($rate['method_id']);
             $this->assertSame('flat_rate', $rate['method_type']);
             $this->assertSame('flat_rate', $rate['service_type']);
@@ -1094,7 +1103,7 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertSame('NO_SHIPPING_ZONE', $fail['errorCode']);
         $this->assertSame(['success', 'code', 'error', 'rates'], array_keys($fail['data']['rates']));
         $this->assertSame([], $fail['data']['rates']['rates']);
-        $this->assertSame(['total_weight', 'weight_unit', 'item_count'], array_keys($fail['data']['package']));
+        $this->assertSame(['total_weight', 'weight_unit', 'item_count', 'totalWeight', 'weightUnit', 'itemCount'], array_keys($fail['data']['package']));
 
         // Validation errors are keyed in snake_case, with the old envelope.
         $invalid = $this->dashboard()->postJson('/api/dashboard/checkout/get-shipping-rates', ['destination' => ['state' => 'CA']], $this->headers())

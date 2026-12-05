@@ -16,6 +16,7 @@ use App\Services\CartContextService;
 use Illuminate\Support\Facades\DB;
 use App\Models\Order;
 use App\Models\OrderCartItemProduct;
+use App\Support\GuestSession;
 
 class CartController extends Controller
 {
@@ -38,9 +39,23 @@ class CartController extends Controller
 
         // Token hai → user_id use karo, session_id bilkul ignore
         // Token nahi → session_id use karo
-        $sessionId = $user ? null : $request->header('X-Session-ID');
+        // The guest session is normalized (trimmed, surrounding quotes
+        // removed) as place-order does, so new rows use one spelling.
+        $sessionId = $user ? null : GuestSession::fromRequest($request);
 
         return [$user, $sessionId];
+    }
+
+    /**
+     * Every stored spelling of the guest session: rows saved before
+     * normalization hold the header exactly as it was received (often
+     * wrapped in quotes) and must still be found.
+     *
+     * @return string[]
+     */
+    private function guestSessionValues(?string $sessionId): array
+    {
+        return GuestSession::spellings($sessionId, [request()->header('X-Session-ID')]);
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -51,7 +66,56 @@ class CartController extends Controller
         return Cart::query()
             ->where('store_id', $storeId)
             ->when($user,  fn($q) => $q->where('user_id', $user->id))
-            ->when(!$user, fn($q) => $q->where('session_id', $sessionId)->whereNull('user_id'));
+            ->when(!$user, fn($q) => $q->whereIn('session_id', $this->guestSessionValues($sessionId))->whereNull('user_id'));
+    }
+
+    /**
+     * Purchasability rules shared by add-to-cart by id and by SKU: the
+     * product must be available (not call for price, price above zero) and
+     * allowed for purchase. Returns the error response, or null.
+     */
+    private function purchasabilityError(Product $product): ?\Illuminate\Http\JsonResponse
+    {
+        $status = strtolower((string) $product->purchasability_status);
+        $price  = (float) $product->price;
+        $allowPurchase = filter_var($product->allow_purchase, FILTER_VALIDATE_BOOLEAN);
+
+        if ($status !== 'available' || $price <= 0) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'This product is call for price.',
+            ], 422);
+        }
+
+        if (!$allowPurchase) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'This product is not available for purchase.',
+            ], 422);
+        }
+
+        return null;
+    }
+
+    /**
+     * Stock rule shared by add and update: only for products without a
+     * min/max purchase quantity, as the add endpoints have always applied it.
+     * $totalQuantity is the cart line's quantity after the change.
+     */
+    private function stockError(Product $product, int $totalQuantity): ?\Illuminate\Http\JsonResponse
+    {
+        $minQty = (int) $product->min_purchase_quantity;
+        $maxQty = (int) $product->max_purchase_quantity;
+        $currentStock = (int) $product->current_stock;
+
+        if ($minQty == 0 && $maxQty == 0 && $totalQuantity > $currentStock) {
+            return response()->json([
+                'status'  => false,
+                'message' => "Only {$currentStock} item(s) available in stock.",
+            ], 422);
+        }
+
+        return null;
     }
 
     /**
@@ -66,7 +130,7 @@ class CartController extends Controller
     ): ?string {
         $sessionId = $user
             ? null
-            : $request->header('X-Session-ID');
+            : GuestSession::fromRequest($request);
 
         return $this->cartContext->getCurrentQuoteToken(
             $storeId,
@@ -852,22 +916,8 @@ class CartController extends Controller
                 ], 404);
             }
 
-            $status = strtolower((string) $product->purchasability_status);
-            $price  = (float) $product->price;
-            $allowPurchase = filter_var($product->allow_purchase, FILTER_VALIDATE_BOOLEAN);
-
-            if ($status !== 'available' || $price <= 0) {
-                return response()->json([
-                    'status'  => false,
-                    'message' => 'This product is call for price.',
-                ], 422);
-            }
-
-            if (!$allowPurchase) {
-                return response()->json([
-                    'status'  => false,
-                    'message' => 'This product is not available for purchase.',
-                ], 422);
+            if ($error = $this->purchasabilityError($product)) {
+                return $error;
             }
 
             $quoteToken = $this->getCurrentQuoteToken(
@@ -902,21 +952,12 @@ class CartController extends Controller
                 ], 422);
             }
 
-            if ($minQty == 0 && $maxQty == 0) {
+            $currentQuantity = $existingCartItem
+                ? (int) $existingCartItem->quantity
+                : 0;
 
-                $currentQuantity = $existingCartItem
-                    ? (int) $existingCartItem->quantity
-                    : 0;
-
-                $totalQuantity = $currentQuantity + $quantity;
-                $currentStock  = (int) $product->current_stock;
-
-                if ($totalQuantity > $currentStock) {
-                    return response()->json([
-                        'status'  => false,
-                        'message' => "Only {$currentStock} item(s) available in stock.",
-                    ], 422);
-                }
+            if ($error = $this->stockError($product, $currentQuantity + $quantity)) {
+                return $error;
             }
 
             if ($existingCartItem) {
@@ -1155,9 +1196,9 @@ class CartController extends Controller
 
                     $shippingQuery
                         ->whereNull('user_id')
-                        ->where(
+                        ->whereIn(
                             'session_id',
-                            $sessionId
+                            $this->guestSessionValues($sessionId)
                         );
                 }
 
@@ -1242,6 +1283,8 @@ class CartController extends Controller
                 'message' => 'Cart cleared successfully.',
                 'data'    => [
                     'deleted_items' => $deletedCount,
+                    // camelCase alias; deleted_items is kept for existing clients.
+                    'deletedItems'  => $deletedCount,
                 ],
             ], 200);
         } catch (Exception $e) {
@@ -1399,7 +1442,12 @@ class CartController extends Controller
                 $storeId
             );
 
-            $product = Product::find($validated['productId']);
+            // Same lookup and rules as add-by-sku: this store's product,
+            // visible on the storefront, purchasable.
+            $product = Product::query()
+                ->where('store_id', $storeId)
+                ->where('visible_on_storefront', 1)
+                ->find($validated['productId']);
 
             if (!$product) {
                 return response()->json([
@@ -1408,10 +1456,13 @@ class CartController extends Controller
                 ], 404);
             }
 
+            if ($error = $this->purchasabilityError($product)) {
+                return $error;
+            }
+
             $quantity     = (int) $validated['quantity'];
             $minQty       = (int) $product->min_purchase_quantity;
             $maxQty       = (int) $product->max_purchase_quantity;
-            $currentStock = (int) $product->current_stock;
 
             if ($minQty > 0 && $quantity < $minQty) {
                 return response()->json([
@@ -1440,7 +1491,7 @@ class CartController extends Controller
                 ),
                 $quoteToken
             )
-                ->where('product_id', $validated['productId'])
+                ->where('product_id', $product->id)
                 ->first();
 
             /*
@@ -1448,15 +1499,8 @@ class CartController extends Controller
             | Stock check
             |--------------------------------------------------------------------------
             */
-            if ($minQty == 0 && $maxQty == 0) {
-                $totalQty = $quantity + ($existingCartItem?->quantity ?? 0);
-
-                if ($totalQty > $currentStock) {
-                    return response()->json([
-                        'status'  => false,
-                        'message' => "Only {$currentStock} item(s) available in stock.",
-                    ], 422);
-                }
+            if ($error = $this->stockError($product, $quantity + (int) ($existingCartItem?->quantity ?? 0))) {
+                return $error;
             }
 
             /*
@@ -1476,7 +1520,7 @@ class CartController extends Controller
                     'store_id'    => $storeId,
                     'user_id'     => $user?->id,
                     'session_id'  => $sessionId,
-                    'product_id'  => $validated['productId'],
+                    'product_id'  => $product->id,
                     'quantity'    => $quantity,
                     'quote_token' => $quoteToken,
                     'isdraftcart' => $quoteToken ? 1 : 0,
@@ -1496,7 +1540,7 @@ class CartController extends Controller
             } else {
                 $shippingQuery
                     ->whereNull('user_id')
-                    ->where('session_id', $sessionId);
+                    ->whereIn('session_id', $this->guestSessionValues($sessionId));
             }
 
             if ($quoteToken) {
@@ -1780,6 +1824,12 @@ class CartController extends Controller
                 ], 422);
             }
 
+            // Same stock rule as add-cart / add-by-sku. The quantity is set
+            // (not added), so the new line quantity is checked.
+            if ($error = $this->stockError($product, $quantity)) {
+                return $error;
+            }
+
             /*
             |--------------------------------------------------------------------------
             | Update cart + synchronize draft atomically
@@ -1790,6 +1840,7 @@ class CartController extends Controller
                 $quantity,
                 $storeId,
                 $user,
+                $sessionId,
                 $quoteToken
             ) {
                 $cartItem->update([
@@ -1824,7 +1875,7 @@ class CartController extends Controller
                 } else {
                     $shippingQuery
                         ->whereNull('user_id')
-                        ->where('session_id', request()->header('X-Session-ID'));
+                        ->whereIn('session_id', $this->guestSessionValues($sessionId));
                 }
 
                 if ($quoteToken) {
@@ -1859,6 +1910,14 @@ class CartController extends Controller
                     $cartItem->fresh()->load($this->productRelations())
                 ),
             ], 200);
+        } catch (ValidationException $e) {
+
+            // Same body as the other cart endpoints (previously a 500).
+            return response()->json([
+                'status'  => false,
+                'message' => 'Validation failed.',
+                'errors'  => $e->errors(),
+            ], 422);
         } catch (ModelNotFoundException $e) {
 
             return response()->json([
@@ -2018,7 +2077,7 @@ class CartController extends Controller
                 } else {
                     $shippingQuery
                         ->whereNull('user_id')
-                        ->where('session_id', $sessionId);
+                        ->whereIn('session_id', $this->guestSessionValues($sessionId));
                 }
 
                 if ($quoteToken) {
@@ -2186,7 +2245,7 @@ class CartController extends Controller
                 ], 401);
             }
 
-            $sessionId = $request->header('X-Session-ID');
+            $sessionId = GuestSession::fromRequest($request);
 
             if (!$sessionId) {
                 return response()->json([
@@ -2206,7 +2265,7 @@ class CartController extends Controller
             */
             $guestCartItems = Cart::query()
                 ->where('store_id', $storeId)
-                ->where('session_id', $sessionId)
+                ->whereIn('session_id', $this->guestSessionValues($sessionId))
                 ->whereNull('user_id')
                 ->where(function ($query) {
                     $query
@@ -2668,7 +2727,7 @@ class CartController extends Controller
             } else {
                 $shippingRateQuery
                     ->whereNull('user_id')
-                    ->where('session_id', $sessionId);
+                    ->whereIn('session_id', $this->guestSessionValues($sessionId));
             }
 
             if ($quoteToken) {
@@ -2888,7 +2947,7 @@ class CartController extends Controller
             } else {
                 $query
                     ->whereNull('user_id')
-                    ->where('session_id', $sessionId);
+                    ->whereIn('session_id', $this->guestSessionValues($sessionId));
             }
 
             if ($quoteToken) {
@@ -2956,7 +3015,18 @@ class CartController extends Controller
             $rate['chargeTotal'] = $shippingRate->charge_total;
             $rate['chargeCurrency'] = $shippingRate->charge_currency;
         }
+        // camelCase aliases (CLAUDE.md); the snake_case keys above are kept
+        // for existing clients.
+        $rate += [
+            'methodId'    => $methodId,
+            'serviceType' => $shippingRate->service_type,
+            'methodType'  => $shippingRate->method_type,
+            'totalCharge' => $shippingRate->total_charge,
+        ];
 
+        // This record only restores the shopper's selection in the UI.
+        // order-calculate and place-order never read it: they re-quote the
+        // methodId / serviceType / destination sent in their own request.
         return [
             'id'        => $shippingRate->id,
             'storeId'   => $shippingRate->store_id,
@@ -2967,6 +3037,7 @@ class CartController extends Controller
             'city'      => $shippingRate->city,
             'zip'       => $shippingRate->zip,
             'rate'      => $rate,
+            'methodId'  => $methodId,
         ];
     }
 
@@ -3227,7 +3298,7 @@ class CartController extends Controller
 
                         $sessionId = $user
                             ? null
-                            : $request->header('X-Session-ID');
+                            : GuestSession::fromRequest($request);
 
                         $this->cartContext->setNormalCart(
                             $storeId,
@@ -3261,6 +3332,8 @@ class CartController extends Controller
                 'status'        => true,
                 'message'       => 'Cart items deleted successfully.',
                 'deleted_count' => $deletedCount,
+                // camelCase alias; deleted_count is kept for existing clients.
+                'deletedCount'  => $deletedCount,
             ], 200);
         } catch (Exception $e) {
             return response()->json([
@@ -3370,7 +3443,7 @@ class CartController extends Controller
             } else {
                 $query
                     ->whereNull('user_id')
-                    ->where('session_id', $sessionId);
+                    ->whereIn('session_id', $this->guestSessionValues($sessionId));
             }
 
             if ($quoteToken) {

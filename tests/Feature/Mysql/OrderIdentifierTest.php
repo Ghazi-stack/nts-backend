@@ -171,7 +171,7 @@ class OrderIdentifierTest extends MysqlIntegrationTestCase
     // Order detail (shared by drafts and placed orders)
     // ---------------------------------------------------------------
 
-    public function test_order_detail_resolves_by_order_number_with_draft_hint_and_ambiguity_rules(): void
+    public function test_order_detail_defaults_to_placed_order_number_and_requires_draft_hint(): void
     {
         $this->actingAs($this->admin, 'sanctum');
         $controller = app(OrderController::class);
@@ -185,12 +185,16 @@ class OrderIdentifierTest extends MysqlIntegrationTestCase
             $this->assertSame(404, $controller->show($this->request('GET', '/x'), $identifier)->status(), $identifier);
         }
 
-        // "3" is order Q's number AND draft D's id.
-        $ambiguous = $controller->show($this->request('GET', '/x'), '3');
-        $this->assertSame(409, $ambiguous->status());
+        // "3" is order Q's number AND draft D's id. No hint means placed.
+        $placed = $controller->show($this->request('GET', '/x'), '3');
+        $this->assertSame(200, $placed->status());
+        $this->assertSame('3', $placed->getData(true)['data']['id']);
         $this->assertSame(3, $controller->show($this->request('GET', '/x?isDraft=1'), '3')->getData(true)['data']['id']);
         $this->assertSame('3', $controller->show($this->request('GET', '/x?isDraft=0'), '3')->getData(true)['data']['id']);
         $this->assertSame(422, $controller->show($this->request('GET', '/x?isDraft=maybe'), '3')->status());
+        $this->order(4, self::STORE_ID, null, draft: true, userId: $this->shopper->id);
+        $this->assertSame(404, $controller->show($this->request('GET', '/x'), '4')->status(), 'A draft ID is not a public order number.');
+        $this->assertSame(4, $controller->show($this->request('GET', '/x?isDraft=1'), '4')->getData(true)['data']['id']);
 
         // A hint never falls back to the other identifier type.
         $this->assertSame(404, $controller->show($this->request('GET', '/x?isDraft=1'), '1001')->status());
@@ -215,6 +219,17 @@ class OrderIdentifierTest extends MysqlIntegrationTestCase
         $mine = app(\App\Http\Controllers\api\Admin\CustomerController::class)
             ->myOrders($this->request('GET', '/customers/my-orders'))->getData(true)['orders'];
         $this->assertEqualsCanonicalizing(['1001', '3'], array_column($mine, 'id'));
+
+        $itemsController = app(OrderItemController::class);
+        $placedItems = $itemsController->webIndex($this->request('GET', '/x'), '3')->getData(true);
+        $this->assertTrue($placedItems['status']);
+        $this->assertSame('3', $placedItems['orderId']);
+        $this->assertSame(1, count($placedItems['data']), 'Omitted isDraft resolves the placed order number.');
+        $draftItems = $itemsController->webIndex($this->request('GET', '/x?isDraft=1'), '3')->getData(true);
+        $this->assertTrue($draftItems['status']);
+        $this->assertSame(3, $draftItems['orderId']);
+        $this->assertCount(1, $draftItems['data'], 'Draft internal IDs require isDraft=1.');
+        $this->assertSame(404, $itemsController->webIndex($this->request('GET', '/x'), '50')->status());
     }
 
     // ---------------------------------------------------------------
@@ -252,7 +267,10 @@ class OrderIdentifierTest extends MysqlIntegrationTestCase
         $draftNote = $controller->addOrderNote($this->request('POST', '/x?isDraft=1', ['note' => 'Draft note']), '3');
         $this->assertSame(200, $draftNote->status());
         $this->assertSame(1, DB::table('order_notes')->where('order_id', 3)->count());
-        $this->assertSame(409, $controller->addOrderNote($this->request('POST', '/x', ['note' => 'x']), '3')->status());
+        $placedNote = $controller->addOrderNote($this->request('POST', '/x', ['note' => 'Placed order note']), '3');
+        $this->assertSame(200, $placedNote->status());
+        $this->assertSame(1, DB::table('order_notes')->where('order_id', 7)->count());
+        $this->assertSame(1, DB::table('order_notes')->where('order_id', 3)->count());
 
         $notes = $controller->getOrderNotes($this->request('GET', '/x'), '1001')->getData(true)['data'];
         $this->assertCount(1, $notes);
@@ -286,11 +304,11 @@ class OrderIdentifierTest extends MysqlIntegrationTestCase
         $this->actingAs($this->admin, 'sanctum');
         $controller = app(OrderController::class);
 
-        // Ambiguous without the hint: nothing changes.
-        $ambiguous = $controller->updateFromDashboard($this->request('PUT', '/x', ['comments' => 'changed']), '3');
-        $this->assertSame(409, $ambiguous->status());
+        // No hint means placed order number, even when a draft has the same id.
+        $placed = $controller->updateFromDashboard($this->request('PUT', '/x', ['comments' => 'placed changed']), '3');
+        $this->assertSame(200, $placed->status(), $placed->getContent());
+        $this->assertSame('placed changed', DB::table('orders')->where('id', 7)->value('comments'));
         $this->assertNull(DB::table('orders')->where('id', 3)->value('comments'));
-        $this->assertNull(DB::table('orders')->where('id', 7)->value('comments'));
 
         // The body isDraft=false places the draft; ?isDraft=1 selects it.
         $placed = $controller->updateFromDashboard($this->request('PUT', '/x?isDraft=1', ['isDraft' => false]), '3');

@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\StripeCheckoutSession;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use RuntimeException;
@@ -210,11 +211,229 @@ class StripeCheckoutSessionService
         return $result(false, 'payment_not_successful', $session, $intent);
     }
 
+    /**
+     * A Checkout Session that can never become an order because Stripe's
+     * session or PaymentIntent does not match the pending checkout
+     * (verifyPaid reason amount_mismatch or session_mismatch).
+     *
+     * The failure is recorded on the pending checkout with the Stripe IDs.
+     * The payment is released (authorization canceled, charge refunded) only
+     * when Stripe confirms the PaymentIntent belongs to this pending checkout
+     * and store (session and intent metadata, account, environment) and no
+     * payment row uses it. Anything that cannot be proven is left for manual
+     * review and never refunded. The row is locked while this runs and a
+     * final outcome is kept, so place-order, its retries and the webhook
+     * release at most once and all report the same result; the Stripe
+     * idempotency keys are the ones releaseUnrecordedIntent uses.
+     *
+     * @param array{paid: bool, reason: ?string, session: ?Session, intent: ?PaymentIntent, options: array} $verification
+     */
+    public function recoverUnmatchedPayment(StripeCheckoutSession $pending, array $verification): StripeCheckoutSession
+    {
+        return DB::connection('tenant')->transaction(function () use ($pending, $verification) {
+            $locked = StripeCheckoutSession::whereKey($pending->id)->lockForUpdate()->first();
+            if (!$locked || $locked->order_id !== null
+                || in_array($locked->payment_release_status, StripeCheckoutSession::FINAL_RELEASE_STATUSES, true)) {
+                return $locked ?? $pending;
+            }
+
+            $reason = (string) $verification['reason'];
+            $session = $verification['session'] ?? null;
+            $options = $verification['options'] ?? [];
+            $sessionIntentId = is_string($session->payment_intent ?? null)
+                ? $session->payment_intent
+                : ($session->payment_intent->id ?? null);
+            $details = array_filter([
+                'reason' => $reason,
+                'stripeSessionId' => $locked->stripe_session_id,
+                'stripeAccountId' => $locked->stripe_account_id,
+                'livemode' => (bool) $locked->livemode,
+                'expectedAmount' => (int) $locked->amount,
+                'expectedCurrency' => $locked->currency,
+                'sessionAmount' => isset($session->amount_total) ? (int) $session->amount_total : null,
+                'sessionCurrency' => isset($session->currency) ? strtoupper((string) $session->currency) : null,
+                'sessionStatus' => $session->status ?? null,
+                'sessionMetadata' => $this->metadataOf($session),
+                'paymentIntentId' => is_string($sessionIntentId) ? $sessionIntentId : null,
+                'checkedAt' => now()->toIso8601String(),
+            ], fn ($value) => $value !== null);
+
+            [$status, $reference, $intentDetails] = $this->releaseUnmatched($locked, $reason, $session, $sessionIntentId, $options);
+            $details += $intentDetails;
+
+            $final = in_array($status, StripeCheckoutSession::FINAL_RELEASE_STATUSES, true);
+            $attributes = [
+                'failure_reason' => $reason,
+                'payment_intent_id' => $details['paymentIntentId'] ?? $locked->payment_intent_id,
+                'payment_release_status' => $status,
+                'payment_release_reference' => $reference,
+                'payment_release_details' => $details,
+            ];
+            if ($final) {
+                // Never an order from this checkout; a later call or event
+                // returns this outcome without asking Stripe again.
+                $attributes['status'] = StripeCheckoutSession::FAILED;
+            }
+            if (in_array($status, [StripeCheckoutSession::RELEASE_CANCELED, StripeCheckoutSession::RELEASE_REFUNDED], true)) {
+                $attributes['payment_released_at'] = now();
+                // Released: the shopper's data is no longer needed. Kept for
+                // manual review so support can contact the shopper.
+                $attributes['payload'] = null;
+            }
+            $locked->forceFill($attributes)->save();
+
+            $context = [
+                'store_id' => $locked->store_id,
+                'checkout_session_id' => $locked->stripe_session_id,
+                'payment_intent_id' => $attributes['payment_intent_id'],
+                'stripe_account_id' => $locked->stripe_account_id,
+                'reason' => $reason,
+                'payment_release_status' => $status,
+                'failed_checks' => $details['failedChecks'] ?? null,
+            ];
+            if (in_array($status, [StripeCheckoutSession::RELEASE_CANCELED, StripeCheckoutSession::RELEASE_REFUNDED, StripeCheckoutSession::RELEASE_NOT_CHARGED], true)) {
+                Log::warning('Released the payment of a Stripe Checkout Session that does not match its pending checkout.', $context);
+            } else {
+                Log::critical('Stripe Checkout Session payment does not match its pending checkout and was not released; review it manually.', $context);
+            }
+
+            return $locked;
+        });
+    }
+
+    /**
+     * Release the session's payment if it provably belongs to this pending
+     * checkout. Never throws.
+     *
+     * @return array{0: string, 1: ?string, 2: array} release status, refund or intent ID, details
+     */
+    private function releaseUnmatched(StripeCheckoutSession $pending, string $reason, ?Session $session, ?string $sessionIntentId, array $options): array
+    {
+        $failedChecks = [];
+        if ($reason !== 'amount_mismatch') {
+            // session_mismatch: the session's metadata names another store
+            // or checkout, so the money cannot be attributed to this one.
+            $failedChecks[] = 'session_metadata';
+        }
+        if ($session === null || ($session->id ?? null) !== $pending->stripe_session_id) {
+            $failedChecks[] = 'session_id';
+        }
+        $sessionMetadata = $this->metadataOf($session);
+        if ((string) ($sessionMetadata['storeId'] ?? '') !== (string) $pending->store_id
+            || (string) ($sessionMetadata['pendingCheckoutId'] ?? '') !== (string) $pending->reference) {
+            $failedChecks[] = 'session_metadata';
+        }
+        if ($session !== null && isset($session->livemode) && (bool) $session->livemode !== (bool) $pending->livemode) {
+            $failedChecks[] = 'session_livemode';
+        }
+        // The objects were read with this pending checkout's own account.
+        if ((string) ($options['stripe_account'] ?? '') !== (string) ($pending->stripe_account_id ?? '')) {
+            $failedChecks[] = 'stripe_account';
+        }
+        $failedChecks = array_values(array_unique($failedChecks));
+        if ($failedChecks !== []) {
+            return [StripeCheckoutSession::RELEASE_MANUAL_REVIEW, null, ['failedChecks' => $failedChecks]];
+        }
+
+        if (!is_string($sessionIntentId) || !str_starts_with($sessionIntentId, 'pi_')) {
+            // Nothing was charged (yet): checked again on the next call.
+            return [StripeCheckoutSession::RELEASE_NOT_CHARGED, null, []];
+        }
+
+        try {
+            // Current state, read again on the same account.
+            $intent = PaymentIntent::retrieve($sessionIntentId, $options);
+        } catch (\Throwable $exception) {
+            return [StripeCheckoutSession::RELEASE_FAILED, null, ['releaseError' => get_class($exception)]];
+        }
+
+        $intentMetadata = $this->metadataOf($intent);
+        $intentDetails = array_filter([
+            'paymentIntentStatus' => $intent->status ?? null,
+            'paymentIntentAmount' => isset($intent->amount) ? (int) $intent->amount : null,
+            'paymentIntentCurrency' => isset($intent->currency) ? strtoupper((string) $intent->currency) : null,
+            'paymentIntentMetadata' => $intentMetadata,
+        ], fn ($value) => $value !== null);
+
+        if (($intent->id ?? null) !== $sessionIntentId) {
+            $failedChecks[] = 'payment_intent_id';
+        }
+        if ((string) ($intentMetadata['storeId'] ?? '') !== (string) $pending->store_id
+            || (string) ($intentMetadata['pendingCheckoutId'] ?? '') !== (string) $pending->reference) {
+            $failedChecks[] = 'payment_intent_metadata';
+        }
+        if (!isset($intent->livemode) || (bool) $intent->livemode !== (bool) $pending->livemode) {
+            $failedChecks[] = 'payment_intent_livemode';
+        }
+        // A payment row means an order holds this money: never release it.
+        if (\App\Models\Payment::where('stripe_session_id', $sessionIntentId)->exists()
+            || \App\Models\Payment::where('stripe_checkout_session_id', $pending->stripe_session_id)->exists()) {
+            $failedChecks[] = 'payment_recorded';
+        }
+        if ($failedChecks !== []) {
+            return [StripeCheckoutSession::RELEASE_MANUAL_REVIEW, null, $intentDetails + ['failedChecks' => $failedChecks]];
+        }
+
+        try {
+            switch ($intent->status) {
+                case 'canceled':
+                    return [StripeCheckoutSession::RELEASE_CANCELED, $intent->id, $intentDetails];
+
+                case 'requires_capture':
+                case 'requires_payment_method':
+                case 'requires_confirmation':
+                case 'requires_action':
+                    $intent->cancel([], array_merge($options, ['idempotency_key' => 'release_cancel_' . $intent->id]));
+
+                    return [StripeCheckoutSession::RELEASE_CANCELED, $intent->id, $intentDetails];
+
+                case 'succeeded':
+                    try {
+                        $refund = \Stripe\Refund::create(
+                            ['payment_intent' => $intent->id],
+                            array_merge($options, ['idempotency_key' => 'release_refund_' . $intent->id])
+                        );
+                    } catch (InvalidRequestException $exception) {
+                        if (($exception->getError()->code ?? null) === 'charge_already_refunded') {
+                            return [StripeCheckoutSession::RELEASE_REFUNDED, null, $intentDetails];
+                        }
+
+                        throw $exception;
+                    }
+
+                    return [StripeCheckoutSession::RELEASE_REFUNDED, $refund->id ?? null, $intentDetails];
+
+                case 'processing':
+                    // Not final yet: released on the next call or event.
+                    return [StripeCheckoutSession::RELEASE_PENDING, null, $intentDetails];
+            }
+        } catch (\Throwable $exception) {
+            return [StripeCheckoutSession::RELEASE_FAILED, null, $intentDetails + ['releaseError' => get_class($exception)]];
+        }
+
+        return [StripeCheckoutSession::RELEASE_MANUAL_REVIEW, null, $intentDetails + ['failedChecks' => ['payment_intent_status']]];
+    }
+
+    /** @return array<string, string> a Stripe object's metadata as a plain array */
+    private function metadataOf(?object $stripeObject): array
+    {
+        $metadata = $stripeObject->metadata ?? null;
+        if ($metadata instanceof \Stripe\StripeObject) {
+            $metadata = $metadata->toArray();
+        }
+
+        return is_array($metadata) ? array_map('strval', array_filter($metadata, 'is_scalar')) : [];
+    }
+
     /** Record a non-final or failed outcome (never on a checkout that has its order). */
     public function mark(StripeCheckoutSession $pending, string $status, ?string $reason = null): void
     {
         $fresh = StripeCheckoutSession::whereKey($pending->id)->first();
         if (!$fresh || $fresh->order_id !== null) {
+            return;
+        }
+        // A released or reviewed mismatch keeps its recorded outcome.
+        if (in_array($fresh->payment_release_status, StripeCheckoutSession::FINAL_RELEASE_STATUSES, true)) {
             return;
         }
 
@@ -237,6 +456,9 @@ class StripeCheckoutSessionService
         try {
             return StripeCheckoutSession::where('store_id', $storeId)
                 ->whereNull('order_id')
+                // Mismatched paid sessions are kept as the record of what
+                // happened to their payment.
+                ->whereNull('payment_release_status')
                 ->where(function ($query) {
                     $query->where(function ($expired) {
                         $expired->whereIn('status', [

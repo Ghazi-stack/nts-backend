@@ -13,6 +13,18 @@ class StripeCheckoutSession extends Model
     public const FAILED = 'failed';
     public const EXPIRED = 'expired';
 
+    /*
+     * payment_release_status of a paid session that can never become an
+     * order (amount_mismatch / session_mismatch). The first three are final.
+     */
+    public const RELEASE_CANCELED = 'canceled';
+    public const RELEASE_REFUNDED = 'refunded';
+    public const RELEASE_MANUAL_REVIEW = 'manual_review';
+    public const RELEASE_NOT_CHARGED = 'not_charged';
+    public const RELEASE_PENDING = 'pending_release';
+    public const RELEASE_FAILED = 'release_failed';
+    public const FINAL_RELEASE_STATUSES = [self::RELEASE_CANCELED, self::RELEASE_REFUNDED, self::RELEASE_MANUAL_REVIEW];
+
     protected $connection = 'tenant';
 
     protected $table = 'stripe_checkout_sessions';
@@ -37,6 +49,10 @@ class StripeCheckoutSession extends Model
         'presentment_amount',
         'expires_at',
         'completed_at',
+        'payment_release_status',
+        'payment_release_reference',
+        'payment_release_details',
+        'payment_released_at',
     ];
 
     protected $casts = [
@@ -47,5 +63,7 @@ class StripeCheckoutSession extends Model
         'payload' => 'encrypted:array',
         'expires_at' => 'datetime',
         'completed_at' => 'datetime',
+        'payment_release_details' => 'array',
+        'payment_released_at' => 'datetime',
     ];
 }

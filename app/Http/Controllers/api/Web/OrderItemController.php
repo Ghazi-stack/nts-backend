@@ -104,9 +104,8 @@ class OrderItemController extends Controller
     }
 
     /**
-     * Order in the current store from its public id: the order number, or
-     * a draft's internal id. ?isDraft=1|0 selects the lookup; without it
-     * the value must match exactly one order (never guessed).
+     * Order in the current store from its public id. Without isDraft=1,
+     * the identifier is treated as a placed order number.
      *
      * @return Order|\Illuminate\Http\JsonResponse
      */
@@ -138,15 +137,36 @@ class OrderItemController extends Controller
         $order->save();
     }
 
-    public function webIndex($orderId)
+    /**
+     * Storefront: the line items of one of the signed-in shopper's orders.
+     *
+     * {orderId} is the public order id: the order number of a placed order
+     * (?isDraft=1 for a draft's internal id). An omitted isDraft parameter
+     * always means a placed order number.
+     */
+    public function webIndex(Request $request, $orderId)
     {
-        $user = auth('sanctum')->user();
+        $storeId = current_store_id();
+        $user = \App\Support\StorefrontOrderAccess::shopper($request, $storeId);
 
-        // Ensure user owns the order
-        $order = Order::where('id', $orderId)
-            ->where('user_id', $user->id)
-            ->where('store_id', current_store_id())
-            ->first();
+        $owned = fn () => Order::query()
+            ->where('store_id', $storeId)
+            ->where('user_id', (int) optional($user)->id);
+
+        try {
+            $isDraft = Order::draftHint($request->query('isDraft'));
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+        }
+
+        $order = null;
+        if ($user) {
+            if ($isDraft === true) {
+                $order = $owned()->whereDraftId($orderId)->first();
+            } else {
+                $order = $owned()->whereOrderNumber($orderId)->first();
+            }
+        }
 
         if (!$order) {
             return response()->json([
@@ -157,9 +177,28 @@ class OrderItemController extends Controller
 
         $items = $order->items()->with('product')->get();
 
+        $data = $items->map(function ($item) use ($request) {
+            $row = (new OrderItemResource($item))->resolve($request);
+            $row['productId'] = $row['product_id'] ?? $item->product_id;
+            if (!$item->product) {
+                // Product deleted since the order was placed.
+                $row['product'] = null;
+            } elseif (isset($row['product'])) {
+                $product = $row['product'] instanceof \Illuminate\Http\Resources\Json\JsonResource
+                    ? $row['product']->resolve($request)
+                    : $row['product'];
+                $row['product'] = \App\Http\Resources\StorefrontOrderResource::sanitizeProduct($product);
+            }
+
+            return $row;
+        })->values();
+
         return response()->json([
-            'status' => true,
-            'data' => OrderItemResource::collection($items)
+            'status'      => true,
+            'orderId'     => $order->public_id,
+            'orderNumber' => $order->order_number,
+            'isDraft'     => (bool) $order->is_draft,
+            'data'        => $data,
         ]);
     }
 }

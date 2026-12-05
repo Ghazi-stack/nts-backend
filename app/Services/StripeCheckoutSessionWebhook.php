@@ -113,6 +113,14 @@ class StripeCheckoutSessionWebhook
             throw new RuntimeException('The order for this Checkout Session could not be created yet (HTTP ' . $status . ').');
         }
         if ($status >= 400) {
+            // A mismatched paid session whose payment could not be released
+            // yet: Stripe redelivers, and the next attempt releases it (the
+            // outcome is kept once final, so it never releases twice).
+            $releaseStatus = $response->getData(true)['paymentReleaseStatus'] ?? null;
+            if (in_array($releaseStatus, [StripeCheckoutSession::RELEASE_FAILED, StripeCheckoutSession::RELEASE_PENDING], true)) {
+                throw new RuntimeException('The payment of this mismatched Checkout Session is not released yet (' . $releaseStatus . ').');
+            }
+
             Log::warning('Stripe Checkout Session was not turned into an order.', [
                 'store_id' => $pending->store_id,
                 'checkout_session_id' => $pending->stripe_session_id,

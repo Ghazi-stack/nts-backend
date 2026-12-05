@@ -6744,9 +6744,9 @@ class OrderController extends Controller
     /**
      * Order for an endpoint shared by drafts and placed orders. The optional
      * ?isDraft=1|0 query parameter selects the lookup (draft: internal id;
-     * placed: order number). Without it the identifier must match exactly
-     * one order. Throws ModelNotFoundException when nothing matches; returns
-     * a 409/422 response for an ambiguous identifier or an invalid hint.
+     * placed: order number). Without it the identifier is a placed order
+     * number. Throws ModelNotFoundException when nothing matches; returns a
+     * 422 response for an invalid hint.
      *
      * @return Order|\Illuminate\Http\JsonResponse
      */

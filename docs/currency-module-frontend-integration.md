@@ -400,9 +400,10 @@ This object is returned by `/currencies/default`, `/currencies/for-country` and 
 
 ### C.2 Enabled currencies
 
-`GET /api/web/currencies` returns `{ "status": true, "data": [ {dashboard currency object B.1}, ... ] }`.
+`GET /api/web/currencies` returns `{ "status": true, "data": [ {storefront currency (C.1) + enabled, autoUpdate, rateMode}, ... ] }`.
 - The default comes first, then the rest by code.
 - **Behaviour change:** disabled currencies are no longer returned.
+- **Behaviour change (storefront-safe fields):** each item is the storefront currency object (C.1) plus `enabled`, `autoUpdate` and `rateMode` (`base`, `dynamic` or `static`). The dashboard-only fields `storeId`, `rateSource`, `rateLastAttemptAt`, `rateLastError`, `createdAt` and `updatedAt` are no longer returned. As in C.1, the default currency's `exchangeRate` is always `"1.000000"` and `defaultForCountries` is `[]` (never `null`) when no country is mapped.
 
 ### C.3 Default currency
 
@@ -481,10 +482,14 @@ The response includes:
   - Invalid input (an unknown product ID, a quantity below 1): 422 `{"status": false, "message": "…", "errors": {…}}`. Previously this returned 500 `"Calculation failed"`.
   - A transactional currency with no usable exchange rate: 422 `"The selected currency has no valid exchange rate."`.
 
-**Shipping rates** (`GET|POST /api/web/checkout/get-shipping-rates`, `currency` = selected code): for a display-only currency, rates are now quoted in the charge currency and converted with the store's saved rate. Before this change, they used the FedEx or live market rate, so checkout shipping did not match the charged amount. Each rate's `totalCharge` (formerly `total_charge`; the shipping API now uses camelCase keys, see `docs/shipping-module-frontend-integration.md`) and `currency` are in the display currency. New keys:
+**Shipping rates** (`GET|POST /api/web/checkout/get-shipping-rates`, `currency` = selected code): for a display-only currency, rates are now quoted in the charge currency and converted with the store's saved rate. Before this change, they used the FedEx or live market rate, so checkout shipping did not match the charged amount. Each rate's `total_charge` and `currency` are in the display currency. New keys:
 - `chargeTotal`: the amount that is actually charged.
 - `chargeCurrency`: the currency of `chargeTotal`.
 - `isDisplayOnlyCurrency: true`: set on the response.
+
+Rate keys: the established keys are **snake_case** (`total_charge`, `method_id`, `service_type`, ...; see `docs/shipping-module-frontend-integration.md` §3.2). An earlier version of this document said they had been renamed to `totalCharge`; that was wrong. Every snake_case key of the response (`data.rates`, each rate, `zone`, `origin` and `data.package`) now also has a camelCase alias with the same value (`totalCharge`, `methodId`, `serviceType`, `methodType`, `displayName`, `transitDays`, `deliveryDate`, `isFedex`, `countryCode`, `postalCode`, `totalWeight`, `weightUnit`, `itemCount`, ...). The snake_case keys are kept. Values are unchanged (for example `zone.type` stays `rest_of_world`, FedEx codes stay `FEDEX_GROUND`).
+
+Currency default: when `currency` is omitted, rates are quoted in the store's **enabled default currency** (USD only when the store has none), the same default as `cart/add/shipping-by-rate` and `payment-methods`. Previously the default was always USD. Always send the selected currency.
 
 ### C.7 Checkout: `POST /api/web/orders/place-order`
 
@@ -498,6 +503,7 @@ The response includes:
 The cart has no currency of its own. Cart rows store product and quantity only, and prices are read live from the catalog in the default currency.
 - Convert for display with the saved `exchangeRate` (C.2), or call C.5.
 - A currency change only changes the display. The server calculates the payable total at order-calculate.
+- The saved cart shipping rate (`POST /api/web/cart/add/shipping-by-rate`, `GET /api/web/cart/get/shipping-by-rate`) only restores the shopper's selection in the UI. order-calculate and place-order never read it: send `methodId`, `serviceType` and `destination` to them, and show the shipping amount order-calculate returns. The saved rate is deleted with the cart after an order (guests and signed-in shoppers). Its `data` and `data.rate` now also carry camelCase aliases (`methodId`, `serviceType`, `methodType`, `totalCharge`) next to the existing snake_case keys.
 - **Not implemented:** a server-side cart currency lock (BigCommerce locks the cart's transactional currency).
 
 ---

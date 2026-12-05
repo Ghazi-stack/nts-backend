@@ -1236,7 +1236,8 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
 
 
     Route::prefix('coupons')->controller(CouponCodeController::class)->group(function () {
-        Route::get('/get-couponcode', 'showWebCouponCode')->middleware('throttle:30,1');
+        Route::get('/get-couponcode', 'showWebCouponCode')->middleware('throttle:30,1');   // check only, no writes
+        Route::post('/apply-couponcode', 'applyWebCouponCode')->middleware('throttle:30,1'); // check + record pending coupon
         Route::get('/my-coupon-usage', 'getMyCouponUsage');
         Route::delete('/my-coupon-usage/{id?}', 'deleteMyCouponUsage');
     });

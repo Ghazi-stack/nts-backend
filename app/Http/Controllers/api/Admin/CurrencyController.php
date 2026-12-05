@@ -261,9 +261,18 @@ class CurrencyController extends Controller
             ->orderBy('code')
             ->get();
 
+        // Storefront-safe fields only (the storefront currency object plus
+        // the non-internal flags enabled / autoUpdate / rateMode). Internal
+        // fields of the dashboard format (storeId, rateSource,
+        // rateLastAttemptAt, rateLastError, createdAt, updatedAt) are not
+        // exposed publicly.
         return response()->json([
             'status' => true,
-            'data'   => $currencies->map(fn($c) => $this->formatCurrency($c))->values(),
+            'data'   => $currencies->map(fn($c) => $this->formatStorefrontCurrency($c) + [
+                'enabled'    => $c->enabled,
+                'autoUpdate' => $c->auto_update,
+                'rateMode'   => $c->is_default ? 'base' : ($c->usesDynamicRate() ? 'dynamic' : 'static'),
+            ])->values(),
         ]);
     }
     /**

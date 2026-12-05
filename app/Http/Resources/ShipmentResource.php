@@ -15,12 +15,18 @@ class ShipmentResource extends JsonResource
             'shippedTo'        => $this->shipped_to,
             'dateShipped'      => $this->date_shipped,
             'shippingMethod'   => $this->shipping_method,
-            'trackingCarrier'  => $this->tracking_carrier ?? null,
+            // The column is spelled shipments.tracking_carrie (tenant schema).
+            'trackingCarrier'  => $this->tracking_carrie ?? null,
             'shippedBy'        => $this->shipped_by,
             'packingSlipNotes' => $this->packing_slip_note,
             'trackingNumber'   => $this->tracking_number,
             'createdAt'        => optional($this->created_at)->format('M d, Y'),
             'orderDate'        => optional(optional($this->order)->created_at)->format('M d, Y'),
+            // ISO-8601 dates (additive): calendar date for the ship date,
+            // timestamps with offset for the rest.
+            'dateShippedIso'   => \App\Support\StorefrontOrderAccess::isoDate($this->date_shipped),
+            'createdAtIso'     => \App\Support\StorefrontOrderAccess::iso($this->created_at),
+            'orderDateIso'     => \App\Support\StorefrontOrderAccess::iso(optional($this->order)->created_at),
 
             'orderProducts'    => $this->order?->items->map(function ($item) {
                 $product = $item->product;

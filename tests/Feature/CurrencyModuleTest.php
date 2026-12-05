@@ -666,6 +666,35 @@ class CurrencyModuleTest extends TestCase
         $this->assertSame(['GBP', 'EUR'], $codes);
     }
 
+    public function test_storefront_currency_list_returns_only_storefront_safe_fields(): void
+    {
+        $this->gbpDefault();
+        $eur = $this->currency('EUR', ['exchange_rate' => 1.2022, 'symbol' => '€', 'auto_update' => true]);
+        $eur->forceFill(['rate_source' => 'frankfurter', 'rate_last_error' => 'provider timeout', 'rate_last_attempt_at' => now()])->save();
+
+        $items = $this->web('/api/web/currencies')->assertOk()->json('data');
+
+        $this->assertSame(['GBP', 'EUR'], array_column($items, 'code'));
+        foreach ($items as $item) {
+            // Internal / dashboard-only fields are not exposed publicly.
+            foreach (['storeId', 'rateSource', 'rateLastAttemptAt', 'rateLastError', 'createdAt', 'updatedAt'] as $internal) {
+                $this->assertArrayNotHasKey($internal, $item, $internal);
+            }
+            // What the storefront needs is still there.
+            foreach (['id', 'code', 'name', 'symbol', 'symbolLocation', 'decimalToken', 'thousandsToken', 'decimalPlaces',
+                'exchangeRate', 'isDefault', 'isTransactional', 'isDisplayOnly', 'defaultForCountries', 'rateUpdatedAt',
+                'enabled', 'autoUpdate', 'rateMode'] as $key) {
+                $this->assertArrayHasKey($key, $item, $key);
+            }
+        }
+        $this->assertSame('1.000000', $items[0]['exchangeRate']);
+        $this->assertSame('base', $items[0]['rateMode']);
+        $this->assertSame('1.202200', $items[1]['exchangeRate']);
+        $this->assertTrue($items[1]['isDisplayOnly']);
+        $this->assertSame('dynamic', $items[1]['rateMode']);
+        $this->assertSame([], $items[1]['defaultForCountries']);
+    }
+
     public function test_storefront_default_and_country_lookup_with_fallback(): void
     {
         $this->gbpDefault();
