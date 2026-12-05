@@ -979,12 +979,14 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
             ->on('POST', '/v1/customers', ['id' => 'cus_gb', 'object' => 'customer'])
             ->on('POST', '/v1/payment_intents', $this->intent('pi_gb', 'requires_capture', 'gbp'));
-        $this->placeOrder(['selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1], 'email' => 'grace@example.test'])->assertOk();
+        // The shopper saves a card in each currency (a saved-cards Customer is
+        // created only when a card is saved, or with per-attempt Customers on).
+        $this->placeOrder(['selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1], 'email' => 'grace@example.test', 'savePaymentMethod' => true])->assertOk();
 
         $this->stripeApi
             ->on('POST', '/v1/customers', ['id' => 'cus_eu', 'object' => 'customer'])
             ->on('POST', '/v1/payment_intents', array_replace($this->intent('pi_ok', 'requires_capture', 'eur'), ['livemode' => true]));
-        $this->placeOrder(['selectedCurrency' => ['id' => $eurId, 'exchangeRate' => 1], 'email' => 'grace@example.test'], 'checkout-attempt-2')->assertOk();
+        $this->placeOrder(['selectedCurrency' => ['id' => $eurId, 'exchangeRate' => 1], 'email' => 'grace@example.test', 'savePaymentMethod' => true], 'checkout-attempt-2')->assertOk();
 
         $links = DB::table('stripe_customers')->orderBy('id')->get()
             ->map(fn ($row) => [$row->account_key, (int) $row->livemode, $row->stripe_customer_id])->all();
@@ -1645,7 +1647,13 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             $pending->stripe_session_id, $pending->stripe_account_id, (int) $pending->livemode,
             $pending->currency, (int) $pending->amount, $pending->capture_method, $pending->status,
         ]);
-        $this->assertSame(['storeId' => '4', 'pendingCheckoutId' => $pending->reference], $params['metadata']);
+        $this->assertSame([
+            'storeId' => '4', 'pendingCheckoutId' => $pending->reference,
+            'customerType' => 'guest', 'checkoutType' => 'checkout_session',
+        ], $params['metadata']);
+        // The product as its own line (no shipping charged, so no shipping line).
+        $this->assertCount(1, $params['line_items']);
+        $this->assertSame('Widget', $params['line_items'][0]['price_data']['product_data']['name']);
         // The stored payload is encrypted (it holds the shopper's address).
         $this->assertStringNotContainsString('ada@example.test', (string) $pending->payload);
         // Nothing else was written.
@@ -2006,6 +2014,212 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             'is_default' => false, 'is_transactional' => true,
             'created_at' => now(), 'updated_at' => now(),
         ];
+    }
+
+    public function test_card_payment_carries_the_order_summary_and_is_described_by_its_order_number(): void
+    {
+        $this->enableDynamicMode();
+        $this->connect('GBP', 'acct_gb');
+        $this->shippingCharge(5.0);
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_gb', 'requires_capture', 'gbp'))
+            ->on('POST', '/v1/payment_intents/pi_gb', $this->intent('pi_gb', 'requires_capture', 'gbp'));
+
+        $this->placeOrder([
+            'selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1],
+            'products' => [['product_id' => $this->productId, 'quantity' => 2]],
+            'amount' => 5500,
+            'phone' => '2102102100',
+        ])->assertOk()->assertJsonPath('status', true);
+
+        // Created with the itemized summary from the backend calculation.
+        [$createIndex, $create] = $this->stripeRequestTo('POST', '/v1/payment_intents');
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($createIndex));
+        $params = $create['params'];
+        $this->assertSame(5500, (int) $params['amount']);
+        $this->assertSame([['product_name' => 'Widget', 'quantity' => 2, 'unit_cost' => 2500]], $params['amount_details']['line_items']);
+        $this->assertSame('500', (string) $params['amount_details']['shipping']['amount']);
+        $this->assertSame('N1', $params['amount_details']['shipping']['to_postal_code']);
+        $this->assertArrayNotHasKey('discount_amount', $params['amount_details']);
+        $this->assertContains($params['amount_details']['enforce_arithmetic_validation'], ['false', false]);
+        $this->assertSame('Ada Lovelace', $params['shipping']['name']);
+        $this->assertSame('2102102100', $params['shipping']['phone']);
+        $this->assertSame('1 Test Street', $params['shipping']['address']['line1']);
+        $this->assertSame('GB', $params['shipping']['address']['country']);
+        $this->assertSame('guest', $params['metadata']['customerType']);
+        $this->assertArrayNotHasKey('description', $params, 'The number does not exist before payment.');
+
+        // Once numbered: "Order #1001", the public number, on the same account.
+        [$updateIndex, $update] = $this->stripeRequestTo('POST', '/v1/payment_intents/pi_gb');
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($updateIndex));
+        $orderNumber = (string) DB::table('orders')->value('order_number');
+        $this->assertSame('1001', $orderNumber);
+        $this->assertSame('Order #1001', $update['params']['description']);
+        $this->assertSame('1001', $update['params']['metadata']['order_number']);
+        $this->assertSame((string) self::STORE_ID, $update['params']['metadata']['store_id']);
+        $this->assertSame('guest', $update['params']['metadata']['customerType']);
+        $this->assertSame((string) DB::table('orders')->value('customer_id'), $update['params']['metadata']['customerId']);
+        $this->assertSame('GBP', $update['params']['metadata']['currency']);
+        $this->assertStringNotContainsString('@', json_encode($update['params']));
+    }
+
+    public function test_rounded_unit_prices_are_itemized_exactly_as_charged(): void
+    {
+        $this->enableDynamicMode();
+        $this->connect('GBP', 'acct_gb');
+        // A price below the currency's precision: charged and itemized as 0.33 each.
+        DB::table('products')->where('id', $this->productId)->update(['price' => 0.333]);
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_gb', 'requires_capture', 'gbp'))
+            ->on('POST', '/v1/payment_intents/pi_gb', $this->intent('pi_gb', 'requires_capture', 'gbp'));
+
+        $this->placeOrder([
+            'selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1],
+            'products' => [['product_id' => $this->productId, 'quantity' => 3]],
+            'amount' => 100,
+        ])->assertOk()->assertJsonPath('status', true);
+
+        [, $create] = $this->stripeRequestTo('POST', '/v1/payment_intents');
+        $lines = $create['params']['amount_details']['line_items'];
+        $this->assertSame([['product_name' => 'Widget', 'quantity' => 3, 'unit_cost' => 33]], $lines);
+        // The summary is exactly what was charged (never a fabricated amount).
+        $this->assertSame((int) $create['params']['amount'], $lines[0]['quantity'] * $lines[0]['unit_cost']);
+        $this->assertSame('Ada Lovelace', $create['params']['shipping']['name']);
+        [, $update] = $this->stripeRequestTo('POST', '/v1/payment_intents/pi_gb');
+        $this->assertSame('Order #1001', $update['params']['description']);
+    }
+
+    public function test_registered_shopper_gets_a_customer_only_when_saving_a_card_with_their_account_details(): void
+    {
+        $this->enableDynamicMode();
+        $this->connect('GBP', 'acct_gb');
+        // Saved cards on, a Customer per payment attempt off (the default).
+        $this->stripeSettingsFor('GBP', ['saved_cards_enabled' => true]);
+        $gbp = ['selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1]];
+        $customerId = $this->customerWithUser('grace@example.test');
+        DB::table('users')->where('email', 'grace@example.test')->update(['phone_number' => '5550100']);
+        $this->actingAs(User::where('email', 'grace@example.test')->firstOrFail(), 'sanctum');
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/customers', ['id' => 'cus_grace', 'object' => 'customer', 'metadata' => ['purpose' => 'saved_cards']])
+            ->on('POST', '/v1/customers/cus_grace', ['id' => 'cus_grace', 'object' => 'customer'])
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_ok', 'requires_capture', 'gbp'))
+            ->on('POST', '/v1/payment_intents/pi_ok', $this->intent('pi_ok', 'requires_capture', 'gbp'));
+
+        // Not saving a card and no Customer per attempt: no Stripe Customer.
+        $this->placeOrder($gbp + ['email' => 'grace@example.test', 'firstName' => 'Someone', 'lastName' => 'Else'], 'grace-1')->assertOk();
+        $this->assertSame(0, $this->stripeRequestCount('POST', '/v1/customers'));
+        [, $first] = $this->stripeRequestTo('POST', '/v1/payment_intents');
+        $this->assertArrayNotHasKey('customer', $first['params']);
+        $this->assertSame('registered', $first['params']['metadata']['customerType']);
+        $this->assertSame(0, DB::table('stripe_customers')->count());
+
+        // Saving a card: their own Customer, described by their ACCOUNT, not this order's names.
+        $this->stripeApi->on('POST', '/v1/payment_intents', $this->intent('pi_held', 'requires_capture', 'gbp'))
+            ->on('POST', '/v1/payment_intents/pi_held', $this->intent('pi_held', 'requires_capture', 'gbp'));
+        $this->placeOrder($gbp + ['email' => 'grace@example.test', 'firstName' => 'Someone', 'lastName' => 'Else', 'savePaymentMethod' => true], 'grace-2')->assertOk();
+        $this->assertSame(1, $this->stripeRequestCount('POST', '/v1/customers'));
+        [$detailsIndex, $details] = $this->stripeRequestTo('POST', '/v1/customers/cus_grace');
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($detailsIndex));
+        $this->assertSame(['email' => 'grace@example.test', 'name' => 'Grace Hopper', 'phone' => '5550100'], $details['params']);
+        [, $second] = $this->stripeRequestTo('POST', '/v1/payment_intents');
+        $this->assertSame('cus_grace', $second['params']['customer']);
+        $this->assertSame(1, DB::table('stripe_customers')->count());
+
+        // Later purchases reuse that Customer (never a new one) and keep its details current.
+        $this->stripeApi->on('POST', '/v1/payment_intents', $this->intent('pi_once', 'requires_capture', 'gbp'))
+            ->on('POST', '/v1/payment_intents/pi_once', $this->intent('pi_once', 'requires_capture', 'gbp'));
+        $this->placeOrder($gbp + ['email' => 'grace@example.test', 'firstName' => 'Third', 'lastName' => 'Name'], 'grace-3')->assertOk();
+        $this->assertSame(1, $this->stripeRequestCount('POST', '/v1/customers'));
+        [, $third] = $this->stripeRequestTo('POST', '/v1/payment_intents');
+        $this->assertSame('cus_grace', $third['params']['customer']);
+        [, $refreshed] = $this->stripeRequestTo('POST', '/v1/customers/cus_grace');
+        $this->assertSame('Grace Hopper', $refreshed['params']['name']);
+
+        // The order's Stripe metadata names the shopper's own internal customer.
+        [, $update] = $this->stripeRequestTo('POST', '/v1/payment_intents/pi_once');
+        $this->assertSame('registered', $update['params']['metadata']['customerType']);
+        $this->assertSame((string) $customerId, $update['params']['metadata']['customerId']);
+    }
+
+    public function test_guest_attempt_customer_is_described_by_the_checkout_details(): void
+    {
+        $this->enableDynamicMode();
+        $this->connect('GBP', 'acct_gb');
+        $this->stripeSettingsFor('GBP', ['create_customer_on_payment_attempt' => true]);
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/customers', ['id' => 'cus_attempt', 'object' => 'customer'])
+            ->on('POST', '/v1/customers/cus_attempt', ['id' => 'cus_attempt', 'object' => 'customer'])
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_gb', 'requires_capture', 'gbp'))
+            ->on('POST', '/v1/payment_intents/pi_gb', $this->intent('pi_gb', 'requires_capture', 'gbp'));
+
+        $this->placeOrder([
+            'selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1],
+            'email' => 'guest.buyer@example.test', 'firstName' => 'Guest', 'lastName' => 'Buyer', 'phone' => '2102102100',
+        ])->assertOk();
+
+        [$createIndex, $create] = $this->stripeRequestTo('POST', '/v1/customers');
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($createIndex));
+        $this->assertSame('guest', $create['params']['metadata']['customerType']);
+        [, $details] = $this->stripeRequestTo('POST', '/v1/customers/cus_attempt');
+        $this->assertSame(['email' => 'guest.buyer@example.test', 'name' => 'Guest Buyer', 'phone' => '2102102100'], $details['params']);
+        [, $intent] = $this->stripeRequestTo('POST', '/v1/payment_intents');
+        $this->assertSame('cus_attempt', $intent['params']['customer']);
+        $this->assertSame(0, DB::table('stripe_customers')->count(), 'A guest Customer is never stored for reuse.');
+    }
+
+    public function test_checkout_session_lists_products_and_shipping_as_separate_lines(): void
+    {
+        $this->sessionStore();
+        $this->shippingCharge(5.0);
+
+        $this->createSession(['amount' => 3000])->assertOk()->assertJsonPath('status', true);
+
+        [$index, $request] = $this->stripeRequestTo('POST', '/v1/checkout/sessions');
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($index));
+        $lines = $request['params']['line_items'];
+        $this->assertSame(['Widget', 'Shipping'], array_map(fn ($l) => $l['price_data']['product_data']['name'], $lines));
+        $this->assertSame(['2500', '500'], array_map(fn ($l) => (string) $l['price_data']['unit_amount'], $lines));
+        $this->assertSame(['1', '1'], array_map(fn ($l) => (string) $l['quantity'], $lines));
+        $this->assertSame('gbp', $lines[0]['price_data']['currency']);
+        $this->assertSame('checkout_session', $request['params']['metadata']['checkoutType']);
+        $this->assertSame('guest', $request['params']['metadata']['customerType']);
+        $this->assertSame(3000, (int) DB::table('stripe_checkout_sessions')->value('amount'));
+    }
+
+    public function test_checkout_session_completed_by_webhook_is_described_by_its_order_number(): void
+    {
+        $this->sessionStore(['transaction_type' => 'authorize_capture']);
+        $this->createSession()->assertOk();
+        $this->paidSessionRoutes();
+
+        $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject())->assertOk();
+
+        $this->assertSame(1, DB::table('orders')->count());
+        [$index, $update] = $this->stripeRequestTo('POST', '/v1/payment_intents/pi_gb');
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($index));
+        $this->assertSame('Order #1001', $update['params']['description']);
+        $this->assertSame('1001', $update['params']['metadata']['order_number']);
+        $this->assertSame('checkout_session', $update['params']['metadata']['checkoutType']);
+        $this->assertSame((string) DB::table('orders')->value('customer_id'), $update['params']['metadata']['customerId']);
+
+        // Redelivery changes nothing and describes no other order.
+        $updates = $this->stripeRequestCount('POST', '/v1/payment_intents/pi_gb');
+        $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject(), 'evt_cs_1')->assertOk();
+        $this->assertSame(1, DB::table('orders')->count());
+        $this->assertSame($updates, $this->stripeRequestCount('POST', '/v1/payment_intents/pi_gb'));
+    }
+
+    private function shippingCharge(float $charge): void
+    {
+        $shipping = Mockery::mock(ShippingRateService::class);
+        $shipping->shouldReceive('getCheckoutShippingRates')->andReturn(['success' => true, 'rates' => [[
+            'method_id' => 1, 'service_type' => 'GROUND', 'display_name' => 'Ground', 'total_charge' => $charge,
+        ]]]);
+        $this->app->instance(ShippingRateService::class, $shipping);
     }
 
     private function sessionStore(array $configuration = []): void

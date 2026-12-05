@@ -77,33 +77,14 @@ class StripePaymentSettingsController extends Controller
             && app(\App\Services\StripeConnectAccountResolver::class)->verifyAwaitingActivation($storeId, $currency)) {
             $method->refresh();
         }
-        $paymentSettings = app(\App\Services\PaymentSettingsService::class);
-        $effective = $paymentSettings->getEffectiveSettings($method, $currency);
-
-        $configuration = array_replace_recursive(
-            $this->defaultConfiguration(),
-            $effective['configuration']
-        );
-        $connectionCurrency = $currency
-            ?? app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
-        try {
-            $connection = $connectionCurrency !== null
-                ? app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve($storeId, $connectionCurrency)
-                : null;
-        } catch (\RuntimeException) {
-            // Inconsistent tenant/central records (logged by
-            // getEffectiveSettings): reported as not connected.
-            $connection = null;
-        }
-        // Only the shared resolver can identify credentials as the active
-        // connection for this store/currency. Legacy credential columns may
-        // remain for historical compatibility, but are not an active state
-        // fallback when the resolver returns no connection.
+        // One resolution for this endpoint and GET /payment-settings
+        // (PaymentSettingsService::stripeDashboardSettings), so both always
+        // show the same configuration, connection and test mode.
+        $dashboard = app(\App\Services\PaymentSettingsService::class)->stripeDashboardSettings($method, $currency);
+        $effective = $dashboard['effective'];
+        $configuration = $dashboard['configuration'];
+        $connection = $dashboard['connection'];
         $credentials = $connection['credentials'] ?? [];
-        if (array_key_exists('livemode', $credentials)) {
-            // Stripe's shared OAuth connection is authoritative for mode.
-            $configuration['test_mode'] = !(bool) $credentials['livemode'];
-        }
 
         $resolvedSettings = app(
             \App\Services\PaymentSettingsService::class
@@ -139,6 +120,7 @@ class StripePaymentSettingsController extends Controller
                     'livemode' => $connection['livemode'] ?? ($credentials['livemode'] ?? null),
                     'currency' => $currency,
                     'connectionType' => $connection['connectionType'] ?? null,
+                    'error' => $dashboard['connectionError'],
                 ],
             ],
         ]);

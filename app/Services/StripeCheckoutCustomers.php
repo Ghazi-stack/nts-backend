@@ -93,7 +93,7 @@ class StripeCheckoutCustomers
      */
     public function ensureSavedCustomer(int $storeId, int $userId, array $details, array $stripeOptions): string
     {
-        $existing = $this->savedCustomerId($storeId, $userId, $stripeOptions);
+        $existing = $this->existingSavedCustomer($storeId, $userId, $details, $stripeOptions);
         if ($existing !== null) {
             return $existing;
         }
@@ -115,6 +115,46 @@ class StripeCheckoutCustomers
         }
 
         return $recorded;
+    }
+
+    /**
+     * The shopper's saved-cards Customer on this account if one exists
+     * (never created here), with its details brought up to date from the
+     * shopper's account.
+     *
+     * @param array{email?: ?string, name?: ?string, phone?: ?string} $details
+     */
+    public function existingSavedCustomer(int $storeId, int $userId, array $details, array $stripeOptions): ?string
+    {
+        $existing = $this->savedCustomerId($storeId, $userId, $stripeOptions);
+        if ($existing !== null) {
+            $this->updateDetails($existing, $details, $stripeOptions);
+        }
+
+        return $existing;
+    }
+
+    /**
+     * A signed-in shopper's details for their Stripe Customer: the account's
+     * own name, email and phone, falling back to the checkout form only for
+     * what the account lacks.
+     *
+     * @return array{email: ?string, name: ?string, phone: ?string}
+     */
+    public static function accountDetails(object $user, array $validated): array
+    {
+        $clean = function (mixed $value): ?string {
+            $value = is_string($value) ? trim($value) : null;
+
+            return $value !== null && $value !== '' ? $value : null;
+        };
+        $formName = trim(($validated['firstName'] ?? '') . ' ' . ($validated['lastName'] ?? ''));
+
+        return [
+            'email' => $clean($user->email ?? null) ?? $clean($validated['email'] ?? null),
+            'name' => $clean($user->name ?? null) ?? $clean($formName),
+            'phone' => $clean($user->phone_number ?? null) ?? $clean($validated['phone'] ?? null),
+        ];
     }
 
     /**
@@ -165,7 +205,11 @@ class StripeCheckoutCustomers
     public function createAttemptCustomer(array $details, array $stripeOptions, string $idempotencyKey): string
     {
         $customer = Customer::create([
-            'metadata' => ['store_id' => (string) $details['storeId'], 'purpose' => 'payment_attempt'],
+            'metadata' => array_filter([
+                'store_id' => (string) $details['storeId'],
+                'purpose' => 'payment_attempt',
+                'customerType' => $details['customerType'] ?? null,
+            ], fn ($value) => $value !== null),
         ], $this->withKey($stripeOptions, $idempotencyKey));
 
         $this->updateDetails($customer->id, $details, $stripeOptions);
@@ -248,6 +292,7 @@ class StripeCheckoutCustomers
         $update = array_filter([
             'email' => $details['email'] ?? null,
             'name' => $details['name'] ?? null,
+            'phone' => $details['phone'] ?? null,
         ], fn ($value) => is_string($value) && $value !== '');
         if ($update === []) {
             return;

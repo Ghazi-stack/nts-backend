@@ -55,6 +55,8 @@ class StorefrontPaymentMethodsTest extends TestCase
             $table->string('stripe_account_id')->nullable();
             $table->boolean('stripe_livemode')->nullable();
             $table->timestamp('stripe_connected_at')->nullable();
+            // Storefront URL: the domain Apple Pay / Google Pay run on.
+            $table->string('base_url')->nullable();
             $table->timestamp('updated_at')->nullable();
         });
         Schema::connection('central')->create('stripe_currency_accounts', function (Blueprint $table) {
@@ -245,7 +247,13 @@ class StorefrontPaymentMethodsTest extends TestCase
         $stripeResolver = Mockery::mock(StripePaymentSettingsResolver::class);
         $stripeResolver->shouldReceive('resolve')->with(self::STORE_ID, 'USD')->andReturn([
             'active' => true,
-            'effective' => ['link' => true, 'adaptivePricing' => false],
+            // Wallet availability is the resolver's (switch + verified
+            // account and domain eligibility).
+            'effective' => [
+                'link' => true, 'adaptivePricing' => false,
+                'applePay' => true, 'applePayUnavailableReason' => null,
+                'googlePay' => false, 'googlePayUnavailableReason' => 'payment_method_domain_not_registered',
+            ],
             'settings' => [
                 'stripeLinkEnabled' => true,
                 'paymentMethods' => [
@@ -265,6 +273,8 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->assertJsonPath('data.paymentMethods.0.paymentOptions.card', true)
             ->assertJsonPath('data.paymentMethods.0.paymentOptions.applePay', true)
             ->assertJsonPath('data.paymentMethods.0.paymentOptions.googlePay', false)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptionReasons.applePay', null)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptionReasons.googlePay', 'payment_method_domain_not_registered')
             ->assertJsonPath('data.paymentMethods.0.paymentOptions.link', true)
             ->assertJsonPath('data.paymentMethods.0.stripeAccountId', 'acct_public_id')
             ->assertJsonPath('data.paymentMethods.0.publishableKey', 'pk_test_platform')
@@ -1951,6 +1961,273 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertStorefrontMatchesDashboard(['USD' => ['cash_on_delivery'], 'PKR' => ['cash_on_delivery']]);
     }
 
+    /** Apple Pay and Google Pay switched on, and verified on the account for the storefront domain. */
+    public function test_wallets_are_offered_when_enabled_and_verified_on_the_connected_account(): void
+    {
+        $this->suppliedRecordsStore(true);
+
+        $this->storefrontStripe('USD', 'US')
+            ->assertJsonPath('data.paymentMethods.0.methodCode', 'stripe')
+            ->assertJsonPath('data.paymentMethods.0.stripeAccountId', 'acct_usd_supplied')
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.applePay', true)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.googlePay', true)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptionReasons.applePay', null)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptionReasons.googlePay', null);
+    }
+
+    /**
+     * Switched on is not enough: each missing Stripe requirement keeps the
+     * wallet off with its own reason, and Stripe itself stays available.
+     */
+    public function test_enabled_wallets_are_unavailable_with_a_reason_until_stripe_can_serve_them(): void
+    {
+        $this->suppliedRecordsStore(true);
+        $connection = fn () => \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->firstOrFail();
+        $setWallets = function (?array $wallets) use ($connection) {
+            $row = $connection();
+            $status = $row->account_status;
+            if ($wallets === null) {
+                unset($status['wallets']);
+            } else {
+                $status['wallets'] = array_replace($status['wallets'], $wallets);
+            }
+            $row->account_status = $status;
+            $row->save();
+        };
+        $reasons = function () {
+            $response = $this->storefrontStripe('USD', 'US')->assertJsonPath('data.paymentMethods.0.methodCode', 'stripe');
+
+            return [
+                $response->json('data.paymentMethods.0.paymentOptions.applePay'),
+                $response->json('data.paymentMethods.0.paymentOptionReasons.applePay'),
+                $response->json('data.paymentMethods.0.paymentOptions.googlePay'),
+                $response->json('data.paymentMethods.0.paymentOptionReasons.googlePay'),
+            ];
+        };
+        $original = $connection()->account_status['wallets'];
+
+        // Stripe reports Apple Pay inactive on the domain (e.g. not verified).
+        $setWallets(['applePay' => ['status' => 'inactive', 'error' => 'Domain not verified']]);
+        $this->assertSame([false, 'payment_method_domain_inactive', true, null], $reasons());
+
+        // The domain was never registered on the connected account.
+        $setWallets(['domainId' => null, 'applePay' => ['status' => null, 'error' => null], 'googlePay' => ['status' => null, 'error' => null]]);
+        $this->assertSame([false, 'payment_method_domain_not_registered', false, 'payment_method_domain_not_registered'], $reasons());
+
+        // Registered but disabled in Stripe.
+        $setWallets(array_replace($original, ['domainEnabled' => false]));
+        $this->assertSame([false, 'payment_method_domain_disabled', false, 'payment_method_domain_disabled'], $reasons());
+
+        // Never checked (connected before wallet tracking).
+        $setWallets(null);
+        $this->assertSame([false, 'wallet_eligibility_unverified', false, 'wallet_eligibility_unverified'], $reasons());
+
+        // Checked for another storefront domain.
+        $this->verifiedWallets('USD');
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update(['base_url' => 'https://new-shop.example.test']);
+        $this->assertSame([false, 'wallet_eligibility_unverified', false, 'wallet_eligibility_unverified'], $reasons());
+
+        // No storefront URL at all.
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update(['base_url' => null]);
+        $this->assertSame([false, 'storefront_domain_missing', false, 'storefront_domain_missing'], $reasons());
+
+        // Verified again, but the merchant switched the Stripe provider off for Apple Pay.
+        $this->verifiedWallets('USD');
+        StorePaymentMethodProvider::forStore(self::STORE_ID)->where('method_code', 'apple_pay')->update(['is_enabled' => false]);
+        $this->assertSame([false, 'wallet_provider_disabled', true, null], $reasons());
+
+        // Switched off in the Stripe settings themselves.
+        StorePaymentMethodProvider::forStore(self::STORE_ID)->where('method_code', 'apple_pay')->update(['is_enabled' => true]);
+        $method = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->firstOrFail();
+        $configuration = $method->configuration;
+        $configuration['currencySettings']['USD']['payment_methods']['google_pay'] = false;
+        $method->configuration = $configuration;
+        $method->save();
+        $row = $connection();
+        $rowConfiguration = $row->configuration;
+        $rowConfiguration['payment_methods']['google_pay'] = false;
+        $row->configuration = $rowConfiguration;
+        $row->save();
+        $this->assertSame([true, null, false, 'wallet_disabled_in_settings'], $reasons());
+
+        // Card payments inactive: the account cannot charge, so Stripe itself is withheld.
+        $row = $connection();
+        $status = $row->account_status;
+        $status['cardPayments'] = 'inactive';
+        $row->account_status = $status;
+        $row->save();
+        $this->assertNotContains('stripe', array_column($this->storefrontStripe('USD', 'US')->json('data.paymentMethods'), 'methodCode'));
+    }
+
+    /** A Payment Method Configuration with the wallet off keeps it off. */
+    public function test_wallet_turned_off_in_the_payment_method_configuration_is_unavailable(): void
+    {
+        $this->assertSame(
+            ['available' => false, 'reason' => 'disabled_in_payment_method_configuration'],
+            \App\Services\StripeWalletEligibilityService::availability('applePay', true, false, [
+                'chargesEnabled' => true, 'cardPayments' => 'active',
+                'wallets' => [
+                    'domain' => 'shop.example.test', 'domainChecked' => true, 'domainId' => 'pmd_1', 'domainEnabled' => true,
+                    'applePay' => ['status' => 'active'], 'googlePay' => ['status' => 'active'],
+                    'paymentMethodConfiguration' => ['id' => 'pmc_123', 'applePay' => false, 'googlePay' => true],
+                ],
+            ], 'shop.example.test', 'pmc_123')
+        );
+        $this->assertSame(
+            ['available' => true, 'reason' => null],
+            \App\Services\StripeWalletEligibilityService::availability('googlePay', true, false, [
+                'chargesEnabled' => true, 'cardPayments' => 'active',
+                'wallets' => [
+                    'domain' => 'shop.example.test', 'domainChecked' => true, 'domainId' => 'pmd_1', 'domainEnabled' => true,
+                    'applePay' => ['status' => 'active'], 'googlePay' => ['status' => 'active'],
+                    'paymentMethodConfiguration' => ['id' => 'pmc_123', 'applePay' => false, 'googlePay' => true],
+                ],
+            ], 'shop.example.test', 'pmc_123')
+        );
+        // Legacy platform mode cannot be verified from the store's records.
+        $this->assertSame(
+            ['available' => false, 'reason' => 'wallet_eligibility_unverified'],
+            \App\Services\StripeWalletEligibilityService::availability('applePay', true, true, null, 'shop.example.test', null)
+        );
+    }
+
+    /**
+     * The status refresh reads the domain registration and wallet status
+     * from the connected account (read-only) and the storefront follows it.
+     * The merchant's explicit registration registers the storefront domain
+     * on that connected account.
+     */
+    public function test_refresh_and_domain_registration_record_wallet_eligibility_on_the_connected_account(): void
+    {
+        $this->suppliedRecordsStore(true);
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+        $row = \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->firstOrFail();
+        $status = $row->account_status;
+        unset($status['wallets']);
+        $row->account_status = $status;
+        $row->save();
+
+        $account = [
+            'id' => 'acct_usd_supplied', 'object' => 'account', 'type' => 'standard', 'country' => 'US',
+            'default_currency' => 'usd', 'charges_enabled' => true, 'payouts_enabled' => true, 'details_submitted' => true,
+            'capabilities' => ['card_payments' => 'active', 'link_payments' => 'active'],
+            'requirements' => ['currently_due' => [], 'past_due' => [], 'eventually_due' => [], 'pending_verification' => []],
+        ];
+        $domain = fn (string $apple, string $google) => [
+            'id' => 'pmd_shop', 'object' => 'payment_method_domain', 'domain_name' => 'shop.example.test', 'enabled' => true,
+            'apple_pay' => ['status' => $apple] + ($apple === 'active' ? [] : ['status_details' => ['error_message' => 'Apple Pay verification failed']]),
+            'google_pay' => ['status' => $google],
+            'link' => ['status' => 'active'], 'paypal' => ['status' => 'inactive'], 'amazon_pay' => ['status' => 'inactive'], 'klarna' => ['status' => 'inactive'],
+            'livemode' => false, 'created' => 1,
+        ];
+        $this->stripeApi
+            ->on('GET', '/v1/accounts/acct_usd_supplied', $account)
+            ->on('GET', '/v1/country_specs/US', ['id' => 'US', 'object' => 'country_spec', 'supported_payment_currencies' => ['usd']])
+            ->on('GET', '/v1/payment_method_domains', ['object' => 'list', 'data' => [], 'has_more' => false, 'url' => '/v1/payment_method_domains']);
+
+        // Not registered yet: both wallets off, with the reason.
+        $this->dashboard()->postJson('/api/dashboard/stripe/connect/refresh-status', ['currency' => 'USD'], $headers)
+            ->assertOk()
+            ->assertJsonPath('data.walletEligibility.domain', 'shop.example.test')
+            ->assertJsonPath('data.walletEligibility.domainRegistered', false)
+            ->assertJsonPath('data.walletEligibility.applePay.eligible', false)
+            ->assertJsonPath('data.walletEligibility.applePay.unavailableReason', 'payment_method_domain_not_registered');
+        $this->storefrontStripe('USD', 'US')
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.applePay', false)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptionReasons.applePay', 'payment_method_domain_not_registered');
+
+        // The merchant registers the domain: created on the CONNECTED account.
+        $this->stripeApi->on('POST', '/v1/payment_method_domains', $domain('inactive', 'active'));
+        $this->dashboard()->postJson('/api/dashboard/stripe/connect/wallet-domain', ['currency' => 'USD'], $headers)
+            ->assertOk()
+            ->assertJsonPath('data.walletEligibility.domainRegistered', true)
+            ->assertJsonPath('data.walletEligibility.applePay.eligible', false)
+            ->assertJsonPath('data.walletEligibility.applePay.unavailableReason', 'payment_method_domain_inactive')
+            ->assertJsonPath('data.walletEligibility.applePay.stripeMessage', 'Apple Pay verification failed')
+            ->assertJsonPath('data.walletEligibility.googlePay.eligible', true)
+            ->assertDontSee('sk_test_platform');
+        $creations = array_keys(array_filter($this->stripeApi->requests, fn ($r) => $r['method'] === 'POST' && $r['path'] === '/v1/payment_method_domains'));
+        $this->assertCount(1, $creations);
+        $this->assertSame('acct_usd_supplied', $this->stripeApi->stripeAccountHeaderFor($creations[0]));
+        $this->assertSame('shop.example.test', $this->stripeApi->requests[$creations[0]]['params']['domain_name']);
+        $this->storefrontStripe('USD', 'US')
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.applePay', false)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.googlePay', true);
+
+        // Stripe verifies Apple Pay; a later refresh picks it up (read-only).
+        $this->stripeApi->on('GET', '/v1/payment_method_domains', ['object' => 'list', 'data' => [$domain('active', 'active')], 'has_more' => false, 'url' => '/v1/payment_method_domains']);
+        $this->dashboard()->postJson('/api/dashboard/stripe/connect/refresh-status', ['currency' => 'USD'], $headers)
+            ->assertOk()->assertJsonPath('data.walletEligibility.applePay.eligible', true);
+        $this->assertCount(1, array_filter($this->stripeApi->requests, fn ($r) => $r['method'] === 'POST' && $r['path'] === '/v1/payment_method_domains'));
+        $this->storefrontStripe('USD', 'US')
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.applePay', true)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.googlePay', true);
+
+        // account.updated carries no domain data: the wallet check is kept.
+        app(\App\Services\StripeCurrencyConnectionService::class)->recordAccountStatus(
+            self::STORE_ID,
+            'acct_usd_supplied',
+            app(\App\Services\StripeAccountStatusService::class)->fromAccountObject(\Stripe\Account::constructFrom($account), null)
+        );
+        $this->storefrontStripe('USD', 'US')->assertJsonPath('data.paymentMethods.0.paymentOptions.applePay', true);
+    }
+
+    /**
+     * Both dashboard endpoints resolve Stripe the same way: same stored
+     * configuration (test mode from the connection), same connection, same
+     * storefront availability and reasons. Neither GET changes the saved
+     * settings.
+     */
+    public function test_both_dashboard_stripe_endpoints_return_the_same_settings_and_availability(): void
+    {
+        $this->suppliedRecordsStore(true);
+        // A stale stored test_mode flag: the live/test mode is the connection's.
+        $method = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->firstOrFail();
+        $configuration = $method->configuration;
+        $configuration['currencySettings']['USD']['test_mode'] = false;
+        $method->configuration = $configuration;
+        $method->save();
+        $row = \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->firstOrFail();
+        $rowConfiguration = $row->configuration;
+        $rowConfiguration['test_mode'] = false;
+        $row->configuration = $rowConfiguration;
+        $row->save();
+        // Apple Pay not yet verified on the domain.
+        $status = $row->account_status;
+        $status['wallets']['applePay'] = ['status' => 'inactive', 'error' => null];
+        $row->account_status = $status;
+        $row->save();
+        $storedBefore = [
+            StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->value('configuration'),
+            \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->value('configuration'),
+        ];
+
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+        $configurationEndpoint = $this->dashboard()->getJson('/api/dashboard/payment-settings/stripe/configuration?currency=USD', $headers)
+            ->assertOk()->json('data');
+        $listing = collect($this->dashboard()->getJson('/api/dashboard/payment-settings?currency=USD', $headers)
+            ->assertOk()->json('data.online'))->firstWhere('methodCode', 'stripe');
+
+        $this->assertNotNull($listing);
+        $this->assertSame($configurationEndpoint['configuration'], $listing['configuration']);
+        $this->assertTrue($listing['configuration']['testMode']);
+        $this->assertTrue($listing['configuration']['paymentMethods']['applePay']);
+        $this->assertSame($configurationEndpoint['storefrontAvailability'], $listing['storefrontAvailability']);
+        $this->assertFalse($listing['storefrontAvailability']['paymentOptions']['applePay']);
+        $this->assertSame('payment_method_domain_inactive', $listing['storefrontAvailability']['paymentOptionReasons']['applePay']);
+        $this->assertTrue($listing['storefrontAvailability']['paymentOptions']['googlePay']);
+        foreach (['connected', 'accountId', 'livemode', 'connectionType', 'error'] as $key) {
+            $this->assertSame($configurationEndpoint['connection'][$key], $listing['connection'][$key], $key);
+        }
+        $this->assertSame($configurationEndpoint['isEnabled'], $listing['isEnabled']);
+        $this->assertSame($configurationEndpoint['isConfigured'], $listing['isConfigured']);
+        // Availability is reported, never written into the saved settings.
+        $this->assertSame($storedBefore, [
+            StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->value('configuration'),
+            \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->value('configuration'),
+        ]);
+    }
+
     /**
      * The tenant's records as reported: COD and Stripe both keep
      * per-currency state in configuration.currencySettings (USD and EUR).
@@ -1995,6 +2272,9 @@ class StorefrontPaymentMethodsTest extends TestCase
         ]], [], null, ['*']);
         if ($dynamic) {
             $this->currencyConnection('USD', 'acct_usd_supplied', true, true, $usdStripe);
+            // Apple Pay / Google Pay are offered only when verified on the
+            // account for the storefront domain.
+            $this->verifiedWallets('USD');
         }
         foreach (['apple_pay', 'google_pay'] as $wallet) {
             StorePaymentMethodProvider::create([
@@ -4281,6 +4561,27 @@ class StorefrontPaymentMethodsTest extends TestCase
             'chargesEnabled' => true, 'cardPayments' => 'active', 'linkPayments' => 'active',
             'supportedCurrencies' => [strtoupper($currency)], 'verifiedAt' => now()->toIso8601String(),
         ];
+    }
+
+    /**
+     * The storefront domain registered on the currency's account with Apple
+     * Pay and Google Pay active (StripeWalletEligibilityService snapshot).
+     */
+    private function verifiedWallets(string $currency, string $applePay = 'active', string $googlePay = 'active', string $domain = 'shop.example.test'): void
+    {
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)
+            ->update(['base_url' => 'https://' . $domain]);
+        $connection = \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency($currency)->firstOrFail();
+        $status = $connection->account_status ?? [];
+        $status['wallets'] = [
+            'domain' => $domain, 'domainChecked' => true, 'domainId' => 'pmd_test_1', 'domainEnabled' => true,
+            'applePay' => ['status' => $applePay, 'error' => $applePay === 'active' ? null : 'Domain not verified'],
+            'googlePay' => ['status' => $googlePay, 'error' => null],
+            'paymentMethodConfiguration' => null,
+            'verifiedAt' => now()->toIso8601String(),
+        ];
+        $connection->account_status = $status;
+        $connection->save();
     }
 
     private function currencyConnection(string $currency, string $accountId, bool $enabled, bool $configured, array $configuration, bool $livemode = false): void

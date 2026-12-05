@@ -4918,12 +4918,19 @@ class OrderController extends Controller
                     }
                 }
             } elseif ($savedCardsShopper && $stripeCustomerId === null) {
-                // Signed-in shopper with saved cards on: always their own
-                // persistent Customer, so any card they save is reusable.
-                $stripeCustomerId = $stripeCustomers->ensureSavedCustomer((int) $storeId, (int) $storeShopper->id, [
-                    'email' => $storeShopper->email ?? $validated['email'],
-                    'name' => trim(($validated['firstName'] ?? '') . ' ' . ($validated['lastName'] ?? '')) ?: null,
-                ], $stripeOptions);
+                // Signed-in shopper with saved cards on: their own persistent
+                // Customer, described with their account details (never
+                // the name typed for this order's shipping).
+                $accountDetails = \App\Services\StripeCheckoutCustomers::accountDetails($storeShopper, $validated);
+                if ($saveStripePaymentMethod
+                    || ($stripeSettings['settings']['createCustomerOnPaymentAttempt'] ?? false)) {
+                    // Saving a card needs a Customer; otherwise only when
+                    // the store asks for a Customer on every payment attempt.
+                    $stripeCustomerId = $stripeCustomers->ensureSavedCustomer((int) $storeId, (int) $storeShopper->id, $accountDetails, $stripeOptions);
+                } else {
+                    // Reuse the shopper's existing Customer, never create one.
+                    $stripeCustomerId = $stripeCustomers->existingSavedCustomer((int) $storeId, (int) $storeShopper->id, $accountDetails, $stripeOptions);
+                }
             }
             } // end PaymentIntent-only customer handling
             } // end Stripe-only checks
@@ -5232,6 +5239,17 @@ class OrderController extends Controller
             // client's (ECOMAPI-05); the check above only rejects a client
             // that displayed a different total.
             $totalAmountFromPayload = $calculatedTotal;
+
+            // What Stripe shows for this order: products, shipping and
+            // discount from the calculation above, only when they add up
+            // exactly to the amount charged (StripeOrderSummary).
+            $stripeSummaryLines = $isOfflinePayment ? null : \App\Services\StripeOrderSummary::lines(
+                $calculationItems,
+                (float) (!empty($validated['isMultiAddress']) ? ($multiShipping ?? 0) : ($shippingCost ?? 0)),
+                (float) $convertedDiscount + (float) $manualDiscount,
+                (int) $calculatedCents,
+                $currency
+            );
             // ===== AMOUNT VERIFICATION END =====
 
             if ($this->checkoutSessionStage === 'quote') {
@@ -5256,6 +5274,10 @@ class OrderController extends Controller
                         ? $validated['email']
                         : null,
                     'createCustomer' => $settingsActive && ($stripeSettings['settings']['createCustomerOnPaymentAttempt'] ?? false),
+                    // Products and shipping as separate lines (null: one
+                    // order line, e.g. when a discount applies).
+                    'lineItems' => \App\Services\StripeOrderSummary::checkoutSessionLineItems($stripeSummaryLines, (string) $currencyCode),
+                    'customerType' => $currentUser?->id ? 'registered' : 'guest',
                     'stripeOptions' => $stripeOptions,
                     'livemode' => $stripeConnectEnabled
                         ? (bool) ($stripeCurrencyConnection['livemode'] ?? false)
@@ -5611,10 +5633,19 @@ class OrderController extends Controller
                 && !$savedCardsShopper
                 && $stripeSettings['active']
                 && ($stripeSettings['settings']['createCustomerOnPaymentAttempt'] ?? false)) {
-                $stripeCustomerId = $stripeCustomers->createAttemptCustomer([
-                    'email' => $validated['email'],
-                    'name' => $stripeCustomerName,
+                // A signed-in shopper is described by their account; a guest
+                // by the details entered at checkout.
+                $attemptDetails = $currentUser && (int) ($currentUser->store_id ?? 0) === (int) $storeId
+                    && (int) ($currentUser->userRole ?? 0) === 2
+                    ? \App\Services\StripeCheckoutCustomers::accountDetails($currentUser, $validated)
+                    : [
+                        'email' => $validated['email'],
+                        'name' => $stripeCustomerName,
+                        'phone' => $validated['phone'] ?? null,
+                    ];
+                $stripeCustomerId = $stripeCustomers->createAttemptCustomer($attemptDetails + [
                     'storeId' => (int) $storeId,
+                    'customerType' => $currentUser ? 'registered' : 'guest',
                 ], $stripeOptions, $this->scopedIdempotencyKey(
                     'customer_',
                     (int) $storeId,
@@ -5652,6 +5683,13 @@ class OrderController extends Controller
                 'statement_descriptor_suffix' => $stripeSettings['active']
                     ? ($stripeSettings['settings']['statementDescriptor'] ?? null)
                     : null,
+                // The order's shipping contact and itemized summary
+                // (products, shipping, discount) for the Stripe Dashboard.
+                'shipping' => \App\Services\StripeOrderSummary::shipping($validated),
+                'amount_details' => \App\Services\StripeOrderSummary::amountDetails(
+                    $stripeSummaryLines,
+                    \App\Services\StripeOrderSummary::shipping($validated)
+                ),
             ], fn ($value) => $value !== null);
 
             $intent = $connectedStripe->createPaymentIntent($intentParameters + [
@@ -5664,6 +5702,8 @@ class OrderController extends Controller
                     'coupon_id'    => $validated['coupon']['id'] ?? null,
                     // Binds the intent to this store for 3DS resubmission.
                     'store_id'     => $storeId,
+                    'customerType' => $currentUser?->id ? 'registered' : 'guest',
+                    'checkoutType' => 'storefront',
                 ],
             ], array_merge($stripeOptions, [
                 // ECOMAPI-20: scoped to store + shopper; no random fallback.
@@ -5958,12 +5998,21 @@ class OrderController extends Controller
             $checkoutTransactionOpen = false;
 
             // The intent was created before the number existed; record it on
-            // the intent for reconciliation in Stripe. Best effort.
+            // the intent for reconciliation in Stripe ("Order #0108", the
+            // public order number, never orders.id). Best effort.
             if (!$isOfflinePayment) {
             try {
-                \Stripe\PaymentIntent::update($paymentIntentId, [
-                    'metadata' => ['order_number' => (string) $generatedOrderNumber],
-                ], $stripeOptions);
+                \Stripe\PaymentIntent::update($paymentIntentId, array_filter([
+                    'description' => \App\Services\StripeOrderSummary::description((string) $generatedOrderNumber),
+                    'metadata' => \App\Services\StripeOrderSummary::metadata(
+                        (int) $storeId,
+                        (string) $generatedOrderNumber,
+                        $currentUser?->id ? (int) $currentUser->id : null,
+                        isset($customer) && $customer?->id ? (int) $customer->id : null,
+                        (string) $currencyCode,
+                        $this->checkoutSessionStage === 'complete' ? 'checkout_session' : 'storefront'
+                    ),
+                ], fn ($value) => $value !== null), $stripeOptions);
             } catch (\Throwable $metadataException) {
                 Log::warning('Could not add the order number to the Stripe PaymentIntent.', [
                     'payment_intent_id' => $paymentIntentId,

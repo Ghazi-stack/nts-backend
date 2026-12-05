@@ -992,6 +992,9 @@ Route::prefix('dashboard')->middleware([
             // Per-currency Stripe account overview and capability refresh.
             Route::get('/currencies', 'currencies');
             Route::post('/refresh-status', 'refreshStatus');
+            // Apple Pay / Google Pay: register the storefront domain on the
+            // currency's connected account (explicit merchant action).
+            Route::post('/wallet-domain', 'registerWalletDomain');
 
             Route::post('/disconnect', 'disconnect');
         });

@@ -535,6 +535,11 @@ class StripeCurrencyConnectionService
                     && ($previous['country'] ?? null) === ($status['country'] ?? null)) {
                     $status['supportedCurrencies'] = $previous['supportedCurrencies'] ?? null;
                 }
+                // account.updated carries no wallet/domain data: keep the
+                // last wallet eligibility check (StripeWalletEligibilityService).
+                if (!array_key_exists('wallets', $status) && isset($previous['wallets'])) {
+                    $status['wallets'] = $previous['wallets'];
+                }
                 $connection->account_status = $status;
                 $connection->save();
                 $updated++;

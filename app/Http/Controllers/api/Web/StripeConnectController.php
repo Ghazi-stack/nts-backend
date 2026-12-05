@@ -908,7 +908,9 @@ class StripeConnectController extends Controller
             }
 
             $status = app(\App\Services\StripeAccountStatusService::class)
-                ->fetch($connection['stripeAccountId'], $connection['environment']);
+                ->fetch($connection['stripeAccountId'], $connection['environment'], [
+                    'storeId' => (int) $storeId, 'currency' => $currency,
+                ]);
             \App\Models\StoreStripeCurrencyConnection::forStore((int) $storeId)
                 ->forCurrency($currency)
                 ->where('stripe_account_id', $connection['stripeAccountId'])
@@ -938,6 +940,9 @@ class StripeConnectController extends Controller
                         ? in_array($currency, $status['supportedCurrencies'], true)
                         : null,
                     'verifiedAt' => $status['verifiedAt'],
+                    // Apple Pay / Google Pay: storefront domain registration
+                    // and wallet status on this account (no credentials).
+                    'walletEligibility' => $this->walletEligibilityData((int) $storeId, $currency, $status),
                 ],
             ]);
         } catch (RuntimeException $e) {
@@ -951,6 +956,133 @@ class StripeConnectController extends Controller
 
             return response()->json(['status' => false, 'message' => 'Unable to refresh the Stripe account status.'], 502);
         }
+    }
+
+    /**
+     * POST /stripe/connect/wallet-domain { currency }
+     *
+     * Register the storefront domain (stores.base_url) for Apple Pay and
+     * Google Pay on the Stripe account connected for this currency (direct
+     * charges need it on the connected account), then record the result.
+     * Only this explicit merchant action writes to the Stripe account.
+     */
+    public function registerWalletDomain(Request $request)
+    {
+        $validator = \Illuminate\Support\Facades\Validator::make($request->all(), [
+            'currency' => ['required', 'string', 'size:3', 'alpha'],
+        ]);
+        if ($validator->fails()) {
+            return response()->json(['status' => false, 'message' => 'A valid currency is required.', 'errors' => $validator->errors()], 422);
+        }
+
+        $storeId = $this->requestStoreId($request);
+        if (!$storeId) {
+            return response()->json(['status' => false, 'message' => 'Store not selected.'], 400);
+        }
+        $currency = strtoupper($request->input('currency'));
+
+        $domain = \App\Services\StripeWalletEligibilityService::storefrontDomain((int) $storeId);
+        if ($domain === null) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Set the storefront URL for this store before registering it for Apple Pay and Google Pay.',
+                'unavailableReason' => 'storefront_domain_missing',
+            ], 422);
+        }
+
+        try {
+            $connection = app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve((int) $storeId, $currency);
+            if (!$connection || empty($connection['isConnected']) || !empty($connection['legacy'])) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'No currency-specific Stripe connection exists for this currency.',
+                ], 422);
+            }
+            $secret = config("services.stripe.connect.{$connection['environment']}.secret");
+            if (!is_string($secret) || $secret === '') {
+                return response()->json(['status' => false, 'message' => 'Stripe is not configured for this environment.'], 422);
+            }
+
+            $wallets = app(\App\Services\StripeWalletEligibilityService::class)->registerDomain(
+                new \Stripe\StripeClient($secret),
+                (string) $connection['stripeAccountId'],
+                $domain,
+                \App\Services\StripeWalletEligibilityService::paymentMethodConfigurationFor((int) $storeId, $currency)
+            );
+
+            $record = \App\Models\StoreStripeCurrencyConnection::forStore((int) $storeId)
+                ->forCurrency($currency)
+                ->where('stripe_account_id', $connection['stripeAccountId'])
+                ->first();
+            $status = is_array($record?->account_status) ? $record->account_status : [];
+            $status['wallets'] = $wallets;
+            $record?->update(['account_status' => $status]);
+
+            Log::info('Stripe wallet domain registered', [
+                'store_id' => $storeId,
+                'currency' => $currency,
+                'stripe_account_id' => $connection['stripeAccountId'],
+                'domain' => $domain,
+                'apple_pay_status' => $wallets['applePay']['status'] ?? null,
+                'google_pay_status' => $wallets['googlePay']['status'] ?? null,
+            ]);
+
+            return response()->json([
+                'status' => true,
+                'data' => [
+                    'currency' => $currency,
+                    'walletEligibility' => $this->walletEligibilityData((int) $storeId, $currency, $status),
+                ],
+            ]);
+        } catch (\Stripe\Exception\ApiErrorException $e) {
+            Log::warning('Stripe wallet domain registration failed', [
+                'store_id' => $storeId,
+                'currency' => $currency,
+                'domain' => $domain,
+                'stripe_error_code' => $e->getStripeCode(),
+            ]);
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Stripe could not register the storefront domain: ' . $e->getMessage(),
+            ], 422);
+        } catch (\Throwable $e) {
+            Log::error('Stripe wallet domain registration failed', [
+                'store_id' => $storeId,
+                'currency' => $currency,
+                'exception_type' => get_class($e),
+            ]);
+
+            return response()->json(['status' => false, 'message' => 'Unable to register the storefront domain with Stripe.'], 502);
+        }
+    }
+
+    /**
+     * Wallet eligibility for the dashboard: the recorded domain check and
+     * whether the account can serve each wallet (whatever the switch says).
+     */
+    private function walletEligibilityData(int $storeId, string $currency, array $status): array
+    {
+        $domain = \App\Services\StripeWalletEligibilityService::storefrontDomain($storeId);
+        $pmc = \App\Services\StripeWalletEligibilityService::paymentMethodConfigurationFor($storeId, $currency);
+        $wallets = $status['wallets'] ?? null;
+        $result = [
+            'domain' => $domain,
+            'domainRegistered' => is_array($wallets) && !empty($wallets['domainId']) && ($wallets['domain'] ?? null) === $domain,
+            'domainEnabled' => (bool) ($wallets['domainEnabled'] ?? false),
+            'verifiedAt' => $wallets['verifiedAt'] ?? null,
+        ];
+        foreach (['applePay', 'googlePay'] as $wallet) {
+            $check = \App\Services\StripeWalletEligibilityService::availability($wallet, true, false, $status, $domain, $pmc);
+            $result[$wallet] = [
+                'eligible' => $check['available'],
+                'unavailableReason' => $check['reason'],
+                'domainStatus' => $wallets[$wallet]['status'] ?? null,
+                'stripeMessage' => $wallets[$wallet]['error'] ?? null,
+            ];
+        }
+
+        return $result;
     }
 
     /**

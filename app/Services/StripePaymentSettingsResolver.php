@@ -126,6 +126,23 @@ class StripePaymentSettingsResolver
             $platformMode,
             $connection['accountStatus'] ?? null
         );
+        // Apple Pay and Google Pay: switched on in the settings AND verified
+        // usable on the charging account for the storefront domain.
+        $paymentMethodConfigurationId = self::paymentMethodConfigurationId(
+            $configuration['payment_method_configuration_id'] ?? null
+        );
+        $storefrontDomain = StripeWalletEligibilityService::storefrontDomain($storeId);
+        $wallets = [];
+        foreach (StripeWalletEligibilityService::WALLETS as $walletKey => $walletCode) {
+            $wallets[$walletKey] = StripeWalletEligibilityService::availability(
+                $walletKey,
+                (bool) ($paymentMethods[$walletCode] ?? false),
+                $platformMode,
+                $connection['accountStatus'] ?? null,
+                $storefrontDomain,
+                $paymentMethodConfigurationId
+            );
+        }
         $adaptivePricing = self::adaptivePricingAvailability(
             (bool) ($configuration['adaptive_pricing_enabled'] ?? false),
             $transactionType
@@ -144,6 +161,10 @@ class StripePaymentSettingsResolver
                 'linkUnavailableReason' => $link['reason'],
                 'adaptivePricing' => $adaptivePricing['available'],
                 'adaptivePricingUnavailableReason' => $adaptivePricing['reason'],
+                'applePay' => $wallets['applePay']['available'],
+                'applePayUnavailableReason' => $wallets['applePay']['reason'],
+                'googlePay' => $wallets['googlePay']['available'],
+                'googlePayUnavailableReason' => $wallets['googlePay']['reason'],
             ],
             'settings' => [
                 'transactionType' => $transactionType,
@@ -169,9 +190,7 @@ class StripePaymentSettingsResolver
                 'savedCardsEnabled' => (bool) (
                     $configuration['saved_cards_enabled'] ?? false
                 ),
-                'paymentMethodConfigurationId' => self::paymentMethodConfigurationId(
-                    $configuration['payment_method_configuration_id'] ?? null
-                ),
+                'paymentMethodConfigurationId' => $paymentMethodConfigurationId,
                 'paymentMethods' => [
                     'card' => (bool) ($paymentMethods['card'] ?? true),
                     'applePay' => (bool) ($paymentMethods['apple_pay'] ?? false),

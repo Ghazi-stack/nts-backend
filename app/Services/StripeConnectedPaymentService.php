@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use Illuminate\Support\Facades\Log;
 use RuntimeException;
 use Stripe\Exception\InvalidRequestException;
 use Stripe\PaymentIntent;
@@ -59,7 +60,27 @@ class StripeConnectedPaymentService
     {
         $this->requireConnectedAccount($stripeOptions);
 
-        $intent = PaymentIntent::create($parameters, $stripeOptions);
+        try {
+            $intent = PaymentIntent::create($parameters, $stripeOptions);
+        } catch (\Stripe\Exception\InvalidRequestException $e) {
+            // The itemized summary is informational: an account or API
+            // version that rejects amount_details must never block the
+            // payment. Stripe created nothing for the rejected request, so
+            // it is sent once more without it (under its own key).
+            $param = (string) $e->getStripeParam();
+            if (!isset($parameters['amount_details']) || !str_starts_with($param, 'amount_details')) {
+                throw $e;
+            }
+            Log::warning('Stripe rejected the PaymentIntent order summary; charging without it.', [
+                'stripe_param' => $param,
+                'stripe_account' => $stripeOptions['stripe_account'] ?? null,
+            ]);
+            unset($parameters['amount_details']);
+            if (isset($stripeOptions['idempotency_key'])) {
+                $stripeOptions['idempotency_key'] .= '_nosummary';
+            }
+            $intent = PaymentIntent::create($parameters, $stripeOptions);
+        }
 
         // A retried Idempotency-Key replays Stripe's original response,
         // which can be stale (e.g. still requires_action after 3D Secure, or

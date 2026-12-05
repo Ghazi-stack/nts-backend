@@ -1131,10 +1131,19 @@ class PaymentSettingsService
             $record = $records->get($providerCode);
 
             $connected = false;
+            // Nothing set the stored is_available flag (it defaults to false
+            // and no eligibility check wrote it), so wallets could never be
+            // enabled. For Stripe it is now the real eligibility check of the
+            // default currency's account (StripeWalletEligibilityService).
+            $available = (bool) ($record?->is_available ?? false);
+            $unavailableReason = $available ? null : 'wallet_eligibility_unverified';
 
             if ($providerCode === 'stripe') {
                 $status = $this->getStripeConnectionStatus($storeId);
                 $connected = $status['connected'];
+                $eligibility = $this->stripeWalletEligibility($storeId, $methodCode);
+                $available = $connected && $eligibility['available'];
+                $unavailableReason = $connected ? $eligibility['reason'] : 'not_connected';
             }
 
             // PayPal remains disconnected until its connection flow
@@ -1146,13 +1155,44 @@ class PaymentSettingsService
             $result[] = [
                 'providerCode' => $providerCode,
                 'isEnabled' => (bool) ($record?->is_enabled ?? false),
-                'isAvailable' => (bool) ($record?->is_available ?? false),
+                'isAvailable' => $available,
+                'unavailableReason' => $available ? null : $unavailableReason,
                 'isConnected' => $connected,
                 'configuration' => $record?->configuration ?? [],
             ];
         }
 
         return $result;
+    }
+
+    /**
+     * Apple Pay / Google Pay eligibility of the Stripe account connected for
+     * the store's default currency, regardless of the wallet switch.
+     *
+     * @return array{available: bool, reason: ?string}
+     */
+    private function stripeWalletEligibility(int $storeId, string $methodCode): array
+    {
+        $walletKey = $methodCode === 'apple_pay' ? 'applePay' : 'googlePay';
+        $platformMode = !StripeConnectAccountResolver::connectEnabled();
+        $currency = app(StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
+        $accountStatus = null;
+        if (!$platformMode && $currency) {
+            try {
+                $accountStatus = app(StripeCurrencyConnectionResolver::class)->resolve($storeId, $currency)['accountStatus'] ?? null;
+            } catch (\RuntimeException) {
+                return ['available' => false, 'reason' => 'stripe_currency_connection_inconsistent'];
+            }
+        }
+
+        return StripeWalletEligibilityService::availability(
+            $walletKey,
+            true,
+            $platformMode,
+            $accountStatus,
+            StripeWalletEligibilityService::storefrontDomain($storeId),
+            $currency ? StripeWalletEligibilityService::paymentMethodConfigurationFor($storeId, $currency) : null
+        );
     }
 
     public function enableWalletProvider(
@@ -1195,12 +1235,17 @@ class PaymentSettingsService
                 ->first();
 
             if (!$record) {
-                throw new RuntimeException(
-                    'Wallet provider record not found. Initialize the provider record first.'
-                );
+                // No provider row was ever created for wallets: the first
+                // enable creates it once the provider passed the checks above.
+                $record = new StorePaymentMethodProvider([
+                    'store_id' => $storeId,
+                    'method_code' => $methodCode,
+                    'provider_code' => $providerCode,
+                ]);
             }
 
             $record->is_enabled = true;
+            $record->is_available = true;
             $record->save();
 
             return $record->fresh();
@@ -1381,6 +1426,53 @@ class PaymentSettingsService
      *
      * Dynamic settings remain inactive until the feature flag is enabled.
      */
+    /**
+     * The Stripe settings shown by the dashboard, resolved once for both
+     * GET /payment-settings and GET /payment-settings/stripe/configuration:
+     * the stored configuration over the defaults (snake_case, as stored),
+     * the currency's connection, and test mode taken from that connection
+     * (Stripe's OAuth connection decides the mode, not a stored flag).
+     * Read-only: nothing stored is changed.
+     *
+     * @return array{effective: array, configuration: array, connection: ?array, connectionError: ?string, connectionCurrency: ?string}
+     */
+    public function stripeDashboardSettings(StorePaymentMethod $method, ?string $currency): array
+    {
+        $currency = $currency !== null ? strtoupper(trim($currency)) : null;
+        $storeId = (int) $method->store_id;
+        $effective = $this->getEffectiveSettings($method, $currency);
+        $configuration = array_replace_recursive(
+            config('stripe_payment.defaults', []),
+            $effective['configuration'] ?? []
+        );
+
+        $connectionCurrency = $currency ?? app(StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
+        $connection = null;
+        $connectionError = null;
+        try {
+            $connection = $connectionCurrency !== null
+                ? app(StripeCurrencyConnectionResolver::class)->resolve($storeId, $connectionCurrency)
+                : null;
+        } catch (\RuntimeException) {
+            // Inconsistent tenant/central records (logged by
+            // getEffectiveSettings): reported as not connected.
+            $connectionError = 'connection_inconsistent';
+        }
+
+        $credentials = $connection['credentials'] ?? [];
+        if (array_key_exists('livemode', $credentials)) {
+            $configuration['test_mode'] = !(bool) $credentials['livemode'];
+        }
+
+        return [
+            'effective' => $effective,
+            'configuration' => $configuration,
+            'connection' => $connection,
+            'connectionError' => $connectionError,
+            'connectionCurrency' => $connectionCurrency,
+        ];
+    }
+
     public function getResolvedStripeSettings(
         int $storeId,
         ?string $currency = null

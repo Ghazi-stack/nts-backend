@@ -54,23 +54,21 @@ class StripeCheckoutSessionService
             'capture_method' => $quote['captureMethod'] === 'manual' ? 'manual' : null,
             'statement_descriptor_suffix' => $quote['statementDescriptor'] ?: null,
             'receipt_email' => $quote['receiptEmail'] ?: null,
-            'metadata' => [
+            'metadata' => array_filter([
                 'storeId' => (string) $quote['storeId'],
                 'pendingCheckoutId' => $pending->reference,
-            ],
+                'customerType' => $quote['customerType'] ?? null,
+                'checkoutType' => 'checkout_session',
+            ], fn ($value) => $value !== null),
         ], fn ($value) => $value !== null);
 
         $parameters = array_filter([
             'ui_mode' => 'elements',
             'mode' => 'payment',
-            'line_items' => [[
-                'price_data' => [
-                    'currency' => strtolower($quote['currency']),
-                    'unit_amount' => $quote['amount'],
-                    'product_data' => ['name' => $quote['productName']],
-                ],
-                'quantity' => 1,
-            ]],
+            // Each product and the shipping as their own lines when they add
+            // up exactly to the quoted amount (StripeOrderSummary); otherwise
+            // one line for the whole order.
+            'line_items' => $this->lineItems($quote),
             // No customer_email: the storefront sets it with
             // checkout.updateEmail, which is what lets Link recognise a
             // returning shopper.
@@ -81,10 +79,12 @@ class StripeCheckoutSessionService
             'customer_creation' => $quote['createCustomer'] ? 'always' : null,
             'return_url' => $quote['returnUrl'],
             'payment_intent_data' => $paymentIntentData,
-            'metadata' => [
+            'metadata' => array_filter([
                 'storeId' => (string) $quote['storeId'],
                 'pendingCheckoutId' => $pending->reference,
-            ],
+                'customerType' => $quote['customerType'] ?? null,
+                'checkoutType' => 'checkout_session',
+            ], fn ($value) => $value !== null),
         ], fn ($value) => $value !== null);
 
         try {
@@ -269,5 +269,32 @@ class StripeCheckoutSessionService
         }
 
         return $excluded;
+    }
+
+    /**
+     * The quote's itemized lines, used only when they total the quoted
+     * amount exactly; otherwise the single order line.
+     */
+    private function lineItems(array $quote): array
+    {
+        $items = $quote['lineItems'] ?? null;
+        if (is_array($items) && $items !== []) {
+            $total = 0;
+            foreach ($items as $item) {
+                $total += (int) ($item['price_data']['unit_amount'] ?? 0) * (int) ($item['quantity'] ?? 0);
+            }
+            if ($total === (int) $quote['amount']) {
+                return $items;
+            }
+        }
+
+        return [[
+            'price_data' => [
+                'currency' => strtolower($quote['currency']),
+                'unit_amount' => $quote['amount'],
+                'product_data' => ['name' => $quote['productName']],
+            ],
+            'quantity' => 1,
+        ]];
     }
 }

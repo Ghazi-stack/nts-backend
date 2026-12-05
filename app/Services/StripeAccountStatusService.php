@@ -13,7 +13,12 @@ use Stripe\StripeClient;
  */
 class StripeAccountStatusService
 {
-    public function fetch(string $accountId, string $environment): array
+    /**
+     * @param  array{storeId: int, currency: string}|null  $walletContext  when given,
+     *         Apple Pay / Google Pay eligibility for the store's storefront domain is
+     *         read as well (StripeWalletEligibilityService) and kept under `wallets`.
+     */
+    public function fetch(string $accountId, string $environment, ?array $walletContext = null): array
     {
         $secret = config("services.stripe.connect.{$environment}.secret");
         if (!is_string($secret) || $secret === '') {
@@ -23,7 +28,18 @@ class StripeAccountStatusService
         $client = new StripeClient($secret);
         $account = $client->accounts->retrieve($accountId);
 
-        return $this->fromAccountObject($account, $this->supportedCurrencies($client, $account->country ?? null));
+        $status = $this->fromAccountObject($account, $this->supportedCurrencies($client, $account->country ?? null));
+
+        if ($walletContext !== null) {
+            $status['wallets'] = app(StripeWalletEligibilityService::class)->fetch(
+                $client,
+                $accountId,
+                StripeWalletEligibilityService::storefrontDomain((int) $walletContext['storeId']),
+                StripeWalletEligibilityService::paymentMethodConfigurationFor((int) $walletContext['storeId'], (string) $walletContext['currency'])
+            );
+        }
+
+        return $status;
     }
 
     /**

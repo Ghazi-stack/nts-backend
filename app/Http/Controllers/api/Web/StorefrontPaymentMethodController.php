@@ -5,6 +5,7 @@ namespace App\Http\Controllers\api\Web;
 use App\Http\Controllers\Controller;
 use App\Models\Currency;
 use App\Models\StorePaymentMethod;
+use App\Models\StorePaymentMethodProvider;
 use App\Services\PaymentSettingsService;
 use App\Services\StripeConnectAccountResolver;
 use App\Services\StripePaymentSettingsResolver;
@@ -259,6 +260,7 @@ class StorefrontPaymentMethodController extends Controller
 
         if ($paymentOptions !== null) {
             $result['paymentOptions'] = $paymentOptions;
+            $result['paymentOptionReasons'] = $availability['paymentOptionReasons'] ?? null;
             $result = array_merge($result, $stripePublicContext ?? []);
         }
 
@@ -302,7 +304,7 @@ class StorefrontPaymentMethodController extends Controller
         $stripeCurrency = $currency ?? app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
         $unavailable = fn (string $reason) => [
             'available' => false, 'reason' => $reason, 'currency' => $stripeCurrency,
-            'context' => null, 'paymentOptions' => null,
+            'context' => null, 'paymentOptions' => null, 'paymentOptionReasons' => null,
         ];
 
         if (!StripeConnectAccountResolver::connectEnabled()) {
@@ -378,24 +380,46 @@ class StorefrontPaymentMethodController extends Controller
             // the default Stripe settings (OrderController), so Stripe stays
             // available. Enablement, configuration and the account/key
             // checks above have already been applied. That checkout charges
-            // cards only, so Link and Adaptive Pricing are off.
+            // cards only, so Link, Adaptive Pricing and the wallets (which
+            // need verified account and domain eligibility) are off.
             $settings = $this->defaultStripeSettings();
-            $effective = ['link' => false, 'adaptivePricing' => false];
+            $effective = [
+                'link' => false, 'linkUnavailableReason' => 'dynamic_settings_disabled',
+                'adaptivePricing' => false,
+                'applePay' => false, 'applePayUnavailableReason' => 'dynamic_settings_disabled',
+                'googlePay' => false, 'googlePayUnavailableReason' => 'dynamic_settings_disabled',
+            ];
         } else {
             return $unavailable((string) ($stripeResolved['reason'] ?? 'stripe_settings_inactive'));
         }
 
         $configuredOptions = $settings['paymentMethods'] ?? [];
+        $optionReasons = [
+            'card' => ($configuredOptions['card'] ?? false) ? null : 'card_disabled_in_settings',
+            'link' => ($effective['link'] ?? false) ? null : ($effective['linkUnavailableReason'] ?? 'stripe_link_disabled'),
+        ];
         $walletAvailable = [];
         foreach (['apple_pay' => 'applePay', 'google_pay' => 'googlePay'] as $walletCode => $optionName) {
-            $stripeProvider = collect($this->paymentSettings->getWalletProviders($storeId, $walletCode))
-                ->firstWhere('providerCode', 'stripe');
-            $walletAvailable[$optionName] = (bool) (
-                ($configuredOptions[$optionName] ?? false)
-                && ($stripeProvider['isEnabled'] ?? false)
-                && ($stripeProvider['isAvailable'] ?? false)
-                && ($stripeProvider['isConnected'] ?? false)
-            );
+            // StripePaymentSettingsResolver: switched on in the Stripe
+            // settings AND verified usable on the charging account for the
+            // storefront domain (StripeWalletEligibilityService).
+            $available = (bool) ($effective[$optionName] ?? false);
+            $reason = $available ? null : ($effective[$optionName . 'UnavailableReason'] ?? 'wallet_disabled_in_settings');
+
+            // A Stripe provider selection the merchant switched off for this
+            // wallet (Payment settings > wallet providers) still hides it.
+            if ($available) {
+                $stripeProvider = StorePaymentMethodProvider::forStore($storeId)
+                    ->where('method_code', $walletCode)
+                    ->where('provider_code', 'stripe')
+                    ->first();
+                if ($stripeProvider && !$stripeProvider->is_enabled) {
+                    $available = false;
+                    $reason = 'wallet_provider_disabled';
+                }
+            }
+            $walletAvailable[$optionName] = $available;
+            $optionReasons[$optionName] = $reason;
         }
 
         $paymentOptions = [
@@ -426,6 +450,13 @@ class StorefrontPaymentMethodController extends Controller
         return [
             'available' => true, 'reason' => null, 'currency' => $stripeCurrency,
             'context' => $context, 'paymentOptions' => $paymentOptions,
+            // Why each option that is off cannot be used (null when usable).
+            'paymentOptionReasons' => [
+                'card' => $optionReasons['card'],
+                'applePay' => $optionReasons['applePay'],
+                'googlePay' => $optionReasons['googlePay'],
+                'link' => $optionReasons['link'],
+            ],
         ];
     }
 
@@ -462,6 +493,7 @@ class StorefrontPaymentMethodController extends Controller
                     'stripeAccountMode' => $availability['context']['stripeAccountMode'] ?? null,
                     'stripeEnvironment' => $availability['context']['stripeEnvironment'] ?? null,
                     'paymentOptions' => $availability['paymentOptions'],
+                    'paymentOptionReasons' => $availability['paymentOptionReasons'] ?? null,
                 ];
             }
         }

@@ -203,20 +203,17 @@ class PaymentSettingsController extends Controller
             $method->refresh();
         }
 
-        $effective = $this->paymentSettings->getEffectiveSettings(
+        // Stripe: the same resolution as GET /payment-settings/stripe/
+        // configuration (defaults + stored settings, the currency's
+        // connection, test mode from that connection).
+        $stripeDashboard = $method->method_code === 'stripe'
+            ? $this->paymentSettings->stripeDashboardSettings($method, $currency)
+            : null;
+        $effective = $stripeDashboard['effective'] ?? $this->paymentSettings->getEffectiveSettings(
             $method,
             $currency
         );
-        $configuration = $effective['configuration'];
-
-        // Include all existing Stripe defaults and saved settings
-        // in the same configuration object.
-        if ($method->method_code === 'stripe') {
-            $configuration = array_replace_recursive(
-                config('stripe_payment.defaults', []),
-                $configuration
-            );
-        }
+        $configuration = $stripeDashboard['configuration'] ?? $effective['configuration'];
 
         $result = [
             'id' => $method->id,
@@ -236,19 +233,8 @@ class PaymentSettingsController extends Controller
             'updatedAt' => $method->updated_at,
         ];
         if ($method->method_code === 'stripe') {
-            $connectionCurrency = $currency !== null
-                ? strtoupper($currency)
-                : app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency((int) $method->store_id);
-            $connectionError = null;
-            try {
-                $connection = $connectionCurrency !== null
-                    ? app(\App\Services\StripeCurrencyConnectionResolver::class)->resolve((int) $method->store_id, $connectionCurrency)
-                    : null;
-            } catch (\RuntimeException) {
-                // Logged by getEffectiveSettings; shown as not connected.
-                $connection = null;
-                $connectionError = 'connection_inconsistent';
-            }
+            $connection = $stripeDashboard['connection'];
+            $connectionError = $stripeDashboard['connectionError'];
             $result['hasCredentials'] = (bool) ($connection['isConnected'] ?? false)
                 && !empty($connection['credentials']['access_token'] ?? null);
             if ($currency !== null) {

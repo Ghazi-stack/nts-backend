@@ -418,6 +418,31 @@ Errors:
 - `422 This currency still uses the legacy store-wide Stripe connection. Run stripe:backfill-currency-connections first.`
 - `502 Unable to refresh the Stripe account status.` when Stripe cannot be reached
 
+The response also has `walletEligibility`: the Apple Pay / Google Pay check of this account for the storefront domain (`stores.base_url`), read-only:
+
+```json
+"walletEligibility": {
+  "domain": "shop.example.com", "domainRegistered": true, "domainEnabled": true,
+  "verifiedAt": "2026-12-05T10:00:00+00:00",
+  "applePay":  { "eligible": false, "unavailableReason": "payment_method_domain_inactive", "domainStatus": "inactive", "stripeMessage": "…" },
+  "googlePay": { "eligible": true,  "unavailableReason": null, "domainStatus": "active", "stripeMessage": null }
+}
+```
+
+`eligible` is about the account only (whatever the wallet switch says). `stripeMessage` is Stripe's own explanation when a wallet is inactive on the domain.
+
+### C.6a Register the storefront domain for wallets — `POST /api/dashboard/stripe/connect/wallet-domain`
+
+Request: `{ "currency": "USD" }`. Registers the store's storefront domain (host of `stores.base_url`) as a Payment Method Domain **on the Stripe account connected for that currency** (direct charges need the domain on the connected account), or re-validates the existing registration. This is the only call that writes to the Stripe account; it runs only when the merchant presses the button. The result is saved and returned as `data.walletEligibility` (same shape as C.6).
+
+Errors:
+- `422 Set the storefront URL for this store before registering it for Apple Pay and Google Pay.` (`unavailableReason: storefront_domain_missing`)
+- `422 No currency-specific Stripe connection exists for this currency.`
+- `422 Stripe could not register the storefront domain: …` (Stripe's message)
+- `502 Unable to register the storefront domain with Stripe.`
+
+Apple Pay additionally needs the domain to serve Apple's verification file; Stripe reports the result as `applePay.domainStatus`. Refresh status (C.6) to pick up a later change.
+
 ### C.7 Existing payment settings APIs
 
 All under `/api/dashboard/payment-settings`. Pass `?currency=XXX` (GET) or `"currency"` (body) to work on one currency:
@@ -579,6 +604,41 @@ Rules:
   - `paymentMethodConfigurationId` (pass it to `stripe.elements({ paymentMethodConfiguration })` when it is set, so the Payment Element matches the server's PaymentIntent);
   - `sortPaymentMethodsFirst`;
   - `paymentOptions.adaptivePricing` (Checkout Sessions only; see D.8).
+  - `paymentOptionReasons`: for each of `card`, `applePay`, `googlePay`, `link`, `null` when the option is usable, otherwise why it is off. The dashboard's `storefrontAvailability` has the same field.
+
+#### D.1.2 Apple Pay and Google Pay
+
+`paymentOptions.applePay` / `googlePay` are `true` only when the wallet is switched on in the Stripe settings **and** Stripe can really show it:
+
+1. the currency's connected account can take card payments;
+2. the storefront domain (`stores.base_url`) is registered on that account (C.6a) and Stripe reports the wallet `active` on it;
+3. if the store uses a Payment Method Configuration, the wallet is available in it;
+4. the store has not switched the Stripe provider off for that wallet.
+
+The storefront must pass the result to the Payment Element (`wallets: { applePay: paymentOptions.applePay ? 'auto' : 'never', googlePay: paymentOptions.googlePay ? 'auto' : 'never' }`) and must not show a wallet that is `false`. The browser/device still decides at runtime (Safari with a card in Wallet for Apple Pay; a supported browser for Google Pay).
+
+`paymentOptionReasons.applePay` / `googlePay` values:
+
+| Reason | Meaning | Fix |
+|---|---|---|
+| `wallet_disabled_in_settings` | Switched off in the Stripe settings | Turn it on |
+| `storefront_domain_missing` | The store has no storefront URL | Set the store URL |
+| `account_unverified` / `card_payments_inactive` | The account cannot take card payments | Complete the account in Stripe, refresh status |
+| `wallet_eligibility_unverified` | Never checked, or checked for another domain | Refresh status (C.6) |
+| `payment_method_domain_not_registered` | Domain not registered on the connected account | Register it (C.6a) |
+| `payment_method_domain_disabled` | Registered but disabled in Stripe | Enable it in Stripe, or register again |
+| `payment_method_domain_inactive` | Stripe has not activated the wallet on the domain (e.g. Apple Pay verification) | See `walletEligibility.*.stripeMessage` |
+| `disabled_in_payment_method_configuration` | Off in the Payment Method Configuration | Turn it on in Stripe |
+| `wallet_provider_disabled` | The Stripe provider was switched off for this wallet | Enable it in Payment settings > wallet providers |
+| `dynamic_settings_disabled` | Dynamic Stripe settings are off: card-only checkout | — |
+
+#### D.1.3 What Stripe shows for each payment
+
+- **Description:** `Order #<order number>` (the public `orders.order_number`, e.g. `Order #0108`), set once the order is numbered, for PaymentIntent and Checkout Session payments. No email address.
+- **Metadata:** `store_id`, `order_number`, `user_id` (signed-in shoppers), plus `customerType` (`guest`/`registered`), `customerId` (internal customer), `currency`, `checkoutType` (`storefront`/`checkout_session`). No contact details.
+- **Shipping:** the order's shipping name, phone and address (single-address orders).
+- **Order summary:** PaymentIntent `amount_details` with each product (name, SKU, quantity, unit price), shipping and the order discount; Checkout Sessions list each product and a separate `Shipping` line. Sent only when the lines add up exactly to the amount charged (otherwise none, or one order line for a session); Checkout Sessions with a discount keep one order line, because Stripe has no negative line items.
+- **Customer:** a signed-in shopper's Stripe Customer is created only when they save a card or the store turns on `createCustomerOnPaymentAttempt`, and is described by their account's name, email and phone; it is reused afterwards. Guests get a Customer only with `createCustomerOnPaymentAttempt`, described by the checkout details. Registration and login never create Stripe Customers.
 
 ### D.2 Transactional vs display-only currencies
 
