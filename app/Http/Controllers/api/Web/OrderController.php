@@ -4428,7 +4428,9 @@ class OrderController extends Controller
             $currentUser = $token?->tokenable;
         }
 
-        $sessionId = $this->normalizeGuestSessionId($request->header('X-Session-ID'));
+        // As received: the cart and checkout-form APIs store this spelling.
+        $receivedSessionId = $request->header('X-Session-ID');
+        $sessionId = $this->normalizeGuestSessionId($receivedSessionId);
         if (!$currentUser) {
             validator(
                 ['sessionId' => $sessionId],
@@ -6029,22 +6031,21 @@ class OrderController extends Controller
                         $this->cartContext->setNormalCart($storeId, $cartUser, $sessionId);
                     }
                 } else {
-                    $cartSessionId = $request->header('X-Session-ID');
-                    if (!empty($cartSessionId)) {
-                        Cart::query()
-                            ->where('store_id', $storeId)
-                            ->where('session_id', $cartSessionId)
-                            ->whereNull('user_id')
-                            ->where(function ($q) {
-                                $q->whereNull('quote_token')->orWhere('quote_token', '');
-                            })
-                            ->where(function ($q) {
-                                $q->where('isdraftcart', 0)->orWhereNull('isdraftcart');
-                            })
-                            ->delete();
+                    // Guest: the cart, its shipping selection and the saved
+                    // checkout form of the session saved on this order.
+                    $orderSessionId = $orders[0]->session_id ?? null;
+                    if (!$currentUser && is_string($orderSessionId) && $orderSessionId !== '') {
+                        app(\App\Services\GuestCheckoutCleanupService::class)->clearGuestSession(
+                            (int) $storeId,
+                            $orderSessionId,
+                            [$receivedSessionId],
+                            // A Checkout Session order keeps items added after checkout began.
+                            $this->checkoutSessionStage === 'complete' ? $this->checkoutSessionContext['pending']->created_at : null,
+                            collect($orders)->pluck('id')->all()
+                        );
                     }
                 }
-            } catch (\Exception $cartEx) {
+            } catch (\Throwable $cartEx) {
                 Log::warning('CART CLEAR AFTER ORDER FAILED', [
                     'error' => $cartEx->getMessage(),
                     'store_id' => $storeId,
@@ -6059,9 +6060,8 @@ class OrderController extends Controller
                 $checkoutQuery = CheckoutFormData::query()->where('store_id', $storeId);
                 if ($checkoutUser) {
                     $checkoutQuery->where('user_id', $checkoutUser->id);
-                } elseif (!empty($checkoutSessionId)) {
-                    $checkoutQuery->whereNull('user_id')->where('session_id', $checkoutSessionId);
                 } else {
+                    // Guests: cleared with the guest cart above.
                     $checkoutQuery = null;
                 }
                 if ($checkoutQuery) {

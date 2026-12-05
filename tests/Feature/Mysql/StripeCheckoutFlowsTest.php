@@ -1266,6 +1266,205 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
     }
 
     // ================================================================
+    // Guest cart and checkout form cleanup after the order is placed
+    // ================================================================
+
+    public function test_offline_guest_order_clears_only_its_own_sessions_cart_shipping_and_checkout_form(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+        // The cart and checkout-form APIs store the header as the storefront sends it: quoted.
+        $mine = $this->guestCheckoutData('"guest-session-from-test"');
+        $otherSession = $this->guestCheckoutData('another-guest-session');
+        $otherStore = $this->guestCheckoutData('"guest-session-from-test"', self::STORE_ID + 100);
+
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'), headers: [
+            'X-Session-ID' => '"guest-session-from-test"',
+        ])->assertOk()->assertJsonPath('status', true);
+
+        $this->assertSame('guest-session-from-test', DB::table('orders')->value('session_id'));
+        $this->assertGuestCheckoutCleared($mine);
+        $this->assertGuestCheckoutKept($otherSession);
+        $this->assertGuestCheckoutKept($otherStore);
+    }
+
+    public function test_bank_deposit_guest_order_clears_the_unquoted_session_too(): void
+    {
+        $this->offlineMethod('bank_deposit', 'Bank deposit', ['account_information' => 'IBAN XX00 TEST']);
+        $mine = $this->guestCheckoutData('guest-session-from-test');
+        $other = $this->guestCheckoutData('guest-session-from-test-2');
+
+        $this->placeOrder($this->offlinePayload('bank_deposit', 'Bank deposit'))->assertOk();
+
+        $this->assertGuestCheckoutCleared($mine);
+        $this->assertGuestCheckoutKept($other);
+    }
+
+    public function test_successful_card_payment_clears_the_guest_checkout(): void
+    {
+        $mine = $this->guestCheckoutData('"guest-session-from-test"');
+        $other = $this->guestCheckoutData('another-guest-session');
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_ok', 'requires_capture'));
+
+        $this->placeOrder(headers: ['X-Session-ID' => '"guest-session-from-test"'])->assertOk()->assertJsonPath('status', true);
+
+        $this->assertGuestCheckoutCleared($mine);
+        $this->assertGuestCheckoutKept($other);
+    }
+
+    public function test_failed_validation_declined_card_three_d_secure_and_rollback_keep_the_guest_checkout(): void
+    {
+        $mine = $this->guestCheckoutData('"guest-session-from-test"');
+        $headers = ['X-Session-ID' => '"guest-session-from-test"'];
+
+        // Validation fails.
+        // (place-order reports this one as a 500 "Order creation failed"; unchanged here.)
+        $this->placeOrder(['email' => 'not-an-email'], headers: $headers)->assertJsonPath('status', false);
+        $this->assertSame(0, DB::table('orders')->count());
+        $this->assertGuestCheckoutKept($mine);
+
+        // Offline method the store does not offer.
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'), headers: $headers)->assertStatus(422);
+        $this->assertGuestCheckoutKept($mine);
+
+        // Declined card.
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', ['error' => [
+                'type' => 'card_error', 'code' => 'card_declined', 'message' => 'Your card was declined.',
+            ]], 402);
+        $this->placeOrder(headers: $headers)->assertStatus(500);
+        $this->assertGuestCheckoutKept($mine);
+
+        // 3D Secure still to complete: the payment is not done yet.
+        $this->stripeApi->on('POST', '/v1/payment_intents', $this->intent('pi_3ds', 'requires_action'));
+        $this->placeOrder(idempotencyKey: 'checkout-attempt-2', headers: $headers)->assertOk()->assertJsonPath('status', 'requires_action');
+        $this->assertGuestCheckoutKept($mine);
+
+        // Order creation fails after authorization and rolls back.
+        DB::table('store_settings')->delete();
+        $this->stripeApi
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_held', 'requires_capture'))
+            ->on('GET', '/v1/payment_intents/pi_held', $this->intent('pi_held', 'requires_capture'))
+            ->on('POST', '/v1/payment_intents/pi_held/cancel', $this->intent('pi_held', 'canceled'));
+        $this->placeOrder(idempotencyKey: 'checkout-attempt-3', headers: $headers)->assertStatus(500);
+
+        $this->assertSame(0, DB::table('orders')->count());
+        $this->assertGuestCheckoutKept($mine);
+    }
+
+    public function test_checkout_session_guest_checkout_is_cleared_by_the_webhook_once_and_keeps_later_items(): void
+    {
+        $this->sessionStore(['transaction_type' => 'authorize_capture']);
+        $mine = $this->guestCheckoutData('"guest-session-from-test"', createdAt: now()->subMinutes(5));
+        $other = $this->guestCheckoutData('another-guest-session');
+
+        $this->postJson('/api/web/checkout/stripe-session', $this->sessionPayload(), [
+            'X-Store-Hash' => self::STORE_HASH,
+            'X-Session-ID' => '"guest-session-from-test"',
+        ])->assertOk();
+        // Creating the session (nothing paid yet) clears nothing.
+        $this->assertGuestCheckoutKept($mine);
+
+        // Added to the cart after checkout began: not part of this order.
+        $later = DB::table('carts')->insertGetId([
+            'store_id' => self::STORE_ID, 'session_id' => '"guest-session-from-test"', 'product_id' => $this->productId,
+            'quantity' => 2, 'isdraftcart' => 0, 'created_at' => now()->addMinute(), 'updated_at' => now()->addMinute(),
+        ]);
+
+        $this->paidSessionRoutes();
+        $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject())->assertOk();
+
+        $this->assertSame(1, DB::table('orders')->count());
+        $this->assertGuestCheckoutCleared($mine);
+        $this->assertGuestCheckoutKept($other);
+        $this->assertNull(DB::table('carts')->where('id', $later)->value('deleted_at'));
+
+        // Redelivered webhook and the late browser call change nothing more.
+        $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject(), 'evt_cs_again')->assertOk();
+        $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])->assertOk();
+        $this->assertSame(1, DB::table('orders')->count());
+        $this->assertNull(DB::table('carts')->where('id', $later)->value('deleted_at'));
+        $this->assertGuestCheckoutKept($other);
+    }
+
+    public function test_cleanup_is_idempotent_and_never_matches_another_session(): void
+    {
+        $mine = $this->guestCheckoutData('"guest-session-from-test"');
+        $similar = $this->guestCheckoutData('guest-session-from-test-extra');
+        $cleanup = app(\App\Services\GuestCheckoutCleanupService::class);
+
+        $first = $cleanup->clearGuestSession(self::STORE_ID, 'guest-session-from-test', ['guest-session-from-test-extra']);
+        $second = $cleanup->clearGuestSession(self::STORE_ID, 'guest-session-from-test');
+
+        $this->assertSame(['carts' => 1, 'shippingRates' => 1, 'checkoutForms' => 1], $first);
+        $this->assertSame(['carts' => 0, 'shippingRates' => 0, 'checkoutForms' => 0], $second);
+        $this->assertGuestCheckoutCleared($mine);
+        $this->assertGuestCheckoutKept($similar);
+        $this->assertSame([], \App\Services\GuestCheckoutCleanupService::sessionValues('  "  '));
+    }
+
+    public function test_authenticated_checkout_cleanup_is_unchanged_and_leaves_guest_sessions_alone(): void
+    {
+        $this->customerWithUser('ada@example.test');
+        $userId = (int) DB::table('users')->where('email', 'ada@example.test')->value('id');
+        $userCart = DB::table('carts')->insertGetId([
+            'store_id' => self::STORE_ID, 'user_id' => $userId, 'product_id' => $this->productId,
+            'quantity' => 1, 'isdraftcart' => 0, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('checkout_form_data')->insert([
+            'store_id' => self::STORE_ID, 'user_id' => $userId, 'billing_form_data' => '{}', 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $guest = $this->guestCheckoutData('guest-session-from-test');
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_ok', 'requires_capture'));
+
+        $this->placeOrder()->assertOk();
+
+        $this->assertNotNull(DB::table('carts')->where('id', $userCart)->value('deleted_at'));
+        $this->assertSame(0, DB::table('checkout_form_data')->where('user_id', $userId)->count());
+        $this->assertGuestCheckoutKept($guest);
+    }
+
+    /** A guest's cart item, its shipping selection and its saved checkout form. */
+    private function guestCheckoutData(string $sessionId, int $storeId = self::STORE_ID, $createdAt = null): array
+    {
+        $createdAt ??= now();
+        $cartId = DB::table('carts')->insertGetId([
+            'store_id' => $storeId, 'session_id' => $sessionId, 'product_id' => $this->productId,
+            'quantity' => 1, 'isdraftcart' => 0, 'created_at' => $createdAt, 'updated_at' => $createdAt,
+        ]);
+        $rateId = DB::table('cart_shipping_rates')->insertGetId([
+            'store_id' => $storeId, 'session_id' => $sessionId, 'cart_ids' => json_encode([$cartId]),
+            'country' => 'GB', 'state' => 'LDN', 'city' => 'London', 'zip' => 'N1',
+            'method_type' => 'flat_rate', 'total_charge' => 0, 'created_at' => $createdAt, 'updated_at' => $createdAt,
+        ]);
+        $formId = DB::table('checkout_form_data')->insertGetId([
+            'store_id' => $storeId, 'session_id' => $sessionId,
+            'billing_form_data' => json_encode(['firstName' => 'Ada']), 'shipping_form_data' => json_encode(['zip' => 'N1']),
+            'created_at' => $createdAt, 'updated_at' => $createdAt,
+        ]);
+
+        return ['cart' => $cartId, 'rate' => $rateId, 'form' => $formId];
+    }
+
+    private function assertGuestCheckoutCleared(array $rows): void
+    {
+        $this->assertNotNull(DB::table('carts')->where('id', $rows['cart'])->value('deleted_at'), 'cart item soft deleted');
+        $this->assertFalse(DB::table('cart_shipping_rates')->where('id', $rows['rate'])->exists(), 'shipping selection removed');
+        $this->assertFalse(DB::table('checkout_form_data')->where('id', $rows['form'])->exists(), 'checkout form removed');
+    }
+
+    private function assertGuestCheckoutKept(array $rows): void
+    {
+        $this->assertNull(DB::table('carts')->where('id', $rows['cart'])->value('deleted_at'), 'cart item kept');
+        $this->assertTrue(DB::table('cart_shipping_rates')->where('id', $rows['rate'])->exists(), 'shipping selection kept');
+        $this->assertTrue(DB::table('checkout_form_data')->where('id', $rows['form'])->exists(), 'checkout form kept');
+    }
+
+    // ================================================================
     // Stripe Checkout Sessions
     // ================================================================
 
