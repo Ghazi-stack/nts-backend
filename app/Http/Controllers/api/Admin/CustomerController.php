@@ -50,8 +50,21 @@ class CustomerController extends Controller
             $search = $request->input('searchKeywords', $request->input('search'));
 
             if (!empty($search)) {
-                $query->where(function ($q) use ($search) {
-                    $q->where(DB::raw("CONCAT(first_name,' ',last_name)"), 'like', "%{$search}%")
+                // $query->where(function ($q) use ($search) {
+                //     $q->where(DB::raw("CONCAT(first_name,' ',last_name)"), 'like', "%{$search}%")
+                //         ->orWhere('first_name', 'like', "%{$search}%")
+                //         ->orWhere('last_name', 'like', "%{$search}%")
+                //         ->orWhere('email', 'like', "%{$search}%")
+                //         ->orWhere('phone', 'like', "%{$search}%")
+                //         ->orWhere('customer_group', 'like', "%{$search}%")
+                //         ->orWhere('company_name', 'like', "%{$search}%");
+                // });
+
+                $query->where(function ($q) {
+                    $q->where('user_type', '!=', 'guest')
+                    ->orWhereNull('user_type');
+                })->where(function ($q) use ($search) {
+                    $q->where(DB::raw("CONCAT(first_name, ' ', last_name)"), 'like', "%{$search}%")
                         ->orWhere('first_name', 'like', "%{$search}%")
                         ->orWhere('last_name', 'like', "%{$search}%")
                         ->orWhere('email', 'like', "%{$search}%")
@@ -662,9 +675,17 @@ class CustomerController extends Controller
             // Storefront (/web/customers/update-customer/{id}): a shopper may
             // only update their own customer record, and never the fields a
             // merchant controls (store credit, group, forced reset, tax code).
-            if ($request->is('api/web/*')) {
+            $isStorefront = $request->is('api/web/*');
+            $shopper = null;
+            if ($isStorefront) {
                 $shopper = auth('sanctum')->user();
-                if (!$shopper || (int) $shopper->customer_id !== (int) $id) {
+                // Own record only, and only a shopper of this store (no IDOR).
+                if (
+                    !$shopper
+                    || empty($shopper->customer_id)
+                    || (int) $shopper->customer_id !== (int) $id
+                    || (int) $shopper->store_id !== (int) $storeId
+                ) {
                     return response()->json([
                         'status' => false,
                         'message' => 'You can only update your own account.',
@@ -698,7 +719,11 @@ class CustomerController extends Controller
                 'taxExemptCode'         => 'nullable|string|max:50',
                 'receiveReviewEmails'   => 'nullable|boolean',
                 'forcePasswordReset'    => 'nullable|boolean',
-                'password'              => 'nullable|string|confirmed',
+                // Same rule as every new customer password: at least 8 characters.
+                'password'              => 'nullable|string|min:8|confirmed',
+                // Storefront password change: the current password is required
+                // (only verified, never length-checked, so older passwords work).
+                'currentPassword'       => $isStorefront ? 'nullable|required_with:password|string' : 'nullable',
                 // New Fields
                 'analytics'            => 'nullable|string|max:255',
                 'functional'           => 'nullable|string|max:255',
@@ -734,7 +759,17 @@ class CustomerController extends Controller
             }
 
             $rawPassword = $validated['password'] ?? null;
-            unset($validated['password']);
+            $currentPassword = $validated['currentPassword'] ?? null;
+            unset($validated['password'], $validated['currentPassword']);
+
+            // A shopper must prove the current password before changing it
+            // (checked before anything is written).
+            if ($isStorefront && $rawPassword && !Hash::check((string) $currentPassword, (string) $shopper->password)) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Current password is incorrect.',
+                ], 403);
+            }
 
             $addresses = $validated['addresses'] ?? [];
             unset($validated['addresses']);
@@ -806,6 +841,12 @@ class CustomerController extends Controller
                     $userUpdate['password'] = Hash::make($rawPassword);
                 }
                 $user->update($userUpdate);
+
+                // A shopper's password change signs out their other sessions
+                // (the token of this request stays valid).
+                if ($isStorefront && $rawPassword) {
+                    $this->revokeOtherTokens($user, $shopper);
+                }
             }
 
             $customer = Customer::with('addresses')->find($customer->id);
@@ -873,8 +914,11 @@ class CustomerController extends Controller
                 ],
                 'phone'            => 'nullable|string|max:20',
                 'companyName'      => 'nullable|string|max:255',
-                'currentPassword'  => 'nullable|required_with:password|string|min:7',
-                'password'         => 'nullable|string|confirmed',
+                // Only verified against the stored hash, never length-checked:
+                // customers whose existing password is shorter can still change it.
+                'currentPassword'  => 'nullable|required_with:password|string',
+                // Same rule as every new customer password: at least 8 characters.
+                'password'         => 'nullable|string|min:8|confirmed',
             ]);
 
             // For the "Account Settings Edited" email: what changed, and the
@@ -909,9 +953,11 @@ class CustomerController extends Controller
                 $user->password = Hash::make($validated['password']);
             }
 
-            // Update user email
+            // Update user email, and the customer record's email with it
+            // (orders, emails and the dashboard read customers.email).
             if (!empty($validated['email'])) {
                 $user->email = $validated['email'];
+                $customer->email = $validated['email'];
             }
 
             // Update customer fields
@@ -924,6 +970,12 @@ class CustomerController extends Controller
             // Sync name to User table
             $user->name = trim($customer->first_name . ' ' . $customer->last_name);
             $user->save();
+
+            // A password change signs out the customer's other sessions
+            // (the token of this request stays valid).
+            if (!empty($validated['password'])) {
+                $this->revokeOtherTokens($user, $user);
+            }
 
             // "Account Settings Edited" notice (only when the store's template is
             // enabled and live; never blocks the update).
@@ -1057,12 +1109,16 @@ class CustomerController extends Controller
                 ], 401);
             }
 
+            // Only this store's shopper: a token of another store's user
+            // matches no order (orders are also scoped to the store).
+            $shopper = \App\Support\StorefrontOrderAccess::shopper($request, current_store_id());
+
             $query = Order::with([
                 'items.product.images',
                 'returnRequest',
             ])
                 ->where('store_id', current_store_id())
-                ->where('user_id', $user->id);
+                ->where('user_id', (int) optional($shopper)->id);
 
             if ($request->has('isDraft')) {
                 $isDraft = filter_var(
@@ -1115,6 +1171,17 @@ class CustomerController extends Controller
                     // calculatedAmount add karo
                     $calc = $calculations->get(\App\Services\OrderCalculationRecorder::orderNumberKey($order->order_number));
                     $resource['amountDecimal'] = $calc ? (float) $calc->amount_decimal : null;
+
+                    // Additive camelCase / ISO-8601 keys next to the legacy
+                    // snake_case ones (order_number, total_amount, created_at, updated_at).
+                    $resource['orderNumber']  = $order->order_number;
+                    $resource['totalAmount']  = $order->total_amount;
+                    $resource['isDraft']      = (bool) $order->is_draft;
+                    $resource['createdAtIso'] = \App\Support\StorefrontOrderAccess::iso($order->created_at);
+                    $resource['updatedAtIso'] = \App\Support\StorefrontOrderAccess::iso($order->updated_at);
+                    if (is_array($resource['returnRequest'] ?? null) && $order->returnRequest) {
+                        $resource['returnRequest']['createdAtIso'] = \App\Support\StorefrontOrderAccess::iso($order->returnRequest->created_at);
+                    }
 
                     $result[] = $resource;
                 } catch (\Throwable $e) {
@@ -1700,7 +1767,17 @@ class CustomerController extends Controller
                     'country'          => $address->country,
                     'state'          => $address->state,
                     'zip'            => $address->zip,
+                    // Account holder's name (kept); the address's own name is firstName/lastName.
                     'customerName'   => $customer->first_name . ' ' . $customer->last_name,
+                    // Same keys as customer-address/store|update|list (additive).
+                    'id'             => $address->id,
+                    'firstName'      => $address->first_name,
+                    'lastName'       => $address->last_name,
+                    'companyName'    => $address->company_name,
+                    'phoneNumber'    => $address->phone_number,
+                    'isDefault'      => (bool) $address->is_default,
+                    // Residential | Commercial.
+                    'addressType'    => $address->type,
                 ];
             });
 
@@ -1714,5 +1791,19 @@ class CustomerController extends Controller
                 'error' => $e->getMessage()
             ], 500);
         }
+    }
+
+    /**
+     * Delete every Sanctum token of $user except the one $requestUser is
+     * authenticated with (used after a self-service password change).
+     */
+    private function revokeOtherTokens($user, $requestUser): void
+    {
+        $currentToken = $requestUser?->currentAccessToken();
+        $currentTokenId = $currentToken instanceof \Illuminate\Database\Eloquent\Model ? $currentToken->getKey() : null;
+
+        $user->tokens()
+            ->when($currentTokenId, fn ($query) => $query->whereKeyNot($currentTokenId))
+            ->delete();
     }
 }
