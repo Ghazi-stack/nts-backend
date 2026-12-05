@@ -113,7 +113,8 @@ class OrderController extends Controller
                 ->where('is_draft', 0)
                 // Storefront my-orders: only the signed-in shopper's orders
                 // (the same action lists every order on the dashboard).
-                ->when($request->is('api/web/*'), fn ($q) => $q->where('user_id', (int) optional(auth('sanctum')->user())->id))
+                // A token of another store's user matches nothing.
+                ->when($request->is('api/web/*'), fn ($q) => $q->where('user_id', (int) optional(\App\Support\StorefrontOrderAccess::shopper($request, $storeId))->id))
                 ->when($status, function ($q) use ($status) {
                     if ($status === 'High Risk') {
                         $q->whereHas('payment', function ($p) {
@@ -385,7 +386,10 @@ class OrderController extends Controller
             return response()->json([
                 'status'     => true,
                 'message'    => 'Orders retrieved successfully',
-                'data'       => OrderResource::collection($orders),
+                // Storefront: without merchant-only fields.
+                'data'       => $request->is('api/web/*')
+                    ? \App\Http\Resources\StorefrontOrderResource::collection($orders)
+                    : OrderResource::collection($orders),
                 'pagination' => [
                     'total'       => $orders->total(),
                     'count'       => $orders->count(),
@@ -667,23 +671,6 @@ class OrderController extends Controller
                 'email'   => 'nullable|email',
             ]);
 
-            $shopper = auth('sanctum')->user();
-
-            // Same normalization as place-order (surrounding whitespace and
-            // quotes); the value itself is never changed or generated here.
-            $sessionId = $this->normalizeGuestSessionId($request->header('X-Session-ID'));
-
-            // Guest email, compared case-insensitively without surrounding spaces.
-            $email = strtolower((string) $request->input('email', ''));
-
-            // Guests must provide either a session ID or email.
-            if (!$shopper && empty($sessionId) && empty($email)) {
-                return response()->json([
-                    'status' => false,
-                    'message' => 'Order not found.',
-                ], 404);
-            }
-
             $storeId = current_store_id();
 
             if (!$storeId) {
@@ -691,6 +678,26 @@ class OrderController extends Controller
                     'status' => false,
                     'message' => 'Store not found or unauthorized.',
                 ], 403);
+            }
+
+            // Signed-in shopper of THIS store, or null (no token, a
+            // placeholder such as "null"/"undefined", an invalid token or a
+            // token of another store's user: a guest request).
+            $shopper = \App\Support\StorefrontOrderAccess::shopper($request, $storeId);
+
+            // Same normalization as place-order (surrounding whitespace and
+            // quotes); the value itself is never changed or generated here.
+            $sessionId = \App\Support\GuestSession::fromRequest($request);
+
+            // Guest email, compared case-insensitively without surrounding spaces.
+            $email = strtolower((string) $request->input('email', ''));
+
+            // Without any credential nothing can be read.
+            if (!$shopper && empty($sessionId) && empty($email)) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Order not found.',
+                ], 404);
             }
 
             $orderQuery = Order::with([
@@ -710,36 +717,19 @@ class OrderController extends Controller
                 ->where('is_draft', 0)
                 ->where('order_number', $request->orderId);
 
-            // Authorization, always on top of store, not-draft and order number:
-            // - authenticated shopper: own orders only (user_id);
-            // - guest: the order's session OR its billing email. Either
-            //   credential is enough, so an order whose session_id is NULL
-            //   (placed before guest sessions were saved) or belongs to
-            //   another browser is still found by its billing email.
-            if ($shopper) {
-                $orderQuery->where('user_id', $shopper->id);
-            } else {
-                $orderQuery->where(function ($guest) use ($sessionId, $email) {
-                    if (!empty($sessionId)) {
-                        // Orders placed before place-order normalized the
-                        // header stored it as sent, possibly quoted: the
-                        // same session value. Exact matches only.
-                        $guest->orWhereIn('session_id', [
-                            $sessionId,
-                            '"' . $sessionId . '"',
-                            "'" . $sessionId . "'",
-                        ]);
-                    }
-                    if (!empty($email)) {
-                        $guest->orWhereHas(
-                            'billingInformation',
-                            fn ($b) => $b->whereRaw('LOWER(TRIM(email)) = ?', [$email])
-                        );
-                    }
-                });
-            }
-
+            // Authorization, always on top of store, not-draft and the exact
+            // order number (unique per store), see StorefrontOrderAccess:
+            // - a registered customer's order: the owner's token only (or, for
+            //   a request without a token, the guest session that placed it);
+            //   a billing email never opens it;
+            // - a guest order: its X-Session-ID, or its billing email when the
+            //   order is not linked to a registered account. These guest
+            //   credentials work with or without a token.
             $order = $orderQuery->first();
+
+            if ($order && !\App\Support\StorefrontOrderAccess::canRead($order, $request, $shopper, $email)) {
+                $order = null;
+            }
 
             if (!$order) {
                 return response()->json([
@@ -820,6 +810,10 @@ class OrderController extends Controller
                     'displayShippingCost' => $toDisplay($order->shipping_cost),
                     'createdAt' => $order->created_at,
                     'updatedAt' => $order->updated_at,
+                    // ISO-8601 (with offset), the same keys on every order endpoint.
+                    'createdAtIso' => \App\Support\StorefrontOrderAccess::iso($order->created_at),
+                    'updatedAtIso' => \App\Support\StorefrontOrderAccess::iso($order->updated_at),
+                    'shippedAtIso' => \App\Support\StorefrontOrderAccess::iso($order->shipped_at),
 
                     // Order table JSON column.
                     'billingAddress' => $order->billing_address,
@@ -858,8 +852,10 @@ class OrderController extends Controller
                             $qty = $override ? $override->qty : $item->quantity;
                             $price = $override ? $override->price : $item->price;
 
-                            $product = (new ProductResource($item->product))
-                                ->toArray(request());
+                            // Catalog fields without merchant-only data (cost price, tax setup).
+                            $product = \App\Http\Resources\StorefrontOrderResource::sanitizeProduct(
+                                (new ProductResource($item->product))->toArray(request())
+                            );
 
                             $product['quantity'] = $qty;
                             $product['price'] = $price;
@@ -893,8 +889,6 @@ class OrderController extends Controller
     public function show(Request $request, $id)
     {
         try {
-            $user = auth('sanctum')->user();
-            $sessionId = $request->header('X-Session-ID') ?? session()->getId();
             $storeId = current_store_id();
 
             if (!$storeId) {
@@ -903,6 +897,8 @@ class OrderController extends Controller
                     'message' => 'Store not found or unauthorized.',
                 ], 403);
             }
+
+            $isStorefront = $request->is('api/web/*');
 
             $orderQuery = Order::query()
                 ->with([
@@ -928,12 +924,14 @@ class OrderController extends Controller
                 ->withCount('messages')
                 ->where('store_id', $storeId);
 
-            // Storefront (/web): always the shopper's own orders, whatever
-            // their role. Dashboard: store membership + all_orders are
-            // enforced by the route middleware.
-            if ($request->is('api/web/*')) {
-                $orderQuery->when($user, fn($q) => $q->where('user_id', $user->id))
-                    ->when(!$user, fn($q) => $q->where('session_id', $sessionId));
+            // Storefront (/web, auth:sanctum): always the signed-in shopper's
+            // own orders in this store, whatever their role. A token of
+            // another store's user matches nothing. (The former guest/session
+            // branch could never run behind auth:sanctum.) Dashboard: store
+            // membership + all_orders are enforced by the route middleware.
+            if ($isStorefront) {
+                $user = \App\Support\StorefrontOrderAccess::shopper($request, $storeId);
+                $orderQuery->where('user_id', (int) optional($user)->id);
             }
 
             // Shared by drafts (internal id) and placed orders (order number).
@@ -945,7 +943,11 @@ class OrderController extends Controller
             return response()->json([
                 'status'  => true,
                 'message' => 'Order detail retrieved successfully',
-                'data'    => new OrderResource($order),
+                // Storefront: without merchant-only fields (staff notes, IP,
+                // payment internals, product cost price, ...).
+                'data'    => $isStorefront
+                    ? new \App\Http\Resources\StorefrontOrderResource($order)
+                    : new OrderResource($order),
             ]);
         } catch (\Illuminate\Database\Eloquent\ModelNotFoundException $e) {
             return response()->json([
@@ -964,22 +966,24 @@ class OrderController extends Controller
    public function showByOrderId(Request $request)
     {
         try {
-            $user = auth('sanctum')->user();
-            $sessionId = $request->header('X-Session-ID') ?? session()->getId();
-            $orderId = $request->input('orderId');
+            $storeId = current_store_id();
+            // Behind auth:sanctum: the signed-in shopper of this store (the
+            // former guest/session branch could never run). A token of
+            // another store's user matches nothing.
+            $user = \App\Support\StorefrontOrderAccess::shopper($request, $storeId);
+            // orderId (or orderNumber) is the public order number.
+            $orderId = $request->input('orderId', $request->input('orderNumber'));
 
             $orderQuery = Order::with(['items.product.images', 'customer', 'billingInformation'])
-                ->where('order_number', $orderId)
-                ->where('store_id', current_store_id());
-
-            $orderQuery->when($user, fn($q) => $q->where('user_id', $user->id))
-                ->when(!$user, fn($q) => $q->where('session_id', $sessionId));
+                ->whereOrderNumber($orderId)
+                ->where('store_id', $storeId)
+                ->where('user_id', (int) optional($user)->id);
 
             $order = $orderQuery->firstOrFail();
             $customer = $order->customer;
 
             // ===== ORDER CALCULATION MATCH =====
-            $calculation = \App\Models\OrderCalculation::where('order_id', $orderId)
+            $calculation = \App\Models\OrderCalculation::where('order_id', $order->order_number)
                 ->where('store_id', current_store_id())
                 ->latest()
                 ->first();
@@ -1014,12 +1018,14 @@ class OrderController extends Controller
 
             // Build order response
             $orderResponse = [
-                "id" => $order->id,
+                // Public order id (the order number), never the internal orders.id.
+                "id" => $order->public_id,
                 "orderNumber" => $order->order_number,
                 "status" => ucfirst($order->status),
                 "shippingCost" => $order->shipping_cost,
                 "comments" => $order->comments,
-                "staffNotes" => $order->staff_notes,
+                // Merchant-only: never sent to the storefront.
+                "staffNotes" => null,
                 "isDraft" => $order->is_draft,
                 "totalAmount" => $order->total_amount,
                 "amountDecimal" => $calculation ? (float) $calculation->amount_decimal : null,  // ← yeh add kiya
@@ -1038,7 +1044,12 @@ class OrderController extends Controller
                 "customerId" => $customer->id ?? null,
                 "customerGroup" => $customer->customer_group ?? null,
                 "receiveOffers" => $customer->receive_review_emails ?? null,
-                "customer" => $customer ? new CustomerResource($customer) : null,
+                "customer" => $customer
+                    ? \App\Http\Resources\StorefrontOrderResource::sanitizeCustomer((new CustomerResource($customer))->resolve($request))
+                    : null,
+                "createdAtIso" => \App\Support\StorefrontOrderAccess::iso($order->created_at),
+                "updatedAtIso" => \App\Support\StorefrontOrderAccess::iso($order->updated_at),
+                "shippedAtIso" => \App\Support\StorefrontOrderAccess::iso($order->shipped_at),
                 "billingInformation" => [
                     "firstName" => $order->billingInformation->first_name ?? null,
                     "lastName" => $order->billingInformation->last_name ?? null,
@@ -1065,12 +1076,14 @@ class OrderController extends Controller
                     "expirationYear" => $order->billingInformation->expiration_year ?? null,
                     "emailInvoice" => $order->billingInformation->email_invoice ?? null
                 ],
-                "products" => $order->items->map(function ($item) {
-                    return (new ProductListResource($item->product))->additional([
-                        'quantity' => $item->quantity,
-                        'price' => $item->price,
-                    ]);
-                }),
+                // Items whose product was deleted are skipped (they used to
+                // fail the whole response); merchant-only catalog fields removed.
+                "products" => $order->items
+                    ->filter(fn ($item) => $item->product)
+                    ->map(fn ($item) => \App\Http\Resources\StorefrontOrderResource::sanitizeProduct(
+                        (new ProductListResource($item->product))->resolve($request)
+                    ))
+                    ->values(),
                 "shippingDestinations" => $shippingDestinations,
                 "shippingMethod" => [
                     "provider" => $order->shipping_provider,
@@ -1085,10 +1098,11 @@ class OrderController extends Controller
                 'order' => [$orderResponse]
             ]);
         } catch (ModelNotFoundException $e) {
+            // 404 (was 200 with status:false); same body.
             return response()->json([
                 'status' => false,
                 'message' => 'Order not found or access denied',
-            ], 200);
+            ], 404);
         } catch (Exception $e) {
             return response()->json([
                 'status' => false,
@@ -1102,15 +1116,17 @@ class OrderController extends Controller
     public function myOrdersList(Request $request)
     {
         try {
-            $user = auth('sanctum')->user();
+            $storeId = current_store_id();
+
+            // The signed-in shopper of this store; another store's token is
+            // treated like no token.
+            $user = \App\Support\StorefrontOrderAccess::shopper($request, $storeId);
             if (!$user) {
                 return response()->json([
                     'status' => false,
                     'message' => 'User not authenticated.'
                 ], 401);
             }
-
-            $storeId = current_store_id();
 
             $orders = Order::where('user_id', $user->id)
                 ->where('store_id', $storeId)
@@ -1131,6 +1147,7 @@ class OrderController extends Controller
                         'id'           => $order->public_id,
                         'orderNumber'  => $order->order_number,
                         'createdAt'    => $order->created_at?->format('M d, Y'),
+                        'createdAtIso' => \App\Support\StorefrontOrderAccess::iso($order->created_at),
                         'totalAmount'  => $order->total_amount,
                         'label'        => 'Order #' . $order->order_number . ' - Placed on ' . $order->created_at?->format('M d, Y') . ' for ' . \App\Services\TransactionalEmailContext::money($order->total_amount, $formats[$fmtKey]),
                     ];
@@ -4312,6 +4329,9 @@ class OrderController extends Controller
             'livemode' => (bool) $pending->livemode,
             'expiresAt' => $pending->expires_at?->toIso8601String(),
             'completedAt' => $pending->completed_at?->toIso8601String(),
+            // Mismatched paid session only (else null): canceled | refunded |
+            // manual_review | not_charged | pending_release | release_failed.
+            'paymentReleaseStatus' => $pending->payment_release_status,
         ];
     }
 
@@ -4336,6 +4356,12 @@ class OrderController extends Controller
             ->first();
         if (!$pending) {
             return response()->json(['status' => false, 'message' => 'Checkout session not found.'], 404);
+        }
+
+        // A paid session that did not match its checkout: the recorded
+        // outcome, exactly as the first completion call returned it.
+        if ($this->isSettledUnmatchedCheckout($pending)) {
+            return $this->checkoutSessionUnmatchedResponse($pending);
         }
 
         // Failed or expired: nothing to complete (its data is already gone).
@@ -4398,6 +4424,9 @@ class OrderController extends Controller
         if ($pending->order_id !== null) {
             return $this->checkoutSessionOrderResponse($pending);
         }
+        if ($this->isSettledUnmatchedCheckout($pending)) {
+            return $this->checkoutSessionUnmatchedResponse($pending);
+        }
         if (in_array($pending->status, [\App\Models\StripeCheckoutSession::EXPIRED, \App\Models\StripeCheckoutSession::FAILED], true)) {
             return response()->json([
                 'status' => false,
@@ -4434,6 +4463,17 @@ class OrderController extends Controller
                     'checkout_session_id' => $pending->stripe_session_id,
                     'reason' => $reason,
                 ]);
+
+                // Paid but never an order: record it and release the money
+                // when it provably belongs to this checkout (else manual
+                // review). Locked and idempotent across place-order retries
+                // and the webhook.
+                $recorded = $sessions->recoverUnmatchedPayment($pending, $verification);
+                if ($recorded->order_id !== null) {
+                    return $this->checkoutSessionOrderResponse($recorded);
+                }
+
+                return $this->checkoutSessionUnmatchedResponse($recorded, $reason);
             }
 
             return response()->json([
@@ -4508,6 +4548,31 @@ class OrderController extends Controller
         return $response;
     }
 
+    /** A mismatched paid session whose payment outcome is final (released or manual review). */
+    private function isSettledUnmatchedCheckout(\App\Models\StripeCheckoutSession $pending): bool
+    {
+        return $pending->order_id === null
+            && in_array($pending->failure_reason, ['amount_mismatch', 'session_mismatch'], true)
+            && in_array($pending->payment_release_status, \App\Models\StripeCheckoutSession::FINAL_RELEASE_STATUSES, true);
+    }
+
+    /**
+     * 422 for a paid session that does not match its pending checkout. The
+     * legacy keys are unchanged; paymentReleaseStatus says what happened to
+     * the payment: canceled | refunded (released), manual_review (kept for
+     * support), or not_charged | pending_release | release_failed (checked
+     * again on the next call or webhook).
+     */
+    private function checkoutSessionUnmatchedResponse(\App\Models\StripeCheckoutSession $pending, ?string $reason = null): \Illuminate\Http\JsonResponse
+    {
+        return response()->json([
+            'status' => false,
+            'message' => 'This checkout session has not been paid.',
+            'reason' => $reason ?? $pending->failure_reason,
+            'paymentReleaseStatus' => $pending->payment_release_status,
+        ], 422);
+    }
+
     /** The order already created for a Checkout Session, in place-order's response shape. */
     private function checkoutSessionOrderResponse(\App\Models\StripeCheckoutSession $pending): \Illuminate\Http\JsonResponse
     {
@@ -4567,7 +4632,14 @@ class OrderController extends Controller
             $request->headers->remove('X-Session-ID');
         }
 
+        $guestCustomerResolver = null;
         try {
+            // Trim before validation so a storefront email with surrounding
+            // whitespace follows the same identity as its normalized form.
+            if (is_string($request->input('email'))) {
+                $request->merge(['email' => trim($request->input('email'))]);
+            }
+
             // Offline methods (cash on delivery, bank deposit, check, ...) have
             // no gateway payment method. Detected only from paymentMethodCode
             // against the payment catalog, never from the display label; a
@@ -4620,7 +4692,9 @@ class OrderController extends Controller
                 'currency'          => 'nullable|string|size:3',
                 'selectedCurrency'  => 'required|array',
                 'selectedCurrency.id' => 'required|integer',
-                'selectedCurrency.exchangeRate' => 'required|numeric',
+                // Accepted for compatibility, never used: the store's own rate
+                // prices the order. No longer required.
+                'selectedCurrency.exchangeRate' => 'nullable|numeric',
 
                 'method_id'         => 'nullable|integer',
                 'methodId'          => 'nullable|integer|min:1',
@@ -4632,6 +4706,7 @@ class OrderController extends Controller
                 'destination.state'        => 'nullable|string|max:255',
                 'destination.city'         => 'nullable|string|max:255',
                 'destination.postal_code'  => 'nullable|string|max:50',
+                'destination.postalCode'   => 'nullable|string|max:50',
 
                 'destinations'      => 'required_if:isMultiAddress,true|array|min:1',
                 'destinations.*.firstName'      => 'required|string|max:255',
@@ -4657,6 +4732,7 @@ class OrderController extends Controller
                 'destinations.*.destination.state' => 'nullable|string|max:255',
                 'destinations.*.destination.city' => 'nullable|string|max:255',
                 'destinations.*.destination.postal_code' => 'nullable|string|max:50',
+                'destinations.*.destination.postalCode' => 'nullable|string|max:50',
                 'destinations.*.products'       => 'required|array|min:1',
                 'destinations.*.products.*.product_id' => 'required|integer|exists:products,id',
                 'destinations.*.products.*.quantity'   => 'required|integer|min:1',
@@ -4665,10 +4741,18 @@ class OrderController extends Controller
                 'products.*.quantity'   => 'required|integer|min:1',
             ]);
 
+            $orderEmail = \App\Services\GuestCheckoutCustomerResolver::normalizeEmail($validated['email']);
+            $validated['email'] = $orderEmail;
+
             $validated['method_id'] = $validated['method_id'] ?? $validated['methodId'] ?? null;
             $validated['service_type'] = $validated['service_type'] ?? $validated['serviceType'] ?? null;
-            if (!empty($validated['destination']['countryCode']) && empty($validated['destination']['country_code'])) {
-                $validated['destination']['country_code'] = $validated['destination']['countryCode'];
+            if (isset($validated['destination']) && is_array($validated['destination'])) {
+                $validated['destination'] = \App\Support\CheckoutDestination::normalize($validated['destination']);
+            }
+            foreach ($validated['destinations'] ?? [] as $destinationIndex => $destinationEntry) {
+                if (isset($destinationEntry['destination']) && is_array($destinationEntry['destination'])) {
+                    $validated['destinations'][$destinationIndex]['destination'] = \App\Support\CheckoutDestination::normalize($destinationEntry['destination']);
+                }
             }
 
             $storeId = current_store_id();
@@ -4939,7 +5023,7 @@ class OrderController extends Controller
             // Resolved before the amount check: a merchant-created draft is the
             // only trusted source of a manual discount (ECOMAPI-05).
 
-            $orderEmail = strtolower(trim($validated['email']));
+            $orderEmail = \App\Services\GuestCheckoutCustomerResolver::normalizeEmail($validated['email']);
             $currentQuoteToken = null;
             $existingDraft = null;
 
@@ -5170,7 +5254,12 @@ class OrderController extends Controller
                 $calculatedTotal -= $manualDiscount;   // already in the charge currency
             } else {
                 $multiShipping = 0;
-                foreach ($validated['destinations'] as $dest) {
+                // Each destination's own products + shipping, to split the
+                // checkout total into per-order totals below.
+                $destinationGross = [];
+                $destinationItems = [];
+                foreach ($validated['destinations'] as $destIndexForGross => $dest) {
+                    $destinationGross[$destIndexForGross] = 0.0;
                     foreach ($dest['products'] as $item) {
                         $product = Product::where('store_id', $storeId)->find($item['product_id']);
                         if (!$product) {
@@ -5178,11 +5267,14 @@ class OrderController extends Controller
                         }
                         $line = $pricing->line($product, (int) $item['quantity'], $currency);
                         $calculatedTotal += $line['lineTotal'];
+                        $destinationGross[$destIndexForGross] += (float) $line['lineTotal'];
                         $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $line['convertedPrice']];
                         $calculationItems[] = ['productId' => $product->id, 'name' => $product->name, 'sku' => $product->sku, 'basePrice' => $product->price, 'convertedPrice' => $line['convertedPrice'], 'quantity' => $item['quantity'], 'lineTotal' => $line['lineTotal']];
+                        $destinationItems[$destIndexForGross][] = end($calculationItems);
                     }
                     $calculatedTotal += ($dest['shippingCost'] ?? 0);
                     $multiShipping += (float) ($dest['shippingCost'] ?? 0);
+                    $destinationGross[$destIndexForGross] += (float) ($dest['shippingCost'] ?? 0);
                 }
 
                 if (!empty($coupon)) {
@@ -5240,6 +5332,19 @@ class OrderController extends Controller
             // that displayed a different total.
             $totalAmountFromPayload = $calculatedTotal;
 
+            // Multi-address: one order per destination, each with its own
+            // products + shipping less its share of the discounts. The
+            // per-order totals add up exactly to the amount charged.
+            $destinationTotals = $isMulti
+                ? $this->allocateDestinationTotals(
+                    $destinationGross ?? [],
+                    (float) $calculatedTotal,
+                    (float) $convertedDiscount,
+                    (float) $manualDiscount,
+                    $isOfflinePayment ? $moneyConverter->decimals($currency) : $moneyConverter->cardDecimals($currency)
+                )
+                : [];
+
             // What Stripe shows for this order: products, shipping and
             // discount from the calculation above, only when they add up
             // exactly to the amount charged (StripeOrderSummary).
@@ -5296,6 +5401,40 @@ class OrderController extends Controller
                 ], 422);
             }
 
+            // Offline checkouts have no gateway payment to deduplicate on: a
+            // retried or double-submitted request must return the order
+            // already placed (OfflineCheckoutIdempotency).
+            $offlineIdempotency = null;
+            $offlineScope = null;
+            $offlineRequestHash = null;
+            if ($isOfflinePayment) {
+                $offlineIdempotency = app(\App\Services\OfflineCheckoutIdempotency::class);
+                $offlineRequestHash = \App\Services\OfflineCheckoutIdempotency::requestHash([
+                    'amount' => $calculatedCents,
+                    'currency' => strtoupper((string) $currencyCode),
+                    'method' => $offlineMethodCode,
+                    'email' => $orderEmail,
+                    'coupon' => $validated['coupon']['id'] ?? null,
+                    'isMultiAddress' => (bool) $isMulti,
+                    'products' => $isMulti ? null : collect($validated['products'])->map(fn ($p) => [(int) $p['product_id'], (int) $p['quantity']])->all(),
+                    'destinations' => $isMulti ? collect($validated['destinations'])->map(fn ($d) => [
+                        'address' => [$d['addressLine1'] ?? null, $d['zip'] ?? null, $d['country'] ?? null],
+                        'methodId' => $d['methodId'] ?? $d['method_id'] ?? null,
+                        'products' => collect($d['products'])->map(fn ($p) => [(int) $p['product_id'], (int) $p['quantity']])->all(),
+                    ])->all() : null,
+                    'shipping' => $isMulti ? null : [$validated['method_id'] ?? null, $validated['service_type'] ?? null],
+                    'address' => $isMulti ? null : [$validated['addressLine1'] ?? null, $validated['zip'] ?? null, $validated['country'] ?? null],
+                ]);
+                $offlineScope = $offlineIdempotency->scope(
+                    $request,
+                    $currentUser?->id ? (int) $currentUser->id : null,
+                    $orderEmail,
+                    $request->header('X-Session-ID'),
+                    $offlineRequestHash
+                );
+                $offlineIdempotency->releaseExpired((int) $storeId, $offlineScope);
+            }
+
             // Every write from here until the payment is verified is atomic:
             // a declined card, 3D Secure step or any error rolls back the
             // customer, coupon usage, orders, items, stock and payment rows.
@@ -5303,6 +5442,14 @@ class OrderController extends Controller
             DB::connection('tenant')->beginTransaction();
             $checkoutTransactionOpen = true;
             $sendGuestAccountEmail = false;
+
+            // Waits here while a request with the same scope is in progress.
+            if ($offlineScope !== null && !$offlineIdempotency->claim((int) $storeId, $offlineScope, $offlineRequestHash)) {
+                DB::connection('tenant')->rollBack();
+                $checkoutTransactionOpen = false;
+
+                return $this->offlineCheckoutReplay((int) $storeId, $offlineIdempotency->existing((int) $storeId, $offlineScope), $offlineRequestHash);
+            }
 
             // One order per Checkout Session: place-order and the webhook
             // wait for each other here; the second sees the first's order.
@@ -5332,26 +5479,48 @@ class OrderController extends Controller
                 }
             }
 
-            $user = auth('sanctum')->user();
+            // Only a signed-in shopper's order belongs to an account. A guest
+            // checkout is never attached to an existing account because its
+            // email matches (anyone could type that email): it gets a guest
+            // customer of this store, reused for the same email.
+            $user = $currentUser;
             $customer = null;
-            $isGuest = false;
+            $isGuest = !$user;
+            // The guest-account email invites a guest to sign up; not sent
+            // when this store already has an account for the email.
+            $guestEmailHasAccount = $isGuest && User::query()
+                ->where('store_id', $storeId)
+                ->where('userRole', 2)
+                ->whereRaw('LOWER(TRIM(email)) = ?', [$orderEmail])
+                ->exists();
 
             if ($user) {
                 $customer = $user->customer;
+                if (!$customer) {
+                    $primary = $validated['isMultiAddress'] ? $validated['destinations'][0] : $validated;
+                    $customer = Customer::create([
+                        'store_id'       => $storeId,
+                        'first_name'     => $primary['firstName'] ?? '',
+                        'last_name'      => $primary['lastName'] ?? '',
+                        'email'          => $validated['email'],
+                        'phone'          => $primary['phone'] ?? null,
+                        'company_name'   => $primary['companyName'] ?? null,
+                        'address'        => $primary['addressLine1'] ?? '',
+                        'address_line_2' => $primary['addressLine2'] ?? null,
+                        'city'           => $primary['city'] ?? null,
+                        'state'          => $primary['state'] ?? null,
+                        'zip'            => $primary['zip'] ?? null,
+                        'country'        => $primary['country'] ?? null,
+                    ]);
+                    $user->customer_id = $customer->id;
+                    $user->save();
+                }
             } else {
-                $user = User::where('email', $validated['email'])->where('userRole', 2)->where('store_id', $storeId)->first();
-                if (!$user) $isGuest = true;
-            }
-
-            if ($user && !$customer) $customer = $user->customer;
-
-            if (!$customer) {
                 $primary = $validated['isMultiAddress'] ? $validated['destinations'][0] : $validated;
-                $customer = Customer::create([
-                    'store_id'       => $storeId,
+                $guestCustomerResolver = app(\App\Services\GuestCheckoutCustomerResolver::class);
+                $customer = $guestCustomerResolver->resolveOrCreate($storeId, $orderEmail, [
                     'first_name'     => $primary['firstName'] ?? '',
                     'last_name'      => $primary['lastName'] ?? '',
-                    'email'          => $validated['email'],
                     'phone'          => $primary['phone'] ?? null,
                     'company_name'   => $primary['companyName'] ?? null,
                     'address'        => $primary['addressLine1'] ?? '',
@@ -5360,12 +5529,7 @@ class OrderController extends Controller
                     'state'          => $primary['state'] ?? null,
                     'zip'            => $primary['zip'] ?? null,
                     'country'        => $primary['country'] ?? null,
-                    'user_type'      => $isGuest ? 'guest' : null,
                 ]);
-                if ($user) {
-                    $user->customer_id = $customer->id;
-                    $user->save();
-                }
             }
 
             $user = $currentUser;
@@ -5374,7 +5538,6 @@ class OrderController extends Controller
                 $user = $token?->tokenable;
             }
 
-            $orderEmail = strtolower(trim($validated['email'] ?? ''));
             $sessionId  = $request->header('X-Session-ID');
             $userId     = $user?->id;
 
@@ -5396,11 +5559,8 @@ class OrderController extends Controller
 
             // Sent only after the payment is verified and committed.
             $sendGuestAccountEmail = $isGuest
+                && !$guestEmailHasAccount
                 && app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'guest_account_created');
-
-            if (!$user && !$isGuest) {
-                $user = User::where('email', $validated['email'])->first();
-            }
 
             $orders = [];
             $totalOrderAmount = 0;
@@ -5458,7 +5618,9 @@ class OrderController extends Controller
                     'currency_symbol'        => $currencySymbol,
                     'exchange_rate'          => $exchangeRate,
                     'discountAmount'         => $convertedDiscount,
-                    'manualDiscount'         => $manualDiscount,
+                    // The column is manual_discount (the camelCase key was
+                    // never fillable, so it was silently dropped).
+                    'manual_discount'        => $manualDiscount,
                     'coupon_code'            => $couponCode,
                     'is_multi_address'       => false,
                     'newsletter'             => $validated['newsletter'] ?? false,
@@ -5508,8 +5670,10 @@ class OrderController extends Controller
                 $totalOrderAmount = $totalAmount;
             } else {
                 $destIndex = 0;
-                foreach ($validated['destinations'] as $dest) {
-                    $totalAmount = $totalAmountFromPayload;
+                foreach ($validated['destinations'] as $destKey => $dest) {
+                    // This destination's share, not the whole checkout total.
+                    $destinationShare = $destinationTotals[$destKey] ?? ['total' => $totalAmountFromPayload, 'coupon' => $convertedDiscount, 'manual' => $manualDiscount];
+                    $totalAmount = $destinationShare['total'];
 
                     $billing = BillingInformation::create([
                         'store_id'        => $storeId,
@@ -5544,8 +5708,10 @@ class OrderController extends Controller
                         'currency_code'          => $currencyCode,
                         'currency_symbol'        => $currencySymbol,
                         'exchange_rate'          => $exchangeRate,
-                        'discountAmount'         => $convertedDiscount,
-                        'manualDiscount'         => $manualDiscount,
+                        'discountAmount'         => $destinationShare['coupon'],
+                        // The column is manual_discount (the camelCase key
+                        // was never fillable, so it was silently dropped).
+                        'manual_discount'        => $destinationShare['manual'],
                         'coupon_code'            => $couponCode,
                         'is_multi_address'       => true,
                         'newsletter'             => $validated['newsletter'] ?? false,
@@ -5743,26 +5909,40 @@ class OrderController extends Controller
                     ], 409);
                 }
 
-                return response()->json([
+                return response()->json($this->placeOrderBody([
                     'status'            => true,
                     'message'           => 'Order already placed successfully.',
                     'payment_intent_id' => $intent->id,
                     'payment_status'    => $intent->status,
                     'capture_method'    => $captureMethod,
                     'order_number'      => $recordedOrders->first()?->order_number,
-                    'data'              => \App\Http\Resources\OrderResource::collection($recordedOrders),
-                ]);
+                ], $recordedOrders));
             }
 
             if (in_array($intent->status, ['requires_action', 'requires_source_action'])) {
                 // Nothing is kept until the payment succeeds. After Stripe.js
                 // handles the action, resubmit with paymentIntentId; the
                 // order number is assigned on that final submission.
+                // 200: not an error, the payment needs the shopper. The
+                // legacy keys stay; requiresAction/nextAction give the same
+                // structure as the other place-order responses.
                 return response()->json([
                     'status' => 'requires_action',
+                    'requiresAction' => true,
+                    'message' => 'Additional authentication is required to complete the payment.',
                     'payment_intent_client_secret' => $intent->client_secret,
                     'payment_intent_id' => $intent->id,
+                    'payment_status' => $intent->status,
                     'order_number' => null,
+                    'paymentIntentClientSecret' => $intent->client_secret,
+                    'paymentIntentId' => $intent->id,
+                    'paymentStatus' => $intent->status,
+                    'orderNumber' => null,
+                    'nextAction' => [
+                        'type' => 'handle_card_action',
+                        'clientSecret' => $intent->client_secret,
+                        'resubmitWith' => ['paymentIntentId' => $intent->id],
+                    ],
                 ]);
             }
 
@@ -5966,14 +6146,20 @@ class OrderController extends Controller
             // legacy store ID) in this transaction: committed with the order,
             // rolled back with a failed checkout. Same values as order-calculate.
             $calculationRecorder = app(\App\Services\OrderCalculationRecorder::class);
-            foreach ($orders as $ord) {
+            $destinationKeys = $isMulti ? array_keys($validated['destinations']) : [];
+            foreach ($orders as $orderIndex => $ord) {
+                // Multi-address: each order's own share of the checkout.
+                $destinationKey = $destinationKeys[$orderIndex] ?? null;
+                $orderShare = $destinationKey !== null ? ($destinationTotals[$destinationKey] ?? null) : null;
                 $calculationRecorder->recordPlacedOrder($ord, (int) $storeId, [
                     'currency_id'               => $currency->id ?? null,
-                    'amount_decimal'            => $calculationAmountDecimal,
-                    'amount_cents'              => $calculatedCents,
-                    'shipping_cost'             => round((float) $shippingCost, $decimalPlaces),
-                    'manual_discount'           => $manualDiscount,
-                    'converted_coupon_discount' => $convertedDiscount ?? 0,
+                    'amount_decimal'            => $orderShare ? round((float) $orderShare['total'], $decimalPlaces) : $calculationAmountDecimal,
+                    'amount_cents'              => $orderShare
+                        ? $moneyConverter->toMinorUnits($moneyConverter->roundTo((float) $orderShare['total'], $moneyConverter->cardDecimals($currency)), $currency)
+                        : $calculatedCents,
+                    'shipping_cost'             => round((float) ($orderShare ? $ord->shipping_cost : $shippingCost), $decimalPlaces),
+                    'manual_discount'           => $orderShare ? $orderShare['manual'] : $manualDiscount,
+                    'converted_coupon_discount' => $orderShare ? $orderShare['coupon'] : ($convertedDiscount ?? 0),
                     'currency'                  => [
                         'id'           => $currency->id,
                         'code'         => $currency->code,
@@ -5987,10 +6173,20 @@ class OrderController extends Controller
                         'discountAmount' => (float) $coupon->discountAmount,
                         'discountType'   => $coupon->discountType,
                     ] : null,
-                    'matched_rate'              => $matchedRate,
-                    'items'                     => $calculationItems,
+                    'matched_rate'              => $orderShare ? ($validated['destinations'][$destinationKey]['shippingData'] ?? $matchedRate) : $matchedRate,
+                    'items'                     => $orderShare ? ($destinationItems[$destinationKey] ?? []) : $calculationItems,
                     'payload'                   => $request->all(),
                 ]);
+            }
+
+            // The offline claim points at its orders, committed with them.
+            if ($offlineScope !== null) {
+                $offlineIdempotency->complete(
+                    (int) $storeId,
+                    $offlineScope,
+                    collect($orders)->pluck('id')->all(),
+                    $generatedOrderNumber
+                );
             }
 
             // Payment verified and recorded: keep the orders.
@@ -6299,18 +6495,19 @@ class OrderController extends Controller
                 ]);
             }
 
-            return response()->json([
+            return response()->json($this->placeOrderBody([
                 'status'            => true,
                 'message'           => 'Order placed successfully.',
                 // Same keys for every order; null for offline payments.
                 'payment_intent_id' => $paymentIntentId,
                 'payment_status'    => $intent?->status,
                 'capture_method'    => $captureMethod,
-                'risk_score'        => $riskScore,
-                'risk_level'        => $riskLevel,
+                // Stripe's fraud data is for the merchant only: the keys are
+                // kept for compatibility but never filled for the shopper.
+                'risk_score'        => null,
+                'risk_level'        => null,
                 'order_number'      => $generatedOrderNumber,
-                'data'              => \App\Http\Resources\OrderResource::collection($orders),
-            ]);
+            ], $orders));
         } catch (\Exception $e) {
             // Undo uncommitted checkout writes before logging, so the log
             // survives and never points at rolled-back orders.
@@ -6350,27 +6547,181 @@ class OrderController extends Controller
                 );
             }
 
-            // Card errors carry Stripe's shopper-facing decline text, which is
-            // safe to show; anything else is reported and kept generic.
-            $details = $e instanceof \Stripe\Exception\CardException
-                ? array_filter([
+            // Invalid request: 422 with the field errors (previously a
+            // generic 500). Nothing was written: validation runs before the
+            // checkout transaction.
+            if ($e instanceof \Illuminate\Validation\ValidationException) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => $e->getMessage(),
+                    'errors'  => $e->errors(),
+                ], 422);
+            }
+
+            // The same Idempotency-Key is still being processed by another
+            // request (Stripe answers 409 idempotency_key_in_use).
+            if ($e instanceof \Stripe\Exception\IdempotencyException) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'This checkout is already being processed. Wait a moment and retry with the same Idempotency-Key.',
+                    'reason'  => 'checkout_in_progress',
+                ], 409);
+            }
+
+            // Declined card: 402 with Stripe's shopper-facing decline text,
+            // which is safe to show (previously 500). Anything else is
+            // reported and kept generic.
+            if ($e instanceof \Stripe\Exception\CardException) {
+                return response()->json(array_merge([
+                    'status'  => false,
+                    'message' => 'Order creation failed',
+                    'reason'  => 'payment_declined',
+                ], array_filter([
                     'error'        => $e->getError()->message ?? 'Your card was declined.',
                     'code'         => $e->getError()->code ?? null,
                     'decline_code' => $e->getError()->decline_code ?? null,
-                ], fn ($value) => $value !== null)
-                : $this->orderFailureDetails($e);
+                    'declineCode'  => $e->getError()->decline_code ?? null,
+                ], fn ($value) => $value !== null)), 402);
+            }
 
             return response()->json(array_merge([
                 'status'  => false,
                 'message' => 'Order creation failed',
-            ], $details), 500);
+            ], $this->orderFailureDetails($e)), 500);
         } finally {
             // Any exit before the payment was verified (early return,
             // requires_action, Error) discards the uncommitted checkout.
             if (!empty($checkoutTransactionOpen)) {
                 DB::connection('tenant')->rollBack();
             }
+            // Keep the guest email lock through the transaction boundary so
+            // another worker cannot miss this transaction's uncommitted row.
+            $guestCustomerResolver?->releaseLocks();
         }
+    }
+
+    /**
+     * A place-order success body: the legacy snake_case keys, their camelCase
+     * equivalents and the orders. Every placed order of the checkout is in
+     * data (one per destination for multi-address checkouts).
+     */
+    private function placeOrderBody(array $body, $orders): array
+    {
+        $orders = collect($orders);
+
+        return array_merge($body, [
+            'requiresAction'   => false,
+            'orderNumber'      => $body['order_number'] ?? null,
+            'orderNumbers'     => $orders->pluck('order_number')->filter()->values()->all(),
+            'paymentIntentId'  => $body['payment_intent_id'] ?? null,
+            'paymentStatus'    => $body['payment_status'] ?? null,
+            'captureMethod'    => $body['capture_method'] ?? null,
+            'data'             => \App\Http\Resources\OrderResource::collection($orders),
+        ]);
+    }
+
+    /**
+     * Split a multi-address checkout into per-order amounts.
+     *
+     * $gross holds each destination's products + shipping. Coupon and manual
+     * discounts are shared in proportion to it; rounding differences go to
+     * the last destination, so the order totals add up exactly to $total
+     * (the amount charged) and the shares to the discounts.
+     *
+     * @return array<int|string, array{total: float, coupon: float, manual: float}>
+     */
+    private function allocateDestinationTotals(array $gross, float $total, float $coupon, float $manual, int $decimals): array
+    {
+        if ($gross === []) {
+            return [];
+        }
+
+        $keys = array_keys($gross);
+        $lastKey = end($keys);
+        $grossSum = array_sum($gross);
+        $round = fn (float $value) => round($value, $decimals);
+
+        // Discounts larger than the goods (total clamped to 0): every order
+        // is free and absorbs its own gross as discount.
+        if ($total <= 0) {
+            $result = [];
+            foreach ($gross as $key => $amount) {
+                $couponShare = min((float) $amount, $round($coupon * ($grossSum > 0 ? $amount / $grossSum : 0)));
+                $result[$key] = ['total' => 0.0, 'coupon' => $couponShare, 'manual' => $round(max(0, (float) $amount - $couponShare))];
+            }
+
+            return $result;
+        }
+
+        $result = [];
+        $couponLeft = $round($coupon);
+        $manualLeft = $round($manual);
+        $totalLeft = $round($total);
+        foreach ($gross as $key => $amount) {
+            if ($key === $lastKey) {
+                $result[$key] = ['total' => $round($totalLeft), 'coupon' => $round($couponLeft), 'manual' => $round($manualLeft)];
+                break;
+            }
+            $weight = $grossSum > 0 ? (float) $amount / $grossSum : 1 / count($gross);
+            $couponShare = $round($coupon * $weight);
+            $manualShare = $round($manual * $weight);
+            $orderTotal = $round(max(0, (float) $amount - $couponShare - $manualShare));
+            $result[$key] = ['total' => $orderTotal, 'coupon' => $couponShare, 'manual' => $manualShare];
+            $couponLeft -= $couponShare;
+            $manualLeft -= $manualShare;
+            $totalLeft -= $orderTotal;
+        }
+
+        return $result;
+    }
+
+    /**
+     * The answer to a repeated offline checkout: the order the first request
+     * placed, or 409 when the Idempotency-Key was used for another checkout.
+     */
+    private function offlineCheckoutReplay(int $storeId, ?object $claim, string $requestHash): \Illuminate\Http\JsonResponse
+    {
+        if ($claim === null) {
+            // The first request failed and rolled back while this one waited.
+            return response()->json([
+                'status'  => false,
+                'message' => 'This checkout is already being processed. Wait a moment and retry with the same Idempotency-Key.',
+                'reason'  => 'checkout_in_progress',
+            ], 409);
+        }
+
+        if ($claim->kind === \App\Services\OfflineCheckoutIdempotency::KIND_CLIENT && !hash_equals((string) $claim->request_hash, $requestHash)) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'This Idempotency-Key was already used for a different checkout. Use a new key for a new checkout.',
+                'reason'  => 'idempotency_key_reused',
+            ], 409);
+        }
+
+        $orderIds = json_decode((string) $claim->order_ids, true) ?: [];
+        $orders = Order::with('items.product.images', 'billingInformation', 'customer')
+            ->where('store_id', $storeId)
+            ->whereIn('id', $orderIds)
+            ->orderBy('id')
+            ->get();
+        if ($orders->isEmpty()) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'This checkout is already being processed. Wait a moment and retry with the same Idempotency-Key.',
+                'reason'  => 'checkout_in_progress',
+            ], 409);
+        }
+
+        return response()->json($this->placeOrderBody([
+            'status'            => true,
+            'message'           => 'Order already placed successfully.',
+            'payment_intent_id' => null,
+            'payment_status'    => null,
+            'capture_method'    => null,
+            'risk_score'        => null,
+            'risk_level'        => null,
+            'order_number'      => $orders->first()->order_number,
+        ], $orders));
     }
 
     /** Checkout Session ID and what the shopper actually paid (Adaptive Pricing), for the payments row. */
@@ -6717,7 +7068,8 @@ class OrderController extends Controller
                 'isMultiAddress'   => 'required|boolean',
                 'selectedCurrency' => 'required|array',
                 'selectedCurrency.id' => 'required|integer',
-                'selectedCurrency.exchangeRate' => 'required|numeric',
+                // Accepted for compatibility, never used (store rate).
+                'selectedCurrency.exchangeRate' => 'nullable|numeric',
                 'coupon'           => 'nullable|array',
                 'coupon.id'        => 'required_with:coupon|integer',
                 'coupon.couponCode' => 'required_with:coupon|string',
@@ -6732,8 +7084,20 @@ class OrderController extends Controller
                 'destination.state'        => 'nullable|string|max:255',
                 'destination.city'         => 'nullable|string|max:255',
                 'destination.postal_code'  => 'nullable|string|max:50',
+                'destination.postalCode'   => 'nullable|string|max:50',
 
+                // Same destination fields as place-order, so both quote the
+                // same shipping (they were dropped by validation before).
                 'destinations'     => 'required_if:isMultiAddress,true|array|min:1',
+                'destinations.*.country' => 'nullable|string|max:100',
+                'destinations.*.state'   => 'nullable|string|max:100',
+                'destinations.*.city'    => 'nullable|string|max:100',
+                'destinations.*.zip'     => 'nullable|string|max:20',
+                'destinations.*.destination.countryCode' => 'nullable|string|size:2',
+                'destinations.*.destination.state' => 'nullable|string|max:255',
+                'destinations.*.destination.city' => 'nullable|string|max:255',
+                'destinations.*.destination.postal_code' => 'nullable|string|max:50',
+                'destinations.*.destination.postalCode' => 'nullable|string|max:50',
                 'destinations.*.shippingCost'   => 'nullable|numeric|min:0',
                 'destinations.*.shippingMethod' => 'nullable',
                 'destinations.*.shippingData' => 'nullable',
@@ -6742,7 +7106,7 @@ class OrderController extends Controller
                 'destinations.*.serviceType' => 'nullable|string|max:255',
                 'destinations.*.service_type' => 'nullable|string|max:255',
                 'destinations.*.destination' => 'nullable|array',
-                'destinations.*.destination.country_code' => 'required_with:destinations.*.destination|string|size:2',
+                'destinations.*.destination.country_code' => 'nullable|string|size:2',
                 'destinations.*.products'       => 'required|array|min:1',
                 'destinations.*.products.*.product_id' => 'required|integer|exists:products,id',
                 'destinations.*.products.*.quantity'   => 'required|integer|min:1',
@@ -6757,8 +7121,13 @@ class OrderController extends Controller
 
             $validated['method_id'] = $validated['method_id'] ?? $validated['methodId'] ?? null;
             $validated['service_type'] = $validated['service_type'] ?? $validated['serviceType'] ?? null;
-            if (!empty($validated['destination']['countryCode']) && empty($validated['destination']['country_code'])) {
-                $validated['destination']['country_code'] = $validated['destination']['countryCode'];
+            if (isset($validated['destination']) && is_array($validated['destination'])) {
+                $validated['destination'] = \App\Support\CheckoutDestination::normalize($validated['destination']);
+            }
+            foreach ($validated['destinations'] ?? [] as $destinationIndex => $destinationEntry) {
+                if (isset($destinationEntry['destination']) && is_array($destinationEntry['destination'])) {
+                    $validated['destinations'][$destinationIndex]['destination'] = \App\Support\CheckoutDestination::normalize($destinationEntry['destination']);
+                }
             }
 
             $storeId = current_store_id();
@@ -7065,7 +7434,13 @@ class OrderController extends Controller
             $placedOrderRecorded = $calculationOrderId !== ''
                 && Order::where('store_id', $storeId)->where('is_draft', 0)->where('order_number', $calculationOrderId)->exists()
                 && \App\Services\OrderCalculationRecorder::forOrderNumber($calculationOrderId, (int) $storeId)->exists();
-            if ($request->filled('orderId') && !$placedOrderRecorded) {
+            // Only for an order of this store that belongs to the signed-in
+            // caller: a draft (internal ID) or a placed order (order number).
+            // Anyone else's orderId is ignored (no row written).
+            $calculationRecorded = false;
+            if ($calculationOrderId !== '' && !$placedOrderRecorded
+                && $this->callerOwnsCalculationOrder($request, (int) $storeId, $calculationOrderId)) {
+                $calculationRecorded = true;
                 \App\Models\OrderCalculation::create([
                     'order_id'                    => $request->input('orderId'),
                     'store_id'                    => $storeId,
@@ -7107,6 +7482,8 @@ class OrderController extends Controller
                     // Established response shape; the full rate is kept in order_calculations.
                     'matchedRate'             => \App\Services\FedEx\ShippingRateService::responseRate($matchedRate),
                     'items'                   => $items,
+                    // Whether orderId led to an order_calculations row.
+                    'calculationRecorded'     => $calculationRecorded,
                 ],
             ]);
         } catch (\Illuminate\Validation\ValidationException $e) {
@@ -7118,12 +7495,44 @@ class OrderController extends Controller
                 'errors'  => $e->errors(),
             ], 422);
         } catch (\Exception $e) {
-            return response()->json([
+            // Logged, never returned: exception text can carry SQL and
+            // internal details.
+            Log::error('Order calculation failed', [
+                'store_id' => current_store_id(),
+                'error' => $e->getMessage(),
+                'file' => $e->getFile(),
+                'line' => $e->getLine(),
+            ]);
+
+            return response()->json(array_merge([
                 'status'  => false,
                 'message' => 'Calculation failed',
-                'error'   => $e->getMessage(),
-            ], 500);
+            ], $this->orderFailureDetails($e)), 500);
         }
+    }
+
+    /**
+     * orderId on order-calculate names an order of the signed-in caller in
+     * this store: a draft by internal ID, or a placed order by number.
+     */
+    private function callerOwnsCalculationOrder(Request $request, int $storeId, string $orderId): bool
+    {
+        $caller = $request->user('sanctum');
+        if (!$caller && $request->bearerToken()) {
+            $caller = \Laravel\Sanctum\PersonalAccessToken::findToken($request->bearerToken())?->tokenable;
+        }
+        if (!$caller) {
+            return false;
+        }
+
+        return Order::query()
+            ->where('store_id', $storeId)
+            ->where('user_id', $caller->id)
+            ->where(function ($query) use ($orderId) {
+                $query->where(fn ($draft) => $draft->where('is_draft', 1)->where('id', ctype_digit($orderId) ? (int) $orderId : 0))
+                    ->orWhere(fn ($placed) => $placed->where('is_draft', 0)->where('order_number', $orderId));
+            })
+            ->exists();
     }
 
     // public function getCustomerOrderDiscounts(Request $request)
@@ -7342,7 +7751,10 @@ class OrderController extends Controller
                 'couponCode'     => $order->coupon_code,
                 'discountAmount' => app(\App\Services\CurrencyPrecision::class)->round($order->discountAmount ?? 0, $order->store_id, $order->currency_code),
                 'manualDiscount' => app(\App\Services\CurrencyPrecision::class)->round($order->manual_discount ?? 0, $order->store_id, $order->currency_code),
-                'orderId'        => $order->id,
+                // A draft (always is_draft = 1 here): drafts have no order
+                // number and are addressed by their internal id.
+                'orderId'        => $order->public_id,
+                'isDraft'        => true,
             ];
 
             return response()->json([
@@ -8129,10 +8541,11 @@ class OrderController extends Controller
             'isSubmit'      => 'nullable|boolean',
         ]);
 
-        // Only the signed-in shopper's own order.
+        // Only the signed-in shopper's own order in this store (a token of
+        // another store's user matches nothing).
         $order = Order::whereOrderNumber($request->input('orderId'))
             ->where('store_id', current_store_id())
-            ->where('user_id', (int) $user->id)
+            ->where('user_id', (int) optional(\App\Support\StorefrontOrderAccess::shopper($request, current_store_id()))->id)
             ->first();
 
         if (!$order) {
@@ -8193,8 +8606,35 @@ class OrderController extends Controller
         return response()->json([
             'status'  => true,
             'message' => 'Return request submitted successfully.',
-            'data'    => new ReturnRequestResource($returnRequest)
+            'data'    => $this->storefrontReturnRequest($returnRequest, $request),
         ]);
+    }
+
+    /**
+     * ReturnRequestResource for the storefront: merchant-only product fields
+     * removed, plus camelCase isSubmit and ISO-8601 createdAtIso (additive).
+     */
+    private function storefrontReturnRequest(ReturnRequest $returnRequest, Request $request): array
+    {
+        $data = (new ReturnRequestResource($returnRequest))->resolve($request);
+
+        $products = $data['product'] ?? [];
+        if ($products instanceof \Illuminate\Support\Collection) {
+            $products = $products->all();
+        }
+        if (is_array($products)) {
+            $data['product'] = array_map(function ($product) use ($request) {
+                if ($product instanceof \Illuminate\Http\Resources\Json\JsonResource) {
+                    $product = $product->resolve($request);
+                }
+
+                return \App\Http\Resources\StorefrontOrderResource::sanitizeProduct($product);
+            }, array_values($products));
+        }
+        $data['isSubmit'] = (bool) ($data['is_submit'] ?? false);
+        $data['createdAtIso'] = \App\Support\StorefrontOrderAccess::iso($returnRequest->created_at);
+
+        return $data;
     }
 
 
@@ -8217,23 +8657,27 @@ class OrderController extends Controller
 
     public function listReturnRequestsForCustomer(Request $request)
     {
-        $user = auth()->user();
+        $storeId = current_store_id();
+        // The signed-in shopper of this store (another store's token matches nothing).
+        $userId = (int) optional(\App\Support\StorefrontOrderAccess::shopper($request, $storeId))->id;
 
         $requests = ReturnRequest::with([
             'order.items.product.images',
             'user',
             'order.customer',
         ])
-            ->where('store_id', current_store_id())
-            ->whereHas('order', function ($q) use ($user) {
-                $q->where('user_id', $user->id);
+            ->where('store_id', $storeId)
+            ->whereHas('order', function ($q) use ($userId, $storeId) {
+                $q->where('user_id', $userId)->where('store_id', $storeId);
             })
             ->latest()
             ->paginate(20);
 
         return response()->json([
             'status' => true,
-            'data'   => ReturnRequestResource::collection($requests),
+            'data'   => $requests->getCollection()
+                ->map(fn ($returnRequest) => $this->storefrontReturnRequest($returnRequest, $request))
+                ->values(),
         ]);
     }
 
@@ -8280,18 +8724,37 @@ class OrderController extends Controller
     public function trackOrder(Request $request)
     {
         try {
+            // Trim before validating: " Ada@Example.com " is a valid email.
+            foreach (['orderNumber', 'email'] as $key) {
+                if (is_string($request->input($key))) {
+                    $request->merge([$key => trim($request->input($key))]);
+                }
+            }
             $validated = $request->validate([
                 'orderNumber' => 'required|string|max:255',
                 'email'       => 'required|email',
             ]);
 
+            $storeId = current_store_id();
+
+            // Store + placed order (not draft) + exact order number, then the
+            // billing email (trimmed, case-insensitive). The email opens only
+            // a genuine guest order; a registered customer's order also needs
+            // the owner's token (or, without a token, the guest session that
+            // placed it): see StorefrontOrderAccess.
             $order = Order::with(['items.product.images', 'billingInformation'])
-                ->where('order_number', $validated['orderNumber'])
-                ->where('store_id', current_store_id())
-                ->whereHas('billingInformation', function ($q) use ($validated) {
-                    $q->where('email', $validated['email']);
-                })
-                ->firstOrFail();
+                ->whereOrderNumber($validated['orderNumber'])
+                ->where('store_id', $storeId)
+                ->first();
+
+            $shopper = \App\Support\StorefrontOrderAccess::shopper($request, $storeId);
+            if (
+                !$order
+                || !\App\Support\StorefrontOrderAccess::billingEmailMatches($order, $validated['email'])
+                || !\App\Support\StorefrontOrderAccess::canRead($order, $request, $shopper, $validated['email'])
+            ) {
+                throw (new ModelNotFoundException())->setModel(Order::class);
+            }
 
             $productNames = $order->items->map(fn($item) => optional($item->product)->name)->filter()->values();
 
@@ -8308,6 +8771,14 @@ class OrderController extends Controller
                 'status'  => false,
                 'message' => 'Order not found with provided details.',
             ], 404);
+        } catch (ValidationException $e) {
+            // 422 with the field errors (was a generic 500), JSON whatever
+            // the Accept header.
+            return response()->json([
+                'status'  => false,
+                'message' => $e->getMessage(),
+                'errors'  => $e->errors(),
+            ], 422);
         } catch (\Exception $e) {
             return response()->json([
                 'status'  => false,
@@ -8326,10 +8797,23 @@ class OrderController extends Controller
         ]);
 
         // Order number, or a draft's internal id (?isDraft=1|0 selects).
-        // From the storefront only the shopper's own orders can get notes.
+        // From the storefront only the shopper's own orders in this store can
+        // get notes (a token of another store's user matches nothing).
+        $isStorefront = $request->is('api/web/*');
         $orderQuery = Order::where('store_id', current_store_id())
-            ->when($request->is('api/web/*'), fn ($q) => $q->where('user_id', (int) optional($user)->id));
-        $order = $this->findSharedOrder($request, $orderQuery, $orderId);
+            ->when($isStorefront, fn ($q) => $q->where(
+                'user_id',
+                (int) optional(\App\Support\StorefrontOrderAccess::shopper($request, current_store_id()))->id
+            ));
+        try {
+            $order = $this->findSharedOrder($request, $orderQuery, $orderId);
+        } catch (ModelNotFoundException $e) {
+            if (!$isStorefront) {
+                throw $e;
+            }
+
+            return response()->json(['status' => false, 'message' => 'Order not found.'], 404);
+        }
         if ($order instanceof \Illuminate\Http\JsonResponse) {
             return $order;
         }
@@ -8340,10 +8824,14 @@ class OrderController extends Controller
             'note'     => $request->note,
         ]);
 
+        $data = (new OrderNoteResource($note))->resolve($request);
+        // Additive: camelCase ISO-8601 timestamp next to created_at.
+        $data['createdAtIso'] = \App\Support\StorefrontOrderAccess::iso($note->created_at);
+
         return response()->json([
             'status'  => true,
             'message' => 'Note added successfully.',
-            'data'    => new OrderNoteResource($note),
+            'data'    => $data,
         ]);
     }
 
@@ -9838,6 +10326,15 @@ class OrderController extends Controller
                     'status'  => false,
                     'message' => 'Invalid quote token',
                 ], 401);
+            }
+
+            // The quote must be for the store this request resolved from
+            // X-Store-Hash, never another store's draft.
+            if ($storeId !== (int) current_store_id()) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'This quote belongs to another store.',
+                ], 403);
             }
 
             /*
@@ -13657,7 +14154,9 @@ class OrderController extends Controller
 
     public function downloadCustomerInvoice(Request $request, $ids)
     {
-        $user = $request->user();
+        $storeId = current_store_id();
+        // A customer of THIS store (another store's token is no identity).
+        $user = $request->user() ? \App\Support\StorefrontOrderAccess::shopper($request, $storeId) : null;
 
         if (!$user || (int) $user->userRole !== 2) {
             return response()->json([
@@ -13665,8 +14164,6 @@ class OrderController extends Controller
                 'message' => 'Unauthorized. Customer access only.',
             ], 403);
         }
-
-        $storeId = current_store_id();
 
         // {ids}: comma-separated order numbers (placed orders).
         $idList = array_values(array_unique(array_filter(
