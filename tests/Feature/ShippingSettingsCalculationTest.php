@@ -516,14 +516,89 @@ class ShippingSettingsCalculationTest extends TestCase
             ->withArgs(fn ($config, array $shipment, $currency) => $shipment['total_weight'] === 3.0 && $currency === 'GBP')
             ->andReturn(['success' => true, 'rates' => [
                 ['service_type' => 'FEDEX_GROUND', 'display_name' => 'Ground', 'total_charge' => 20.0, 'currency' => 'GBP'],
+                ['service_type' => 'FEDEX_2_DAY', 'display_name' => '2Day', 'total_charge' => 40.0, 'currency' => 'GBP'],
             ]]);
 
-        $rate = $this->rateFor($this->rates([[$normal, 1], [$free, 1], [$fixed, 1]], 0.0, 'GBP'), $fedexMethod->id);
+        $allRates = array_values(array_filter(
+            $this->rates([[$normal, 1], [$free, 1], [$fixed, 1]], 0.0, 'GBP')['rates'],
+            fn ($rate) => (int) $rate['method_id'] === $fedexMethod->id
+        ));
         // fixed 4 USD => 3.2 GBP; fee is 10% of the carrier charge only.
-        $this->assertSame('FEDEX_GROUND', $rate['service_type']);
-        $this->assertSame(25.2, $rate['total_charge']);
-        $this->assertSame(2.0, $rate['handling_fee']);
-        $this->assertSame(['method_charge' => 20.0, 'fixed_product_charge' => 3.2, 'handling_fee' => 2.0], $rate['breakdown']);
+        $this->assertSame(['FEDEX_GROUND', 'FEDEX_2_DAY'], array_column($allRates, 'service_type'));
+        $this->assertSame([25.2, 47.2], array_column($allRates, 'total_charge'));
+        $this->assertSame([2.0, 4.0], array_column($allRates, 'handling_fee'));
+        $this->assertSame([
+            ['method_charge' => 20.0, 'fixed_product_charge' => 3.2, 'handling_fee' => 2.0],
+            ['method_charge' => 40.0, 'fixed_product_charge' => 3.2, 'handling_fee' => 4.0],
+        ], array_column($allRates, 'breakdown'));
+    }
+
+    public function test_fedex_fixed_fee_is_added_once_to_each_service_and_rate_response(): void
+    {
+        $zone = $this->zone(['handling_fee_type' => 'per_method', 'show_handling_fee_separately' => true]);
+        $fedexMethod = $this->method($zone, [
+            'method_type' => 'fedex_realtime',
+            'handling_fee_amount' => 5,
+            'handling_fee_amount_type' => 'fixed',
+        ]);
+        FedexConfiguration::unguarded(fn () => FedexConfiguration::create([
+            'shipping_method_id' => $fedexMethod->id, 'client_id' => 'x', 'account_number' => 'x', 'is_connected' => true,
+        ]));
+        $carrierRates = [
+            ['service_type' => 'FEDEX_GROUND', 'display_name' => 'Ground', 'total_charge' => 20.0, 'currency' => 'USD'],
+            ['service_type' => 'FEDEX_2_DAY', 'display_name' => '2Day', 'total_charge' => 40.0, 'currency' => 'USD'],
+        ];
+        $this->fedex->shouldReceive('getRates')->twice()->andReturn(['success' => true, 'rates' => $carrierRates]);
+
+        $rates = array_values(array_filter(
+            $this->rates([[$this->product(['weight' => 2]), 1]])['rates'],
+            fn ($rate) => (int) $rate['method_id'] === $fedexMethod->id
+        ));
+
+        $this->assertSame([25.0, 45.0], array_column($rates, 'total_charge'));
+        $this->assertSame([5.0, 5.0], array_column($rates, 'handling_fee'));
+        $this->assertSame([20.0, 40.0], array_column($rates, 'shipping_charge'));
+        $this->assertSame([20.0, 40.0], array_column($carrierRates, 'total_charge'), 'The carrier response is not mutated or fee-adjusted in place.');
+
+        $apiRate = ShippingRateService::responseRate($rates[0]);
+        $this->assertSame(25.0, $apiRate['total_charge']);
+        $this->assertSame(20.0, $apiRate['shippingCharge']);
+        $this->assertSame(5.0, $apiRate['handlingFee']);
+        $this->assertTrue($apiRate['showHandlingFeeSeparately']);
+        $this->assertArrayNotHasKey('handling_fee', $apiRate);
+
+        $quote = app(CheckoutShippingQuoteService::class)->quote(
+            self::STORE_ID,
+            'USD',
+            [['product_id' => $this->product(['weight' => 2]), 'quantity' => 1]],
+            self::US,
+            $fedexMethod->id,
+            'FEDEX_GROUND'
+        );
+        $this->assertSame(25.0, $quote['total_charge']);
+        $this->assertSame(5.0, $quote['handling_fee']);
+        $this->assertSame(5.0, $quote['breakdown']['handling_fee']);
+    }
+
+    public function test_fedex_zero_method_fee_leaves_the_carrier_rate_unchanged(): void
+    {
+        $zone = $this->zone(['handling_fee_type' => 'per_method', 'show_handling_fee_separately' => true]);
+        $fedexMethod = $this->method($zone, [
+            'method_type' => 'fedex_realtime',
+            'handling_fee_amount' => 0,
+            'handling_fee_amount_type' => 'fixed',
+        ]);
+        FedexConfiguration::unguarded(fn () => FedexConfiguration::create([
+            'shipping_method_id' => $fedexMethod->id, 'client_id' => 'x', 'account_number' => 'x', 'is_connected' => true,
+        ]));
+        $this->fedex->shouldReceive('getRates')->once()->andReturn(['success' => true, 'rates' => [
+            ['service_type' => 'FEDEX_GROUND', 'display_name' => 'Ground', 'total_charge' => 20.0, 'currency' => 'USD'],
+        ]]);
+
+        $rate = $this->rateFor($this->rates([[$this->product(['weight' => 2]), 1]]), $fedexMethod->id);
+        $this->assertSame(20.0, $rate['total_charge']);
+        $this->assertSame(0.0, $rate['handling_fee']);
+        $this->assertSame(0.0, $rate['breakdown']['handling_fee']);
     }
 
     public function test_fedex_is_not_called_when_no_product_needs_a_carrier_shipment(): void

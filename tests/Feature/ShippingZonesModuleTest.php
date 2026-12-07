@@ -4,12 +4,15 @@ namespace Tests\Feature;
 
 use App\Models\ShippingMethod;
 use App\Models\ShippingZone;
+use App\Models\FedexConfiguration;
+use App\Services\FedEx\FedExRateService;
 use App\Services\Shipping\ShippingZoneMatcher;
 use Database\Seeders\ShippingSeeder;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
+use Mockery;
 use Tests\TestCase;
 
 /**
@@ -261,6 +264,36 @@ class ShippingZonesModuleTest extends TestCase
         ], $this->headers())->assertOk();
         $this->assertNull(DB::connection('tenant')->table('shipping_zones')->where('id', $zone)->value('handling_fee_amount'));
         $this->assertSame(12.0, (float) $flat->fresh()->handling_fee_amount, 'Independent method fee stays configured.');
+    }
+
+    public function test_fedex_method_handling_fee_settings_save_update_and_retrieve(): void
+    {
+        $zone = $this->newZone();
+        $fedex = $this->methodOf($zone, 'fedex_realtime');
+        $endpoint = "/api/dashboard/shipping-methods/update-method/{$fedex->id}";
+
+        $this->dashboard()->putJson($endpoint, [
+            'handlingFeeAmount' => 5.25,
+            'handlingFeeAmountType' => 'fixed',
+        ], $this->headers())->assertOk()
+            ->assertJsonPath('data.handlingFeeAmount', '5.25')
+            ->assertJsonPath('data.handlingFeeAmountType', 'fixed');
+        $this->assertSame(5.25, (float) DB::connection('tenant')->table('shipping_methods')->where('id', $fedex->id)->value('handling_fee_amount'));
+        $this->assertSame('fixed', DB::connection('tenant')->table('shipping_methods')->where('id', $fedex->id)->value('handling_fee_amount_type'));
+
+        $this->dashboard()->putJson($endpoint, [
+            'handlingFeeAmount' => 12.5,
+            'handlingFeeAmountType' => 'percentage',
+        ], $this->headers())->assertOk()
+            ->assertJsonPath('data.handlingFeeAmount', '12.50')
+            ->assertJsonPath('data.handlingFeeAmountType', 'percentage');
+
+        $this->dashboard()->getJson("/api/dashboard/shipping-methods/get-method/{$fedex->id}", $this->headers())
+            ->assertOk()
+            ->assertJsonPath('data.handlingFeeAmount', '12.50')
+            ->assertJsonPath('data.handlingFeeAmountType', 'percentage');
+        $this->assertSame(12.5, (float) $fedex->fresh()->handling_fee_amount);
+        $this->assertSame('percentage', $fedex->fresh()->handling_fee_amount_type);
     }
 
     public function test_supported_methods_duplicate_into_independent_copies(): void
@@ -1144,6 +1177,52 @@ class ShippingZonesModuleTest extends TestCase
         }
         $this->assertEquals(7, $rates->firstWhere('method_id', $fixed->id)['total_charge']);
         $this->assertEquals(10, $rates->firstWhere('method_id', $percentage->id)['total_charge']);
+    }
+
+    public function test_fedex_checkout_rate_api_returns_each_service_with_one_method_fee(): void
+    {
+        $zone = $this->zone([
+            'name' => 'US FedEx',
+            'zone_type' => 'country',
+            'countries' => ['US'],
+            'handling_fee_type' => 'per_method',
+            'show_handling_fee_separately' => true,
+        ]);
+        $method = $this->flat($zone, 'FedEx', 0, [
+            'method_type' => 'fedex_realtime',
+            'handling_fee_amount' => 5,
+            'handling_fee_amount_type' => 'fixed',
+        ]);
+        FedexConfiguration::unguarded(fn () => FedexConfiguration::create([
+            'shipping_method_id' => $method->id,
+            'client_id' => 'test-client',
+            'client_secret' => 'test-secret',
+            'account_number' => 'test-account',
+            'is_connected' => true,
+        ]));
+
+        $fedexRates = Mockery::mock(FedExRateService::class);
+        $fedexRates->shouldReceive('getRates')->once()->andReturn([
+            'success' => true,
+            'rates' => [
+                ['service_type' => 'FEDEX_GROUND', 'display_name' => 'Ground', 'total_charge' => 20.0, 'currency' => 'USD'],
+                ['service_type' => 'FEDEX_2_DAY', 'display_name' => '2Day', 'total_charge' => 40.0, 'currency' => 'USD'],
+            ],
+        ]);
+        $this->app->instance(FedExRateService::class, $fedexRates);
+
+        $response = $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'])
+            ->assertOk()
+            ->assertJsonPath('data.rates.success', true);
+        $rates = collect($response->json('data.rates.rates'))
+            ->where('method_id', $method->id)
+            ->values();
+
+        $this->assertSame(['FEDEX_GROUND', 'FEDEX_2_DAY'], $rates->pluck('service_type')->all());
+        $this->assertEquals([25, 45], $rates->pluck('total_charge')->all());
+        $this->assertEquals([20, 40], $rates->pluck('shippingCharge')->all());
+        $this->assertEquals([5, 5], $rates->pluck('handlingFee')->all());
+        $this->assertSame([true, true], $rates->pluck('showHandlingFeeSeparately')->all());
     }
 
     public function test_origin_address_api_uses_camel_case_and_existing_columns(): void
