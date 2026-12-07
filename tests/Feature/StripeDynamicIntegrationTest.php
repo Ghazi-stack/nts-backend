@@ -561,6 +561,133 @@ class StripeDynamicIntegrationTest extends TestCase
     }
 
     /**
+     * One platform Connect endpoint serves every store and currency: each
+     * account.updated is routed through stripe_currency_accounts to its own
+     * store and currency connection, and only that account is re-checked.
+     */
+    public function test_connect_webhook_updates_and_refreshes_only_the_events_own_store_and_currency_account(): void
+    {
+        \Illuminate\Support\Facades\Bus::fake([\App\Jobs\RefreshStripeWalletEligibility::class]);
+        $this->connect('GBP', 'acct_gb', status: $this->chargeable('GBP'));
+        $this->connect('USD', 'acct_us', status: $this->chargeable('USD'));
+        StoreStripeCurrencyConnection::create([
+            'store_id' => self::OTHER_STORE_ID, 'currency' => 'GBP', 'stripe_account_id' => 'acct_other_store',
+            'connection_type' => 'standard', 'livemode' => false, 'is_connected' => true,
+            'is_enabled' => true, 'is_configured' => true, 'configuration' => [],
+            'account_status' => $this->chargeable('GBP'),
+            'credentials' => ['stripe_user_id' => 'acct_other_store', 'access_token' => 'sk_other', 'livemode' => false],
+        ]);
+        DB::connection('central')->table('stripe_currency_accounts')->insert([
+            'store_id' => self::OTHER_STORE_ID, 'currency' => 'GBP', 'stripe_account_id' => 'acct_other_store',
+            'connection_type' => 'standard', 'livemode' => false, 'is_active' => true,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $charges = fn (int $storeId, string $currency) => StoreStripeCurrencyConnection::forStore($storeId)->forCurrency($currency)->first()->account_status['chargesEnabled'];
+        $jobs = fn () => \Illuminate\Support\Facades\Bus::dispatchedAfterResponse(\App\Jobs\RefreshStripeWalletEligibility::class)
+            ->map(fn ($job) => [$job->storeId, $job->currency, $job->stripeAccountId, $job->environment])->values()->all();
+
+        // This store's USD account: only its USD connection, only its refresh.
+        $this->connectWebhook($this->event('evt_us_caps', 'account.updated', $this->accountPayload('acct_us', 'US', false), 'acct_us'))->assertOk();
+        $this->assertSame([false, true, true], [$charges(self::STORE_ID, 'USD'), $charges(self::STORE_ID, 'GBP'), $charges(self::OTHER_STORE_ID, 'GBP')]);
+        $this->assertSame([[self::STORE_ID, 'USD', 'acct_us', 'sandbox']], $jobs());
+
+        // Another store's account: that store only.
+        $this->connectWebhook($this->event('evt_other_caps', 'account.updated', $this->accountPayload('acct_other_store', 'GB', false), 'acct_other_store'))->assertOk();
+        $this->assertSame([false, true, false], [$charges(self::STORE_ID, 'USD'), $charges(self::STORE_ID, 'GBP'), $charges(self::OTHER_STORE_ID, 'GBP')]);
+        $this->assertSame([[self::STORE_ID, 'USD', 'acct_us', 'sandbox'], [self::OTHER_STORE_ID, 'GBP', 'acct_other_store', 'sandbox']], $jobs());
+
+        // An account no store has connected changes nothing.
+        $this->connectWebhook($this->event('evt_unknown', 'account.updated', $this->accountPayload('acct_unknown', 'GB', false), 'acct_unknown'))->assertOk();
+        $this->assertSame([true], [$charges(self::STORE_ID, 'GBP')]);
+        $this->assertCount(2, $jobs());
+    }
+
+    /**
+     * Test and live Connect endpoints have their own signing secrets. Stripe
+     * also delivers test-mode events to the live endpoint, so the event's
+     * livemode decides the environment: applied only to a connection of
+     * that environment, acknowledged (not retried) otherwise. The same event
+     * delivered to both endpoints is applied once.
+     */
+    public function test_connect_webhook_secrets_environments_and_duplicate_deliveries(): void
+    {
+        config(['services.stripe.connect.live_webhook_secret' => 'whsec_live_connect']);
+        \Illuminate\Support\Facades\Bus::fake([\App\Jobs\RefreshStripeWalletEligibility::class]);
+        $this->connect('GBP', 'acct_gb', status: $this->chargeable('GBP'));
+        $charges = fn () => StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first()->account_status['chargesEnabled'];
+        $send = function (array $event, string $secret) {
+            $payload = json_encode($event);
+            $timestamp = time();
+
+            return $this->call('POST', '/api/stripe/connect/webhook', [], [], [], [
+                'CONTENT_TYPE' => 'application/json',
+                'HTTP_STRIPE_SIGNATURE' => 't=' . $timestamp . ',v1=' . hash_hmac('sha256', $timestamp . '.' . $payload, $secret),
+            ], $payload);
+        };
+        $testEvent = $this->event('evt_test_caps', 'account.updated', $this->accountPayload('acct_gb', 'GB', false), 'acct_gb');
+        $liveEvent = array_replace($this->event('evt_live_caps', 'account.updated', $this->accountPayload('acct_gb', 'GB', true), 'acct_gb'), ['livemode' => true]);
+
+        // A test-mode event through the live endpoint applies to the sandbox connection.
+        $send($testEvent, 'whsec_live_connect')->assertOk()->assertJsonMissingPath('ignored');
+        $this->assertFalse($charges());
+        // The same event through the test endpoint: a duplicate, applied once.
+        $send($testEvent, self::WEBHOOK_SECRET)->assertOk()->assertJsonPath('duplicate', true);
+        $this->assertCount(1, \Illuminate\Support\Facades\Bus::dispatchedAfterResponse(\App\Jobs\RefreshStripeWalletEligibility::class));
+
+        // A live event is never signed by the test-mode endpoint.
+        $send($liveEvent, self::WEBHOOK_SECRET)->assertStatus(400);
+        // A live event for a sandbox-only connection: acknowledged, not applied.
+        $send($liveEvent, 'whsec_live_connect')->assertOk()->assertJsonPath('ignored', 'environment_mismatch');
+        $this->assertFalse($charges());
+        $this->assertCount(1, \Illuminate\Support\Facades\Bus::dispatchedAfterResponse(\App\Jobs\RefreshStripeWalletEligibility::class));
+    }
+
+    /** A store-wide (pre-registry) account claimed by two stores is applied to neither. */
+    public function test_connect_webhook_never_guesses_between_stores_sharing_an_account(): void
+    {
+        DB::connection('central')->table('stores')->whereIn('store_hash', [self::STORE_HASH, self::OTHER_STORE_HASH])
+            ->update(['stripe_account_id' => 'acct_shared_legacy', 'stripe_livemode' => false]);
+
+        $this->connectWebhook($this->event('evt_shared', 'account.application.deauthorized', ['id' => 'ca_1', 'object' => 'application'], 'acct_shared_legacy'))
+            ->assertOk()->assertJsonPath('ignored', 'ambiguous_account');
+        $this->assertSame(2, DB::connection('central')->table('stores')->where('stripe_account_id', 'acct_shared_legacy')->count());
+    }
+
+    /**
+     * Legacy single-account stores keep working for their default currency,
+     * but an account registered to a currency in stripe_currency_accounts is
+     * never reused as the store-wide account for another currency.
+     */
+    public function test_legacy_store_account_is_used_only_while_no_currency_mapping_owns_it(): void
+    {
+        $this->currency('USD', true, true);
+        $this->stripeMethod(['stripe_user_id' => 'acct_legacy', 'access_token' => 'sk_legacy', 'livemode' => false]);
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)
+            ->update(['stripe_account_id' => 'acct_legacy', 'stripe_livemode' => false]);
+        $resolver = app(\App\Services\StripeCurrencyConnectionResolver::class);
+
+        $legacy = $resolver->resolve(self::STORE_ID, 'USD');
+        $this->assertSame(['acct_legacy', true], [$legacy['stripeAccountId'], $legacy['legacy']]);
+        $this->assertNull($resolver->resolve(self::STORE_ID, 'GBP'), 'Never for a non-default currency.');
+
+        // The account is now registered to GBP: USD has no account of its own.
+        StoreStripeCurrencyConnection::create([
+            'store_id' => self::STORE_ID, 'currency' => 'GBP', 'stripe_account_id' => 'acct_legacy',
+            'connection_type' => 'standard', 'livemode' => false, 'is_connected' => true,
+            'is_enabled' => true, 'is_configured' => true, 'configuration' => [],
+            'credentials' => ['stripe_user_id' => 'acct_legacy', 'access_token' => 'sk_legacy', 'livemode' => false],
+        ]);
+        DB::connection('central')->table('stripe_currency_accounts')->insert([
+            'store_id' => self::STORE_ID, 'currency' => 'GBP', 'stripe_account_id' => 'acct_legacy',
+            'connection_type' => 'standard', 'livemode' => false, 'is_active' => true,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $this->assertNull($resolver->resolve(self::STORE_ID, 'USD'));
+        $gbp = $resolver->resolve(self::STORE_ID, 'GBP');
+        $this->assertSame(['acct_legacy', false, 'GBP'], [$gbp['stripeAccountId'], $gbp['legacy'], $gbp['currency']]);
+    }
+
+    /**
      * PUT stripe/configuration: a change to what decides eligibility (an
      * option, Link, the Payment Method Configuration) schedules a full check
      * after the response; an unchanged save only re-checks missing or stale

@@ -21,11 +21,13 @@ class StripeConnectWebhookController extends Controller
 
     public function handle(Request $request)
     {
-        // Test and live Connect endpoints are signed with different secrets.
-        $secrets = array_values(array_filter([
-            config('services.stripe.connect.webhook_secret'),
-            config('services.stripe.connect.live_webhook_secret'),
-        ], fn ($secret) => is_string($secret) && $secret !== ''));
+        // One platform Connect endpoint per Stripe mode, each with its own
+        // signing secret: STRIPE_CONNECT_WEBHOOK_SECRET (test-mode endpoint)
+        // and STRIPE_LIVE_CONNECT_WEBHOOK_SECRET (live-mode endpoint).
+        $secrets = array_filter([
+            'sandbox' => config('services.stripe.connect.webhook_secret'),
+            'live' => config('services.stripe.connect.live_webhook_secret'),
+        ], fn ($secret) => is_string($secret) && $secret !== '');
 
         if (!$secrets) {
             Log::error('Stripe Connect webhook secret is not configured.');
@@ -33,13 +35,15 @@ class StripeConnectWebhookController extends Controller
         }
 
         $event = null;
-        foreach ($secrets as $secret) {
+        $signedBy = null;
+        foreach ($secrets as $endpoint => $secret) {
             try {
                 $event = Webhook::constructEvent(
                     $request->getContent(),
                     (string) $request->header('Stripe-Signature'),
                     $secret
                 );
+                $signedBy = $endpoint;
                 break;
             } catch (\UnexpectedValueException $e) {
                 return response()->json(['error' => 'Invalid webhook signature or payload.'], 400);
@@ -51,23 +55,67 @@ class StripeConnectWebhookController extends Controller
             return response()->json(['error' => 'Invalid webhook signature or payload.'], 400);
         }
 
+        $eventLivemode = (bool) ($event->livemode ?? false);
+        // Stripe sends test-mode events to a live Connect endpoint too, but
+        // never live events to a test-mode endpoint: a live event signed with
+        // the test endpoint's secret is refused. (With only one secret set,
+        // older single-secret setups keep working.)
+        if ($eventLivemode && $signedBy === 'sandbox' && isset($secrets['live'])) {
+            Log::warning('Stripe Connect live event signed with the test-mode endpoint secret.', [
+                'event_id' => $event->id ?? null,
+            ]);
+            return response()->json(['error' => 'Invalid webhook signature or payload.'], 400);
+        }
+
         $accountId = $event->account ?? null;
         if (!$accountId) {
             // This endpoint is exclusively for connected-account events.
             return response()->json(['received' => true]);
         }
 
-        $accountMapping = DB::connection('central')
+        // The owning store comes from stripe_currency_accounts (store_id =
+        // stores.legacy_store_id), every currency row of the account
+        // considered. Only the pre-registry store-wide connection falls back
+        // to stores.stripe_account_id, and only for an account with no
+        // currency mapping at all. An account claimed by more than one store
+        // is never routed to any of them.
+        $accountMappings = DB::connection('central')
             ->table('stripe_currency_accounts')
             ->where('stripe_account_id', $accountId)
-            ->first();
-        $store = $accountMapping
-            ? DB::connection('central')->table('stores')->where('legacy_store_id', $accountMapping->store_id)->where('provisioning_status', 'active')->first()
-            : DB::connection('central')
-            ->table('stores')
-            ->where('stripe_account_id', $accountId)
-            ->where('provisioning_status', 'active')
-            ->first();
+            ->get();
+        $ownerStoreIds = $accountMappings->pluck('store_id')->map(fn ($id) => (int) $id)->unique()->values();
+        if ($ownerStoreIds->count() > 1) {
+            Log::error('Stripe Connect webhook account is mapped to more than one store; event not applied.', [
+                'stripe_account_id' => $accountId,
+                'event_id' => $event->id,
+                'store_ids' => $ownerStoreIds->all(),
+            ]);
+            return response()->json(['received' => true, 'ignored' => 'ambiguous_account']);
+        }
+
+        if ($ownerStoreIds->isNotEmpty()) {
+            $store = DB::connection('central')->table('stores')
+                ->where('legacy_store_id', $ownerStoreIds->first())
+                ->where('provisioning_status', 'active')
+                ->first();
+            $environmentMatches = $accountMappings->contains(fn ($mapping) => (bool) $mapping->livemode === $eventLivemode);
+        } else {
+            $legacyStores = DB::connection('central')->table('stores')
+                ->where('stripe_account_id', $accountId)
+                ->where('provisioning_status', 'active')
+                ->limit(2)
+                ->get();
+            if ($legacyStores->count() > 1) {
+                Log::error('Stripe Connect webhook account is the store-wide account of more than one store; event not applied.', [
+                    'stripe_account_id' => $accountId,
+                    'event_id' => $event->id,
+                ]);
+                return response()->json(['received' => true, 'ignored' => 'ambiguous_account']);
+            }
+            $store = $legacyStores->first();
+            $environmentMatches = $store !== null && $store->stripe_livemode !== null
+                && (bool) $store->stripe_livemode === $eventLivemode;
+        }
 
         if (!$store) {
             Log::warning('Stripe Connect webhook account is not mapped to an active store.', [
@@ -76,21 +124,17 @@ class StripeConnectWebhookController extends Controller
             ]);
             return response()->json(['received' => true]);
         }
-        if ($accountMapping && (bool) ($event->livemode ?? false) !== (bool) $accountMapping->livemode) {
-            Log::warning('Stripe Connect webhook environment does not match account mapping.', [
-                'event_id' => $event->id,
-            ]);
-            return response()->json(['error' => 'Connected account environment mismatch.'], 400);
-        }
-        if (!$accountMapping && ($store->stripe_livemode === null
-            || (bool) ($event->livemode ?? false) !== (bool) $store->stripe_livemode)) {
-            Log::warning('Legacy Stripe Connect webhook environment does not match store configuration.', [
+        if (!$environmentMatches) {
+            // E.g. a test-mode event delivered to the live endpoint for an
+            // account connected in live mode (or the reverse). Acknowledged
+            // so Stripe does not retry it; never applied to the other
+            // environment's connection.
+            Log::warning('Stripe Connect webhook environment does not match the account connection; event ignored.', [
                 'event_id' => $event->id,
                 'store_id' => $store->legacy_store_id ?? null,
-                'event_livemode' => (bool) ($event->livemode ?? false),
-                'configured_livemode' => $store->stripe_livemode === null ? null : (bool) $store->stripe_livemode,
+                'event_livemode' => $eventLivemode,
             ]);
-            return response()->json(['error' => 'Connected account environment mismatch.'], 400);
+            return response()->json(['received' => true, 'ignored' => 'environment_mismatch']);
         }
 
         $ledger = app(StripeWebhookEventLedger::class);

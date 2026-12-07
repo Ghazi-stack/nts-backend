@@ -314,6 +314,16 @@ class StripeCurrencyConnectionResolver
             return null;
         }
 
+        // An account registered to a currency in stripe_currency_accounts
+        // belongs to that mapping (stripe_account_id is unique there): it is
+        // never also used as the store-wide account for another currency,
+        // e.g. after the default currency changed.
+        if (DB::connection('central')->table('stripe_currency_accounts')
+            ->where('stripe_account_id', $accountId)
+            ->exists()) {
+            return null;
+        }
+
         return [
             'storeId' => $storeId,
             'currency' => $currency,

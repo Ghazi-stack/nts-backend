@@ -4685,12 +4685,14 @@ class StorefrontPaymentMethodsTest extends TestCase
         DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update([
             'stripe_account_id' => 'acct_legacy', 'stripe_livemode' => false,
         ]);
-        $this->signedConnectWebhook(false)->assertOk();
-        $this->signedConnectWebhook(true)->assertStatus(400);
+        // The other environment's events are acknowledged (Stripe sends
+        // test events to live Connect endpoints too) but never applied.
+        $this->signedConnectWebhook(false)->assertOk()->assertJsonMissingPath('ignored');
+        $this->signedConnectWebhook(true)->assertOk()->assertJsonPath('ignored', 'environment_mismatch');
 
         DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update(['stripe_livemode' => true]);
-        $this->signedConnectWebhook(true)->assertOk();
-        $this->signedConnectWebhook(false)->assertStatus(400);
+        $this->signedConnectWebhook(true)->assertOk()->assertJsonMissingPath('ignored');
+        $this->signedConnectWebhook(false)->assertOk()->assertJsonPath('ignored', 'environment_mismatch');
     }
 
     public function test_connect_webhook_registry_mode_validation_remains_in_effect(): void
@@ -4703,8 +4705,8 @@ class StorefrontPaymentMethodsTest extends TestCase
             'connection_type' => 'standard', 'livemode' => true, 'is_active' => true,
             'created_at' => now(), 'updated_at' => now(),
         ]);
-        $this->signedConnectWebhook(true, 'acct_registry')->assertOk();
-        $this->signedConnectWebhook(false, 'acct_registry')->assertStatus(400);
+        $this->signedConnectWebhook(true, 'acct_registry')->assertOk()->assertJsonMissingPath('ignored');
+        $this->signedConnectWebhook(false, 'acct_registry')->assertOk()->assertJsonPath('ignored', 'environment_mismatch');
     }
 
     public function test_backfill_dry_run_reports_usd_account_and_does_not_write(): void
