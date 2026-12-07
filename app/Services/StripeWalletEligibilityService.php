@@ -24,6 +24,18 @@ class StripeWalletEligibilityService
 {
     public const WALLETS = ['applePay' => 'apple_pay', 'googlePay' => 'google_pay'];
 
+    /** Methods whose status Stripe reports on a payment method domain. */
+    public const DOMAIN_METHODS = self::WALLETS + ['link' => 'link'];
+
+    /** Methods whose availability is read from a Payment Method Configuration. */
+    public const CONFIGURATION_METHODS = ['card' => 'card', 'link' => 'link'] + self::WALLETS;
+
+    /** The domain part of the snapshot (StripeWalletEligibilityRefresher). */
+    public const DOMAIN_FIELDS = [
+        'domain', 'domainChecked', 'domainId', 'domainEnabled', 'applePay', 'googlePay', 'link',
+        'accountId', 'verifiedAt', 'domainError',
+    ];
+
     /**
      * Read the wallet eligibility of a connected account (read-only calls).
      *
@@ -51,10 +63,11 @@ class StripeWalletEligibilityService
         }
 
         if ($paymentMethodConfigurationId !== null) {
-            $snapshot['paymentMethodConfiguration'] = ['id' => $paymentMethodConfigurationId, 'applePay' => null, 'googlePay' => null];
+            $snapshot['paymentMethodConfiguration'] = ['id' => $paymentMethodConfigurationId]
+                + array_fill_keys(array_keys(self::CONFIGURATION_METHODS), null);
             try {
                 $configuration = $client->paymentMethodConfigurations->retrieve($paymentMethodConfigurationId, [], $options);
-                foreach (self::WALLETS as $key => $stripeCode) {
+                foreach (self::CONFIGURATION_METHODS as $key => $stripeCode) {
                     $available = $configuration->{$stripeCode}->available ?? null;
                     $snapshot['paymentMethodConfiguration'][$key] = is_bool($available) ? $available : null;
                 }
@@ -165,14 +178,12 @@ class StripeWalletEligibilityService
             return $unavailable('card_payments_inactive');
         }
 
-        $wallets = $accountStatus['wallets'] ?? null;
-        if (!is_array($wallets) || empty($wallets['domainChecked'])
-            || ($wallets['domain'] ?? null) !== $storefrontDomain
-            || (isset($wallets['accountId'], $accountStatus['accountId'])
-                && (string) $wallets['accountId'] !== (string) $accountStatus['accountId'])) {
-            // Never checked, or checked for a different storefront domain
-            // or Stripe account. StripeWalletEligibilityRefresher checks it
-            // again in the background.
+        $wallets = self::domainSnapshot($accountStatus, $storefrontDomain);
+        if ($wallets === null) {
+            // Never checked, checked for a different storefront domain or
+            // Stripe account, or too long ago.
+            // StripeWalletEligibilityRefresher checks it again in the
+            // background.
             return $unavailable('wallet_eligibility_unverified');
         }
         if (empty($wallets['domainId'])) {
@@ -186,9 +197,8 @@ class StripeWalletEligibilityService
         }
 
         if ($paymentMethodConfigurationId !== null) {
-            $configuration = $wallets['paymentMethodConfiguration'] ?? null;
-            if (!is_array($configuration) || ($configuration['id'] ?? null) !== $paymentMethodConfigurationId
-                || !is_bool($configuration[$wallet] ?? null)) {
+            $configuration = self::configurationSnapshot($accountStatus, $paymentMethodConfigurationId);
+            if ($configuration === null || !is_bool($configuration[$wallet] ?? null)) {
                 return $unavailable('wallet_eligibility_unverified');
             }
             if ($configuration[$wallet] === false) {
@@ -197,6 +207,56 @@ class StripeWalletEligibilityService
         }
 
         return ['available' => true, 'reason' => null];
+    }
+
+    /**
+     * The recorded domain result when it was checked for this storefront
+     * domain on this account and is not older than MAX_AGE_DAYS (a result
+     * kept while Stripe could not be read expires then); otherwise null.
+     */
+    public static function domainSnapshot(?array $accountStatus, ?string $storefrontDomain): ?array
+    {
+        $wallets = is_array($accountStatus['wallets'] ?? null) ? $accountStatus['wallets'] : null;
+        if ($wallets === null || $storefrontDomain === null || empty($wallets['domainChecked'])
+            || ($wallets['domain'] ?? null) !== $storefrontDomain
+            || (isset($wallets['accountId'], $accountStatus['accountId'])
+                && (string) $wallets['accountId'] !== (string) $accountStatus['accountId'])
+            || self::expired($wallets['verifiedAt'] ?? null)) {
+            return null;
+        }
+
+        return $wallets;
+    }
+
+    /**
+     * The recorded Payment Method Configuration result for this
+     * configuration when it was read successfully and is not older than
+     * MAX_AGE_DAYS; otherwise null.
+     */
+    public static function configurationSnapshot(?array $accountStatus, ?string $paymentMethodConfigurationId): ?array
+    {
+        $configuration = $accountStatus['wallets']['paymentMethodConfiguration'] ?? null;
+        if ($paymentMethodConfigurationId === null || !is_array($configuration)
+            || ($configuration['id'] ?? null) !== $paymentMethodConfigurationId
+            || !empty($configuration['error'])
+            || self::expired($configuration['verifiedAt'] ?? ($accountStatus['wallets']['verifiedAt'] ?? null))) {
+            return null;
+        }
+
+        return $configuration;
+    }
+
+    /** A recorded time older than MAX_AGE_DAYS (a missing time never expires). */
+    private static function expired(mixed $verifiedAt): bool
+    {
+        if (!is_string($verifiedAt) || $verifiedAt === '') {
+            return false;
+        }
+        try {
+            return \Carbon\Carbon::parse($verifiedAt)->lt(now()->subDays(StripeWalletEligibilityRefresher::MAX_AGE_DAYS));
+        } catch (Throwable) {
+            return true;
+        }
     }
 
     private function emptySnapshot(?string $domain): array
@@ -208,6 +268,7 @@ class StripeWalletEligibilityService
             'domainEnabled' => false,
             'applePay' => ['status' => null, 'error' => null],
             'googlePay' => ['status' => null, 'error' => null],
+            'link' => ['status' => null, 'error' => null],
             'paymentMethodConfiguration' => null,
             'verifiedAt' => now()->toIso8601String(),
         ];
@@ -217,7 +278,7 @@ class StripeWalletEligibilityService
     {
         $snapshot['domainId'] = isset($record->id) ? (string) $record->id : null;
         $snapshot['domainEnabled'] = (bool) ($record->enabled ?? false);
-        foreach (self::WALLETS as $key => $stripeCode) {
+        foreach (self::DOMAIN_METHODS as $key => $stripeCode) {
             $state = $record->{$stripeCode} ?? null;
             $snapshot[$key] = [
                 'status' => isset($state->status) ? (string) $state->status : null,

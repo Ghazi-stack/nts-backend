@@ -604,7 +604,7 @@ Rules:
   - `paymentMethodConfigurationId` (pass it to `stripe.elements({ paymentMethodConfiguration })` when it is set, so the Payment Element matches the server's PaymentIntent);
   - `sortPaymentMethodsFirst`;
   - `paymentOptions.adaptivePricing` (Checkout Sessions only; see D.8).
-  - `paymentOptionReasons`: for each of `card`, `applePay`, `googlePay`, `link`, `null` when the option is usable, otherwise why it is off. The dashboard's `storefrontAvailability` has the same field.
+  - `paymentOptionReasons`: for each of `card`, `applePay`, `googlePay`, `link`, `adaptivePricing`, `null` when the option is usable, otherwise why it is off. The dashboard's `storefrontAvailability` has the same field. Each option is decided by its own rules (D.1.2a); one option being off never turns another off.
 
 #### D.1.2 Apple Pay and Google Pay
 
@@ -632,7 +632,31 @@ The storefront must pass the result to the Payment Element (`wallets: { applePay
 | `wallet_provider_disabled` | The Stripe provider was switched off for this wallet | Enable it in Payment settings > wallet providers |
 | `dynamic_settings_disabled` | Dynamic Stripe settings are off: card-only checkout | — |
 
-**Automatic re-check (no frontend or admin call needed).** Every read of the Stripe settings (this endpoint, place-order, the Checkout Session endpoint) checks whether the recorded wallet result is missing, made for another storefront domain, Stripe account or Payment Method Configuration, failed, or older than 6 hours (15 minutes while a wallet is not active, so a domain verified in Stripe shows up quickly). If so, the backend asks Stripe again after sending the response (read-only: payment method domains and the Payment Method Configuration, on the currency's own connected account and with the key of its own environment, sandbox or live). It does this at most once per store, currency, account and environment every 5 minutes, under a lock. Saving the Stripe settings for a currency also triggers a check. The response always carries the latest **verified** result: a wallet is never reported available before Stripe confirms it, and a failed Stripe lookup keeps the previous result. Registering the domain stays an explicit merchant action (C.6a); the automatic check never writes to Stripe.
+#### D.1.2a Card, Link and Adaptive Pricing
+
+Every option is switched off when the settings switch it off, whatever Stripe says. When it is switched on (Connect mode):
+
+| Option | Needs | `paymentOptionReasons` values when off |
+|---|---|---|
+| `card` | The account can take card payments (otherwise Stripe is not offered at all). Not off in the Payment Method Configuration as last read from Stripe. No payment method domain needed. | `card_disabled_in_settings`, `disabled_in_payment_method_configuration` |
+| `link` | `stripeLinkEnabled` and `paymentMethods.link`; the account's `link_payments` capability active; not off in the Payment Method Configuration; if the storefront domain is registered on the account, the domain enabled and Stripe's `link` status on it `active`. An unregistered or not yet checked domain does not turn Link off (registering it is recommended, C.6a). | `stripe_link_disabled`, `link_payment_method_disabled`, `link_capability_unverified`, `link_capability_inactive`, `disabled_in_payment_method_configuration`, `payment_method_domain_disabled`, `payment_method_domain_inactive` |
+| `applePay` / `googlePay` | D.1.2 | D.1.2 table |
+| `adaptivePricing` | `adaptivePricingEnabled`, `transactionType: authorize_capture`, an account verified to take charges. Stripe has no eligibility flag for it: it applies it per Checkout Session where it can and shows the original currency otherwise. | `adaptive_pricing_disabled`, `requires_authorize_capture`, `account_unverified`, `charges_disabled`, `dynamic_settings_disabled` |
+
+A Payment Method Configuration that Stripe could not read, or that was read for another configuration, is never treated as "off" for card or Link; Apple Pay and Google Pay are not offered on it (`wallet_eligibility_unverified`).
+
+**Automatic re-check (no frontend or admin call needed).** It covers every option, in three independent parts:
+
+| Part | Read from Stripe (read-only) | Options it decides | Stale when |
+|---|---|---|---|
+| Account | the account (capabilities, charges) | card, Link, Adaptive Pricing | missing, or older than 6 hours (15 minutes while charges, `card_payments`, or `link_payments` with Link on, are not active) |
+| Domain | payment method domains, for the storefront domain | Apple Pay, Google Pay, Link | a storefront URL is set, a wallet or Link is on, and the result is missing, for another domain or account, failed, or older than 6 hours (15 minutes while the domain or a switched-on option is not active) |
+| Configuration | the Payment Method Configuration | card, Link, Apple Pay, Google Pay | one is set, and the result is for another configuration, failed, or older than 6 hours (15 minutes while a switched-on option is not available) |
+
+- **When:** every read of the Stripe settings (this endpoint, place-order, the Checkout Session endpoint) checks the parts; any stale part is read again **after the response is sent**. The storefront never waits for Stripe. Also scheduled at once (throttled to 30 seconds) when the merchant saves the currency's Stripe settings, connects or reconnects an account, changes the storefront URL, or Stripe sends `account.updated`.
+- **Scope:** the currency's own connected account, with the key of its own environment (sandbox or live). Throttled to once per store, currency, account, environment and storefront domain every 5 minutes, under a lock. `account.updated` changes only the connection of the event's environment (a standard account has the same `acct_` ID in test and live mode).
+- **Failures:** a part Stripe cannot read keeps its last verified result; other parts are still updated. An option is never reported available before Stripe confirms it. A domain or configuration result older than 7 days is no longer used (Apple Pay and Google Pay become `wallet_eligibility_unverified`; Link and card fall back to their capability rules).
+- Registering the domain stays an explicit merchant action (C.6a); the automatic check never writes to Stripe.
 
 #### D.1.3 What Stripe shows for each payment
 

@@ -2256,49 +2256,244 @@ class StorefrontPaymentMethodsTest extends TestCase
     }
 
     /**
-     * A snapshot is only valid for the account and Payment Method
-     * Configuration it was made for, and the sandbox and live connections
-     * are checked independently with their own keys.
+     * A recorded result is only valid for the account, storefront domain and
+     * Payment Method Configuration it was made for; each part (account,
+     * domain, configuration) goes stale on its own; sandbox and live are
+     * checked independently with their own keys.
      */
     public function test_wallet_snapshot_is_tied_to_its_account_configuration_and_environment(): void
     {
         $status = [
-            'accountId' => 'acct_new', 'chargesEnabled' => true, 'cardPayments' => 'active',
+            'accountId' => 'acct_new', 'chargesEnabled' => true, 'cardPayments' => 'active', 'linkPayments' => 'active',
+            'verifiedAt' => now()->toIso8601String(),
             'wallets' => [
                 'accountId' => 'acct_old', 'domain' => 'shop.example.test', 'domainChecked' => true, 'domainId' => 'pmd_1', 'domainEnabled' => true,
-                'applePay' => ['status' => 'active'], 'googlePay' => ['status' => 'active'],
+                'applePay' => ['status' => 'active'], 'googlePay' => ['status' => 'active'], 'link' => ['status' => 'active'],
                 'paymentMethodConfiguration' => null, 'verifiedAt' => now()->toIso8601String(),
             ],
         ];
         $service = \App\Services\StripeWalletEligibilityService::class;
         $refresher = \App\Services\StripeWalletEligibilityRefresher::class;
+        $all = ['card' => true, 'applePay' => true, 'googlePay' => true, 'link' => true];
 
-        // Checked on another account: unverified, and re-checked.
+        // Checked on another account: unverified, and the domain re-checked.
         $this->assertSame(['available' => false, 'reason' => 'wallet_eligibility_unverified'],
             $service::availability('googlePay', true, false, $status, 'shop.example.test', null));
-        $this->assertTrue($refresher::needsRefresh($status, 'shop.example.test', null));
+        $this->assertSame([$refresher::PART_DOMAIN], $refresher::staleParts($status, 'shop.example.test', null, $all));
 
         // Same account: verified and fresh.
         $status['wallets']['accountId'] = 'acct_new';
         $this->assertSame(['available' => true, 'reason' => null],
             $service::availability('googlePay', true, false, $status, 'shop.example.test', null));
-        $this->assertFalse($refresher::needsRefresh($status, 'shop.example.test', null));
-        // A Payment Method Configuration chosen since, or another domain: stale.
-        $this->assertTrue($refresher::needsRefresh($status, 'shop.example.test', 'pmc_123'));
-        $this->assertTrue($refresher::needsRefresh($status, 'other.example.test', null));
-        // Fully active results last longer than inactive ones.
+        $this->assertSame([], $refresher::staleParts($status, 'shop.example.test', null, $all));
+        // A Payment Method Configuration chosen since: only that part; another domain: only the domain.
+        $this->assertSame([$refresher::PART_CONFIGURATION], $refresher::staleParts($status, 'shop.example.test', 'pmc_123', $all));
+        $this->assertSame([$refresher::PART_DOMAIN], $refresher::staleParts($status, 'other.example.test', null, $all));
+        // Card alone never needs the domain.
+        $this->assertSame([], $refresher::staleParts($status, 'other.example.test', null, ['card' => true]));
+
+        // Fully active results last longer than inactive ones, per part.
         $status['wallets']['verifiedAt'] = now()->subMinutes($refresher::INACTIVE_TTL_MINUTES + 1)->toIso8601String();
-        $this->assertFalse($refresher::needsRefresh($status, 'shop.example.test', null));
+        $status['verifiedAt'] = $status['wallets']['verifiedAt'];
+        $this->assertSame([], $refresher::staleParts($status, 'shop.example.test', null, $all));
         $status['wallets']['googlePay']['status'] = 'inactive';
-        $this->assertTrue($refresher::needsRefresh($status, 'shop.example.test', null));
-        // No storefront URL: nothing to check.
-        $this->assertFalse($refresher::needsRefresh($status, null, null));
+        $this->assertSame([$refresher::PART_DOMAIN], $refresher::staleParts($status, 'shop.example.test', null, $all));
+        // ... unless that wallet is switched off: then its status does not matter.
+        $this->assertSame([], $refresher::staleParts($status, 'shop.example.test', null, ['card' => true, 'applePay' => true, 'link' => true]));
+        $status['linkPayments'] = 'inactive';
+        // Link off: an inactive Link capability does not shorten the account lifetime.
+        $this->assertSame([], $refresher::staleParts($status, 'shop.example.test', null, ['card' => true, 'applePay' => true]));
+        $this->assertContains($refresher::PART_ACCOUNT, $refresher::staleParts($status, 'shop.example.test', null, $all));
+        // A missing account status is always checked; no storefront URL: no domain check.
+        $this->assertSame([$refresher::PART_ACCOUNT], $refresher::staleParts(null, null, null, $all));
+
+        // A result older than MAX_AGE_DAYS is never used, even when kept after failures.
+        $status['wallets']['googlePay']['status'] = 'active';
+        $status['wallets']['verifiedAt'] = now()->subDays($refresher::MAX_AGE_DAYS + 1)->toIso8601String();
+        $this->assertSame(['available' => false, 'reason' => 'wallet_eligibility_unverified'],
+            $service::availability('googlePay', true, false, $status, 'shop.example.test', null));
 
         // Environment isolation: the sandbox connection is never refreshed
         // as live (no record in that environment, no Stripe call).
         $this->suppliedRecordsStore(true);
         $this->assertNull(app($refresher)->refresh(self::STORE_ID, 'USD', 'acct_usd_supplied', 'live'));
         $this->assertSame([], $this->stripeApi->requests);
+    }
+
+    /**
+     * Each storefront option has its own rules, and one option's result
+     * never changes another's. Switched off in the settings always wins;
+     * only Stripe's own verified answers withhold an option that is on.
+     */
+    public function test_each_payment_option_is_decided_by_its_own_rules(): void
+    {
+        $resolver = \App\Services\StripePaymentSettingsResolver::class;
+        $service = \App\Services\StripeWalletEligibilityService::class;
+        $domain = 'shop.example.test';
+        $status = fn (array $wallets = [], array $account = []) => array_replace([
+            'accountId' => 'acct_1', 'chargesEnabled' => true, 'cardPayments' => 'active', 'linkPayments' => 'active',
+            'verifiedAt' => now()->toIso8601String(),
+            'wallets' => array_replace([
+                'accountId' => 'acct_1', 'domain' => $domain, 'domainChecked' => true, 'domainId' => 'pmd_1', 'domainEnabled' => true,
+                'applePay' => ['status' => 'active'], 'googlePay' => ['status' => 'active'], 'link' => ['status' => 'active'],
+                'paymentMethodConfiguration' => ['id' => 'pmc_1', 'card' => true, 'link' => true, 'applePay' => true, 'googlePay' => true, 'verifiedAt' => now()->toIso8601String()],
+                'verifiedAt' => now()->toIso8601String(),
+            ], $wallets),
+        ], $account);
+        $ok = ['available' => true, 'reason' => null];
+        $off = fn (string $reason) => ['available' => false, 'reason' => $reason];
+        $pmc = fn (array $values, ?string $error = null) => ['paymentMethodConfiguration' => array_filter(
+            array_replace(['id' => 'pmc_1', 'card' => true, 'link' => true, 'applePay' => true, 'googlePay' => true, 'verifiedAt' => now()->toIso8601String(), 'error' => $error], $values),
+            fn ($value) => $value !== null
+        )];
+
+        // Card: the switch; Stripe's configuration; never the domain.
+        $this->assertSame($off('card_disabled_in_settings'), $resolver::cardAvailability(false, false, $status(), 'pmc_1'));
+        $this->assertSame($ok, $resolver::cardAvailability(true, false, $status(), 'pmc_1'));
+        $this->assertSame($off('disabled_in_payment_method_configuration'), $resolver::cardAvailability(true, false, $status($pmc(['card' => false])), 'pmc_1'));
+        $this->assertSame($ok, $resolver::cardAvailability(true, false, $status(['domainId' => null, 'domainEnabled' => false]), null), 'Card needs no payment method domain.');
+        // A configuration Stripe could not read, or another configuration, is no verdict on card.
+        $this->assertSame($ok, $resolver::cardAvailability(true, false, $status($pmc(['card' => null], 'configuration_lookup_failed')), 'pmc_1'));
+        $this->assertSame($ok, $resolver::cardAvailability(true, false, $status($pmc(['card' => false])), 'pmc_other'));
+
+        // Link: both switches, the account capability, then Stripe's verified domain/configuration answers.
+        $link = fn (array $s, bool $switch = true, bool $method = true, ?string $configurationId = 'pmc_1') => $resolver::linkAvailability($switch, $method, false, $s, $domain, $configurationId);
+        $this->assertSame($off('stripe_link_disabled'), $link($status(), false));
+        $this->assertSame($off('link_payment_method_disabled'), $link($status(), true, false));
+        $this->assertSame($ok, $link($status()));
+        $this->assertSame($off('link_capability_unverified'), $link($status([], ['linkPayments' => null])));
+        $this->assertSame($off('link_capability_inactive'), $link($status([], ['linkPayments' => 'inactive'])));
+        $this->assertSame($off('disabled_in_payment_method_configuration'), $link($status($pmc(['link' => false]))));
+        $this->assertSame($off('payment_method_domain_inactive'), $link($status(['link' => ['status' => 'inactive']])));
+        $this->assertSame($off('payment_method_domain_disabled'), $link($status(['domainEnabled' => false])));
+        // Not registered, not yet checked, or too old to use: no verdict, Link stays on its capability.
+        $this->assertSame($ok, $link($status(['domainId' => null, 'link' => ['status' => null]])));
+        $this->assertSame($ok, $link($status(['domainChecked' => false, 'link' => ['status' => 'inactive']])));
+        $this->assertSame($ok, $link($status(['verifiedAt' => now()->subDays(8)->toIso8601String(), 'link' => ['status' => 'inactive']]), true, true, null));
+
+        // Apple Pay / Google Pay: independent of each other and of Link.
+        $wallets = $status(['applePay' => ['status' => 'inactive'], 'link' => ['status' => 'inactive']]);
+        $this->assertSame($off('payment_method_domain_inactive'), $service::availability('applePay', true, false, $wallets, $domain, 'pmc_1'));
+        $this->assertSame($ok, $service::availability('googlePay', true, false, $wallets, $domain, 'pmc_1'));
+        $this->assertSame($off('wallet_disabled_in_settings'), $service::availability('googlePay', false, false, $wallets, $domain, 'pmc_1'));
+        $this->assertSame($off('disabled_in_payment_method_configuration'), $service::availability('googlePay', true, false, $status($pmc(['googlePay' => false])), $domain, 'pmc_1'));
+        // A wallet is never offered on an unread configuration.
+        $this->assertSame($off('wallet_eligibility_unverified'), $service::availability('googlePay', true, false, $status($pmc(['googlePay' => null], 'configuration_lookup_failed')), $domain, 'pmc_1'));
+        // Card and Link are unaffected by the wallets' failures.
+        $this->assertSame($ok, $resolver::cardAvailability(true, false, $wallets, 'pmc_1'));
+
+        // Adaptive Pricing: the switch, automatic capture, a verified chargeable account.
+        $this->assertSame($off('adaptive_pricing_disabled'), $resolver::adaptivePricingAvailability(false, 'authorize_capture', false, $status()));
+        $this->assertSame($off('requires_authorize_capture'), $resolver::adaptivePricingAvailability(true, 'authorize_only', false, $status()));
+        $this->assertSame($off('account_unverified'), $resolver::adaptivePricingAvailability(true, 'authorize_capture', false, null));
+        $this->assertSame($off('charges_disabled'), $resolver::adaptivePricingAvailability(true, 'authorize_capture', false, $status([], ['chargesEnabled' => false])));
+        $this->assertSame($ok, $resolver::adaptivePricingAvailability(true, 'authorize_capture', false, $status(['domainId' => null])), 'Adaptive Pricing needs no domain.');
+    }
+
+    /**
+     * Every option of the storefront response is refreshed without a manual
+     * call: the account capabilities (card, Link), the payment method domain
+     * (Apple Pay, Google Pay, Link) and the configuration. A temporary
+     * Stripe failure keeps the last verified result until it is too old to
+     * use; the reasons stay per option.
+     */
+    public function test_every_storefront_option_refreshes_itself_and_survives_stripe_failures(): void
+    {
+        $this->suppliedRecordsStore(true);
+        $row = fn () => \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->firstOrFail();
+        $connection = $row();
+        $connection->account_status = [
+            'chargesEnabled' => true, 'cardPayments' => 'active', 'linkPayments' => 'inactive', 'country' => 'US',
+            'supportedCurrencies' => ['USD'], 'verifiedAt' => now()->subDay()->toIso8601String(),
+        ];
+        $connection->save();
+
+        $account = ['id' => 'acct_usd_supplied', 'object' => 'account', 'type' => 'standard', 'country' => 'US', 'default_currency' => 'usd',
+            'charges_enabled' => true, 'payouts_enabled' => true, 'details_submitted' => true,
+            'capabilities' => ['card_payments' => 'active', 'link_payments' => 'active'],
+            'requirements' => ['currently_due' => [], 'past_due' => [], 'eventually_due' => [], 'pending_verification' => []]];
+        $domains = ['object' => 'list', 'has_more' => false, 'url' => '/v1/payment_method_domains', 'data' => [[
+            'id' => 'pmd_shop', 'object' => 'payment_method_domain', 'domain_name' => 'shop.example.test', 'enabled' => true,
+            'apple_pay' => ['status' => 'inactive', 'status_details' => ['error_message' => 'Apple Pay verification failed']],
+            'google_pay' => ['status' => 'active'], 'link' => ['status' => 'active'], 'livemode' => false, 'created' => 1,
+        ]]];
+        $this->stripeApi
+            ->on('GET', '/v1/accounts/acct_usd_supplied', $account)
+            ->on('GET', '/v1/country_specs/US', ['id' => 'US', 'object' => 'country_spec', 'supported_payment_currencies' => ['usd']])
+            ->on('GET', '/v1/payment_method_domains', $domains);
+        $options = function () {
+            $method = $this->storefrontStripe('USD', 'US')->json('data.paymentMethods.0');
+
+            return [$method['paymentOptions'], $method['paymentOptionReasons']];
+        };
+
+        // Before any check: card on (verified capability), Link off on its
+        // inactive capability, wallets unverified - each with its own reason.
+        [$on, $why] = $options();
+        $this->assertSame([true, false, false, false], [$on['card'], $on['link'], $on['applePay'], $on['googlePay']]);
+        $this->assertSame([null, 'link_capability_inactive', 'wallet_eligibility_unverified', 'wallet_eligibility_unverified'],
+            [$why['card'], $why['link'], $why['applePay'], $why['googlePay']]);
+        $this->assertSame([false, 'adaptive_pricing_disabled'], [$on['adaptivePricing'], $why['adaptivePricing']]);
+
+        // The background check read the account and the domain (read-only).
+        $this->assertSame('active', $row()->account_status['linkPayments']);
+        $this->assertSame('active', $row()->account_status['wallets']['link']['status']);
+        [$on, $why] = $options();
+        $this->assertSame([true, true, false, true], [$on['card'], $on['link'], $on['applePay'], $on['googlePay']]);
+        $this->assertSame([null, null, 'payment_method_domain_inactive', null], [$why['card'], $why['link'], $why['applePay'], $why['googlePay']]);
+        $this->assertSame([], array_filter($this->stripeApi->requests, fn ($r) => $r['method'] !== 'GET'));
+
+        // Stripe down when the results go stale: the last verified results are kept.
+        $verified = $row()->account_status;
+        $this->stripeApi
+            ->on('GET', '/v1/accounts/acct_usd_supplied', ['error' => ['type' => 'api_error', 'message' => 'Unavailable']], 500)
+            ->on('GET', '/v1/payment_method_domains', ['error' => ['type' => 'api_error', 'message' => 'Unavailable']], 500);
+        $this->travel(\App\Services\StripeWalletEligibilityRefresher::ACTIVE_TTL_MINUTES + 1)->minutes();
+        $requestsBefore = count($this->stripeApi->requests);
+        $options();
+        $this->assertGreaterThan($requestsBefore, count($this->stripeApi->requests), 'The stale results were checked again.');
+        $this->assertSame($verified, $row()->account_status);
+        [$on, $why] = $options();
+        $this->assertSame([true, true, false, true], [$on['card'], $on['link'], $on['applePay'], $on['googlePay']]);
+
+        // Still failing beyond MAX_AGE_DAYS: the wallets are no longer
+        // offered on that old result; card and Link keep their capabilities.
+        $this->travel(\App\Services\StripeWalletEligibilityRefresher::MAX_AGE_DAYS)->days();
+        [$on, $why] = $options();
+        $this->assertSame([true, true, false, false], [$on['card'], $on['link'], $on['applePay'], $on['googlePay']]);
+        $this->assertSame('wallet_eligibility_unverified', $why['googlePay']);
+
+        // Stripe answers again: verified once more on the next read.
+        $this->stripeApi->on('GET', '/v1/accounts/acct_usd_supplied', $account)->on('GET', '/v1/payment_method_domains', $domains);
+        $this->travel(\App\Services\StripeWalletEligibilityRefresher::THROTTLE_SECONDS + 1)->seconds();
+        $options();
+        [$on] = $options();
+        $this->assertSame([true, true, false, true], [$on['card'], $on['link'], $on['applePay'], $on['googlePay']]);
+    }
+
+    /**
+     * account.updated is applied only to the connection of its own
+     * environment: a standard account has the same ID in test and live mode.
+     */
+    public function test_account_status_is_recorded_only_for_its_own_environment(): void
+    {
+        $this->currencyConnection('USD', 'acct_shared', true, true, ['payment_methods' => ['card' => true]], false);
+        // The live connection of the same account (tenant row only).
+        \App\Models\StoreStripeCurrencyConnection::create([
+            'store_id' => self::STORE_ID, 'currency' => 'EUR', 'stripe_account_id' => 'acct_shared',
+            'connection_type' => 'standard', 'livemode' => true, 'is_connected' => true,
+            'is_enabled' => true, 'is_configured' => true, 'configuration' => ['payment_methods' => ['card' => true]],
+            'account_status' => $this->verifiedStatus('EUR'),
+            'credentials' => ['stripe_user_id' => 'acct_shared', 'access_token' => 'test-token-live', 'livemode' => true],
+        ]);
+        $sandbox = ['chargesEnabled' => false, 'cardPayments' => 'inactive', 'verifiedAt' => now()->toIso8601String()];
+
+        $this->assertSame(1, app(\App\Services\StripeCurrencyConnectionService::class)
+            ->recordAccountStatus(self::STORE_ID, 'acct_shared', $sandbox, false));
+
+        $status = fn (string $currency) => \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency($currency)->firstOrFail()->account_status;
+        $this->assertFalse($status('USD')['chargesEnabled']);
+        $this->assertTrue($status('EUR')['chargesEnabled'], 'The live connection is untouched by a test-mode event.');
     }
 
     /**

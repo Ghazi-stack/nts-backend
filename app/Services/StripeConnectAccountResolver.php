@@ -195,7 +195,7 @@ class StripeConnectAccountResolver
 
         try {
             $status = app(StripeAccountStatusService::class)->fetch($accountId, $environment);
-            app(StripeCurrencyConnectionService::class)->recordAccountStatus($storeId, $accountId, $status);
+            app(StripeCurrencyConnectionService::class)->recordAccountStatus($storeId, $accountId, $status, $environment === 'live');
 
             return $status;
         } catch (\Throwable $e) {

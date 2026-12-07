@@ -120,18 +120,31 @@ class StripePaymentSettingsResolver
 
         $livemode = (bool) ($connection['livemode'] ?? $credentials['livemode']);
 
-        $link = self::linkAvailability(
-            (bool) ($configuration['stripe_link_enabled'] ?? false),
-            (bool) ($paymentMethods['link'] ?? false),
-            $platformMode,
-            $connection['accountStatus'] ?? null
-        );
-        // Apple Pay and Google Pay: switched on in the settings AND verified
-        // usable on the charging account for the storefront domain.
+        // Each option is decided on its own rules (StripeWalletEligibilityService
+        // and the *Availability methods below); one option's failure never
+        // turns another off.
         $paymentMethodConfigurationId = self::paymentMethodConfigurationId(
             $configuration['payment_method_configuration_id'] ?? null
         );
         $storefrontDomain = StripeWalletEligibilityService::storefrontDomain($storeId);
+        $accountStatus = $connection['accountStatus'] ?? null;
+
+        $card = self::cardAvailability(
+            (bool) ($paymentMethods['card'] ?? true),
+            $platformMode,
+            $accountStatus,
+            $paymentMethodConfigurationId
+        );
+        $link = self::linkAvailability(
+            (bool) ($configuration['stripe_link_enabled'] ?? false),
+            (bool) ($paymentMethods['link'] ?? false),
+            $platformMode,
+            $accountStatus,
+            $storefrontDomain,
+            $paymentMethodConfigurationId
+        );
+        // Apple Pay and Google Pay: switched on in the settings AND verified
+        // usable on the charging account for the storefront domain.
         $wallets = [];
         foreach (StripeWalletEligibilityService::WALLETS as $walletKey => $walletCode) {
             $wallets[$walletKey] = StripeWalletEligibilityService::availability(
@@ -143,21 +156,23 @@ class StripePaymentSettingsResolver
                 $paymentMethodConfigurationId
             );
         }
-        // A wallet switched on whose eligibility is missing or stale is
-        // checked again after this response (StripeWalletEligibilityRefresher);
-        // this response keeps the latest known, never assumed, result.
-        if (!$platformMode && $connection !== null && $currency !== null
-            && (($paymentMethods['apple_pay'] ?? false) || ($paymentMethods['google_pay'] ?? false))) {
+        // Eligibility that is missing, stale or recorded for another domain,
+        // account or configuration is checked again after this response
+        // (StripeWalletEligibilityRefresher), for every option the settings
+        // switch on. This response keeps the latest verified, never assumed,
+        // result and never waits for Stripe.
+        if (!$platformMode && $connection !== null && $currency !== null) {
             try {
                 app(StripeWalletEligibilityRefresher::class)->scheduleIfNeeded(
                     $storeId,
                     $currency,
                     $connection,
                     $storefrontDomain,
-                    $paymentMethodConfigurationId
+                    $paymentMethodConfigurationId,
+                    StripeWalletEligibilityRefresher::wantedOptions($configuration)
                 );
             } catch (\Throwable $exception) {
-                \Illuminate\Support\Facades\Log::warning('Stripe wallet eligibility refresh could not be scheduled.', [
+                \Illuminate\Support\Facades\Log::warning('Stripe eligibility refresh could not be scheduled.', [
                     'store_id' => $storeId,
                     'currency' => $currency,
                     'exception_type' => get_class($exception),
@@ -166,7 +181,9 @@ class StripePaymentSettingsResolver
         }
         $adaptivePricing = self::adaptivePricingAvailability(
             (bool) ($configuration['adaptive_pricing_enabled'] ?? false),
-            $transactionType
+            $transactionType,
+            $platformMode,
+            $accountStatus
         );
 
         return [
@@ -178,6 +195,8 @@ class StripePaymentSettingsResolver
             // setting cannot take effect. Storefront, place-order and the
             // Checkout Session endpoint all read these.
             'effective' => [
+                'card' => $card['available'],
+                'cardUnavailableReason' => $card['reason'],
                 'link' => $link['available'],
                 'linkUnavailableReason' => $link['reason'],
                 'adaptivePricing' => $adaptivePricing['available'],
@@ -232,8 +251,14 @@ class StripePaymentSettingsResolver
      *
      * @return array{available: bool, reason: ?string}
      */
-    public static function linkAvailability(bool $stripeLinkEnabled, bool $linkMethodEnabled, bool $platformMode, ?array $accountStatus): array
-    {
+    public static function linkAvailability(
+        bool $stripeLinkEnabled,
+        bool $linkMethodEnabled,
+        bool $platformMode,
+        ?array $accountStatus,
+        ?string $storefrontDomain = null,
+        ?string $paymentMethodConfigurationId = null
+    ): array {
         if (!$stripeLinkEnabled) {
             return ['available' => false, 'reason' => 'stripe_link_disabled'];
         }
@@ -248,6 +273,50 @@ class StripePaymentSettingsResolver
             if ($capability !== 'active') {
                 return ['available' => false, 'reason' => 'link_capability_inactive'];
             }
+
+            // Stripe's own verified answers for this account withhold Link:
+            // off in the Payment Method Configuration, or the storefront's
+            // registered payment method domain disabled or with Link
+            // inactive. An unregistered or not yet checked domain does not
+            // (Link has always been offered on the capability alone; Stripe
+            // recommends registering the domain).
+            $configuration = StripeWalletEligibilityService::configurationSnapshot($accountStatus, $paymentMethodConfigurationId);
+            if ($configuration !== null && ($configuration['link'] ?? null) === false) {
+                return ['available' => false, 'reason' => 'disabled_in_payment_method_configuration'];
+            }
+            $domain = StripeWalletEligibilityService::domainSnapshot($accountStatus, $storefrontDomain);
+            if ($domain !== null && !empty($domain['domainId'])) {
+                if (empty($domain['domainEnabled'])) {
+                    return ['available' => false, 'reason' => 'payment_method_domain_disabled'];
+                }
+                if (isset($domain['link']['status']) && $domain['link']['status'] !== 'active') {
+                    return ['available' => false, 'reason' => 'payment_method_domain_inactive'];
+                }
+            }
+        }
+
+        return ['available' => true, 'reason' => null];
+    }
+
+    /**
+     * Card: switched on in the settings, and not switched off in the
+     * Payment Method Configuration as Stripe reported it. Card needs no
+     * payment method domain. Whether the account can take card payments at
+     * all (charges, card_payments) decides whether Stripe is offered at all
+     * (StripeAccountStatusService::evaluate), so it is not repeated here.
+     *
+     * @return array{available: bool, reason: ?string}
+     */
+    public static function cardAvailability(bool $enabledInSettings, bool $platformMode, ?array $accountStatus, ?string $paymentMethodConfigurationId): array
+    {
+        if (!$enabledInSettings) {
+            return ['available' => false, 'reason' => 'card_disabled_in_settings'];
+        }
+        if (!$platformMode) {
+            $configuration = StripeWalletEligibilityService::configurationSnapshot($accountStatus, $paymentMethodConfigurationId);
+            if ($configuration !== null && ($configuration['card'] ?? null) === false) {
+                return ['available' => false, 'reason' => 'disabled_in_payment_method_configuration'];
+            }
         }
 
         return ['available' => true, 'reason' => null];
@@ -260,13 +329,26 @@ class StripePaymentSettingsResolver
      *
      * @return array{available: bool, reason: ?string}
      */
-    public static function adaptivePricingAvailability(bool $enabled, string $transactionType): array
+    public static function adaptivePricingAvailability(bool $enabled, string $transactionType, bool $platformMode = true, ?array $accountStatus = null): array
     {
         if (!$enabled) {
             return ['available' => false, 'reason' => 'adaptive_pricing_disabled'];
         }
         if ($transactionType !== 'authorize_capture') {
             return ['available' => false, 'reason' => 'requires_authorize_capture'];
+        }
+        if (!$platformMode) {
+            // Requested only on an account verified to take charges. Stripe
+            // exposes no eligibility flag for Adaptive Pricing itself: it
+            // applies it per Checkout Session where eligible (settlement
+            // currency, customer location) and shows the original currency
+            // otherwise, so nothing else can be verified in advance.
+            if (!is_array($accountStatus)) {
+                return ['available' => false, 'reason' => 'account_unverified'];
+            }
+            if (empty($accountStatus['chargesEnabled'])) {
+                return ['available' => false, 'reason' => 'charges_disabled'];
+            }
         }
 
         return ['available' => true, 'reason' => null];

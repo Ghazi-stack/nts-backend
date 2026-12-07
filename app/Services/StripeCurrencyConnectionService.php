@@ -225,6 +225,18 @@ class StripeCurrencyConnectionService
         // account can charge in it (and the user has not disabled it).
         $this->syncActivation($storeId, $currency, $accountStatus, true);
 
+        // Connected or reconnected: check every payment option's
+        // eligibility (domain, configuration, capabilities) after the
+        // response, read-only.
+        try {
+            app(StripeWalletEligibilityRefresher::class)->schedule($storeId, $currency, [
+                'stripeAccountId' => $connection->stripe_account_id,
+                'environment' => $connection->livemode ? 'live' : 'sandbox',
+            ], true);
+        } catch (\Throwable) {
+            // Never fails the connection; the next read schedules it again.
+        }
+
         return $connection->fresh();
     }
 
@@ -519,13 +531,17 @@ class StripeCurrencyConnectionService
     /**
      * Store a refreshed capability snapshot on every tenant currency
      * connection currently using this account (account.updated webhook).
+     * With $livemode only the connections of that environment: a standard
+     * account has the same acct_ ID in test and live mode, and a test-mode
+     * event must never change the live connection (or the reverse).
      */
-    public function recordAccountStatus(int $storeId, string $accountId, array $status): int
+    public function recordAccountStatus(int $storeId, string $accountId, array $status, ?bool $livemode = null): int
     {
         $updated = 0;
         StoreStripeCurrencyConnection::forStore($storeId)
             ->where('stripe_account_id', $accountId)
             ->where('is_connected', true)
+            ->when($livemode !== null, fn ($query) => $query->where('livemode', $livemode))
             ->get()
             ->each(function (StoreStripeCurrencyConnection $connection) use ($status, &$updated, $storeId) {
                 $previous = $connection->account_status ?? [];

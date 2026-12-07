@@ -155,9 +155,16 @@ class StoreProfileController extends Controller
         // Normalize an omitted or null phone to an empty string.
         $validated['phone'] = $validated['phone'] ?? '';
 
+        $previousBaseUrl = $store->base_url;
         $store->fill($validated);
         $store->save();
         $store->refresh();
+
+        // A new storefront domain needs its own Stripe payment method domain
+        // check (Apple Pay, Google Pay, Link): scheduled after the response.
+        if ($previousBaseUrl !== $store->base_url && current_store_id()) {
+            app(\App\Services\StripeWalletEligibilityRefresher::class)->scheduleForStore((int) current_store_id());
+        }
 
         return response()->json([
             'status' => true,

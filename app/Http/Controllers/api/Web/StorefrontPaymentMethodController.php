@@ -395,7 +395,12 @@ class StorefrontPaymentMethodController extends Controller
 
         $configuredOptions = $settings['paymentMethods'] ?? [];
         $optionReasons = [
-            'card' => ($configuredOptions['card'] ?? false) ? null : 'card_disabled_in_settings',
+            // StripePaymentSettingsResolver::cardAvailability() (the settings
+            // switch and the Payment Method Configuration); the switch alone
+            // when dynamic settings are off.
+            'card' => array_key_exists('card', $effective)
+                ? (($effective['card'] ?? false) ? null : ($effective['cardUnavailableReason'] ?? 'card_disabled_in_settings'))
+                : (($configuredOptions['card'] ?? false) ? null : 'card_disabled_in_settings'),
             'link' => ($effective['link'] ?? false) ? null : ($effective['linkUnavailableReason'] ?? 'stripe_link_disabled'),
         ];
         $walletAvailable = [];
@@ -423,7 +428,9 @@ class StorefrontPaymentMethodController extends Controller
         }
 
         $paymentOptions = [
-            'card' => (bool) ($configuredOptions['card'] ?? false),
+            'card' => array_key_exists('card', $effective)
+                ? (bool) $effective['card']
+                : (bool) ($configuredOptions['card'] ?? false),
             'applePay' => $walletAvailable['applePay'],
             'googlePay' => $walletAvailable['googlePay'],
             // StripePaymentSettingsResolver::linkAvailability(): the Link
@@ -456,6 +463,9 @@ class StorefrontPaymentMethodController extends Controller
                 'applePay' => $optionReasons['applePay'],
                 'googlePay' => $optionReasons['googlePay'],
                 'link' => $optionReasons['link'],
+                'adaptivePricing' => $paymentOptions['adaptivePricing']
+                    ? null
+                    : ($effective['adaptivePricingUnavailableReason'] ?? 'dynamic_settings_disabled'),
             ],
         ];
     }

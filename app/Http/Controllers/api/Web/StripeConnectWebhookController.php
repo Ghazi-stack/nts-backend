@@ -141,11 +141,19 @@ class StripeConnectWebhookController extends Controller
                     'connections_closed' => $closed,
                 ]);
             } elseif ($event->type === 'account.updated' && is_object($object)) {
+                // Only the connections of the event's own environment.
+                $eventLivemode = isset($event->livemode) ? (bool) $event->livemode : null;
                 app(StripeCurrencyConnectionService::class)->recordAccountStatus(
                     $storeId,
                     (string) $accountId,
-                    app(StripeAccountStatusService::class)->fromAccountObject($object, null)
+                    app(StripeAccountStatusService::class)->fromAccountObject($object, null),
+                    $eventLivemode
                 );
+                // Capabilities changed in Stripe: re-check every payment
+                // option of this account (domain and configuration too)
+                // after the response.
+                app(\App\Services\StripeWalletEligibilityRefresher::class)
+                    ->scheduleForStore($storeId, (string) $accountId, $eventLivemode);
             }
 
             // Charge events (e.g. charge.refunded) reference their intent.

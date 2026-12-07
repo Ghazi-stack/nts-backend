@@ -63,6 +63,21 @@ class RefreshStripeAccountStatus extends Command
                             'storeId' => $tenantStoreId,
                             'currency' => (string) $connection->currency,
                         ]);
+                        // A domain or configuration Stripe could not read
+                        // this time keeps its last verified result.
+                        $previousWallets = $connection->account_status['wallets'] ?? null;
+                        if (is_array($previousWallets)) {
+                            $fresh = $status['wallets'] ?? [];
+                            if (!empty($fresh['domainError'])) {
+                                $fresh = array_replace($fresh, array_intersect_key($previousWallets, array_flip(\App\Services\StripeWalletEligibilityService::DOMAIN_FIELDS)));
+                            }
+                            if (!empty($fresh['paymentMethodConfiguration']['error'])
+                                && ($previousWallets['paymentMethodConfiguration']['id'] ?? null) === $fresh['paymentMethodConfiguration']['id']
+                                && empty($previousWallets['paymentMethodConfiguration']['error'])) {
+                                $fresh['paymentMethodConfiguration'] = $previousWallets['paymentMethodConfiguration'];
+                            }
+                            $status['wallets'] = $fresh;
+                        }
                         $evaluation = $statusService->evaluate($status, $connection->currency);
                         $this->line(sprintf(
                             'Store %s %s %s (%s): %s',

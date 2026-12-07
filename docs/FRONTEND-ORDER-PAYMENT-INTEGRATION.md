@@ -361,7 +361,7 @@ sequenceDiagram
   - the storefront domain is registered as a Payment Method Domain **on that connected account** and Stripe reports the wallet active there;
   - it is available in the Payment Method Configuration (if used).
   The device and browser still decide at runtime (Apple Pay needs Safari and a card in Wallet).
-- Reasons include `wallet_disabled_in_settings`, `storefront_domain_missing`, `wallet_eligibility_unverified`, `account_unverified`, `card_payments_inactive`, `payment_method_domain_not_registered`, `payment_method_domain_disabled`, `payment_method_domain_inactive`, `disabled_in_payment_method_configuration`, `wallet_provider_disabled`, `dynamic_settings_disabled`. Full table: `docs/stripe-dynamic-frontend-integration.md` §D.1.2.
+- Reasons include `wallet_disabled_in_settings`, `storefront_domain_missing`, `wallet_eligibility_unverified`, `account_unverified`, `card_payments_inactive`, `payment_method_domain_not_registered`, `payment_method_domain_disabled`, `payment_method_domain_inactive`, `disabled_in_payment_method_configuration`, `wallet_provider_disabled`, `dynamic_settings_disabled`. Card, Link and Adaptive Pricing have their own rules and reasons (`card_disabled_in_settings`, `link_capability_unverified`, `link_capability_inactive`, `adaptive_pricing_disabled`, `requires_authorize_capture`, `charges_disabled`, …). Full tables: `docs/stripe-dynamic-frontend-integration.md` §D.1.2 and §D.1.2a. The backend re-checks every option with Stripe automatically after the response; the frontend never calls a refresh.
 - **Domain registration and Apple Pay domain verification are dashboard/merchant tasks** (`POST /api/dashboard/stripe/connect/wallet-domain`, plus hosting Apple's verification file on the storefront domain). The storefront never calls them. The storefront only has to be served from the registered domain (`stores.base_url`) and serve the verification file if the merchant uses Apple Pay.
 - Wallet payments ride on the `card` payment method type, so `place-order` handles them like cards.
 
@@ -1695,7 +1695,7 @@ For the default currency, `exchangeRate` is always the string `"1.000000"` (`for
         "availableCountries": { "allCountries": true, "countries": [] },
         "supportedCurrencies": ["USD"],
         "paymentOptions": { "card": true, "applePay": false, "googlePay": false, "link": false, "adaptivePricing": false },
-        "paymentOptionReasons": { "card": null, "applePay": "wallet_disabled_in_settings", "googlePay": "wallet_disabled_in_settings", "link": "stripe_link_disabled" },
+        "paymentOptionReasons": { "card": null, "applePay": "wallet_disabled_in_settings", "googlePay": "wallet_disabled_in_settings", "link": "stripe_link_disabled", "adaptivePricing": "adaptive_pricing_disabled" },
         "stripeAccountId": "acct_1Example",
         "publishableKey": "pk_test_...",
         "stripeAccountMode": "connect",
@@ -1748,7 +1748,7 @@ For the default currency, `exchangeRate` is always the string `"1.000000"` (`for
 | stripeCurrency | The currency Stripe charges. This equals `chargeCurrency`. |
 | sandboxPlatformFallback | Connect mode only, always `false`. Kept for compatibility. |
 | paymentOptions | `{ card, applePay, googlePay, link, adaptivePricing }`, all booleans. `adaptivePricing` is read only by the Checkout Session flow. |
-| paymentOptionReasons | `{ card, applePay, googlePay, link }`. The value is `null` when the option is usable, otherwise a reason code: `card_disabled_in_settings`, `wallet_disabled_in_settings`, `wallet_provider_disabled`, `stripe_link_disabled`, `dynamic_settings_disabled`, or another reason passed through from `StripePaymentSettingsResolver`. |
+| paymentOptionReasons | `{ card, applePay, googlePay, link, adaptivePricing }`. The value is `null` when the option is usable, otherwise a reason code: `card_disabled_in_settings`, `wallet_disabled_in_settings`, `wallet_provider_disabled`, `stripe_link_disabled`, `adaptive_pricing_disabled`, `dynamic_settings_disabled`, or another reason passed through from `StripePaymentSettingsResolver`. |
 | savedCardsEnabled | Whether saved cards are offered to signed-in shoppers. |
 | paymentMethodConfigurationId | string\|null. The Payment Element must use this. |
 | sortPaymentMethodsFirst | When `true`, the server has already moved Stripe to the top of the list. |

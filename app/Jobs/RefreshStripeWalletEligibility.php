@@ -7,7 +7,9 @@ use Illuminate\Bus\Queueable;
 use Illuminate\Foundation\Bus\Dispatchable;
 
 /**
- * Re-checks Apple Pay / Google Pay eligibility of one currency connection
+ * Re-checks the eligibility of every Stripe payment option of one currency
+ * connection - account capabilities (card, Link), payment method domain
+ * (Apple Pay, Google Pay, Link) and Payment Method Configuration
  * (StripeWalletEligibilityRefresher::refresh). Dispatched with
  * afterResponse(): it runs in the same process once the response has been
  * sent, on the tenant connection of that request, so it needs no queue

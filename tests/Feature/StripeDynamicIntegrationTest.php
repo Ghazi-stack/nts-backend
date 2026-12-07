@@ -520,6 +520,46 @@ class StripeDynamicIntegrationTest extends TestCase
         $this->assertSame(['GBP'], $status['supportedCurrencies']);
     }
 
+    /**
+     * Eligibility of every payment option is re-checked automatically, after
+     * the response, when the merchant changes the settings or Stripe reports
+     * an account change - only for the connection of that environment.
+     */
+    public function test_settings_changes_and_account_updates_schedule_an_eligibility_check(): void
+    {
+        \Illuminate\Support\Facades\Bus::fake([\App\Jobs\RefreshStripeWalletEligibility::class]);
+        $this->connect('GBP', 'acct_gb', status: $this->chargeable('GBP'));
+        // The live connection of the same standard account (same acct_ ID).
+        StoreStripeCurrencyConnection::create([
+            'store_id' => self::STORE_ID, 'currency' => 'EUR', 'stripe_account_id' => 'acct_gb',
+            'connection_type' => 'standard', 'livemode' => true, 'is_connected' => true,
+            'is_enabled' => true, 'is_configured' => true,
+            'configuration' => ['payment_methods' => ['card' => true], 'transaction_type' => 'authorize_only'],
+            'account_status' => $this->chargeable('EUR'),
+            'credentials' => ['stripe_user_id' => 'acct_gb', 'access_token' => 'sk_access_live', 'livemode' => true],
+        ]);
+        $jobs = fn (string $currency, string $environment) => \Illuminate\Support\Facades\Bus::dispatchedAfterResponse(
+            \App\Jobs\RefreshStripeWalletEligibility::class,
+            fn ($job) => $job->storeId === self::STORE_ID && $job->currency === $currency
+                && $job->stripeAccountId === 'acct_gb' && $job->environment === $environment && $job->onlyIfStale === false
+        )->count();
+
+        // account.updated (test mode): the sandbox connection only.
+        $this->connectWebhook($this->event('evt_caps', 'account.updated', $this->accountPayload('acct_gb', 'GB', false), 'acct_gb'))->assertOk();
+        $this->assertSame([1, 0], [$jobs('GBP', 'sandbox'), $jobs('EUR', 'live')]);
+        $charges = fn (string $currency) => StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency($currency)->first()->account_status['chargesEnabled'];
+        $this->assertSame([false, true], [$charges('GBP'), $charges('EUR')], 'A test-mode event never changes the live connection.');
+
+        // Repeated changes inside the throttle period: one check.
+        $this->connectWebhook($this->event('evt_caps_2', 'account.updated', $this->accountPayload('acct_gb', 'GB', true), 'acct_gb'))->assertOk();
+        $this->assertSame(1, $jobs('GBP', 'sandbox'));
+
+        // Settings saved for the currency: checked again.
+        $this->travel(\App\Services\StripeWalletEligibilityRefresher::SETTINGS_THROTTLE_SECONDS + 1)->seconds();
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'ACME STORE']])->assertOk();
+        $this->assertSame([2, 0], [$jobs('GBP', 'sandbox'), $jobs('EUR', 'live')]);
+    }
+
     public function test_connect_webhook_accepts_the_live_endpoint_secret_and_rejects_unknown_ones(): void
     {
         config(['services.stripe.connect.live_webhook_secret' => 'whsec_live_connect']);
