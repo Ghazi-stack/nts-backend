@@ -286,10 +286,10 @@ class StripeWalletEligibilityRefresher
                 'exception_type' => get_class($exception),
                 'message' => $exception->getMessage(),
                 'sql_state' => $exception instanceof \Illuminate\Database\QueryException
-                    ? ($e->errorInfo[0] ?? null)
+                    ? ($exception->errorInfo[0] ?? null)
                     : null,
                 'error_code' => $exception instanceof \Illuminate\Database\QueryException
-                    ? ($e->errorInfo[1] ?? null)
+                    ? ($exception->errorInfo[1] ?? null)
                     : null,
                 'file' => $exception->getFile(),
                 'line' => $exception->getLine(),
