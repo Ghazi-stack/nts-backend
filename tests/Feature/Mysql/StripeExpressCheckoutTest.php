@@ -211,6 +211,100 @@ class StripeExpressCheckoutTest extends MysqlIntegrationTestCase
         // Resubmitting returns the same order.
         $this->postJson('/api/web/orders/place-order', $payload, $headers)->assertOk();
         $this->assertSame([1, 1], [DB::table('orders')->count(), DB::table('payments')->count()]);
+        // sendReceiptEmail off: Stripe is never given a receipt email.
+        $this->assertSame([], $this->receiptRequests());
+    }
+
+    /**
+     * sendReceiptEmail on, authorize-only: the wallet-confirmed intent had
+     * no email, so the order email is set on it once the order exists;
+     * Stripe sends the receipt when the payment succeeds (capture). Once only.
+     */
+    public function test_express_authorization_gets_the_order_email_as_its_receipt_email(): void
+    {
+        $this->gbpSettings(['send_receipt_email' => true]);
+        $this->stripeApi->on('POST', '/v1/payment_intents', $this->intent('requires_payment_method', 2400));
+        $this->express('create-intent', ['currency' => 'GBP'])->assertOk();
+        $authorized = $this->intent('requires_capture', 2400);
+        $this->stripeApi
+            ->on('GET', '/v1/payment_intents/pi_ex', $authorized)
+            ->on('POST', '/v1/payment_intents/pi_ex', $authorized)
+            ->on('GET', '/v1/charges/ch_pi_ex', ['id' => 'ch_pi_ex', 'object' => 'charge'])
+            ->on('GET', '/v1/payment_methods/pm_wallet', ['id' => 'pm_wallet', 'object' => 'payment_method', 'type' => 'card', 'billing_details' => ['address' => []]]);
+
+        $this->placeExpressOrder()->assertOk()->assertJsonPath('status', true);
+        $this->placeExpressOrder()->assertOk();
+
+        $receipts = $this->receiptRequests();
+        $this->assertCount(1, $receipts);
+        [$index, $request] = $receipts[0];
+        $this->assertSame(['POST', '/v1/payment_intents/pi_ex', 'ada@example.test'], [$request['method'], $request['path'], $request['params']['receipt_email']]);
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($index));
+        $this->assertSame(0, $this->stripeRequestCount('POST', '/v1/charges/ch_pi_ex'));
+    }
+
+    /**
+     * sendReceiptEmail on, automatic capture: the payment already succeeded
+     * in the browser, so the receipt email is set on its Charge (Stripe
+     * sends a receipt when it is set), on the connected account.
+     */
+    public function test_express_payment_already_captured_gets_its_receipt_through_the_charge(): void
+    {
+        $this->gbpSettings(['send_receipt_email' => true, 'transaction_type' => 'authorize_capture']);
+        $created = array_replace($this->intent('requires_payment_method', 2400), ['capture_method' => 'automatic']);
+        $this->stripeApi->on('POST', '/v1/payment_intents', $created);
+        $this->express('create-intent', ['currency' => 'GBP'])->assertOk();
+        $succeeded = array_replace($this->intent('succeeded', 2400), ['capture_method' => 'automatic', 'latest_charge' => 'ch_pi_ex']);
+        $charge = ['id' => 'ch_pi_ex', 'object' => 'charge'];
+        $this->stripeApi
+            ->on('GET', '/v1/payment_intents/pi_ex', $succeeded)
+            ->on('POST', '/v1/payment_intents/pi_ex', $succeeded)
+            ->on('GET', '/v1/charges/ch_pi_ex', $charge)
+            ->on('POST', '/v1/charges/ch_pi_ex', $charge)
+            ->on('GET', '/v1/payment_methods/pm_wallet', ['id' => 'pm_wallet', 'object' => 'payment_method', 'type' => 'card', 'billing_details' => ['address' => []]]);
+
+        $this->placeExpressOrder()->assertOk()->assertJsonPath('status', true);
+        $this->placeExpressOrder()->assertOk();
+
+        $receipts = $this->receiptRequests();
+        $this->assertCount(1, $receipts);
+        [$index, $request] = $receipts[0];
+        $this->assertSame(['POST', '/v1/charges/ch_pi_ex', 'ada@example.test'], [$request['method'], $request['path'], $request['params']['receipt_email']]);
+        $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($index));
+        $this->assertSame('completed', DB::table('payments')->value('payment_status'));
+    }
+
+    private function gbpSettings(array $settings): void
+    {
+        $connection = \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->firstOrFail();
+        $connection->configuration = array_replace($connection->configuration ?? [], $settings);
+        $connection->save();
+    }
+
+    private function placeExpressOrder()
+    {
+        return $this->postJson('/api/web/orders/place-order', [
+            'paymentMethodId' => 'pm_wallet', 'paymentIntentId' => 'pi_ex', 'paymentMethod' => 'Apple Pay', 'paymentMethodCode' => 'stripe',
+            'firstName' => 'Ada', 'lastName' => 'Lovelace', 'email' => 'ada@example.test',
+            'addressLine1' => '1 Test Street', 'city' => 'London', 'state' => 'LDN', 'zip' => 'N1', 'country' => 'GB',
+            'isMultiAddress' => false, 'amount' => 2400, 'method_id' => 1, 'service_type' => 'GROUND',
+            'destination' => ['country_code' => 'GB'],
+            'selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 0.8],
+            'products' => [['product_id' => $this->productId, 'quantity' => 1]],
+        ], ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-express', 'Idempotency-Key' => 'express-receipt']);
+    }
+
+    /** @return array<int, array{0: int, 1: array}> Stripe requests that set a receipt email. */
+    private function receiptRequests(): array
+    {
+        $found = [];
+        foreach ($this->stripeApi->requests as $i => $request) {
+            if (array_key_exists('receipt_email', $request['params'])) {
+                $found[] = [$i, $request];
+            }
+        }
+
+        return $found;
     }
 
     public function test_express_intent_that_no_longer_matches_the_checkout_is_released_once(): void

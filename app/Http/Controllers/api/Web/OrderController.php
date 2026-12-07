@@ -6341,6 +6341,34 @@ class OrderController extends Controller
                 ]);
             }
 
+            // Express checkout: the wallet confirmed the PaymentIntent before
+            // the shopper's email was known, so it has no receipt_email.
+            // With sendReceiptEmail on, Stripe's receipt goes to the order
+            // email: on the PaymentIntent while it awaits capture (Stripe
+            // sends it once the payment succeeds), or on the Charge when it
+            // has already succeeded (Stripe sends a receipt when the Charge's
+            // receipt_email is set). Only when none was set, so a receipt is
+            // never requested twice. Best effort, like above.
+            if ($this->checkoutSessionStage === null
+                && ($stripeSettings['active'] ?? false)
+                && ($stripeSettings['settings']['sendReceiptEmail'] ?? false)
+                && !empty($validated['email'])
+                && (string) ($intent->metadata['checkout_type'] ?? '') === 'express_checkout'
+                && empty($intent->receipt_email)) {
+                try {
+                    if ($intent->status === 'requires_capture') {
+                        \Stripe\PaymentIntent::update($paymentIntentId, ['receipt_email' => $validated['email']], $stripeOptions);
+                    } elseif ($intent->status === 'succeeded' && is_string($intent->latest_charge) && $intent->latest_charge !== '') {
+                        \Stripe\Charge::update($intent->latest_charge, ['receipt_email' => $validated['email']], $stripeOptions);
+                    }
+                } catch (\Throwable $receiptException) {
+                    Log::warning('Could not set the Stripe receipt email on the express checkout payment.', [
+                        'payment_intent_id' => $paymentIntentId,
+                        'exception_type' => get_class($receiptException),
+                    ]);
+                }
+            }
+
             // The Checkout Session gets the same order keys. Stripe merges
             // metadata, so storeId/pendingCheckoutId/customerType/
             // checkoutType stay as they were. Best effort, like above.

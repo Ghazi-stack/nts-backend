@@ -90,12 +90,22 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->stripeApi = new FakeStripeHttpClient();
         ApiRequestor::setHttpClient($this->stripeApi);
         // Every intent below has a latest_charge, as real confirmed intents do.
-        foreach (['pi_ok', 'pi_gb', 'pi_3ds', 'pi_once', 'pi_held', 'pi_dash', 'pi_dash3ds', 'pi_server', 'pi_new3ds', 'pi_newok', 'pi_cap', 'pi_us'] as $intentId) {
+        foreach (['pi_ok', 'pi_gb', 'pi_3ds', 'pi_once', 'pi_held', 'pi_dash', 'pi_dash3ds', 'pi_server', 'pi_new3ds', 'pi_newok', 'pi_cap', 'pi_us', 'pi_billing'] as $intentId) {
             $this->stripeApi->on('GET', "/v1/charges/ch_{$intentId}", [
                 'id' => "ch_{$intentId}", 'object' => 'charge',
                 'outcome' => ['risk_level' => 'normal', 'risk_score' => 12],
             ]);
         }
+    }
+
+    /** GET of the connected account or a CountrySpec: platform reads, never a payment call. */
+    private function isPlatformAccountRead(int $index, string $accountId): bool
+    {
+        $request = $this->stripeApi->requests[$index];
+
+        return $request['method'] === 'GET'
+            && ($request['path'] === '/v1/accounts/' . $accountId || str_starts_with($request['path'], '/v1/country_specs/'))
+            && $this->stripeApi->stripeAccountHeaderFor($index) === null;
     }
 
     protected function tearDown(): void
@@ -173,6 +183,13 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->placeOrder(['selectedCurrency' => ['id' => $this->gbpId, 'exchangeRate' => 1]])->assertOk()->assertJsonPath('status', true);
 
         foreach (array_keys($this->stripeApi->requests) as $i) {
+            // The after-response eligibility check reads the connected
+            // account itself (and its country's currencies) as the platform,
+            // read-only; every checkout call is made on the connected account.
+            if ($this->isPlatformAccountRead($i, 'acct_gb')) {
+                $this->assertSame('Bearer sk_test_connect_platform', $this->stripeApi->authorizationFor($i));
+                continue;
+            }
             $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($i));
             $this->assertSame('Bearer sk_test_connect_platform', $this->stripeApi->authorizationFor($i));
         }
@@ -465,6 +482,9 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             ->assertOk()->assertJsonPath('status', true);
 
         foreach (array_keys($this->stripeApi->requests) as $i) {
+            if ($this->isPlatformAccountRead($i, 'acct_us')) {
+                continue;
+            }
             $this->assertSame('acct_us', $this->stripeApi->stripeAccountHeaderFor($i));
         }
         $payment = DB::table('payments')->first();
