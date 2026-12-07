@@ -372,17 +372,73 @@ class ShippingSettingsCalculationTest extends TestCase
         $this->assertSame(32.0, $this->rateFor($response, $dear->id)['total_charge']);
     }
 
-    public function test_method_fixed_fee_is_independent_in_none_mode_and_applied_once_per_shipment(): void
+    public function test_none_mode_overrides_method_fees_for_all_methods_and_checkout_quotes(): void
     {
-        $zone = $this->zone(['handling_fee_type' => 'none']);
-        $flat = $this->flat($zone, 7);
-        $flat->update(['handling_fee_amount' => 4, 'handling_fee_amount_type' => 'fixed']);
-        $rate = $this->rateFor($this->rates([[$this->product(['price' => 25]), 4]]), $flat->id);
+        $zone = $this->zone([
+            'handling_fee_type' => 'none',
+            // A stale display flag must not expose a separate fee line either.
+            'show_handling_fee_separately' => true,
+        ]);
+        $fixed = $this->flat($zone, 7, 'per_order', [
+            'handling_fee_amount' => 4,
+            'handling_fee_amount_type' => 'fixed',
+        ]);
+        $percentage = $this->flat($zone, 10, 'per_order', [
+            'handling_fee_amount' => 10,
+            'handling_fee_amount_type' => 'percentage',
+        ]);
+        $pickup = $this->method($zone, [
+            'method_type' => 'pickup_in_store',
+            'handling_fee_amount' => 3,
+            'handling_fee_amount_type' => 'fixed',
+        ]);
+        $fedexMethod = $this->method($zone, [
+            'method_type' => 'fedex_realtime',
+            'handling_fee_amount' => 10,
+            'handling_fee_amount_type' => 'percentage',
+        ]);
+        FedexConfiguration::unguarded(fn () => FedexConfiguration::create([
+            'shipping_method_id' => $fedexMethod->id,
+            'client_id' => 'x',
+            'account_number' => 'x',
+            'is_connected' => true,
+        ]));
+        $this->fedex->shouldReceive('getRates')->twice()->andReturn([
+            'success' => true,
+            'rates' => [[
+                'service_type' => 'FEDEX_GROUND',
+                'display_name' => 'Ground',
+                'total_charge' => 20.0,
+                'currency' => 'USD',
+            ]],
+        ]);
+        $product = $this->product(['price' => 25, 'weight' => 2]);
 
-        $this->assertSame(7.0, $rate['breakdown']['method_charge']);
-        $this->assertSame(4.0, $rate['breakdown']['handling_fee']);
-        $this->assertSame(11.0, $rate['total_charge']);
-        $this->assertSame(11.0, $rate['shipping_charge']);
+        $response = $this->rates([[$product, 4]]);
+        foreach ([$fixed, $percentage, $pickup, $fedexMethod] as $method) {
+            $rate = $this->rateFor($response, $method->id);
+            $this->assertNotNull($rate, 'Every active method in the zone remains available.');
+            $this->assertSame(0.0, $rate['handling_fee']);
+            $this->assertSame(0.0, $rate['breakdown']['handling_fee']);
+            $this->assertFalse($rate['show_handling_fee_separately']);
+        }
+        $this->assertSame(7.0, $this->rateFor($response, $fixed->id)['total_charge']);
+        $this->assertSame(10.0, $this->rateFor($response, $percentage->id)['total_charge']);
+        $this->assertSame(0.0, $this->rateFor($response, $pickup->id)['total_charge']);
+        $this->assertSame(20.0, $this->rateFor($response, $fedexMethod->id)['total_charge']);
+
+        // Order calculation and placement use this same authoritative quote
+        // service, so a client cannot reintroduce a method fee after rates load.
+        $quote = app(CheckoutShippingQuoteService::class)->quote(
+            self::STORE_ID,
+            'USD',
+            [['product_id' => $product, 'quantity' => 4]],
+            self::US,
+            $fixed->id
+        );
+        $this->assertSame(7.0, $quote['total_charge']);
+        $this->assertSame(0.0, $quote['handling_fee']);
+        $this->assertSame(0.0, $quote['breakdown']['handling_fee']);
     }
 
     public function test_single_percentage_fee_is_a_share_of_each_methods_shipping_charge(): void

@@ -112,7 +112,8 @@ class ShippingRateService
         $rules['fixed_value'] = round($rules['fixed_value'], $baseDecimals);
         $subtotal = (float) ($packageInfo['order_total'] ?? 0);
         $discountedSubtotal = (float) ($packageInfo['discounted_order_total'] ?? $subtotal);
-        $separateHandling = $zone->showsHandlingFeeSeparately();
+        $separateHandling = $zone->getAttribute('handling_fee_type') !== 'none'
+            && $zone->showsHandlingFeeSeparately();
         $conversionFailed = fn () => [
             'success' => false,
             'code' => 'SHIPPING_CURRENCY_CONVERSION_FAILED',
@@ -384,6 +385,13 @@ class ShippingRateService
     /** The active UI mode selects one shared zone fee or independent method fees. */
     protected function handlingFee(ShippingZone $zone, ShippingMethod $method, float $methodShippingCharge): float
     {
+        // The zone controls whether any method in it may charge a handling
+        // fee. Method-level settings apply only when the zone uses per-method
+        // handling (or when legacy zone values fall through to that behavior).
+        if ($zone->getAttribute('handling_fee_type') === 'none') {
+            return 0.0;
+        }
+
         if (in_array($method->method_type, ['free_shipping', 'custom_label'], true)) {
             return 0.0;
         }
@@ -402,6 +410,10 @@ class ShippingRateService
     /** FedEx carrier amounts are already in target currency; fixed extras are converted separately. */
     protected function fedexHandlingFee(ShippingZone $zone, ShippingMethod $method, float $carrierCharge, string $targetCurrency, string $baseCurrency, array $storeCurrencies): float
     {
+        if ($zone->getAttribute('handling_fee_type') === 'none') {
+            return 0.0;
+        }
+
         if (in_array($method->method_type, ['free_shipping', 'custom_label', 'pickup_in_store'], true)) {
             return 0.0;
         }

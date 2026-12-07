@@ -1113,6 +1113,39 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertArrayHasKey('destination.country_code', $invalid['errors']);
     }
 
+    public function test_checkout_rate_api_treats_none_as_authoritative_over_method_fees(): void
+    {
+        $zone = $this->zone([
+            'name' => 'US no handling',
+            'zone_type' => 'country',
+            'countries' => ['US'],
+            'handling_fee_type' => 'none',
+            'show_handling_fee_separately' => true,
+        ]);
+        $fixed = $this->flat($zone, 'Fixed fee configured', 7, [
+            'handling_fee_amount' => 4,
+            'handling_fee_amount_type' => 'fixed',
+        ]);
+        $percentage = $this->flat($zone, 'Percentage fee configured', 10, [
+            'handling_fee_amount' => 10,
+            'handling_fee_amount_type' => 'percentage',
+        ]);
+
+        $response = $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'])
+            ->assertOk()
+            ->assertJsonPath('data.rates.success', true);
+        $rates = collect($response->json('data.rates.rates'));
+
+        foreach ([$fixed, $percentage] as $method) {
+            $rate = $rates->firstWhere('method_id', $method->id);
+            $this->assertNotNull($rate);
+            $this->assertEquals(0, $rate['handlingFee']);
+            $this->assertFalse($rate['showHandlingFeeSeparately']);
+        }
+        $this->assertEquals(7, $rates->firstWhere('method_id', $fixed->id)['total_charge']);
+        $this->assertEquals(10, $rates->firstWhere('method_id', $percentage->id)['total_charge']);
+    }
+
     public function test_origin_address_api_uses_camel_case_and_existing_columns(): void
     {
         $save = '/api/dashboard/store-shipping-address/save-address';

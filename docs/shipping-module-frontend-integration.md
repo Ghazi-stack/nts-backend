@@ -303,7 +303,7 @@ Request fields (`add-method`; `update-method` takes the same fields except `meth
 | `rateDisplayType` | `rate_display_type` | `fixed` \| `percentage` |
 | `useDiscountedSubtotal` | `use_discounted_subtotal` | boolean |
 | `excludeFixedShippingProducts` | `exclude_fixed_shipping_products` | boolean |
-| `handlingFeeAmount` | `handling_fee_amount` | number ≥0; method-owned fee used in `none` or `per_method` zone modes; fixed Pickup amount |
+| `handlingFeeAmount` | `handling_fee_amount` | number ≥0; method-owned fee used in `per_method` zone mode; fixed Pickup amount when zone handling is not `none` |
 | `handlingFeeAmountType` | `handling_fee_amount_type` | `fixed` \| `percentage`; Pickup always uses fixed and rejects percentage |
 | `ranges` | | array of `{ "from", "upTo", "cost" }` (legacy `up_to`), numbers ≥0 |
 
@@ -542,7 +542,7 @@ Method settings:
 | `useDiscountedSubtotal` | The order subtotal used above is after the merchandise discount (coupon item discount and manual discount; never a shipping discount). |
 | `excludeFixedShippingProducts` | Free-shipping methods only: fixed-shipping-cost products are excluded from free shipping and still pay their fixed cost. Their prices still count toward `freeShippingMinOrder`. Without it, the free method ships the whole cart free. |
 
-`custom_label` ("ship on my own") is always `0`, with no fixed product charge or handling fee. `pickup_in_store` is offered only when active; its base shipping and fixed-product charges are zero, and its own `handlingFeeAmount` (fixed only) is the pickup charge. Pickup ignores zone fees. The order subtotal is never added to any rate.
+`custom_label` ("ship on my own") is always `0`, with no fixed product charge or handling fee. `pickup_in_store` is offered only when active; its base shipping and fixed-product charges are zero, and its own `handlingFeeAmount` (fixed only) is the pickup charge when the zone handling mode is not `none`. The order subtotal is never added to any rate.
 
 Zone handling fee (zone settings):
 
@@ -552,7 +552,7 @@ Zone handling fee (zone settings):
 | `single` | the amount, on every eligible method | that % of each method's own shipping charge |
 | `per_method` | each method's own `handlingFeeAmount` | each method's own percentage of its shipping charge |
 
-`none` disables the shared zone fee; explicitly configured method fees can still apply. `single` uses the zone amount and does not add method amounts. `per_method` uses the selected method fee and does not stack the zone amount. Existing shared `per_method` fees are copied to eligible methods by the tenant migration. Fees apply once per shipment (once per destination for multi-address orders). Free-shipping methods and Ship on My Own never receive handling fees. Pickup uses only its own fixed amount and ignores zone fees. A missing or zero amount adds nothing.
+`none` disables every handling fee in the zone, including fixed, percentage and Pickup method amounts. `single` uses the zone amount and does not add method amounts. `per_method` uses the selected method fee and does not stack the zone amount. Existing shared `per_method` fees are copied to eligible methods by the tenant migration. Fees apply once per shipment (once per destination for multi-address orders). Free-shipping methods and Ship on My Own never receive handling fees. Pickup uses only its own fixed amount when zone handling is enabled. A missing or zero amount adds nothing.
 
 The checkout rate response retains legacy `total_charge` (the final combined amount) and adds camelCase `shippingCharge`, `handlingFee`, and `showHandlingFeeSeparately`. When separate display is enabled, `shippingCharge + handlingFee = total_charge`; when disabled, `shippingCharge = total_charge` and `handlingFee = 0`. The final payable amount is identical either way. `order-calculate.matchedRate` returns the same fields; placed-order snapshots retain their existing internal breakdown.
 
@@ -728,7 +728,7 @@ Re-request rates whenever the country, state or postcode changes. A different po
 - **Existing response keys:** dashboard shipping responses use camelCase. Checkout rates preserve established snake_case response fields (section 3.2) and add camelCase `shippingCharge`, `handlingFee`, and `showHandlingFeeSeparately` fields. Requests accept both spellings. Existing snake_case response fields remain available.
 - **Not changed:** database columns, stored enum values, endpoints, and the Orders and Cart API **responses** (`/web/orders/*`, `/web/cart/*shipping-by-rate`). Those still use their existing keys. The cart save-rate request also accepts the camelCase rate keys (section 3.5).
 - **Shipping settings now affect the charge** (section 3.4): zone and method handling fees, free-shipping eligibility, and fixed product shipping are authoritative. Existing `total_charge` remains the final amount; checkout rates add camelCase split fields for optional separate display.
-- **Shipping rule corrections:** percentage fees use the method's own charge, excluding fixed product shipping; free-shipping methods never receive handling fees; Pickup has its own fixed fee and ignores zone fees; method-owned fees remain independent.
+- **Shipping rule corrections:** percentage fees use the method's own charge, excluding fixed product shipping; free-shipping methods never receive handling fees; `none` suppresses all zone and method handling fees, while Pickup has its own fixed fee under other zone modes.
 - **Validation errors:** dashboard endpoints key them by the camelCase field (`zoneType`, `zipCodes`, `displayName`, `ranges.0.upTo`, `addressLine1`, …) even when legacy snake_case keys were sent. Checkout rates key them in snake_case (`destination.country_code`).
 - **Checkout when no shipping is available:** now HTTP 422 with `status: false` and `errorCode`, instead of HTTP 200 with `status: true` and `data.rates.success: false`. Success responses also gained `data.rates.zone.type`.
 - **Matching:**
