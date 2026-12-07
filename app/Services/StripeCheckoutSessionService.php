@@ -28,7 +28,11 @@ class StripeCheckoutSessionService
     /**
      * Create the Checkout Session and its pending checkout.
      *
-     * @param array{storeId:int, amount:int, currency:string, captureMethod:string, paymentMethodTypes:array, paymentMethodConfigurationId:?string, adaptivePricing:bool, statementDescriptor:?string, receiptEmail:?string, createCustomer:bool, stripeOptions:array, livemode:bool, productName:string, returnUrl:string} $quote
+     * The receipt email and the "Order # ... for ..." description are set
+     * on the payment once the order exists (OrderController), so the
+     * receipt Stripe sends carries the order number.
+     *
+     * @param array{storeId:int, amount:int, currency:string, captureMethod:string, paymentMethodTypes:array, paymentMethodConfigurationId:?string, adaptivePricing:bool, statementDescriptor:?string, createCustomer:bool, stripeOptions:array, livemode:bool, productName:string, returnUrl:string} $quote
      */
     public function create(array $quote, array $payload, ?int $userId, ?string $cartSessionId): array
     {
@@ -49,28 +53,18 @@ class StripeCheckoutSessionService
             'status' => StripeCheckoutSession::PENDING,
         ]);
 
-        // Required by verifyPaid, the webhook and recovery: never removed.
-        // The order keys known now are added (channel_name, and customer_id
-        // for a signed-in shopper); description and order_id are added to
-        // the session and its PaymentIntent once the order has its number
-        // (OrderController::syncCheckoutSessionOrderDetails).
-        $metadata = array_filter([
+        // Only what verifyPaid, the webhook and recovery read (the session
+        // and its PaymentIntent): never removed. No order or customer data.
+        $metadata = [
             'storeId' => (string) $quote['storeId'],
             'pendingCheckoutId' => $pending->reference,
-            'customerType' => $quote['customerType'] ?? null,
-            'checkoutType' => 'checkout_session',
-        ], fn ($value) => $value !== null) + StripeOrderSummary::orderMetadata(
-            null,
-            isset($quote['customerId']) ? (int) $quote['customerId'] : null,
-            $quote['channelName'] ?? null
-        );
+        ];
 
         $paymentIntentData = array_filter([
             // Authorize-only stays authorize-only. Stripe then turns Adaptive
             // Pricing off, so it is never requested together with it.
             'capture_method' => $quote['captureMethod'] === 'manual' ? 'manual' : null,
             'statement_descriptor_suffix' => $quote['statementDescriptor'] ?: null,
-            'receipt_email' => $quote['receiptEmail'] ?: null,
             // This checkout's own shipping address on its own payment, never
             // on a (possibly shared) Stripe Customer. Billing stays what the
             // shopper enters in the Payment Element (billing_details).

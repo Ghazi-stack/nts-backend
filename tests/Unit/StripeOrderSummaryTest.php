@@ -36,37 +36,23 @@ class StripeOrderSummaryTest extends TestCase
         ];
     }
 
-    public function test_description_is_the_public_order_number_only(): void
+    public function test_description_is_order_number_for_billing_email(): void
     {
-        $this->assertSame('Order #0108', StripeOrderSummary::description('0108'));
-        $this->assertSame('Order #600078', StripeOrderSummary::description('600078'));
-        $this->assertNull(StripeOrderSummary::description(null));
-        $this->assertNull(StripeOrderSummary::description(''));
+        $this->assertSame('Order # 600106 for test@test.com', StripeOrderSummary::description('600106', 'test@test.com'));
+        $this->assertSame('Order # 0108 for ada@example.test', StripeOrderSummary::description(' 0108 ', ' ada@example.test '));
+        // Without an email only the order number; never without one.
+        $this->assertSame('Order # 600106', StripeOrderSummary::description('600106', null));
+        $this->assertSame('Order # 600106', StripeOrderSummary::description('600106', ''));
+        $this->assertNull(StripeOrderSummary::description(null, 'test@test.com'));
+        $this->assertNull(StripeOrderSummary::description('', 'test@test.com'));
     }
 
-    public function test_metadata_identifies_store_order_and_customer_without_contact_details(): void
+    public function test_order_and_customer_metadata_helpers_are_gone(): void
     {
-        $guest = StripeOrderSummary::metadata(12, '0108', null, 55, 'usd');
-        $this->assertSame([
-            'store_id' => '12', 'order_number' => '0108', 'customerType' => 'guest',
-            'customerId' => '55', 'currency' => 'USD', 'checkoutType' => 'storefront',
-            // BigCommerce-style keys (no channel name given here).
-            'customer_id' => '55', 'description' => 'Order #0108', 'order_id' => '0108',
-        ], $guest);
-
-        // channel_name when known; nothing invented without an order number.
-        $this->assertSame(
-            ['channel_name' => 'Spare Micro', 'customer_id' => '9'],
-            StripeOrderSummary::orderMetadata(null, 9, ' Spare Micro ')
-        );
-        $this->assertSame([], StripeOrderSummary::orderMetadata('', null, ''));
-
-        $registered = StripeOrderSummary::metadata(12, '0109', 7, 56, 'EUR', 'checkout_session');
-        $this->assertSame('registered', $registered['customerType']);
-        $this->assertSame('7', $registered['user_id']);
-        $this->assertSame('checkout_session', $registered['checkoutType']);
-        foreach ($registered as $value) {
-            $this->assertStringNotContainsString('@', $value);
+        // Order, customer and store-name keys are no longer copied into
+        // Stripe metadata (description and receipt fields carry them).
+        foreach (['metadata', 'orderMetadata', 'channelName'] as $method) {
+            $this->assertFalse(method_exists(StripeOrderSummary::class, $method), $method);
         }
     }
 

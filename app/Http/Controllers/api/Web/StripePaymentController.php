@@ -2083,11 +2083,11 @@ class StripePaymentController extends Controller
             // amount was never updated (500). Same account as the retrieve.
             $updatedIntent = PaymentIntent::update($intent->id, [
                 'amount' => $stripeAmount,
+                // The keys the express checks read; nothing else.
                 'metadata' => [
                     'store_id' => (string) $storeId,
                     'checkout_type' => 'express_checkout',
                     'currency' => strtolower($paymentCurrency),
-                    'shipping_cost' => (string) $shippingCost,
                 ],
             ], $stripeOptions);
 

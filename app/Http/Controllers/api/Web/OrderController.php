@@ -5449,24 +5449,13 @@ class OrderController extends Controller
                     'adaptivePricing' => $captureMethod === 'automatic'
                         && (bool) ($stripeSettings['effective']['adaptivePricing'] ?? false),
                     'statementDescriptor' => $settingsActive ? ($stripeSettings['settings']['statementDescriptor'] ?? null) : null,
-                    'receiptEmail' => $settingsActive && ($stripeSettings['settings']['sendReceiptEmail'] ?? false)
-                        ? $validated['email']
-                        : null,
                     'createCustomer' => $settingsActive && ($stripeSettings['settings']['createCustomerOnPaymentAttempt'] ?? false),
                     // Products and shipping as separate lines (null: one
                     // order line, e.g. when a discount applies).
                     'lineItems' => \App\Services\StripeOrderSummary::checkoutSessionLineItems($stripeSummaryLines, (string) $currencyCode),
-                    'customerType' => $currentUser?->id ? 'registered' : 'guest',
                     // This checkout's shipping address for the PaymentIntent
                     // (null for multi-address orders: no single address).
                     'shipping' => \App\Services\StripeOrderSummary::shipping($validated),
-                    'channelName' => \App\Services\StripeOrderSummary::channelName((int) $storeId),
-                    // The signed-in shopper's tenant customers.id, when it
-                    // already exists; a guest's customer is only known once
-                    // the order is created.
-                    'customerId' => $currentUser?->customer_id
-                        ? Customer::where('store_id', $storeId)->whereKey($currentUser->customer_id)->value('id')
-                        : null,
                     'stripeOptions' => $stripeOptions,
                     'livemode' => $stripeConnectEnabled
                         ? (bool) ($stripeCurrencyConnection['livemode'] ?? false)
@@ -5954,10 +5943,8 @@ class OrderController extends Controller
                 'setup_future_usage' => $saveStripePaymentMethod ? 'on_session' : null,
                 'confirm' => true,
                 'capture_method' => $captureMethod,
-                'receipt_email' => $stripeSettings['active']
-                    && ($stripeSettings['settings']['sendReceiptEmail'] ?? false)
-                        ? $validated['email']
-                        : null,
+                // receipt_email is set once the order exists, together with
+                // the "Order # ... for ..." description (see after commit).
                 'statement_descriptor_suffix' => $stripeSettings['active']
                     ? ($stripeSettings['settings']['statementDescriptor'] ?? null)
                     : null,
@@ -5971,17 +5958,11 @@ class OrderController extends Controller
             ], fn ($value) => $value !== null);
 
             $intent = $connectedStripe->createPaymentIntent($intentParameters + [
+                // Only what processing reads: binds the intent to this store
+                // (3DS resubmission, webhook retry guard). Order, customer
+                // and product details are not copied into metadata.
                 'metadata' => [
-                    'user_id'      => $user?->id,
-                    'order_number' => $generatedOrderNumber,
-                    // 'order_id'     => $orders[0]->id,
-                    'products'     => json_encode($validated['products'] ?? []),
-                    'currency_id'  => $currency->id,
-                    'coupon_id'    => $validated['coupon']['id'] ?? null,
-                    // Binds the intent to this store for 3DS resubmission.
-                    'store_id'     => $storeId,
-                    'customerType' => $currentUser?->id ? 'registered' : 'guest',
-                    'checkoutType' => 'storefront',
+                    'store_id' => (string) $storeId,
                 ],
             ], array_merge($stripeOptions, [
                 // ECOMAPI-20: scoped to store + shopper; no random fallback.
@@ -6317,78 +6298,29 @@ class OrderController extends Controller
             DB::connection('tenant')->commit();
             $checkoutTransactionOpen = false;
 
-            // The intent was created before the number existed; record it on
-            // the intent for reconciliation in Stripe ("Order #0108", the
-            // public order number, never orders.id). Best effort.
+            // The intent was created before the order number existed: now
+            // the payment gets its description ("Order # 600106 for
+            // test@test.com") and, with sendReceiptEmail on, its receipt
+            // email - after the description, so the receipt Stripe sends
+            // carries it. Awaiting capture: both on the PaymentIntent
+            // (Stripe sends the receipt once the payment succeeds). Already
+            // captured: the receipt email (and description) on its Charge,
+            // which makes Stripe send the receipt then. A receipt email
+            // already on the intent is never set again. Best effort: a
+            // failure here never fails the placed order.
             if (!$isOfflinePayment) {
-            try {
-                \Stripe\PaymentIntent::update($paymentIntentId, array_filter([
-                    'description' => \App\Services\StripeOrderSummary::description((string) $generatedOrderNumber),
-                    'metadata' => \App\Services\StripeOrderSummary::metadata(
-                        (int) $storeId,
+                $this->describeStripePayment(
+                    $intent,
+                    (string) $paymentIntentId,
+                    \App\Services\StripeOrderSummary::description(
                         (string) $generatedOrderNumber,
-                        $currentUser?->id ? (int) $currentUser->id : null,
-                        isset($customer) && $customer?->id ? (int) $customer->id : null,
-                        (string) $currencyCode,
-                        $this->checkoutSessionStage === 'complete' ? 'checkout_session' : 'storefront',
-                        \App\Services\StripeOrderSummary::channelName((int) $storeId)
+                        $this->orderBillingEmail($orders[0] ?? null) ?? ($validated['email'] ?? null)
                     ),
-                ], fn ($value) => $value !== null), $stripeOptions);
-            } catch (\Throwable $metadataException) {
-                Log::warning('Could not add the order number to the Stripe PaymentIntent.', [
-                    'payment_intent_id' => $paymentIntentId,
-                    'exception_type' => get_class($metadataException),
-                ]);
-            }
-
-            // Express checkout: the wallet confirmed the PaymentIntent before
-            // the shopper's email was known, so it has no receipt_email.
-            // With sendReceiptEmail on, Stripe's receipt goes to the order
-            // email: on the PaymentIntent while it awaits capture (Stripe
-            // sends it once the payment succeeds), or on the Charge when it
-            // has already succeeded (Stripe sends a receipt when the Charge's
-            // receipt_email is set). Only when none was set, so a receipt is
-            // never requested twice. Best effort, like above.
-            if ($this->checkoutSessionStage === null
-                && ($stripeSettings['active'] ?? false)
-                && ($stripeSettings['settings']['sendReceiptEmail'] ?? false)
-                && !empty($validated['email'])
-                && (string) ($intent->metadata['checkout_type'] ?? '') === 'express_checkout'
-                && empty($intent->receipt_email)) {
-                try {
-                    if ($intent->status === 'requires_capture') {
-                        \Stripe\PaymentIntent::update($paymentIntentId, ['receipt_email' => $validated['email']], $stripeOptions);
-                    } elseif ($intent->status === 'succeeded' && is_string($intent->latest_charge) && $intent->latest_charge !== '') {
-                        \Stripe\Charge::update($intent->latest_charge, ['receipt_email' => $validated['email']], $stripeOptions);
-                    }
-                } catch (\Throwable $receiptException) {
-                    Log::warning('Could not set the Stripe receipt email on the express checkout payment.', [
-                        'payment_intent_id' => $paymentIntentId,
-                        'exception_type' => get_class($receiptException),
-                    ]);
-                }
-            }
-
-            // The Checkout Session gets the same order keys. Stripe merges
-            // metadata, so storeId/pendingCheckoutId/customerType/
-            // checkoutType stay as they were. Best effort, like above.
-            if ($this->checkoutSessionStage === 'complete') {
-                $checkoutSessionId = (string) $this->checkoutSessionContext['pending']->stripe_session_id;
-                try {
-                    \Stripe\Checkout\Session::update($checkoutSessionId, [
-                        'metadata' => \App\Services\StripeOrderSummary::orderMetadata(
-                            (string) $generatedOrderNumber,
-                            isset($customer) && $customer?->id ? (int) $customer->id : null,
-                            \App\Services\StripeOrderSummary::channelName((int) $storeId)
-                        ),
-                    ], $stripeOptions);
-                } catch (\Throwable $metadataException) {
-                    Log::warning('Could not add the order number to the Stripe Checkout Session.', [
-                        'checkout_session_id' => $checkoutSessionId,
-                        'exception_type' => get_class($metadataException),
-                    ]);
-                }
-            }
+                    ($stripeSettings['active'] ?? false) && ($stripeSettings['settings']['sendReceiptEmail'] ?? false)
+                        ? ($validated['email'] ?? null)
+                        : null,
+                    $stripeOptions
+                );
             }
 
             if ($sendGuestAccountEmail) {
@@ -6903,6 +6835,58 @@ class OrderController extends Controller
     }
 
     /** Checkout Session ID and what the shopper actually paid (Adaptive Pricing), for the payments row. */
+    /** The order's billing email (billing_address.email), if any. */
+    private function orderBillingEmail(?Order $order): ?string
+    {
+        $billing = $order?->billing_address;
+        $email = is_array($billing) ? trim((string) ($billing['email'] ?? '')) : '';
+
+        return $email !== '' ? $email : null;
+    }
+
+    /**
+     * Description and receipt email of a placed order's Stripe payment (see
+     * the call in store()). Never throws.
+     */
+    private function describeStripePayment(object $intent, string $paymentIntentId, ?string $description, ?string $receiptEmail, array $stripeOptions): void
+    {
+        $receiptEmail = is_string($receiptEmail) && trim($receiptEmail) !== '' && empty($intent->receipt_email)
+            ? trim($receiptEmail)
+            : null;
+        $captured = ($intent->status ?? null) === 'succeeded';
+
+        try {
+            $update = array_filter([
+                'description' => $description,
+                'receipt_email' => $captured ? null : $receiptEmail,
+            ], fn ($value) => $value !== null);
+            if ($update !== []) {
+                \Stripe\PaymentIntent::update($paymentIntentId, $update, $stripeOptions);
+            }
+        } catch (\Throwable $exception) {
+            Log::warning('Could not set the Stripe payment description.', [
+                'payment_intent_id' => $paymentIntentId,
+                'exception_type' => get_class($exception),
+            ]);
+        }
+
+        $chargeId = $intent->latest_charge ?? null;
+        $chargeId = is_object($chargeId) ? ($chargeId->id ?? null) : $chargeId;
+        if ($captured && $receiptEmail !== null && is_string($chargeId) && $chargeId !== '') {
+            try {
+                \Stripe\Charge::update($chargeId, array_filter([
+                    'receipt_email' => $receiptEmail,
+                    'description' => $description,
+                ], fn ($value) => $value !== null), $stripeOptions);
+            } catch (\Throwable $exception) {
+                Log::warning('Could not set the Stripe receipt email.', [
+                    'payment_intent_id' => $paymentIntentId,
+                    'exception_type' => get_class($exception),
+                ]);
+            }
+        }
+    }
+
     private function checkoutSessionPaymentFields(): array
     {
         $session = $this->checkoutSessionContext['session'] ?? null;
@@ -9834,10 +9818,7 @@ class OrderController extends Controller
                         'confirm'              => true,
                         'capture_method'       => 'manual',
                         'metadata'             => [
-                            'user_id'  => $user?->id,
-                            'channel'  => 'admin-panel',
-                            'store_id' => $storeId,
-                            'products' => json_encode($products),
+                            'store_id' => (string) $storeId,
                         ],
                     ], $stripeOptions, 'dashboard_payment_');
                 } catch (\App\Exceptions\StripePaymentIntentMismatchException $mismatch) {
@@ -13116,11 +13097,7 @@ class OrderController extends Controller
                             'confirm'              => true,
                             'capture_method'       => 'manual',
                             'metadata'             => [
-                                'user_id'     => $storeUser->id,
-                                'customer_id' => $customer->id,
-                                'channel'     => 'admin-panel',
-                                'store_id'    => $storeId,
-                                'products'    => json_encode($products),
+                                'store_id' => (string) $storeId,
                             ],
                         // One key per destination: each destination is its own intent.
                         ], $stripeOptions, 'dashboard_new_customer_payment_' . $destinationIndex . '_');

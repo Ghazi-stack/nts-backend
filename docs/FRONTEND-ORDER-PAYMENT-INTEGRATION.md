@@ -343,7 +343,7 @@ sequenceDiagram
 | Create the PaymentMethod (`pm_…`) or run the Checkout Session UI | Create, confirm and verify the PaymentIntent or Checkout Session **for the server total** |
 | Run `handleCardAction` on `requires_action`, then resubmit | Check the 3DS resubmission matches the checkout; confirm; record the order |
 | Send `Idempotency-Key` | Scope Stripe idempotency keys per shopper |
-| Show the order number and the shopper-safe error messages | Set the Stripe description `Order #<number>`, metadata, shipping and itemized summary |
+| Show the order number and the shopper-safe error messages | Set the Stripe description `Order # <number> for <billing email>`, the minimal metadata, shipping and itemized summary |
 | Never call capture, refund or dashboard endpoints | Capture, refund and webhooks (dashboard / Stripe only) |
 | Never put secrets in the browser | Hold the secret keys; never return them |
 
@@ -372,8 +372,8 @@ sequenceDiagram
 - Shipping: the backend sends the single-address shipping name, phone and address to Stripe itself. The frontend does not.
 
 ### 4.6 What Stripe shows for each payment (backend-set)
-- Description `Order #<order_number>`, set after the order is numbered.
-- Metadata: `store_id`, `order_number`, `customerType`, `user_id`, `customerId`, `currency`, `checkoutType`. No contact details.
+- Description `Order # <order_number> for <billing email>`, set after the order is numbered.
+- Metadata: `store_id` only (express: plus `checkout_type`, `currency`; Checkout Sessions: `storeId`, `pendingCheckoutId`).
 - Itemized summary: PaymentIntent `amount_details` (products, shipping, discount), or Checkout Session lines (products + `Shipping`). Sent only when the lines add up exactly to the charge.
 
 ### 4.7 Webhooks, polling and recovery
@@ -2853,19 +2853,21 @@ Built in `OrderController::store()` (`app/Http/Controllers/api/Web/OrderControll
 | `payment_method_configuration` | `settings.paymentMethodConfigurationId`, when set and settings are active |
 | `customer` | The signed-in shopper's saved-cards Customer, when saved cards are on. It is created if the shopper saves a card or `createCustomerOnPaymentAttempt` is on; otherwise only an existing one is reused. Otherwise a new per-attempt Customer when `createCustomerOnPaymentAttempt` is on. For a saved card, the card's own Customer after an ownership check. Omitted otherwise. |
 | `setup_future_usage` | `"on_session"` when `savePaymentMethod: true` and the card is not already saved. This needs a signed-in customer and saved cards on; otherwise 422. |
-| `receipt_email` | Checkout `email`, only when settings are active and `sendReceiptEmail` is on |
+| `receipt_email` | Not sent at creation. Set after the order exists (see below). |
 | `statement_descriptor_suffix` | `settings.statementDescriptor`, when settings are active |
 | `shipping` | `{ name, phone?, address{ line1, line2?, city?, state?, postal_code?, country? } }` from the single-address checkout (`StripeOrderSummary::shipping`). Null (omitted) for multi-address orders or when the name or `addressLine1` is empty. The country comes from `destination.country_code`/`countryCode`, otherwise from a 2-letter `country`. |
 | `amount_details` | `{ line_items[{product_name, product_code?, quantity, unit_cost}], shipping{amount, to_postal_code?}, discount_amount?, enforce_arithmetic_validation: false }`. Sent only when the lines add up exactly to the amount charged. If Stripe rejects `amount_details`, the intent is created again without it. |
-| `metadata` (at creation) | `user_id`, `order_number` (normally empty here: the number is assigned only after payment), `products` (JSON of `products`), `currency_id`, `coupon_id`, `store_id`, `customerType` (`registered`/`guest`), `checkoutType: "storefront"` |
+| `metadata` (at creation) | `{ store_id }` only: it binds the intent to the store (3DS resubmission, webhook retry guard). No order, customer or product details. |
 | Request options | `stripe_account` = the currency's connected account (Connect mode), or none (platform mode). `idempotency_key` = `payment_s<storeId>_<sha256>` scoped to the shopper and the `Idempotency-Key` header (or body `checkout_id`). Without either, it is scoped to paymentMethodId + amount + currency. |
 
 **After the order is committed** (best effort; a failure is only logged), `PaymentIntent::update` is called on the same account:
 
 | Parameter | Value |
 |---|---|
-| `description` | `"Order #<order_number>"` (public order number, e.g. `Order #0108`) |
-| `metadata` (merged into the existing metadata by Stripe) | `store_id`, `order_number`, `customerType`, `user_id` (signed-in only), `customerId` (local `customers.id`), `currency` (uppercase), `checkoutType` (`storefront`, or `checkout_session` for path B) |
+| `description` | `"Order # <order_number> for <billing email>"`, e.g. `Order # 600106 for test@test.com` |
+| `receipt_email` | The checkout `email`, only when settings are active, `sendReceiptEmail` is on, the payment is not yet captured and has no receipt email. When it is already captured, `Charge::update(latest_charge, { receipt_email, description })` is called instead and Stripe sends the receipt then. |
+
+No metadata is added after the order exists.
 
 The same post-order update is applied to the Checkout Session's PaymentIntent in path B.
 
@@ -2938,11 +2940,10 @@ Any other final status gets 422 *"Payment verification failed."* with `payment_s
   - `adaptive_pricing.enabled`: true only with automatic capture **and** Adaptive Pricing enabled.
   - `customer_creation: "always"` when `createCustomerOnPaymentAttempt` is on.
   - No `customer_email`. The storefront sets it with Stripe.js `checkout.updateEmail`.
-  - `payment_intent_data`: `capture_method: "manual"` (authorize-only only), `statement_descriptor_suffix`, `receipt_email` (the checkout `email`, only when `sendReceiptEmail` is on), `shipping` (this checkout's own name, phone and address from `firstName`/`lastName`/`phone`/`addressLine1`…`country`; omitted for multi-address checkouts), and metadata.
+  - `payment_intent_data`: `capture_method: "manual"` (authorize-only only), `statement_descriptor_suffix`, `shipping` (this checkout's own name, phone and address from `firstName`/`lastName`/`phone`/`addressLine1`…`country`; omitted for multi-address checkouts), and metadata.
   - Billing and shipping stay separate: `shipping` is the checkout address on the PaymentIntent; billing is what the shopper enters in the Payment Element (the PaymentMethod's `billing_details`), also when `billingSame` is true. Neither is written to a Stripe Customer, so a shared Customer never changes what earlier orders show.
-  - `metadata` (on the session and on `payment_intent_data`): `{ storeId, pendingCheckoutId, customerType, checkoutType: "checkout_session", channel_name, customer_id }`. `channel_name` is the central `stores.name`. `customer_id` is the tenant `customers.id` of a signed-in shopper (never `users.id` or a Stripe Customer ID); a guest has none until the order exists. No description yet: the order number does not exist before payment.
-  - After the order is created (browser-first or webhook-first, once): the PaymentIntent gets `description: "Order #<order_number>"`, and the PaymentIntent and the session get metadata `channel_name`, `customer_id`, `description` (`"Order #<order_number>"`) and `order_id` (the public order number, never `orders.id`). Stripe merges metadata, so the keys above are kept. `order_uuid` is never sent: orders have no UUID. Best effort: a Stripe error here is logged and never fails the order.
-  - Metadata keys are Stripe's display names (BigCommerce style), not API keys, which is why `channel_name`/`customer_id`/`order_id` are snake_case.
+  - `metadata` (on the session and on `payment_intent_data`): `{ storeId, pendingCheckoutId }` only; verification, the webhook and recovery read them. No receipt email and no description yet: the order number does not exist before payment.
+  - After the order is created (browser-first or webhook-first, once): the PaymentIntent gets `description: "Order # <order_number> for <billing email>"`, plus the receipt email when `sendReceiptEmail` is on (on the Charge instead when already captured). The session itself is not updated. Best effort: a Stripe error here is logged and never fails the order.
   - Request options: the currency's connected account, or the platform account in platform mode. The idempotency key is `checkout_session_<pending reference>`.
 - **Errors:**
 
@@ -3320,7 +3321,7 @@ Both endpoints sit under `/api/dashboard` with `store.hash`, `tenant.database`, 
 8. **Requires decision (doc only).** Code is correct; the older doc wording needs updating. **`docs/stripe-dynamic-frontend-integration.md` §D.8 says "one line item for the re-priced total".** The code now sends one line per product plus a `Shipping` line when they add up exactly and there is no discount; otherwise a single `"Order from <store>"` line.
 9. **Fixed.** The mismatch is recorded and the payment released once when ownership is proven, else `manual_review` (`paymentReleaseStatus`, tested). Was: the order is not created and the payment is **not** released automatically (it is only logged as critical). On other permanent 4xx rejections the payment is released.
 10. **Requires decision.** Unchanged by design (use `paid`/`orderCreated`; a mismatch now also shows `paymentReleaseStatus`). **`checkoutStatus` stays `pending`** for a session that Stripe reports paid until the order exists. Use `paid` and `orderCreated` rather than `checkoutStatus`.
-11. **Requires decision.** Unchanged (number assigned after payment by design). **PaymentIntent creation metadata includes `order_number`**, but the number is assigned only after payment, so it is normally empty at creation. The post-order update adds it, and the `"Order #<n>"` description. That update is best effort and only logged on failure.
+11. **Requires decision.** Unchanged (number assigned after payment by design). Creation metadata is now `store_id` only. The post-order update sets the `"Order # <n> for <email>"` description. That update is best effort and only logged on failure.
 12. **Requires decision.** Not changed (create-intent kept minimal); send an `Idempotency-Key` header. Was: when no `Idempotency-Key` header is sent, so network retries create duplicate intents.
 13. **Requires decision.** Unchanged (product scope). **The Checkout Session flow does not support saved cards** (`savePaymentMethod` is stripped). A Customer is created only when `createCustomerOnPaymentAttempt` is on (`customer_creation: always`).
 
