@@ -1265,10 +1265,13 @@ class ShippingZonesModuleTest extends TestCase
         $saved = $this->dashboard()->postJson("/api/dashboard/fedex-config/save-config/{$fedex->id}", [
             'clientId' => 'cid', 'clientSecret' => 'secret', 'accountNumber' => '123',
             'rateType' => 'ACCOUNT', 'enabledServices' => ['FEDEX_GROUND'],
+            'handlingFeeAmount' => 20, 'handlingFeeAmountType' => 'fixed',
         ], $this->headers())->assertOk()
             ->assertJsonPath('data.clientId', 'cid')
             ->assertJsonPath('data.shippingMethodId', $fedex->id)
             ->assertJsonPath('data.enabledServices', ['FEDEX_GROUND'])
+            ->assertJsonPath('data.handlingFeeAmount', '20.00')
+            ->assertJsonPath('data.handlingFeeAmountType', 'fixed')
             ->json();
         $this->assertNoSnakeKeys($saved);
 
@@ -1276,13 +1279,19 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertSame('cid', $row->client_id);
         $this->assertSame('ACCOUNT', $row->rate_type);
         $this->assertNotSame('secret', $row->client_secret, 'The secret is still stored encrypted.');
+        $methodRow = DB::connection('tenant')->table('shipping_methods')->where('id', $fedex->id)->first();
+        $this->assertSame(20.0, (float) $methodRow->handling_fee_amount);
+        $this->assertSame('fixed', $methodRow->handling_fee_amount_type);
 
         // Legacy snake_case key still accepted.
         $this->dashboard()->postJson("/api/dashboard/fedex-config/save-config/{$fedex->id}", ['account_number' => '456'], $this->headers())
             ->assertOk()->assertJsonPath('data.accountNumber', '456');
+        $this->assertSame(20.0, (float) DB::connection('tenant')->table('shipping_methods')->where('id', $fedex->id)->value('handling_fee_amount'), 'Omitted fee fields preserve the method configuration.');
 
         $show = $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$fedex->id}", $this->headers())->assertOk()
             ->assertJsonPath('enabledServices.FEDEX_GROUND', 'FedEx Ground')
+            ->assertJsonPath('data.handlingFeeAmount', '20.00')
+            ->assertJsonPath('data.handlingFeeAmountType', 'fixed')
             ->assertJsonPath('allServices.FEDEX_GROUND', 'FedEx Ground')
             ->assertJsonPath('pickupTypes.USE_SCHEDULED_PICKUP', 'Use Scheduled Pickup')
             ->json();
@@ -1290,5 +1299,107 @@ class ShippingZonesModuleTest extends TestCase
 
         $this->dashboard()->getJson('/api/dashboard/fedex-config/get-services', $this->headers())->assertOk()
             ->assertJsonPath('pickupTypes.DROPOFF_AT_FEDEX_LOCATION', 'Dropoff at FedEx Location');
+    }
+
+    public function test_fedex_config_api_persists_method_fees_and_shipping_rates_use_them_once(): void
+    {
+        $zone = $this->zone([
+            'name' => 'US FedEx fee zone',
+            'zone_type' => 'country',
+            'countries' => ['US'],
+            'handling_fee_type' => 'per_method',
+            'show_handling_fee_separately' => true,
+        ]);
+        $method = $this->flat($zone, 'FedEx', 0, ['method_type' => 'fedex_realtime']);
+        $saveEndpoint = "/api/dashboard/fedex-config/save-config/{$method->id}";
+        $baseConfiguration = [
+            'displayName' => 'FedEx',
+            'dropoffType' => 'DROP_BOX',
+            'packagingType' => 'YOUR_PACKAGING',
+            'packingMethod' => 'ALL_IN_ONE',
+            'rateType' => 'LIST',
+            'includePackageValue' => true,
+            'destinationType' => 'COMMERCIAL',
+            'enabledServices' => ['FEDEX_2_DAY', 'FIRST_OVERNIGHT'],
+            'clientId' => 'test-client',
+            'clientSecret' => 'test-secret',
+            'accountNumber' => 'test-account',
+            'apiBaseUrl' => 'https://apis-sandbox.fedex.com',
+        ];
+
+        $this->dashboard()->postJson($saveEndpoint, $baseConfiguration + [
+            'handlingFeeAmount' => 20,
+            'handlingFeeAmountType' => 'fixed',
+        ], $this->headers())->assertOk()
+            ->assertJsonPath('data.handlingFeeAmount', '20.00')
+            ->assertJsonPath('data.handlingFeeAmountType', 'fixed')
+            ->assertJsonPath('data.enabledServices', ['FEDEX_2_DAY', 'FIRST_OVERNIGHT']);
+
+        $stored = DB::connection('tenant')->table('shipping_methods')->where('id', $method->id)->first();
+        $this->assertSame(20.0, (float) $stored->handling_fee_amount);
+        $this->assertSame('fixed', $stored->handling_fee_amount_type);
+
+        $fedexRates = Mockery::mock(FedExRateService::class);
+        $fedexRates->shouldReceive('getRates')->times(4)->andReturn([
+            'success' => true,
+            'rates' => [[
+                'service_type' => 'FEDEX_2_DAY',
+                'display_name' => 'FedEx 2Day',
+                'total_charge' => 100.0,
+                'currency' => 'USD',
+            ]],
+        ]);
+        $this->app->instance(FedExRateService::class, $fedexRates);
+
+        $fixedRate = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
+        $this->assertEquals(120, $fixedRate['total_charge']);
+        $this->assertEquals(100, $fixedRate['shippingCharge']);
+        $this->assertEquals(20, $fixedRate['handlingFee']);
+
+        $this->dashboard()->postJson($saveEndpoint, [
+            'handlingFeeAmount' => 10,
+            'handlingFeeAmountType' => 'percentage',
+        ], $this->headers())->assertOk()
+            ->assertJsonPath('data.handlingFeeAmount', '10.00')
+            ->assertJsonPath('data.handlingFeeAmountType', 'percentage');
+        $percentageRate = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
+        $this->assertEquals(110, $percentageRate['total_charge']);
+        $this->assertEquals(10, $percentageRate['handlingFee']);
+
+        $this->dashboard()->postJson($saveEndpoint, [
+            'handlingFeeAmount' => null,
+            'handlingFeeAmountType' => null,
+        ], $this->headers())->assertOk()
+            ->assertJsonPath('data.handlingFeeAmount', null)
+            ->assertJsonPath('data.handlingFeeAmountType', null);
+        $cleared = DB::connection('tenant')->table('shipping_methods')->where('id', $method->id)->first();
+        $this->assertNull($cleared->handling_fee_amount);
+        $this->assertNull($cleared->handling_fee_amount_type);
+
+        $this->dashboard()->postJson($saveEndpoint, [
+            'handlingFeeAmount' => 0,
+            'handlingFeeAmountType' => 'fixed',
+        ], $this->headers())->assertOk()
+            ->assertJsonPath('data.handlingFeeAmount', '0.00')
+            ->assertJsonPath('data.handlingFeeAmountType', 'fixed');
+        $zero = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
+        $this->assertEquals(100, $zero['total_charge']);
+        $this->assertEquals(0, $zero['handlingFee']);
+
+        $this->dashboard()->postJson($saveEndpoint, [
+            'handlingFeeAmount' => 20,
+            'handlingFeeAmountType' => 'fixed',
+        ], $this->headers())->assertOk();
+        DB::connection('tenant')->table('shipping_zones')->where('id', $zone->id)->update(['handling_fee_type' => 'none']);
+        $noneRate = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
+        $this->assertEquals(100, $noneRate['total_charge']);
+        $this->assertEquals(0, $noneRate['handlingFee']);
+
+        $retrieved = $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$method->id}", $this->headers())
+            ->assertOk()
+            ->assertJsonPath('data.handlingFeeAmount', '20.00')
+            ->assertJsonPath('data.handlingFeeAmountType', 'fixed');
+        $this->assertNoSnakeKeys($retrieved->json());
+        $this->assertSame(20.0, (float) DB::connection('tenant')->table('shipping_methods')->where('id', $method->id)->value('handling_fee_amount'));
     }
 }

@@ -33,6 +33,9 @@ class StripeWalletEligibilityService
     {
         $options = $accountId ? ['stripe_account' => $accountId] : [];
         $snapshot = $this->emptySnapshot($domain);
+        // The account the check was made on: a snapshot of another account
+        // (reconnected or replaced) is never used for this one.
+        $snapshot['accountId'] = $accountId;
 
         if ($domain !== null) {
             try {
@@ -164,8 +167,12 @@ class StripeWalletEligibilityService
 
         $wallets = $accountStatus['wallets'] ?? null;
         if (!is_array($wallets) || empty($wallets['domainChecked'])
-            || ($wallets['domain'] ?? null) !== $storefrontDomain) {
-            // Never checked, or checked for a different storefront domain.
+            || ($wallets['domain'] ?? null) !== $storefrontDomain
+            || (isset($wallets['accountId'], $accountStatus['accountId'])
+                && (string) $wallets['accountId'] !== (string) $accountStatus['accountId'])) {
+            // Never checked, or checked for a different storefront domain
+            // or Stripe account. StripeWalletEligibilityRefresher checks it
+            // again in the background.
             return $unavailable('wallet_eligibility_unverified');
         }
         if (empty($wallets['domainId'])) {

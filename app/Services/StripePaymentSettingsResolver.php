@@ -143,6 +143,27 @@ class StripePaymentSettingsResolver
                 $paymentMethodConfigurationId
             );
         }
+        // A wallet switched on whose eligibility is missing or stale is
+        // checked again after this response (StripeWalletEligibilityRefresher);
+        // this response keeps the latest known, never assumed, result.
+        if (!$platformMode && $connection !== null && $currency !== null
+            && (($paymentMethods['apple_pay'] ?? false) || ($paymentMethods['google_pay'] ?? false))) {
+            try {
+                app(StripeWalletEligibilityRefresher::class)->scheduleIfNeeded(
+                    $storeId,
+                    $currency,
+                    $connection,
+                    $storefrontDomain,
+                    $paymentMethodConfigurationId
+                );
+            } catch (\Throwable $exception) {
+                \Illuminate\Support\Facades\Log::warning('Stripe wallet eligibility refresh could not be scheduled.', [
+                    'store_id' => $storeId,
+                    'currency' => $currency,
+                    'exception_type' => get_class($exception),
+                ]);
+            }
+        }
         $adaptivePricing = self::adaptivePricingAvailability(
             (bool) ($configuration['adaptive_pricing_enabled'] ?? false),
             $transactionType

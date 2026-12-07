@@ -11,6 +11,7 @@ use App\Services\FedEx\FedExAuthService;
 use App\Support\ApiCase;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\DB;
 
 /**
  * FedEx configuration of a shipping method. The API uses camelCase keys
@@ -84,7 +85,7 @@ class FedexConfigurationController extends Controller
 
         return response()->json([
             'success' => true,
-            'data' => ApiCase::toCamel($config),
+            'data' => $this->configurationData($config, $method),
             'allServices' => FedexConfiguration::allServiceCodes(),
             'pickupTypes' => FedexConfiguration::validPickupTypes(),
             'enabledServices' => $config->getEnabledServiceLabels(),
@@ -113,9 +114,43 @@ class FedexConfigurationController extends Controller
             'destinationType' => 'sometimes|string|in:COMMERCIAL,RESIDENTIAL',
             'enabledServices' => 'sometimes|array',
             'enabledServices.*' => 'string',
+            'handlingFeeAmount' => 'sometimes|nullable|numeric|min:0',
+            'handlingFeeAmountType' => 'sometimes|nullable|string|in:fixed,percentage',
         ])->validate();
-        $config = FedexConfiguration::updateOrCreate(['shipping_method_id' => $method->id], ApiCase::toColumns($validated, self::FIELDS));
-        return response()->json(['success' => true, 'message' => 'FedEx configuration saved successfully.', 'data' => ApiCase::toCamel($config->fresh())]);
+
+        $configFields = ApiCase::toColumns($validated, self::FIELDS);
+        $methodFeeFields = ApiCase::toColumns($validated, [
+            'handlingFeeAmount' => 'handling_fee_amount',
+            'handlingFeeAmountType' => 'handling_fee_amount_type',
+        ]);
+
+        [$config, $method] = DB::connection($method->getConnectionName())->transaction(function () use ($method, $configFields, $methodFeeFields) {
+            $config = FedexConfiguration::updateOrCreate(
+                ['shipping_method_id' => $method->id],
+                $configFields
+            );
+
+            if ($methodFeeFields !== []) {
+                $method->update($methodFeeFields);
+            }
+
+            return [$config->fresh(), $method->fresh()];
+        });
+
+        return response()->json([
+            'success' => true,
+            'message' => 'FedEx configuration saved successfully.',
+            'data' => $this->configurationData($config, $method),
+        ]);
+    }
+
+    /** Existing FedEx config response with additive fee values from its method. */
+    private function configurationData(FedexConfiguration $config, ShippingMethod $method): array
+    {
+        return array_merge(ApiCase::toCamel($config), [
+            'handlingFeeAmount' => $method->handling_fee_amount,
+            'handlingFeeAmountType' => $method->handling_fee_amount_type,
+        ]);
     }
 
     public function testConnection(int $methodId): JsonResponse

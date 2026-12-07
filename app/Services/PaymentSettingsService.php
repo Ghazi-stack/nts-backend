@@ -789,6 +789,20 @@ class PaymentSettingsService
                 $stripeConnection->is_enabled = $isEnabled;
                 $stripeConnection->is_configured = $isConfigured;
                 $stripeConnection->save();
+
+                // Wallet switches or the Payment Method Configuration may
+                // have changed: re-check Apple Pay / Google Pay eligibility
+                // after the response (read-only, throttled).
+                if ($stripeConnection->is_connected && $stripeConnection->stripe_account_id) {
+                    try {
+                        app(StripeWalletEligibilityRefresher::class)->schedule($storeId, $currency, [
+                            'stripeAccountId' => $stripeConnection->stripe_account_id,
+                            'environment' => $stripeConnection->livemode ? 'live' : 'sandbox',
+                        ], true);
+                    } catch (\Throwable) {
+                        // Never fails saving the settings; the next read retries.
+                    }
+                }
             }
 
             $method->configuration = $stored;

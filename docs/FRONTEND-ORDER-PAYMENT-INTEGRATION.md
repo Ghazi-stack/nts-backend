@@ -2938,8 +2938,11 @@ Any other final status gets 422 *"Payment verification failed."* with `payment_s
   - `adaptive_pricing.enabled`: true only with automatic capture **and** Adaptive Pricing enabled.
   - `customer_creation: "always"` when `createCustomerOnPaymentAttempt` is on.
   - No `customer_email`. The storefront sets it with Stripe.js `checkout.updateEmail`.
-  - `payment_intent_data`: `capture_method: "manual"` (authorize-only only), `statement_descriptor_suffix`, `receipt_email`, and metadata.
-  - `metadata` (on the session and on `payment_intent_data`): `{ storeId, pendingCheckoutId, customerType, checkoutType: "checkout_session" }`.
+  - `payment_intent_data`: `capture_method: "manual"` (authorize-only only), `statement_descriptor_suffix`, `receipt_email` (the checkout `email`, only when `sendReceiptEmail` is on), `shipping` (this checkout's own name, phone and address from `firstName`/`lastName`/`phone`/`addressLine1`…`country`; omitted for multi-address checkouts), and metadata.
+  - Billing and shipping stay separate: `shipping` is the checkout address on the PaymentIntent; billing is what the shopper enters in the Payment Element (the PaymentMethod's `billing_details`), also when `billingSame` is true. Neither is written to a Stripe Customer, so a shared Customer never changes what earlier orders show.
+  - `metadata` (on the session and on `payment_intent_data`): `{ storeId, pendingCheckoutId, customerType, checkoutType: "checkout_session", channel_name, customer_id }`. `channel_name` is the central `stores.name`. `customer_id` is the tenant `customers.id` of a signed-in shopper (never `users.id` or a Stripe Customer ID); a guest has none until the order exists. No description yet: the order number does not exist before payment.
+  - After the order is created (browser-first or webhook-first, once): the PaymentIntent gets `description: "Order #<order_number>"`, and the PaymentIntent and the session get metadata `channel_name`, `customer_id`, `description` (`"Order #<order_number>"`) and `order_id` (the public order number, never `orders.id`). Stripe merges metadata, so the keys above are kept. `order_uuid` is never sent: orders have no UUID. Best effort: a Stripe error here is logged and never fails the order.
+  - Metadata keys are Stripe's display names (BigCommerce style), not API keys, which is why `channel_name`/`customer_id`/`order_id` are snake_case.
   - Request options: the currency's connected account, or the platform account in platform mode. The idempotency key is `checkout_session_<pending reference>`.
 - **Errors:**
 

@@ -2173,6 +2173,135 @@ class StorefrontPaymentMethodsTest extends TestCase
     }
 
     /**
+     * No manual refresh: a storefront read with a missing or stale wallet
+     * snapshot re-checks it (read-only, on the connected account) after the
+     * response; the next read returns Stripe's verified answer. Checks are
+     * throttled, stale results expire, and a failed lookup keeps the last
+     * known result.
+     */
+    public function test_wallet_eligibility_refreshes_itself_without_a_manual_refresh_call(): void
+    {
+        $this->suppliedRecordsStore(true);
+        $row = fn () => \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->firstOrFail();
+        $connection = $row();
+        $status = $connection->account_status;
+        unset($status['wallets']);
+        $connection->account_status = $status;
+        $connection->save();
+
+        $domains = fn (string $apple, string $google) => ['object' => 'list', 'has_more' => false, 'url' => '/v1/payment_method_domains', 'data' => [[
+            'id' => 'pmd_shop', 'object' => 'payment_method_domain', 'domain_name' => 'shop.example.test', 'enabled' => true,
+            'apple_pay' => ['status' => $apple], 'google_pay' => ['status' => $google],
+            'livemode' => false, 'created' => 1,
+        ]]];
+        $lookups = fn () => array_values(array_filter(
+            array_keys($this->stripeApi->requests),
+            fn ($i) => $this->stripeApi->requests[$i]['path'] === '/v1/payment_method_domains'
+        ));
+        $this->stripeApi->on('GET', '/v1/payment_method_domains', $domains('inactive', 'active'));
+
+        // Never checked: the latest known answer, then a background check.
+        $this->storefrontStripe('USD', 'US')
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.googlePay', false)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptionReasons.googlePay', 'wallet_eligibility_unverified');
+        $this->assertCount(1, $lookups());
+        $this->assertSame('GET', $this->stripeApi->requests[$lookups()[0]]['method']);
+        $this->assertSame('acct_usd_supplied', $this->stripeApi->stripeAccountHeaderFor($lookups()[0]));
+        $this->assertSame('acct_usd_supplied', $row()->account_status['wallets']['accountId']);
+
+        // Verified by Stripe: Google Pay offered, Apple Pay still off with Stripe's reason.
+        $this->storefrontStripe('USD', 'US')
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.googlePay', true)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptionReasons.googlePay', null)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.applePay', false)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptionReasons.applePay', 'payment_method_domain_inactive');
+        // Fresh snapshot: no further Stripe call, and never a domain registration.
+        $this->storefrontStripe('USD', 'US');
+        $this->assertCount(1, $lookups());
+        $this->assertSame([], array_filter($this->stripeApi->requests, fn ($r) => $r['method'] !== 'GET'));
+
+        // Stripe verifies Apple Pay later: picked up once the inactive result expires.
+        $this->stripeApi->on('GET', '/v1/payment_method_domains', $domains('active', 'active'));
+        $this->travel(\App\Services\StripeWalletEligibilityRefresher::INACTIVE_TTL_MINUTES + 1)->minutes();
+        $this->storefrontStripe('USD', 'US');
+        $this->storefrontStripe('USD', 'US')
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.applePay', true)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.googlePay', true);
+        $this->assertCount(2, $lookups());
+
+        // A storefront domain change makes it stale at once; repeated reads
+        // inside the throttle period ask Stripe only once.
+        $this->travel(\App\Services\StripeWalletEligibilityRefresher::THROTTLE_SECONDS + 1)->seconds();
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update(['base_url' => 'https://new-shop.example.test']);
+        $this->stripeApi->on('GET', '/v1/payment_method_domains', ['object' => 'list', 'data' => [], 'has_more' => false, 'url' => '/v1/payment_method_domains']);
+        $this->storefrontStripe('USD', 'US');
+        $this->storefrontStripe('USD', 'US')
+            ->assertJsonPath('data.paymentMethods.0.paymentOptions.googlePay', false)
+            ->assertJsonPath('data.paymentMethods.0.paymentOptionReasons.googlePay', 'payment_method_domain_not_registered');
+        $this->storefrontStripe('USD', 'US');
+        $this->assertCount(3, $lookups());
+        $this->assertSame('new-shop.example.test', $this->stripeApi->requests[$lookups()[2]]['params']['domain_name']);
+
+        // Stripe unreachable on a later check: the last known result is kept.
+        $this->verifiedWallets('USD');
+        $wallets = $row()->account_status['wallets'];
+        $wallets['verifiedAt'] = now()->subDay()->toIso8601String();
+        $connection = $row();
+        $connection->account_status = array_replace($connection->account_status, ['wallets' => $wallets]);
+        $connection->save();
+        $this->stripeApi->on('GET', '/v1/payment_method_domains', ['error' => ['type' => 'api_error', 'message' => 'Unavailable']], 500);
+        $this->travel(\App\Services\StripeWalletEligibilityRefresher::THROTTLE_SECONDS + 1)->seconds();
+        $this->storefrontStripe('USD', 'US')->assertJsonPath('data.paymentMethods.0.paymentOptions.googlePay', true);
+        $this->assertSame($wallets, $row()->account_status['wallets']);
+    }
+
+    /**
+     * A snapshot is only valid for the account and Payment Method
+     * Configuration it was made for, and the sandbox and live connections
+     * are checked independently with their own keys.
+     */
+    public function test_wallet_snapshot_is_tied_to_its_account_configuration_and_environment(): void
+    {
+        $status = [
+            'accountId' => 'acct_new', 'chargesEnabled' => true, 'cardPayments' => 'active',
+            'wallets' => [
+                'accountId' => 'acct_old', 'domain' => 'shop.example.test', 'domainChecked' => true, 'domainId' => 'pmd_1', 'domainEnabled' => true,
+                'applePay' => ['status' => 'active'], 'googlePay' => ['status' => 'active'],
+                'paymentMethodConfiguration' => null, 'verifiedAt' => now()->toIso8601String(),
+            ],
+        ];
+        $service = \App\Services\StripeWalletEligibilityService::class;
+        $refresher = \App\Services\StripeWalletEligibilityRefresher::class;
+
+        // Checked on another account: unverified, and re-checked.
+        $this->assertSame(['available' => false, 'reason' => 'wallet_eligibility_unverified'],
+            $service::availability('googlePay', true, false, $status, 'shop.example.test', null));
+        $this->assertTrue($refresher::needsRefresh($status, 'shop.example.test', null));
+
+        // Same account: verified and fresh.
+        $status['wallets']['accountId'] = 'acct_new';
+        $this->assertSame(['available' => true, 'reason' => null],
+            $service::availability('googlePay', true, false, $status, 'shop.example.test', null));
+        $this->assertFalse($refresher::needsRefresh($status, 'shop.example.test', null));
+        // A Payment Method Configuration chosen since, or another domain: stale.
+        $this->assertTrue($refresher::needsRefresh($status, 'shop.example.test', 'pmc_123'));
+        $this->assertTrue($refresher::needsRefresh($status, 'other.example.test', null));
+        // Fully active results last longer than inactive ones.
+        $status['wallets']['verifiedAt'] = now()->subMinutes($refresher::INACTIVE_TTL_MINUTES + 1)->toIso8601String();
+        $this->assertFalse($refresher::needsRefresh($status, 'shop.example.test', null));
+        $status['wallets']['googlePay']['status'] = 'inactive';
+        $this->assertTrue($refresher::needsRefresh($status, 'shop.example.test', null));
+        // No storefront URL: nothing to check.
+        $this->assertFalse($refresher::needsRefresh($status, null, null));
+
+        // Environment isolation: the sandbox connection is never refreshed
+        // as live (no record in that environment, no Stripe call).
+        $this->suppliedRecordsStore(true);
+        $this->assertNull(app($refresher)->refresh(self::STORE_ID, 'USD', 'acct_usd_supplied', 'live'));
+        $this->assertSame([], $this->stripeApi->requests);
+    }
+
+    /**
      * Both dashboard endpoints resolve Stripe the same way: same stored
      * configuration (test mode from the connection), same connection, same
      * storefront availability and reasons. Neither GET changes the saved

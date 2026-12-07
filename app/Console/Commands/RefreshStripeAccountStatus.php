@@ -57,7 +57,12 @@ class RefreshStripeAccountStatus extends Command
                 foreach ($connections as $connection) {
                     $environment = $connection->livemode ? 'live' : 'sandbox';
                     try {
-                        $status = $statusService->fetch($connection->stripe_account_id, $environment);
+                        // Wallet eligibility is read too, so a refresh never
+                        // drops the account_status.wallets snapshot.
+                        $status = $statusService->fetch($connection->stripe_account_id, $environment, [
+                            'storeId' => $tenantStoreId,
+                            'currency' => (string) $connection->currency,
+                        ]);
                         $evaluation = $statusService->evaluate($status, $connection->currency);
                         $this->line(sprintf(
                             'Store %s %s %s (%s): %s',

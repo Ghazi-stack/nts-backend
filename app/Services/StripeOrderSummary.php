@@ -32,7 +32,7 @@ class StripeOrderSummary
      *
      * @return array<string, string>
      */
-    public static function metadata(int $storeId, ?string $orderNumber, ?int $userId, ?int $customerId, string $currencyCode, string $checkoutType = 'storefront'): array
+    public static function metadata(int $storeId, ?string $orderNumber, ?int $userId, ?int $customerId, string $currencyCode, string $checkoutType = 'storefront', ?string $channelName = null): array
     {
         return array_filter([
             'store_id' => (string) $storeId,
@@ -42,7 +42,49 @@ class StripeOrderSummary
             'customerId' => $customerId ? (string) $customerId : null,
             'currency' => strtoupper($currencyCode),
             'checkoutType' => $checkoutType,
+        ], fn ($value) => $value !== null) + self::orderMetadata($orderNumber, $customerId, $channelName);
+    }
+
+    /**
+     * BigCommerce-style order keys, for the PaymentIntent and the Checkout
+     * Session. Stripe metadata, so the key names are the ones Stripe shows
+     * (channel_name, customer_id, description, order_id), not API keys.
+     * Only values that exist are sent: order_id and description once the
+     * order has its number (order_id is the public order number, never
+     * orders.id), customer_id is the tenant customers.id (never users.id or
+     * a Stripe Customer ID). There is no order UUID in this schema, so
+     * order_uuid is never sent rather than invented.
+     *
+     * @return array<string, string>
+     */
+    public static function orderMetadata(?string $orderNumber, ?int $customerId, ?string $channelName): array
+    {
+        $orderNumber = trim((string) $orderNumber);
+        $channelName = trim((string) $channelName);
+
+        return array_filter([
+            'channel_name' => $channelName !== '' ? mb_substr($channelName, 0, 500) : null,
+            'customer_id' => $customerId ? (string) $customerId : null,
+            'description' => self::description($orderNumber),
+            'order_id' => $orderNumber !== '' ? $orderNumber : null,
         ], fn ($value) => $value !== null);
+    }
+
+    /**
+     * The store's name (central stores.name) for metadata channel_name.
+     * Taken from the central store record this request resolved, and only
+     * when that record is this store (its store ID, legacy_store_id; never
+     * stores.id).
+     */
+    public static function channelName(int $storeId): ?string
+    {
+        $store = current_store_registry();
+        if (!$store || app(StoreIdentity::class)->storeId($store) !== $storeId) {
+            return null;
+        }
+        $name = trim((string) ($store->name ?? ''));
+
+        return $name !== '' ? $name : null;
     }
 
     /**

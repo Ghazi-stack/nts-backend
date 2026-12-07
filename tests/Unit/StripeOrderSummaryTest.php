@@ -50,7 +50,16 @@ class StripeOrderSummaryTest extends TestCase
         $this->assertSame([
             'store_id' => '12', 'order_number' => '0108', 'customerType' => 'guest',
             'customerId' => '55', 'currency' => 'USD', 'checkoutType' => 'storefront',
+            // BigCommerce-style keys (no channel name given here).
+            'customer_id' => '55', 'description' => 'Order #0108', 'order_id' => '0108',
         ], $guest);
+
+        // channel_name when known; nothing invented without an order number.
+        $this->assertSame(
+            ['channel_name' => 'Spare Micro', 'customer_id' => '9'],
+            StripeOrderSummary::orderMetadata(null, 9, ' Spare Micro ')
+        );
+        $this->assertSame([], StripeOrderSummary::orderMetadata('', null, ''));
 
         $registered = StripeOrderSummary::metadata(12, '0109', 7, 56, 'EUR', 'checkout_session');
         $this->assertSame('registered', $registered['customerType']);

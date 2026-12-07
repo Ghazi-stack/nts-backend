@@ -49,18 +49,33 @@ class StripeCheckoutSessionService
             'status' => StripeCheckoutSession::PENDING,
         ]);
 
+        // Required by verifyPaid, the webhook and recovery: never removed.
+        // The order keys known now are added (channel_name, and customer_id
+        // for a signed-in shopper); description and order_id are added to
+        // the session and its PaymentIntent once the order has its number
+        // (OrderController::syncCheckoutSessionOrderDetails).
+        $metadata = array_filter([
+            'storeId' => (string) $quote['storeId'],
+            'pendingCheckoutId' => $pending->reference,
+            'customerType' => $quote['customerType'] ?? null,
+            'checkoutType' => 'checkout_session',
+        ], fn ($value) => $value !== null) + StripeOrderSummary::orderMetadata(
+            null,
+            isset($quote['customerId']) ? (int) $quote['customerId'] : null,
+            $quote['channelName'] ?? null
+        );
+
         $paymentIntentData = array_filter([
             // Authorize-only stays authorize-only. Stripe then turns Adaptive
             // Pricing off, so it is never requested together with it.
             'capture_method' => $quote['captureMethod'] === 'manual' ? 'manual' : null,
             'statement_descriptor_suffix' => $quote['statementDescriptor'] ?: null,
             'receipt_email' => $quote['receiptEmail'] ?: null,
-            'metadata' => array_filter([
-                'storeId' => (string) $quote['storeId'],
-                'pendingCheckoutId' => $pending->reference,
-                'customerType' => $quote['customerType'] ?? null,
-                'checkoutType' => 'checkout_session',
-            ], fn ($value) => $value !== null),
+            // This checkout's own shipping address on its own payment, never
+            // on a (possibly shared) Stripe Customer. Billing stays what the
+            // shopper enters in the Payment Element (billing_details).
+            'shipping' => $quote['shipping'] ?? null,
+            'metadata' => $metadata,
         ], fn ($value) => $value !== null);
 
         $parameters = array_filter([
@@ -80,12 +95,7 @@ class StripeCheckoutSessionService
             'customer_creation' => $quote['createCustomer'] ? 'always' : null,
             'return_url' => $quote['returnUrl'],
             'payment_intent_data' => $paymentIntentData,
-            'metadata' => array_filter([
-                'storeId' => (string) $quote['storeId'],
-                'pendingCheckoutId' => $pending->reference,
-                'customerType' => $quote['customerType'] ?? null,
-                'checkoutType' => 'checkout_session',
-            ], fn ($value) => $value !== null),
+            'metadata' => $metadata,
         ], fn ($value) => $value !== null);
 
         try {
@@ -494,10 +504,6 @@ class StripeCheckoutSessionService
     }
 
     /**
-     * The quote's itemized lines, used only when they total the quoted
-     * amount exactly; otherwise the single order line.
-     */
-    /**
      * The Checkout Elements ui_mode for the Stripe API version this SDK
      * sends. Stripe renamed the same mode from "custom" (API 2025-x.basil,
      * stripe-php 17, what composer.lock installs) to "elements" (stripe-php
@@ -517,6 +523,10 @@ class StripeCheckoutSessionService
         return 'custom';
     }
 
+    /**
+     * The quote's itemized lines, used only when they total the quoted
+     * amount exactly; otherwise the single order line.
+     */
     private function lineItems(array $quote): array
     {
         $items = $quote['lineItems'] ?? null;

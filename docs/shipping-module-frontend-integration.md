@@ -332,7 +332,7 @@ Method object (response):
 
 `fedexConfiguration` is included by `get-methods`, `get-method`, `update-method` and `duplicate-method`. `toggle-method` returns `{ "id": 31, "isActive": false }`.
 
-Handling fee fields belong to the `ShippingMethod` record for FedEx too. Save or update them through `PUT /api/dashboard/shipping-methods/update-method/{id}` and retrieve them through `GET /api/dashboard/shipping-methods/get-method/{id}` (or `get-methods/{zoneId}`). The separate `/fedex-config` endpoints store carrier connection and service settings. Method-owned fees are applied when the zone uses `handlingFeeType: per_method`; `single` uses the zone's fee, and `none` suppresses every fee.
+Handling fee fields belong to the `ShippingMethod` record for FedEx too. They can be saved with the carrier settings through `POST /api/dashboard/fedex-config/save-config/{id}`; the endpoint returns them in `data` and `GET /api/dashboard/fedex-config/get-config/{id}` retrieves them. The shipping-method update and retrieval endpoints continue to support these same fields. Values are stored in `shipping_methods`, not `fedex_configurations`. Method-owned fees are applied when the zone uses `handlingFeeType: per_method`; `single` uses the zone's fee, and `none` suppresses every fee.
 
 #### Default methods of a zone
 

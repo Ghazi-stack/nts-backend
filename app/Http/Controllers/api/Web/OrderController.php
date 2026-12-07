@@ -5457,6 +5457,16 @@ class OrderController extends Controller
                     // order line, e.g. when a discount applies).
                     'lineItems' => \App\Services\StripeOrderSummary::checkoutSessionLineItems($stripeSummaryLines, (string) $currencyCode),
                     'customerType' => $currentUser?->id ? 'registered' : 'guest',
+                    // This checkout's shipping address for the PaymentIntent
+                    // (null for multi-address orders: no single address).
+                    'shipping' => \App\Services\StripeOrderSummary::shipping($validated),
+                    'channelName' => \App\Services\StripeOrderSummary::channelName((int) $storeId),
+                    // The signed-in shopper's tenant customers.id, when it
+                    // already exists; a guest's customer is only known once
+                    // the order is created.
+                    'customerId' => $currentUser?->customer_id
+                        ? Customer::where('store_id', $storeId)->whereKey($currentUser->customer_id)->value('id')
+                        : null,
                     'stripeOptions' => $stripeOptions,
                     'livemode' => $stripeConnectEnabled
                         ? (bool) ($stripeCurrencyConnection['livemode'] ?? false)
@@ -6320,7 +6330,8 @@ class OrderController extends Controller
                         $currentUser?->id ? (int) $currentUser->id : null,
                         isset($customer) && $customer?->id ? (int) $customer->id : null,
                         (string) $currencyCode,
-                        $this->checkoutSessionStage === 'complete' ? 'checkout_session' : 'storefront'
+                        $this->checkoutSessionStage === 'complete' ? 'checkout_session' : 'storefront',
+                        \App\Services\StripeOrderSummary::channelName((int) $storeId)
                     ),
                 ], fn ($value) => $value !== null), $stripeOptions);
             } catch (\Throwable $metadataException) {
@@ -6328,6 +6339,27 @@ class OrderController extends Controller
                     'payment_intent_id' => $paymentIntentId,
                     'exception_type' => get_class($metadataException),
                 ]);
+            }
+
+            // The Checkout Session gets the same order keys. Stripe merges
+            // metadata, so storeId/pendingCheckoutId/customerType/
+            // checkoutType stay as they were. Best effort, like above.
+            if ($this->checkoutSessionStage === 'complete') {
+                $checkoutSessionId = (string) $this->checkoutSessionContext['pending']->stripe_session_id;
+                try {
+                    \Stripe\Checkout\Session::update($checkoutSessionId, [
+                        'metadata' => \App\Services\StripeOrderSummary::orderMetadata(
+                            (string) $generatedOrderNumber,
+                            isset($customer) && $customer?->id ? (int) $customer->id : null,
+                            \App\Services\StripeOrderSummary::channelName((int) $storeId)
+                        ),
+                    ], $stripeOptions);
+                } catch (\Throwable $metadataException) {
+                    Log::warning('Could not add the order number to the Stripe Checkout Session.', [
+                        'checkout_session_id' => $checkoutSessionId,
+                        'exception_type' => get_class($metadataException),
+                    ]);
+                }
             }
             }
 
