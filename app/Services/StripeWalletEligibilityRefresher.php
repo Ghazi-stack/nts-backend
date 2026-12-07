@@ -285,6 +285,7 @@ class StripeWalletEligibilityRefresher
                 'store_id' => $storeId,
                 'exception_type' => get_class($exception),
                 'message' => $exception->getMessage(),
+                'exception' => $exception,
                 'sql_state' => $exception instanceof \Illuminate\Database\QueryException
                     ? ($exception->errorInfo[0] ?? null)
                     : null,
