@@ -2173,7 +2173,9 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($index));
         $this->assertSame('Bearer sk_test_connect_platform', $this->stripeApi->authorizationFor($index));
         $params = $request['params'];
-        $this->assertSame(['elements', 'payment'], [$params['ui_mode'], $params['mode']]);
+        // The Checkout Elements mode under the name the installed SDK's API
+        // version accepts ("custom" before API dahlia, "elements" after).
+        $this->assertSame([\App\Services\StripeCheckoutSessionService::elementsUiMode(), 'payment'], [$params['ui_mode'], $params['mode']]);
         $this->assertSame('gbp', $params['line_items'][0]['price_data']['currency']);
         $this->assertSame(2500, (int) $params['line_items'][0]['price_data']['unit_amount']);
         $this->assertSame(1, (int) $params['line_items'][0]['quantity']);
@@ -2768,6 +2770,76 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             'method_id' => 1, 'service_type' => 'GROUND', 'display_name' => 'Ground', 'total_charge' => $charge,
         ]]]);
         $this->app->instance(ShippingRateService::class, $shipping);
+    }
+
+    public function test_checkout_session_ui_mode_matches_the_installed_stripe_api_version(): void
+    {
+        $session = \Stripe\Checkout\Session::class;
+        $expected = defined($session . '::UI_MODE_ELEMENTS') ? 'elements' : 'custom';
+
+        $this->assertSame($expected, \App\Services\StripeCheckoutSessionService::elementsUiMode());
+        // Never a value the pinned API version would reject.
+        $this->assertTrue(
+            in_array(\App\Services\StripeCheckoutSessionService::elementsUiMode(), array_filter(
+                (new \ReflectionClass($session))->getConstants(),
+                fn ($value, $name) => str_starts_with($name, 'UI_MODE_'),
+                ARRAY_FILTER_USE_BOTH
+            ), true)
+        );
+    }
+
+    public function test_a_session_stripe_rejects_is_a_controlled_500_with_a_reference_not_a_502(): void
+    {
+        $this->sessionStore();
+        $this->stripeApi->on('POST', '/v1/checkout/sessions', ['error' => [
+            'type' => 'invalid_request_error', 'code' => 'parameter_invalid_enum', 'param' => 'ui_mode',
+            'message' => 'Invalid ui_mode: must be one of hosted, embedded, or custom',
+        ]], 400, ['Request-Id' => 'req_probe_1']);
+        \Illuminate\Support\Facades\Log::spy();
+
+        $response = $this->createSession()->assertStatus(500)
+            ->assertJsonPath('status', false)
+            ->assertJsonPath('reason', 'checkout_session_failed')
+            ->assertJsonPath('retryable', false)
+            ->assertJsonPath('stripeErrorCode', 'parameter_invalid_enum');
+        $referenceId = $response->json('referenceId');
+        $this->assertMatchesRegularExpression('/^[0-9a-f-]{36}$/', (string) $referenceId);
+        $this->assertStringContainsString($referenceId, (string) $response->json('message'));
+
+        // Logged with the same reference and Stripe's details.
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('error')->withArgs(
+            fn ($message, $context) => $message === 'Stripe Checkout Session could not be created.'
+                && $context['reference_id'] === $referenceId
+                && $context['stripe_error_param'] === 'ui_mode'
+                && $context['stripe_http_status'] === 400
+                && $context['stripe_account_id'] === 'acct_gb'
+        )->once();
+
+        // No pending checkout, order, payment or stock change is left behind.
+        $this->assertSame(0, DB::table('stripe_checkout_sessions')->count());
+        $this->assertSame([0, 0, 10], [DB::table('orders')->count(), DB::table('payments')->count(), (int) DB::table('products')->value('current_stock')]);
+    }
+
+    public function test_a_stripe_outage_while_creating_a_session_is_a_retryable_503(): void
+    {
+        $this->sessionStore();
+        $this->stripeApi->on('POST', '/v1/checkout/sessions', ['error' => [
+            'type' => 'api_error', 'message' => 'An unknown error occurred.',
+        ]], 500);
+
+        $this->createSession()->assertStatus(503)
+            ->assertJsonPath('status', false)
+            ->assertJsonPath('reason', 'checkout_session_failed')
+            ->assertJsonPath('retryable', true)
+            ->assertJsonPath('message', 'The payment provider is temporarily unavailable. Please try again in a moment.');
+        $this->assertSame(0, DB::table('stripe_checkout_sessions')->count());
+
+        // The same request succeeds once Stripe answers again.
+        $this->stripeApi->on('POST', '/v1/checkout/sessions', [
+            'id' => 'cs_test_1', 'object' => 'checkout.session', 'client_secret' => 'cs_test_1_secret_abc', 'expires_at' => time() + 86400,
+        ]);
+        $this->createSession()->assertOk()->assertJsonPath('data.sessionId', 'cs_test_1');
+        $this->assertSame(1, DB::table('stripe_checkout_sessions')->count());
     }
 
     private function sessionStore(array $configuration = []): void

@@ -4186,17 +4186,13 @@ class OrderController extends Controller
                 'productName' => $storeName !== '' ? "Order from {$storeName}" : 'Order',
                 'returnUrl' => store_frontend_url($storeId) . '/checkout/complete?session_id={CHECKOUT_SESSION_ID}',
             ], $payload, $quote['userId'], $request->header('X-Session-ID'));
-        } catch (\Stripe\Exception\ApiErrorException $stripeError) {
-            Log::warning('Stripe Checkout Session could not be created.', [
-                'store_id' => $storeId,
-                'stripe_account_id' => $quote['stripeOptions']['stripe_account'] ?? null,
-                'stripe_error_code' => $stripeError->getStripeCode(),
-            ]);
-
-            return response()->json([
-                'status' => false,
-                'message' => 'Stripe could not create the checkout session: ' . $stripeError->getMessage(),
-            ], 502);
+        } catch (\Throwable $sessionError) {
+            // Never a 502: Cloudflare replaces an origin 502 with its own
+            // "error code: 502" page, so the shopper and support would see
+            // nothing. The pending checkout was already deleted by the
+            // service; no order or charge exists. The reference ties the
+            // response to this log entry and to Stripe's request log.
+            return $this->checkoutSessionCreationFailed($sessionError, $storeId, $quote);
         }
 
         return response()->json([
@@ -4207,6 +4203,52 @@ class OrderController extends Controller
                 'sessionId' => $created['session']->id,
             ],
         ]);
+    }
+
+    /**
+     * Controlled JSON for a Checkout Session Stripe did not create.
+     *
+     * Stripe outages, connection failures and rate limits are 503 (safe to
+     * retry the same request); a request Stripe rejected (configuration,
+     * parameters, keys, account permissions) or any other failure is 500
+     * and needs the store's attention. Both carry a referenceId that is
+     * logged with Stripe's request id and error details.
+     */
+    private function checkoutSessionCreationFailed(\Throwable $error, int $storeId, array $quote): \Illuminate\Http\JsonResponse
+    {
+        $referenceId = (string) \Illuminate\Support\Str::uuid();
+        $isStripeError = $error instanceof \Stripe\Exception\ApiErrorException;
+        $retryable = $error instanceof \Stripe\Exception\ApiConnectionException
+            || $error instanceof \Stripe\Exception\RateLimitException
+            || ($isStripeError && (int) $error->getHttpStatus() >= 500);
+
+        Log::error('Stripe Checkout Session could not be created.', [
+            'reference_id' => $referenceId,
+            'store_id' => $storeId,
+            'stripe_account_id' => $quote['stripeOptions']['stripe_account'] ?? null,
+            'livemode' => $quote['livemode'] ?? null,
+            'currency' => $quote['currency'] ?? null,
+            'amount' => $quote['amount'] ?? null,
+            'exception_type' => get_class($error),
+            'stripe_request_id' => $isStripeError ? $error->getRequestId() : null,
+            'stripe_http_status' => $isStripeError ? $error->getHttpStatus() : null,
+            'stripe_error_type' => $isStripeError ? ($error->getError()->type ?? null) : null,
+            'stripe_error_code' => $isStripeError ? $error->getStripeCode() : null,
+            'stripe_error_param' => $isStripeError ? ($error->getError()->param ?? null) : null,
+            // Stripe's message names the parameter, never a key or card data.
+            'error_message' => $isStripeError ? $error->getMessage() : null,
+        ]);
+
+        return response()->json([
+            'status' => false,
+            'message' => $retryable
+                ? 'The payment provider is temporarily unavailable. Please try again in a moment.'
+                : 'The payment could not be started. Please try again later or contact the store with reference ' . $referenceId . '.',
+            'reason' => 'checkout_session_failed',
+            'retryable' => $retryable,
+            'referenceId' => $referenceId,
+            'stripeErrorCode' => $isStripeError ? $error->getStripeCode() : null,
+        ], $retryable ? 503 : 500);
     }
 
     /**

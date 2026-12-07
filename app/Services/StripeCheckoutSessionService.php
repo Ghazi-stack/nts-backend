@@ -64,7 +64,7 @@ class StripeCheckoutSessionService
         ], fn ($value) => $value !== null);
 
         $parameters = array_filter([
-            'ui_mode' => 'elements',
+            'ui_mode' => self::elementsUiMode(),
             'mode' => 'payment',
             // Each product and the shipping as their own lines when they add
             // up exactly to the quoted amount (StripeOrderSummary); otherwise
@@ -497,6 +497,26 @@ class StripeCheckoutSessionService
      * The quote's itemized lines, used only when they total the quoted
      * amount exactly; otherwise the single order line.
      */
+    /**
+     * The Checkout Elements ui_mode for the Stripe API version this SDK
+     * sends. Stripe renamed the same mode from "custom" (API 2025-x.basil,
+     * stripe-php 17, what composer.lock installs) to "elements" (stripe-php
+     * 20, API dahlia); each API version rejects the other name with a 400.
+     * The installed SDK's own constants match the version it pins.
+     */
+    public static function elementsUiMode(): string
+    {
+        $session = \Stripe\Checkout\Session::class;
+        if (defined($session . '::UI_MODE_ELEMENTS')) {
+            return constant($session . '::UI_MODE_ELEMENTS');
+        }
+        if (defined($session . '::UI_MODE_CUSTOM')) {
+            return constant($session . '::UI_MODE_CUSTOM');
+        }
+
+        return 'custom';
+    }
+
     private function lineItems(array $quote): array
     {
         $items = $quote['lineItems'] ?? null;

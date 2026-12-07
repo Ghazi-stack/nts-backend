@@ -1,8 +1,8 @@
 # Frontend Order & Payment API Integration
 
-This document is for the storefront (frontend) team. It describes every checkout and order API the backend has today, how to call them and in what order, and what the backend guarantees. It was written from the code: routes in `routes/api.php`, the controllers, validation rules, services, feature tests and Postman collections, as of 2026-12-05.
+This document is for the storefront (frontend) team. It describes every checkout and order API the backend has today, how to call them and in what order, and what the backend guarantees. It was written from the code: routes in `routes/api.php`, the controllers, validation rules, services, feature tests and Postman collections, as of 2026-12-07, after the audit fixes.
 
-- Only what is implemented is documented. Where the code behaves in a way a frontend would not expect, it is marked **⚠ Caveat** and listed in [§9 Known mismatches](#9-known-mismatches-and-inconsistent-contracts).
+- Only what is implemented is documented. Where the code behaves in a way a frontend would not expect, it is marked **⚠ Caveat**. [§9](#9-audit-findings-final-status) gives the final status (fixed / requires decision) of every finding from the first audit.
 - Where something could not be determined from code, it says so.
 - Companion docs, not repeated here:
   - `docs/stripe-dynamic-frontend-integration.md`: the Stripe dashboard settings, Connect onboarding and wallet setup.
@@ -23,7 +23,7 @@ This document is for the storefront (frontend) team. It describes every checkout
    - 8.3 Order calculation and order placement (incl. drafts/quotes)
    - 8.4 Stripe storefront endpoints and webhooks
    - 8.5 After the order: details, history, tracking
-9. [Known mismatches and inconsistent contracts](#9-known-mismatches-and-inconsistent-contracts)
+9. [Audit findings: final status](#9-audit-findings-final-status)
 
 ---
 
@@ -31,12 +31,12 @@ This document is for the storefront (frontend) team. It describes every checkout
 
 ```mermaid
 flowchart LR
-  FE["Storefront browser"] -- "X-Store-Hash, X-Session-ID (guest), Bearer (customer)" --> API["/api/web/*"]
-  FE -- "Stripe.js (publishable key + connected account)" --> STRIPE[("Stripe")]
-  API --> MW["ResolveStoreByHash + ConnectTenantDatabase"]
-  MW --> TENANT[("Tenant DB: carts, orders, payments, customers, coupons")]
-  API -- "secret key + Stripe-Account" --> STRIPE
-  STRIPE -- "webhooks" --> WH["/api/stripe/connect/webhook and /api/stripe/webhook/{storeHash}/{env}"]
+  FE[Storefront<br/>browser] -- "X-Store-Hash<br/>X-Session-ID (guest)<br/>Bearer (customer)" --> API[/api/web/*]
+  FE -- "Stripe.js<br/>(publishable key +<br/>connected account)" --> STRIPE[(Stripe)]
+  API --> MW[ResolveStoreByHash +<br/>ConnectTenantDatabase]
+  MW --> TENANT[(Tenant DB:<br/>carts, orders, payments,<br/>customers, coupons)]
+  API -- "secret key +<br/>Stripe-Account" --> STRIPE
+  STRIPE -- "webhooks" --> WH[/api/stripe/connect/webhook<br/>/api/stripe/webhook/{storeHash}/{env}/]
   WH --> TENANT
 ```
 
@@ -54,7 +54,7 @@ The response returns the public `order_number`, which is the only order id the f
 ### 2.1 Store identification
 - Every `/api/web/*` request **must** send `X-Store-Hash: store-xxxxxxxxxxxx`. It is the only way the store is resolved: no query parameter or body field is accepted. Missing, malformed or unknown hashes, and stores whose tenant database is not ready, fail before any controller runs (400/404/503; see §8.1).
 - Inside the backend the operational store id is `stores.legacy_store_id` (what `current_store_id()` returns). Central `stores.id` is a different number. **Never send either as a store selector.** Ids such as the `storeId` in `GET /payment-methods` are informational.
-- Also send `Accept: application/json` on every call. Without it, some Laravel validation and auth failures answer with a redirect or HTML. A failed `auth:sanctum` check then turns into a 500, because it tries to redirect to a `login` route that does not exist.
+- Send `Accept: application/json` on every call. Every `api/*` error is rendered as JSON even without it (401, 404, 422), but the header keeps responses predictable.
 
 ### 2.2 Guest vs signed-in identity
 | | Guest | Registered customer |
@@ -62,20 +62,20 @@ The response returns the public `order_number`, which is the only order id the f
 | Identity header | `X-Session-ID: <opaque id>` (generate once, persist in storage, send the **plain value** without quotes or spaces) | `Authorization: Bearer <token>` from `POST /api/customer-login` (or `register`) |
 | Cart / checkout form keyed by | `X-Session-ID` | user id |
 | `place-order` | `X-Session-ID` **required** (422 `errors.sessionId` otherwise) | `X-Session-ID` optional |
-| Order linked to | the store's oldest unlinked guest customer with the normalized email (or a new guest customer), `orders.session_id` | the authenticated user's customer |
-| Reading the order later | `GET /orders/order-detail?orderId=…` with the same `X-Session-ID` or the billing email | token, plus `my-orders` lists |
+| Order linked to | the store's guest `customers` row for that email (one per email, never a registered account's customer), `orders.session_id` | the user's customer |
+| Reading the order later | `GET /orders/order-detail?orderId=…` with the same `X-Session-ID`, or the billing email (guest orders only) | the customer's own token, plus `my-orders` lists. The email alone never opens a registered customer's order |
 
-- Only `place-order` and `order-detail` normalize `X-Session-ID` (they trim it and strip quotes). Cart and checkout-form store the raw value, so always send exactly the same plain string.
+- Every endpoint normalizes `X-Session-ID` (trims spaces and surrounding quotes); rows saved earlier with quotes are still found. Still send the same plain string every time.
 - After login, call `POST /api/web/cart/transfer` to move the guest cart to the account (§8.1).
-- Login revokes the customer's earlier login tokens: one active session per customer.
+- Login revokes the customer's earlier tokens, including the one issued at registration: one active session per customer. A self-service password change signs out the customer's other devices.
 
 ### 2.3 Public ids
 - `orders.order_number` (string, may be zero-padded, e.g. `"0108"`) is the **public order id**. Store it, show it, and use it in URLs and order lookups.
-- `orders.id` is internal. ⚠ A few endpoints still expose or require it (`order-items/{orderId}`, `customer-discounts`, `POST order-details`): see §9.
+- `orders.id` is internal and never needed for a placed order: `order-items/{orderId}` and `POST order-details` use the order number. Draft (quote) endpoints use the draft's id (`customer-discounts` `orderId`, `order-items/{id}?isDraft=1`, `show/{id}?isDraft=1`).
 - An order has no `order_number` until payment is verified. Drafts (merchant quotes) are orders with `is_draft = 1` and no number yet.
 
 ### 2.4 Prices, totals and currency: the backend decides
-- **The browser never sets a price.** Product prices, exchange rates, shipping cost, coupon discount, manual discount and the total are calculated on the server. Fields such as `shippingCost`, `discountAmount`, `manualDiscount`, `selectedCurrency.exchangeRate`, `shippingMethod`, `shippingData` and `currency` are accepted by `place-order` validation but **ignored** (§8.3).
+- **The browser never sets a price.** Product prices, exchange rates, shipping cost, coupon discount, manual discount and the total are calculated on the server. Fields such as `shippingCost`, `discountAmount`, `manualDiscount`, `shippingMethod`, `shippingData` and `currency` are still accepted for compatibility but **ignored**. `selectedCurrency.exchangeRate` is optional and ignored: the server's rate is used (§8.3).
 - `amount` in `place-order` / `stripe-session` is an **integer in Stripe minor units of the charge currency**: cents for USD, whole yen for JPY, thousandths for KWD/BHD; ISK and UGX are whole units ×100. Always copy it from the last `order-calculate` `data.amount` made with the **same** cart, currency, shipping method/service, destination and coupon. A difference of more than ±1 returns 422 `Amount mismatch. Order cannot be placed.` with `calculated` / `received`.
 - **Charge currency vs display currency.**
   - A currency with `is_transactional = false` (not the default) is **display-only**: prices may be shown in it, but the order is charged and recorded in the store default currency.
@@ -85,10 +85,10 @@ The response returns the public `order_number`, which is the only order id the f
 
 ### 2.5 Shipping
 - Get rates from `GET|POST /api/web/checkout/get-shipping-rates` and keep the chosen rate's `method_id` and `service_type`. `place-order` re-quotes shipping on the server and matches `method_id` (+ `service_type`) for the given `destination`.
-- Single address: send `methodId`/`method_id`, `serviceType`/`service_type` and `destination: { countryCode|country_code, state, city, postal_code }`. ⚠ `postal_code` is accepted only in snake_case. Without a method **and** a destination, the call fails with 422 `A valid server-quoted shipping method and destination are required.`
+- Single address: send `methodId`/`method_id`, `serviceType`/`service_type` and `destination: { countryCode|country_code, state, city, postalCode|postal_code }` (both spellings accepted in `order-calculate` and `place-order`, single and multi-address). Without a method **and** a destination, the call fails with 422 `A valid server-quoted shipping method and destination are required.`
 - Multi-address: each `destinations[]` entry carries its own address, `methodId`, `serviceType`, `destination` and `products`.
-- ⚠ When `currency` is omitted, `get-shipping-rates` defaults to USD, not the store default. Always pass the selected currency.
-- The shipping rate saved with `cart/add/shipping-by-rate` only restores the UI. Checkout never reads it.
+- When `currency` is omitted, `get-shipping-rates` uses the store default currency (USD only if the store has none). Rates carry camelCase keys (`totalCharge`, `methodId`, `serviceType`) next to the old snake_case ones.
+- The shipping rate saved with `cart/add/shipping-by-rate` only restores the UI. Checkout never reads it; place-order deletes it for the cart it checked out.
 
 ### 2.6 Payment method selection
 - Build the payment UI only from `GET /api/web/payment-methods?currency=<selected>&country=<ISO2>`.
@@ -100,14 +100,16 @@ The response returns the public `order_number`, which is the only order id the f
 ### 2.7 Idempotency and duplicate prevention
 - Send `Idempotency-Key: <uuid>` on `place-order`. Generate **one per checkout attempt**. Reuse it for network retries and for the 3D Secure resubmission. Generate a new one when the shopper changes the cart or payment method.
 - A replay of an already-recorded Stripe payment returns **200** `"Order already placed successfully."` with the same `order_number` and creates no second order. Someone else's replay returns 409.
-- ⚠ **Offline orders have no idempotency.** A retried offline `place-order` creates a second order. Disable the submit button until the response arrives and never auto-retry offline orders.
+- **Offline orders are idempotent.** With an `Idempotency-Key` (or `checkout_id`), a retry returns the same order (200 "Order already placed successfully."); the same key with a different checkout → 409 `idempotency_key_reused`; a retry while the first is still running → 409 `checkout_in_progress` (retry shortly). Without a key, an identical checkout from the same shopper within 120 seconds returns the first order. Still disable the submit button while waiting.
 - Checkout Session completion is idempotent by `checkoutSessionId` (the browser and the webhook never create two orders).
-- `express-checkout/create-intent` uses the `Idempotency-Key` header if present, otherwise a random key (every retry makes a new intent).
+- `express-checkout/create-intent` uses the `Idempotency-Key` header if present, otherwise a random key (every retry makes a new intent; send the header).
+- A concurrent `place-order` with the same Stripe idempotency key → 409 `reason: checkout_in_progress`. Retry the same request after a moment.
 
 ### 2.8 Response shapes are not uniform
 - Controllers answer `{ "status": true|false, "message": …, "data": … }`. Store middleware answers `{ "success": false, "message": … }`. Laravel validation answers `{ "message": …, "errors": { field: [..] } }`.
-- `place-order` returns top-level **snake_case** keys (`order_number`, `payment_intent_id`) and a **camelCase** `data[]` (`OrderResource`). Its `status` can be the **string** `"requires_action"`. Check for that before testing `status === true`.
-- Many endpoints mix snake_case and camelCase (§9). Code to the exact keys shown in §8.
+- `place-order` returns its legacy top-level **snake_case** keys (`order_number`, `payment_intent_id`) plus camelCase twins (`orderNumber`, `orderNumbers`, `paymentIntentId`, `paymentStatus`, `captureMethod`) and `requiresAction` (boolean), with a **camelCase** `data[]` (storefront order shape). Branch on `requiresAction`; the legacy `status` is still the string `"requires_action"` in that case.
+- Validation failures are 422 with field `errors` on every checkout endpoint (no more 500).
+- Older endpoints still return snake_case keys; camelCase twins were added next to them (§9, #30). Prefer the camelCase keys shown in §8.
 
 ---
 
@@ -141,13 +143,13 @@ sequenceDiagram
     API-->>B: 200 {status:true, order_number, data:[order]}
     B->>B: clear local cart state, go to /order/{order_number}
   else 3D Secure
-    API-->>B: 200 {status:"requires_action", payment_intent_client_secret, payment_intent_id}
+    API-->>B: 200 {requiresAction:true, nextAction{type, clientSecret, resubmitWith{paymentIntentId}}, + legacy keys}
     Note over B,S: continue with flow C
   else amount changed
     API-->>B: 422 Amount mismatch {calculated, received}
     B->>API: re-run order-calculate, show new total, shopper confirms
   else declined
-    API-->>B: 500 {message:"Order creation failed", error, code, decline_code}
+    API-->>B: 402 {reason:"payment_declined", error, code, declineCode}
     B->>B: show error, new PaymentMethod, new Idempotency-Key
   end
 ```
@@ -191,24 +193,24 @@ sequenceDiagram
   B->>API: POST /orders/place-order (key K) {paymentMethodId: pm_1, amount}
   API->>S: create PaymentIntent (confirm, manual confirmation)
   S-->>API: requires_action
-  API-->>B: 200 {status:"requires_action", payment_intent_client_secret, payment_intent_id: pi_1}
+  API-->>B: 200 {requiresAction:true, paymentIntentId: pi_1, paymentIntentClientSecret, nextAction}
   Note over API: nothing saved: no order, no stock change
   B->>S: stripe.handleCardAction(client_secret) (same Stripe instance)
   alt authenticated
     S-->>B: ok
     B->>API: POST /orders/place-order (same key K) {same payload + paymentIntentId: pi_1}
-    API->>S: retrieve pi_1, check amount/currency/pm/store, confirm if needed
+    API->>S: retrieve pi_1, check amount/currency/pm/store; confirm if needed
     API-->>B: 200 {status:true, order_number}
   else shopper fails/cancels 3DS
     S-->>B: error
-    B->>B: show error, new PaymentMethod, new Idempotency-Key, new attempt
+    B->>B: show error; new PaymentMethod, new Idempotency-Key, new attempt
   end
 ```
 - If the cart or total changed between the two calls, the resubmission fails with 422 `This payment does not match the current checkout. Start the payment again.`
 - `Payment verification failed.` (422, with `payment_status`/`expected_status`) means Stripe ended in an unexpected state. The server has already released the intent. Start a fresh attempt.
 - Capture: with `transactionType = authorize_capture` the payment is captured immediately (`payment_status: succeeded`, order `Awaiting Fulfillment`). With `authorize_only` it is only authorized (`requires_capture`, order `Awaiting Payment`) and the merchant captures it later in the dashboard. The frontend does nothing differently, but it should not tell the shopper "paid" from the order `status` alone.
 
-### D. Stripe Checkout Session (Elements, `ui_mode: elements`)
+### D. Stripe Checkout Session (Checkout Elements, `ui_mode: custom` / `elements`)
 
 Enabled in the frontend by `NEXT_PUBLIC_STRIPE_CHECKOUT_SESSIONS` (frontend flag, not read by the backend).
 
@@ -225,7 +227,7 @@ sequenceDiagram
   API->>S: create Checkout Session (server total, line items, return_url = storefront/checkout/complete?session_id=...)
   API-->>B: 200 {clientSecret, sessionId}
   Note over B: persist sessionId (sessionStorage)
-  B->>S: stripe.initCheckout(clientSecret), checkout.updateEmail(email), checkout.confirm()
+  B->>S: stripe.initCheckout({clientSecret}); checkout.updateEmail(email); checkout.confirm()
   alt confirm resolves in page
     B->>API: POST /orders/place-order {checkoutSessionId, email}
   else redirect method
@@ -250,7 +252,7 @@ sequenceDiagram
 - **Refresh / return later:** completion is idempotent. Calling it again returns the same `order_number`.
 - **Do not pay again** after 409 `awaiting_payment` or 503 "The payment could not be confirmed with Stripe…". The webhook creates the order when Stripe confirms.
 - **Cancel / abandon:** nothing is written until payment. The session simply expires. Each `stripe-session` call creates a new session: after any cart change, create a new one; never reuse an old `clientSecret`.
-- **Rejected after payment:** if the paid checkout can no longer be fulfilled (stock, coupon limit, price change), the backend marks it failed and **releases the payment** (cancel or refund). The shopper sees a 4xx message. ⚠ `amount_mismatch`/`session_mismatch` (422) are *not* auto-released (§9).
+- **Rejected after payment:** if the paid checkout can no longer be fulfilled (stock, coupon limit, price change), the backend marks it failed and **releases the payment** (cancel or refund). The shopper sees a 4xx message. For `amount_mismatch` the payment is released once when Stripe proves it belongs to this checkout; `session_mismatch` or unproven ownership goes to manual review and is never refunded automatically. The 422 and the status endpoint carry `paymentReleaseStatus` (`refunded`, `canceled`, `manual_review`, or a retrying state).
 - `returnUrl` cannot be sent: the server builds it from the store's frontend URL.
 
 ### E. Offline payment (bank deposit, COD, check, money order, pay in store)
@@ -264,13 +266,13 @@ sequenceDiagram
   API-->>B: offline items {methodCode, paymentInstructions}
   B->>API: POST /orders/order-calculate
   API-->>B: data.amount
-  B->>API: POST /orders/place-order {paymentMethodCode:"cash_on_delivery", paymentMethod:"Cash on delivery", amount, ...} (no paymentMethodId)
+  B->>API: POST /orders/place-order (Idempotency-Key) {paymentMethodCode:"cash_on_delivery", paymentMethod:"Cash on delivery", amount, ...} (no paymentMethodId)
   API-->>B: 200 {status:true, order_number, payment_intent_id:null, data:[{status:"Awaiting Payment"}]}
   B->>B: show paymentInstructions + order_number
 ```
 - Stripe is never called, and offline checkout works even with no Stripe configuration.
 - The method must be offered for the **charge** currency, otherwise 422 `The selected payment method is not available for this store or currency.`
-- ⚠ No idempotency: guard against double submission (§2.7).
+- Idempotent: send an `Idempotency-Key` and reuse it on retries (§2.7).
 
 ### F. Multi-address checkout
 
@@ -293,8 +295,8 @@ sequenceDiagram
 - Each destination creates its own order, and `data[]` has one entry per destination. Keep all `data[].orderNumber`.
 - Coupons must be valid for **every** destination's address.
 - No Stripe `shipping` contact is sent for multi-address payments.
-- ⚠ Each order's `total_amount` holds the whole checkout total, and `payments.amount` = N × total. The Stripe charge itself is correct (§9).
-- ⚠ Multi-address `order-calculate` may drop destination `state`/`city`/`postal_code` during validation, which can make it quote differently from `place-order` (§9). On `Amount mismatch`, re-calculate and show the new total.
+- Each order's `total_amount` is its own share: its lines and shipping minus its share of the coupon/manual discount (split in proportion to each destination's lines + shipping). The orders add up to the single charge, and `payments.amount` is the charge.
+- `order-calculate` and `place-order` read the same destination fields, so both quote the same total. On `Amount mismatch`, re-calculate and show the new total.
 
 ### G. Draft order / merchant quote
 
@@ -306,11 +308,11 @@ sequenceDiagram
   participant API as Backend
   M->>B: quote link .../?quoteToken=<token> (email)
   B->>API: POST /api/customer-login (the quote's customer)
-  B->>API: POST /api/web/cart/load-saved-quote with quoteToken (Bearer)
+  B->>API: POST /api/web/cart/load-saved-quote {quoteToken} (Bearer)
   API-->>B: draft cart becomes current cart context
   B->>API: GET /api/web/cart/list (Bearer) → draft lines
   B->>API: POST /orders/order-calculate (Bearer) → total incl. draft manual discount
-  B->>API: POST /orders/place-order (Bearer), no draft id in body
+  B->>API: POST /orders/place-order (Bearer) — no draft id in body
   API-->>B: 200 {order_number} (draft converted in place)
 ```
 - The draft is chosen **only** by the server-side cart context. No draft id, quote token or discount goes in `order-calculate`/`place-order`.
@@ -348,7 +350,7 @@ sequenceDiagram
 ### 4.3 Supported payment flows
 1. **PaymentIntent** through `place-order` with `paymentMethodId` (flows A–C). It is confirmed server-side, `confirmation_method: manual`.
 2. **Checkout Session** through `POST /checkout/stripe-session`, then completion (flow D).
-3. **Express checkout** endpoints (`stripe/express-checkout/create-intent|update-intent`) exist, but ⚠ **there is no order-creation step for them** and `update-intent` appears broken (500). Do not build on them; use flow A with the Express Checkout Element producing a `pm_…`. See §8.4 and §9.
+3. **Express checkout** (`stripe/express-checkout/create-intent|update-intent`): the intent is priced like `place-order` (store default currency, converted prices). Complete it with `place-order` sending `paymentIntentId` + `paymentMethodId` (the intent's PaymentMethod); that creates the order. If the checkout no longer matches the intent, the held payment is released (422 `reason: express_payment_released`). ⚠ An express payment that never reaches `place-order` is not released automatically, and coupons are not priced by express checkout: prefer flow A when a coupon is applied. See §8.4.
 
 ### 4.4 Payment method availability, Apple Pay, Google Pay, Link
 - `paymentOptions` on the `stripe` item: `card`, `applePay`, `googlePay`, `link`, `adaptivePricing`. `paymentOptionReasons` gives the reason for each that is off.
@@ -390,9 +392,9 @@ sequenceDiagram
 | Source | Shape | Example |
 |---|---|---|
 | Store middleware | `{ "success": false, "message": "…" }` | 503 `Tenant database is not available.` |
-| Laravel validation (only some endpoints) | `{ "message": "…", "errors": { "field": ["…"] } }` | 422 `place-order` without `X-Session-ID` → `errors.sessionId` |
+| Validation | `{ "status": false, "message": "…", "errors": { "field": ["…"] } }` (Laravel's `{message, errors}` on account endpoints) | 422 `place-order` without `X-Session-ID` → `errors.sessionId` |
 | Controller | `{ "status": false, "message": "…", …extra }` | 422 `{ "status": false, "message": "Amount mismatch. Order cannot be placed.", "calculated": 2600, "received": 2500 }` |
-| Uncaught exception | Laravel default 500 | |
+| Uncaught exception | JSON 500 with a generic message (no internal details) | |
 
 ### 5.2 Key checkout errors
 | HTTP | Message | Meaning / what to do |
@@ -402,17 +404,21 @@ sequenceDiagram
 | 422 | `The selected shipping method is not available for this destination.` | Re-fetch shipping rates. |
 | 422 | `A valid server-quoted shipping method and destination are required.` | Send `methodId` + `destination`. |
 | 404 / 422 | `Invalid coupon` / coupon calculator message / `This coupon has reached its usage limit.` / `You have already used this coupon.` | Remove the coupon and recalculate. |
-| 200 | `status: "requires_action"` | Run 3DS (flow C). |
-| 500 | `Order creation failed` + `error: "Your card was declined."`, `code`, `decline_code` | ⚠ Card declines are HTTP **500**. Show `error`, ask for another card. |
+| 200 | `requiresAction: true` (legacy `status: "requires_action"`) | Run 3DS (flow C) with `nextAction.clientSecret`, then resubmit with `nextAction.resubmitWith.paymentIntentId`. |
+| 402 | `Order creation failed`, `reason: "payment_declined"`, `error: "Your card was declined."`, `code`, `decline_code`/`declineCode` | Show `error`, ask for another card, new `Idempotency-Key`. |
 | 422 | `Payment verification failed.` (+`payment_status`, `expected_status`) | Start a new attempt. The previous intent is released. |
 | 422 | `This payment does not match the current checkout. Start the payment again.` | The 3DS resubmission doesn't match. Start over. |
+| 422 | same message, plus `reason: "express_payment_released"`, `paymentReleased: true` | An express-checkout intent no longer matches the checkout; its authorization was canceled (or charge refunded) once. Ask the shopper to pay again. |
 | 422 | `The selected payment method is not available on this currency’s connected Stripe account. …` | Stripe.js was initialised on the wrong key/account. Reload payment methods. |
 | 422 | `Saving cards is available only to signed-in customers when the store enables saved cards.` | Hide the "save card" option. |
 | 422 | `This currency is display-only. Select a transactional currency to check out.` / `currency XXX does not match the charge currency YYY. …` (+`chargeCurrency`) | Use the charge currency from payment-methods. |
 | 409 | `This payment was already used for another order.` | Idempotency key or payment reused by someone else. New attempt. |
 | 409 | `The payment for this checkout is not complete yet.` (`reason: awaiting_payment`) | Do not pay again. Poll the session status. |
+| 409 | `reason: "checkout_in_progress"` | The same checkout is still being processed. Retry the same request after a moment. |
+| 409 | `reason: "idempotency_key_reused"` | The `Idempotency-Key` was used for a different offline checkout. Generate a new key. |
 | 503 | `The payment could not be confirmed with Stripe. Do not pay again; …` | Same: poll. |
-| 500 | `Order creation failed` + `error: "An unexpected error occurred. …"` | ⚠ Also returned for **any body validation error** in `place-order` / `stripe-session`. Validate on the client before submitting. |
+| 422 | `errors: { field: [...] }` | Body validation failed (`place-order`, `stripe-session`, `order-calculate`). Show the field errors. |
+| 500 | `Order creation failed` + `error: "An unexpected error occurred. …"` | Unexpected server error. Nothing was charged without an order (intents are released). Retry with the same key. |
 
 All errors for every endpoint are listed in its own section in §8.
 
@@ -458,7 +464,8 @@ All paths are under `/api`. **G** = guest allowed, **B** = Bearer required, **O*
 | 31 | GET | `/web/currencies/convert` | G | Display conversion |
 | 32 | GET | `/web/payment-methods` | G | Checkout payment methods + Stripe context |
 | 33 | GET/POST | `/web/checkout/get-shipping-rates` | G/O | Shipping quotes |
-| 34 | GET | `/web/coupons/get-couponcode` | G/O | Check a coupon (⚠ side effects) |
+| 34 | GET | `/web/coupons/get-couponcode` | G/O | Check a coupon (read-only) |
+| 34a | POST | `/web/coupons/apply-couponcode` | G/O | Apply a coupon (records the pending coupon) |
 | 35 | GET | `/web/customer-discounts` | O | Customer discounts |
 | 35a | GET / DELETE | `/web/coupons/my-coupon-usage[/{id}]` | G/O | Coupon usage (not detailed; see §8.2) |
 | 36 | POST | `/web/orders/order-calculate` | G/O | Authoritative total |
@@ -467,8 +474,8 @@ All paths are under `/api`. **G** = guest allowed, **B** = Bearer required, **O*
 | 39 | DELETE | `/web/orders/draft-orders/{id}` | B | Discard a draft |
 | 40 | POST | `/web/checkout/stripe-session` | G/O | Create a Checkout Session |
 | 41 | GET | `/web/checkout/stripe-session/{sessionId}` | G/O | Checkout Session status |
-| 42 | POST | `/web/stripe/express-checkout/create-intent` | G/O | ⚠ Express intent (no order step) |
-| 43 | POST | `/web/stripe/express-checkout/update-intent` | G/O | ⚠ Broken (500) |
+| 42 | POST | `/web/stripe/express-checkout/create-intent` | G/O | Express intent (complete with `place-order`) |
+| 43 | POST | `/web/stripe/express-checkout/update-intent` | G/O | Re-price an express intent |
 | 44 | GET | `/web/stripe/saved-payment-methods` | B | Saved cards |
 | 45 | DELETE | `/web/stripe/saved-payment-methods/{paymentMethodId}` | B | Remove saved card |
 | 46 | GET | `/web/orders/order-detail` | G/O | One order by `orderId` (= order number) |
@@ -477,7 +484,7 @@ All paths are under `/api`. **G** = guest allowed, **B** = Bearer required, **O*
 | 49 | GET | `/web/orders/my-orders` | B | Orders |
 | 50 | GET | `/web/orders/my-orders-list` | B (checked in controller, own 401) | Orders (paged list) |
 | 51 | GET | `/web/customers/my-orders` | B | Orders (customer view) |
-| 52 | GET | `/web/order-items/order-items/{orderId}` | B | Order number by default; draft internal id requires `?isDraft=1` |
+| 52 | GET | `/web/order-items/order-items/{orderId}` | B | Items by order number (`?isDraft=1`: draft id) |
 | 53 | POST | `/web/orders/track-order` | G | Tracking |
 | 54 | GET | `/web/shipments` | B | Shipments |
 | 55–58 | GET/POST | `/web/orders/customer/invoices/{ids}`, `/web/orders/add-notes/{orderId}`, `/web/orders/return-order`, `/web/orders/customer-return-requests` | B | Invoices, notes, returns (brief) |
@@ -506,17 +513,17 @@ There is **no** Stripe publishable key, account id or return URL to configure in
 ### 6.4 Data flow of one order
 ```mermaid
 flowchart TD
-  C["cart + checkout form (X-Session-ID or user)"] --> Q["order-calculate: server prices, shipping, coupon"]
-  Q -- "data.amount" --> P["place-order"]
-  P --> V{"re-price: difference ≤ 1 minor unit?"}
-  V -- no --> E422["422 Amount mismatch"]
+  C[cart + checkout form<br/>X-Session-ID / user] --> Q[order-calculate<br/>server prices, shipping, coupon]
+  Q -- data.amount --> P[place-order]
+  P --> V{re-price<br/>|server−amount| ≤ 1?}
+  V -- no --> E422[422 Amount mismatch]
   V -- yes --> PAY{payment}
-  PAY -- offline --> O1["order: Awaiting Payment"]
-  PAY -- "Stripe PI" --> S1["PaymentIntent for server total"] --> R{status}
-  R -- requires_action --> TDS["200 requires_action, nothing saved"]
-  R -- "succeeded / requires_capture" --> O2["orders, items, stock, payments, timeline, order_calculations"]
-  O1 --> N["order_number assigned"]
-  O2 --> N --> AFTER["after commit: Stripe description, emails, cart cleared"]
+  PAY -- offline --> O1[order: Awaiting Payment]
+  PAY -- Stripe PI --> S1[PaymentIntent server total] --> R{status}
+  R -- requires_action --> TDS[200 requires_action<br/>nothing saved]
+  R -- succeeded / requires_capture --> O2[orders, items, stock, payments,<br/>timeline, order_calculations]
+  O1 --> N[order_number assigned]
+  O2 --> N --> POST[after commit: Stripe description,<br/>emails, cart cleared]
 ```
 
 ### 6.5 Values the frontend should persist
@@ -553,18 +560,18 @@ flowchart TD
 - [ ] Load currencies, then `payment-methods?currency=&country=`. Use `chargeCurrency` for Stripe and for "you will be charged" text.
 - [ ] Initialise Stripe.js with the returned `publishableKey` and `stripeAccountId`. Re-initialise when the currency changes.
 - [ ] Show Apple Pay / Google Pay / Link only when `paymentOptions` says `true`.
-- [ ] Get shipping rates with an explicit `currency`. Send `methodId`, `serviceType` and `destination` (with `postal_code` in snake_case).
+- [ ] Get shipping rates with an explicit `currency`. Send `methodId`, `serviceType` and `destination` (`postalCode` or `postal_code`).
 - [ ] Call `order-calculate` after every cart, shipping, coupon or currency change. Display only its numbers.
 - [ ] Send `amount = data.amount` to `place-order`. On `Amount mismatch`, recalculate and re-confirm.
-- [ ] Offline: send `paymentMethodCode` and prevent double submits.
-- [ ] Stripe PI: one `Idempotency-Key` per attempt. Handle `status === "requires_action"` with `handleCardAction` and resubmit with `paymentIntentId`.
-- [ ] Treat HTTP 500 with `decline_code`/`code` as a card decline, not a server outage.
-- [ ] Validate the form on the client; `place-order` validation errors come back as a generic 500.
+- [ ] Offline: send `paymentMethodCode` and an `Idempotency-Key`; reuse the key on retries.
+- [ ] Stripe PI: one `Idempotency-Key` per attempt. Handle `requiresAction === true` with `handleCardAction(nextAction.clientSecret)` and resubmit with `nextAction.resubmitWith.paymentIntentId`.
+- [ ] Treat HTTP 402 `reason: payment_declined` as a card decline: show `error`, ask for another card.
+- [ ] Show 422 field `errors` next to the form fields. On 409 `checkout_in_progress`, retry the same request after a moment.
 - [ ] Checkout Session: store `sessionId`, build `/checkout/complete`, complete with `checkoutSessionId` (+ `email` for guests), and poll the status on 409/503. Never let the shopper pay twice.
 - [ ] Multi-address: show every `data[].orderNumber`.
 - [ ] Quotes: `load-saved-quote` after login. Never send draft ids or discounts.
 - [ ] Use `order_number` as the only public order id. Do not build URLs from internal ids.
-- [ ] Do not build a 2FA/OTP screen for customers (not functional, §9).
+- [ ] Do not build a 2FA/OTP screen for customers (customer 2FA is not offered; §9, #7).
 - [ ] Provide the `/auth/signup` and `/auth/reset-password` pages that the backend's emails link to.
 
 ---
@@ -577,7 +584,7 @@ Each endpoint follows the same template: purpose, auth, headers, query, body (ex
 
 This section explains how the backend identifies the store and the shopper on every storefront request. It also documents customer registration, login, token checks, logout, password reset, profile and account updates, and saved addresses. It then covers how guest and registered orders are linked to accounts, and how a guest cart is moved into a customer's cart after login.
 
-> **Always send `Accept: application/json`.** If it is missing, Laravel's default handlers do not return JSON. A failed `auth:sanctum` check tries to redirect to a `login` route that does not exist, which produces a 500. A failed `$request->validate()` outside a try/catch returns a 302 redirect. With the header, these return `401 {"message":"Unauthenticated."}` and `422 {"message":"…","errors":{…}}`.
+> **Every `api/*` error is JSON**, with or without `Accept: application/json` (`App\Exceptions\Handler::shouldRenderJsonWhen`). A failed `auth:sanctum` check returns `401 {"message":"Unauthenticated."}`; a failed `$request->validate()` returns `422 {"message":"…","errors":{…}}`; an unknown route returns a JSON 404. Sending `Accept: application/json` is still recommended.
 
 ---
 
@@ -658,12 +665,13 @@ The cart and checkout-form endpoints store the header **as sent**, while place-o
 | firstName | string ≤100 | yes | |
 | lastName | string ≤100 | no | |
 | email | email | yes | Unique in tenant `users.email` for `store_id = legacy_store_id` |
-| password | string ≥6 | yes | |
+| password | string ≥8 | yes | Same rule as every new customer password (reset, account settings, update-customer) |
 | phoneNumber | string ≤20 | no | Stored in `users.phone_number` and `customers.phone` |
 | companyName | string ≤255 | no | |
 | addressLine1 / addressLine2 | string ≤255 | no | Stored in `customers.address` / `address_line_2`. **No `customer_addresses` row is created** |
-| suburb | string ≤255 | no | This is the **city**. Stored in `customers.city`. There is no `city` field |
-| state / country / zip | string | no | |
+| suburb | string ≤255 | no | This is the **city**. Stored in `customers.city` |
+| city | string ≤255 | no | camelCase alias of `suburb` (the city). `suburb` wins when both are sent |
+| state / country / zip | string | no | `zip` ≤20, stored in `customers.zip` |
 | storeName, businessSize, region | string | no | Stored on the user. Not relevant for shoppers |
 | role, permissions, base_url | — | no | Ignored for customers |
 
@@ -674,14 +682,14 @@ The cart and checkout-form endpoints store the header **as sent**, while place-o
   "message": "Customer registered successfully",
   "token": "15|kV3x…",
   "expireAt": "2026-12-06 10:15:00",
-  "store": { "id": 7, "name": "My Store", "store_hash": "store-a1b2c3d4e5f6", "user_id": 3, "base_url": "https://shop.example.com", "legacy_store_id": 2, "...": "other central stores columns (DB credential columns hidden)" },
+  "store": { "id": 7, "legacy_store_id": 2, "user_id": 3, "name": "My Store", "store_hash": "store-a1b2c3d4e5f6", "base_url": "https://shop.example.com", "store_address": null, "store_address_full": null, "address_type": null, "email": null, "phone": null, "created_at": "…", "updated_at": "…", "storeId": 2, "legacyStoreId": 2, "storeHash": "store-a1b2c3d4e5f6", "baseUrl": "https://shop.example.com", "storeAddress": null, "storeAddressFull": null, "addressType": null, "createdAt": "…", "updatedAt": "…" },
   "user": { "id": 41, "name": "Ada Lovelace", "email": "ada@example.com", "phoneNumber": "+1 555 0100", "userRole": 2, "businessSize": null, "storeName": null, "region": null, "is_owner": false, "created_at": "2026-12-05T10:15:00.000000Z" },
-  "customer": { "id": 88, "storeId": 2, "firstName": "Ada", "lastName": "Lovelace", "companyName": "Analytical Engines Ltd", "email": "ada@example.com", "customerGroup": null, "phone": "+1 555 0100", "storeCredit": 0, "receiveReviewEmails": false, "forcePasswordReset": false, "taxExemptCode": null, "country": "US", "addressLine1": "12 Main St", "addressLine2": "Suite 4", "state": "IL", "analytics": null, "functional": null, "targeting": null, "notes": null, "userType": null, "createdAt": "…", "updatedAt": "…", "totalOrders": 0, "joinDate": "Dec 05, 2026" },
+  "customer": { "id": 88, "storeId": 2, "firstName": "Ada", "lastName": "Lovelace", "companyName": "Analytical Engines Ltd", "email": "ada@example.com", "customerGroup": null, "phone": "+1 555 0100", "storeCredit": 0, "receiveReviewEmails": false, "forcePasswordReset": false, "taxExemptCode": null, "country": "US", "addressLine1": "12 Main St", "addressLine2": "Suite 4", "city": "Springfield", "state": "IL", "zip": "62701", "analytics": null, "functional": null, "targeting": null, "notes": null, "userType": null, "createdAt": "…", "updatedAt": "…", "totalOrders": 0, "joinDate": "Dec 05, 2026" },
   "permissions": null,
   "isOwner": false
 }
 ```
-`customer` is `CustomerResource`. It has **no `city` or `zip`** keys, even though both are stored. `addresses` and `billingInformation` appear only when those relations are loaded, which they are not here. `store` is the raw Eloquent `Store` model: snake_case keys, `id` = central id.
+`customer` is `CustomerResource` (now includes `city` and `zip`). `addresses` and `billingInformation` appear only when those relations are loaded, which they are not here. `store` is a whitelisted storefront-safe object (same shape as check-token): the existing snake_case keys (`id` = **central id**) plus camelCase aliases; `storeId` is the operational id (`legacy_store_id ?? id`). No DB credentials, tenant database, provisioning status or Stripe account fields.
 
 - **Errors:**
 
@@ -697,8 +705,8 @@ The cart and checkout-form endpoints store the header **as sent**, while place-o
 | (409) | `The store is not active.` | Unreachable: the middleware returns 503 first |
 
 - **Frontend notes:**
-  - Store `token` and `expireAt` (format `Y-m-d H:i:s`, app timezone, 24 h). The token is named `auth_token`, and check-token accepts it. A later customer login does **not** revoke it, because login revokes only `customerToken`/`customer_login` tokens.
-  - If a **guest** `customers` row with the same email already exists, it is converted to a registered customer, and the guest orders linked to *that one row* are attached to the new account (see section 4).
+  - Store `token` and `expireAt` (format `Y-m-d H:i:s`, app timezone, 24 h). The token is named `auth_token`, and check-token accepts it. A later customer login **revokes** it (login revokes every `customerToken`/`customer_login`/`auth_token` of the customer). Either logout route revokes it.
+  - Registration always creates a **new** `customers` row for the account. Earlier **guest** checkouts with the same email are **not** claimed (the email is unverified): the guest row and its orders stay guest and remain readable via `order-detail` (order number + email or `X-Session-ID`). See section 4.
   - A welcome email ("account_created" template, if enabled) is sent. A mail failure does not fail the request.
   - After a successful registration, call `POST /api/web/cart/transfer` (section 5).
 - **Source:** `AuthController@register` (`app/Http/Controllers/api/AuthController.php:1272`). Duplicate handling: `duplicateRegistrationResponse` (:1785). Resources: `UserResource`, `CustomerResource`.
@@ -716,8 +724,8 @@ The cart and checkout-form endpoints store the header **as sent**, while place-o
 ```
 | field | type | required | notes |
 |---|---|---|---|
-| email | email | yes | Matched exactly against tenant `users.email` with `userRole = 2` and `store_id = current_store_id()` |
-| password | string | yes | |
+| email | string, email | yes | Matched exactly against tenant `users.email` with `userRole = 2` and `store_id = current_store_id()` |
+| password | string | yes | Any length (existing passwords may be shorter than 8) |
 
 - **Success response:** `200`
 ```json
@@ -732,10 +740,7 @@ The cart and checkout-form endpoints store the header **as sent**, while place-o
 ```
 `customer` can be `null` if the user has no linked customer row.
 
-**Alternative 200 response (2FA):** returned only if `users.two_factor_enabled` is true. See "2FA" below. In practice this path fails.
-```json
-{ "status": true, "two_factor_required": true, "two_factor_type": "email", "pending_token": "uuid", "message": "OTP sent to your email. Please verify to continue." }
-```
+There is no 2FA response for storefront customers: a `users.two_factor_enabled` flag on a customer is ignored (logged as a warning) and the normal 200 above is returned. See "2FA" below.
 
 - **Errors:**
 
@@ -746,21 +751,19 @@ The cart and checkout-form endpoints store the header **as sent**, while place-o
 | 403 | `{"status": false, "force_password_reset": true, "message": "Password reset is required. A reset link has been sent to your email."}` | The merchant set "force password reset". A reset email is sent automatically |
 | 422 | `A valid X-Store-Hash header is required.` / `Store ID could not be resolved.` | Defensive checks. Not reachable after the middleware |
 | 404 / 403 | `Invalid store.` / `The store is not active.` | Defensive checks. Not reachable (an inactive store gets 503 from the middleware) |
-| **500** | `{"status": false, "message": "Something went wrong during login."}` | Any exception, **including validation failures**. A missing or invalid email or password returns 500 with this message, not 422 |
+| 422 | `{"message": "The email field is required. (and 1 more error)", "errors": {"email": ["…"], "password": ["…"]}}` | Missing/invalid `email` or missing `password` (standard Laravel body, camelCase keys) |
+| 500 | `{"status": false, "message": "Something went wrong during login."}` | Unexpected exception |
 | 429 | throttle | |
 
 - **Frontend notes:**
-  - **One active session per customer.** Each login deletes the customer's earlier `customerToken`/`customer_login` tokens, so logging in on a second device signs out the first. The other device's next authenticated call gets 401.
+  - **One active session per customer.** Each login deletes the customer's earlier `customerToken`/`customer_login`/`auth_token` (registration) tokens, so logging in on a second device signs out the first. The other device's next authenticated call gets 401.
   - The token expires after 24 h (`expireAt`). There is no refresh endpoint. Log in again.
-  - Validate email and password on the client: the server returns 500 for bad input.
+  - Show field errors from `errors` on 422.
   - After login, call `POST /api/web/cart/transfer` with the old guest `X-Session-ID` (section 5).
 - **Source:** `AuthController@customerLogin` (`AuthController.php:2994`), `TwoFactorService`, `TenantDatabaseManager`.
 
 ##### 2FA for customers (`POST /api/2fa/verify`, `POST /api/2fa/resend-otp`)
-The customer login code has a 2FA branch, but it **cannot complete for storefront customers**:
-- `TwoFactorService::sendEmailOtp()` and `storePendingLogin()` are type-hinted to `CentralUser`, but `customerLogin` passes a tenant `App\Models\User`. When `two_factor_enabled` is true, this raises a `TypeError`, which returns **500 "Something went wrong during login."**
-- `/api/2fa/verify` and `/api/2fa/resend-otp` have no `store.hash`/`tenant.database` middleware and look the user up as a `CentralUser`, so they cannot resolve a customer.
-- The 2FA enable/setup routes (`/api/2fa/enable/email`, etc.) are not tenant-scoped either, so a storefront customer has no supported way to turn 2FA on.
+**Customer 2FA is not supported.** `customerLogin` no longer enters a 2FA branch (it used to pass a tenant `User` to `TwoFactorService`, typed for `CentralUser`, which returned 500). A customer's `two_factor_enabled` flag is ignored and login returns a token. The `/api/2fa/*` routes remain dashboard-only (central users; no store middleware), and there is no tenant-scoped way to enable 2FA for a customer. Enabling customer 2FA is a product decision (tenant-aware pending token, store-scoped verify/resend routes, enable/disable UI).
 
 **Do not build a customer OTP screen.** For reference, `resend-otp` takes `{"pending_token": "…"}` and returns `200 {"status": true, "message": "OTP has been resent to your email."}`, `401 "Session expired or invalid token. Please login again."`, or `422 "Resend OTP is only available for email type."`.
 
@@ -777,10 +780,11 @@ The customer login code has a 2FA branch, but it **cannot complete for storefron
 {
   "status": true,
   "message": "Already existed",
-  "store": { "id": 7, "name": "My Store", "store_hash": "store-a1b2c3d4e5f6", "legacy_store_id": 2, "base_url": "…", "provisioning_status": "active", "tenant_database": "…", "db_host": "…", "db_username": "…", "db_password_encrypted": "…", "db_port": 3306, "…": "every column of the central stores row" },
+  "store": { "id": 7, "legacy_store_id": 2, "user_id": 3, "name": "My Store", "store_hash": "store-a1b2c3d4e5f6", "base_url": "…", "store_address": null, "store_address_full": null, "address_type": null, "email": null, "phone": null, "created_at": "…", "updated_at": "…", "storeId": 2, "legacyStoreId": 2, "storeHash": "store-a1b2c3d4e5f6", "baseUrl": "…", "storeAddress": null, "storeAddressFull": null, "addressType": null, "createdAt": "…", "updatedAt": "…" },
   "customer": { "…": "CustomerResource or null" }
 }
 ```
+`store` is a whitelist of storefront-safe registry fields (existing snake_case keys kept, camelCase aliases added). `id` is still the **central** id; use `storeId` (= `legacy_store_id ?? id`) as the operational id. `tenant_database`, `provisioning_status`, `db_host`, `db_port`, `db_username`, `db_password_encrypted` and the `stripe_*` columns are no longer returned.
 - **Errors:**
 
 | status | message | when |
@@ -789,7 +793,7 @@ The customer login code has a 2FA branch, but it **cannot complete for storefron
 | 422 / 404 / 403 | `A valid X-Store-Hash header is required.` / `Invalid store.` / `The store is not active.` / `Store ID could not be resolved.` | Defensive checks. Effectively unreachable after the middleware |
 | 500 | `{"status": false, "message": "Something went wrong during token check."}` | Exception |
 
-- **Frontend notes:** Use this on app load to decide whether the user is signed in. On `401`, clear the token and treat the user as a guest. Do **not** rely on `store`: it is the raw registry row (see caveats).
+- **Frontend notes:** Use this on app load to decide whether the user is signed in. On `401`, clear the token and treat the user as a guest. A token revoked by a later login, a logout, a password reset or a password change also gets `401`.
 - **Source:** `AuthController@checkCustomerToken` (`AuthController.php:3220`).
 
 ---
@@ -801,13 +805,13 @@ The customer login code has a 2FA branch, but it **cannot complete for storefron
 - **Query parameters / Request body:** None
 - **Success response:** `200 {"status": true, "message": "Customer logout successful"}`
 - **Errors:** `401 {"message": "Unauthenticated."}` (middleware) or `401 {"status": false, "message": "Unauthenticated"}`. `500 {"status": false, "message": "Customer logout failed"}`.
-- **Frontend notes:** Deletes only the token used for the request. After logout, start or continue a guest `X-Session-ID`. The customer's server-side cart stays with the account.
+- **Frontend notes:** Deletes only the token used for the request, whatever its kind (login `customerToken`, registration `auth_token`, `customer_login`). After logout, start or continue a guest `X-Session-ID`. The customer's server-side cart stays with the account.
 - **Source:** `AuthController@customerLogout` (`AuthController.php:5371`).
 
 #### POST /api/user/logout
 - **Purpose:** Deletes the current token. The route is commented as "Customer logout" and uses `store.hash` + `tenant.database` + `auth:sanctum`, so it works for customer tokens. It behaves exactly like `/api/web/customer/logout`, but the success message is `"Logout successful"` and the 500 message is `"Logout failed"`.
 - **Auth:** Bearer required. **Headers:** `X-Store-Hash`, `Authorization`.
-- **Frontend notes:** Use `/api/web/customer/logout` as the canonical storefront logout. This route is a duplicate.
+- **Frontend notes:** Use `/api/web/customer/logout` as the canonical storefront logout. This route is kept for backward compatibility and revokes the same token (including a registration `auth_token`).
 - **Source:** `AuthController@logout` (`AuthController.php:5306`).
 
 ---
@@ -838,7 +842,7 @@ The customer login code has a 2FA branch, but it **cannot complete for storefron
 ```
 | field | type | required | notes |
 |---|---|---|---|
-| email | email | yes | Must exist in tenant `users.email` (`exists:users,email`, not store-scoped) |
+| email | string, email | yes | Matched against this store's customers (`store_id = current_store_id()`, `userRole 2`). Not checked for existence during validation |
 | token | string | yes | From the link |
 | password | string ≥8 | yes | No confirmation field is needed. The server copies `password` into `password_confirmation` |
 
@@ -847,12 +851,12 @@ The customer login code has a 2FA branch, but it **cannot complete for storefron
 
 | status | message | when |
 |---|---|---|
-| 400 | `{"status": false, "message": "This password reset token is invalid."}` | Wrong or expired token |
-| 400 | `"We can't find a user with that email address."` / `"Please wait before retrying."` | Broker statuses |
-| **500** | `{"status": false, "message": "<validation text>"}`, e.g. `"The selected email is invalid."`, `"The password field must be at least 8 characters."` | **Validation failures return 500** (`catch (\Exception)`) with the first validation message |
+| 400 | `{"status": false, "message": "This password reset token is invalid."}` | Wrong or expired token **or** unknown email (identical answer: no account enumeration) |
+| 422 | `{"message": "…", "errors": {"email"\|"token"\|"password": ["…"]}}` | Missing/invalid field, password shorter than 8 (standard Laravel body) |
+| 500 | `{"status": false, "message": "Something went wrong while resetting the password."}` | Unexpected exception (no internal message). A failing confirmation email does not fail a completed reset |
 | 429 | throttle | |
 
-- **Frontend notes:** On success **every token of this user is revoked**, so all devices are logged out. The `force_password_reset` flag is cleared, and a confirmation email is sent if the store's template is enabled. Send the user to login next. Reset requires at least 8 characters while registration accepts 6, so enforce 8 in the reset form.
+- **Frontend notes:** On success **every token of this user is revoked**, so all devices are logged out. The `force_password_reset` flag is cleared, and a confirmation email is sent if the store's template is enabled. Send the user to login next. All new customer passwords need at least 8 characters.
 - **Source:** `AuthController@resetPassword` (`AuthController.php:5245`).
 
 ---
@@ -895,11 +899,11 @@ The customer login code has a 2FA branch, but it **cannot complete for storefron
 | field | type | required | notes |
 |---|---|---|---|
 | firstName, lastName | string ≤255 | no | |
-| email | email | no | Unique in tenant `users` (not store-scoped). Updates **`users.email` only** |
+| email | email | no | Unique in tenant `users` (not store-scoped). Updates `users.email` **and `customers.email`** |
 | phone | string ≤20 | no | |
 | companyName | string ≤255 | no | |
-| password | string | no | Requires `password_confirmation` (**snake_case**, from Laravel's `confirmed` rule) and `currentPassword` |
-| currentPassword | string ≥7 | when `password` is sent | |
+| password | string ≥8 | no | Requires `password_confirmation` (**snake_case**, from Laravel's `confirmed` rule) and `currentPassword` |
+| currentPassword | string | when `password` is sent | Only verified against the stored password; no length rule (older 6–7 character passwords work) |
 
 - **Success response:** `200 {"status": true, "message": "Account updated successfully.", "customer": { …CustomerResource… }}`
 - **Errors:**
@@ -912,12 +916,12 @@ The customer login code has a 2FA branch, but it **cannot complete for storefron
 | 401 | `{"message": "Unauthenticated."}` / `{"status": false, "message": "User not authenticated."}` | |
 | 500 | `{"error": "<message>"}` | Exception |
 
-- **Frontend notes:** An "Account Settings Edited" email goes to the **previous** email when something changed and the template is enabled. Changing the password does **not** revoke other tokens.
+- **Frontend notes:** An "Account Settings Edited" email goes to the **previous** email when something changed and the template is enabled. Changing the password **revokes the customer's other tokens** (other devices get 401); the token used for the request stays valid.
 - **Source:** `Admin\CustomerController@updateAccount` (`app/Http/Controllers/api/Admin/CustomerController.php:846`).
 
 #### PUT /api/web/customers/update-customer/{id}
 - **Purpose:** Update the signed-in customer's own record (shared with the dashboard update). This is an alternative to account-settings and can also edit addresses.
-- **Auth:** Bearer required. `{id}` must equal the token user's `customer_id`.
+- **Auth:** Bearer required. `{id}` must equal the token user's `customer_id`, and the token user must belong to this store (`users.store_id = current_store_id()`).
 - **Headers:** `X-Store-Hash`, `Authorization`, `Content-Type: application/json`, `Accept: application/json`.
 - **Path:** `id`: customer id (`CustomerResource.id`).
 - **Request body:**
@@ -926,21 +930,22 @@ The customer login code has a 2FA branch, but it **cannot complete for storefron
   "firstName": "Ada", "lastName": "King", "email": "ada.king@example.com", "phone": "+1 555 0101",
   "companyName": "AE Ltd", "country": "US", "state": "IL", "address": "12 Main St",
   "receiveReviewEmails": true, "analytics": "1", "functional": "1", "targeting": "0",
-  "password": "newSecret1", "password_confirmation": "newSecret1",
+  "currentPassword": "secret12", "password": "newSecret1", "password_confirmation": "newSecret1",
   "addresses": [ { "id": 5, "addressLine1": "12 Main St", "addressLine2": null, "city": "Springfield", "state": "IL", "zip": "62701", "country": "US" } ]
 }
 ```
 | field | type | required | notes |
 |---|---|---|---|
 | firstName, lastName | string ≤255 | no (`sometimes`) | |
-| email | email | no | Checkout matching trims and case-folds email. The consolidated tenant schema has a non-unique email index; guest checkout reuses customers under a tenant/store/email lock. Account registration also copies the email to `users.email`. |
+| email | email | no | Unique among this store's `customers`. Also copied to `users.email` |
 | phone | string ≤20 | no | |
 | companyName | string ≤255 | no | |
 | country, state | string ≤100 | no | |
 | address | string ≤255 | no | Sets `customers.address` and overwrites `address_line_1` of the **first** saved address, or creates one |
 | receiveReviewEmails | boolean | no | |
 | analytics, functional, targeting | string ≤255 | no | Cookie-consent flags |
-| password | string | no | Needs `password_confirmation`. **No current-password check** |
+| password | string ≥8 | no | Needs `password_confirmation` and (storefront) `currentPassword`. On success the customer's other tokens are revoked; the current one stays valid |
+| currentPassword | string | when `password` is sent (storefront) | Verified against the stored password (no length rule). Ignored on the dashboard route |
 | addresses[] | array | no | Each item: `addressLine1` required; `id` updates an existing address (must exist in `customer_addresses`, ownership checked through the relation); without `id` a new address is created. Only line1/line2/city/state/zip/country are written (no name, phone, type or default) |
 | storeCredit, customerGroup, forcePasswordReset, taxExemptCode, notes | — | — | **Stripped** on storefront requests |
 
@@ -949,8 +954,9 @@ The customer login code has a 2FA branch, but it **cannot complete for storefron
 
 | status | body | when |
 |---|---|---|
-| 403 | `{"status": false, "message": "You can only update your own account."}` | `{id}` is not the shopper's `customer_id` |
-| 422 | `{"errors": {…}}` | Validation |
+| 403 | `{"status": false, "message": "You can only update your own account."}` | `{id}` is not the shopper's `customer_id`, the shopper has no customer, or the shopper belongs to another store |
+| 403 | `{"status": false, "message": "Current password is incorrect."}` | `password` sent with a wrong `currentPassword` (nothing is saved) |
+| 422 | `{"errors": {…}}` | Validation (e.g. `errors.currentPassword` when `password` is sent without it; `errors.password` when shorter than 8) |
 | 400 | `{"status": false, "message": "Store not selected or token invalid."}` | Defensive |
 | 500 | `{"error": "<message>"}` | Exception |
 
@@ -961,10 +967,10 @@ The customer login code has a 2FA branch, but it **cannot complete for storefron
 - **Auth:** Bearer required. **Headers:** `X-Store-Hash`, `Authorization`.
 - **Success response:** `200`
 ```json
-{ "status": true, "addresses": [ { "addressId": 5, "addressLine1": "12 Main St", "addressLine2": null, "city": "Springfield", "country": "US", "state": "IL", "zip": "62701", "customerName": "Ada Lovelace" } ] }
+{ "status": true, "addresses": [ { "addressId": 5, "addressLine1": "12 Main St", "addressLine2": null, "city": "Springfield", "country": "US", "state": "IL", "zip": "62701", "customerName": "Ada Lovelace", "id": 5, "firstName": "Ada", "lastName": "Lovelace", "companyName": null, "phoneNumber": "+1 555 0100", "isDefault": true, "addressType": "Residential" } ] }
 ```
 - **Errors:** `401 {"status": false, "message": "User not authenticated or customer not found."}` (also when the user has no customer row). `500 {"status": false, "error": "…"}`.
-- **Frontend notes:** This reads the same `customer_addresses` table as `/customer-address/list`, but the shape is reduced: no names, phone, `isDefault` or `type`, and `customerName` is the account name, not the address name. Prefer `/customer-address/list` for checkout address pickers.
+- **Frontend notes:** Reads the same `customer_addresses` table as `/customer-address/list`. `addressId` = `id`. `customerName` is the **account** holder's name; the address's own name is `firstName`/`lastName`. `addressType` is Residential/Commercial (the same value as `type` in customer-address store/update). The added keys (`id`…`addressType`) use the same names as `customer-address/list`.
 - **Source:** `Admin\CustomerController@getMyAddresses` (`CustomerController.php:1680`).
 
 ---
@@ -973,18 +979,20 @@ The customer login code has a 2FA branch, but it **cannot complete for storefron
 - **Purpose:** The signed-in customer's address book, newest first.
 - **Auth:** Bearer required. **Headers:** `X-Store-Hash`, `Authorization`, `Accept: application/json`.
 - **Query parameters:** None for customers. `customer_id` is honoured only when the token user's `userRole !== 2`.
-- **Success response:** `200`. **All keys are snake_case:**
+- **Success response:** `200`. The legacy snake_case keys are kept and camelCase keys are added to each item; the list is returned under both `customer_addresses` and `customerAddresses` (same array):
 ```json
 {
   "status": true,
   "data": {
     "customer_addresses": [
-      { "type": "customer_address", "id": 5, "store_id": 2, "customer_id": 88, "first_name": "Ada", "last_name": "Lovelace", "company_name": null, "phone_number": "+1 555 0100", "address_line_1": "12 Main St", "address_line_2": null, "city": "Springfield", "state": "IL", "zip": "62701", "country": "US", "address_type": "Residential", "is_default": true, "created_at": "2026-12-05 10:15:00", "updated_at": "2026-12-05 10:15:00" }
-    ]
+      { "type": "customer_address", "id": 5, "store_id": 2, "customer_id": 88, "first_name": "Ada", "last_name": "Lovelace", "company_name": null, "phone_number": "+1 555 0100", "address_line_1": "12 Main St", "address_line_2": null, "city": "Springfield", "state": "IL", "zip": "62701", "country": "US", "address_type": "Residential", "is_default": true, "created_at": "2026-12-05 10:15:00", "updated_at": "2026-12-05 10:15:00",
+        "recordType": "customer_address", "storeId": 2, "customerId": 88, "firstName": "Ada", "lastName": "Lovelace", "companyName": null, "phoneNumber": "+1 555 0100", "addressLine1": "12 Main St", "addressLine2": null, "addressType": "Residential", "isDefault": true, "createdAt": "2026-12-05 10:15:00", "updatedAt": "2026-12-05 10:15:00" }
+    ],
+    "customerAddresses": [ "…same items…" ]
   }
 }
 ```
-Here `type` is always the constant `"customer_address"`. The Residential/Commercial value is in **`address_type`**.
+Meanings: `type` / `recordType` are always the constant `"customer_address"` (record kind). Residential/Commercial is **`addressType`** (= legacy `address_type`, = `type` in store/update). `type` cannot be changed here without breaking clients, so prefer `addressType`.
 - **Errors:** `400 {"status": false, "message": "Store not selected or token invalid."}` (defensive), `401 {"message": "Unauthenticated."}`.
 - **Source:** `Web\CustomerAddressController@index` (`app/Http/Controllers/api/Web/CustomerAddressController.php`).
 
@@ -1040,9 +1048,9 @@ Duplicate case: all fields match after case-insensitive comparison with trimmed 
 
 `OrderController@store` (place-order, around `OrderController.php:5335`):
 1. **Signed in (Bearer):** the order gets the token user's `user_id` and that user's customer. If the user has no customer row, one is created from the checkout data and linked. `orders.session_id` is `null`. The order appears in `my-orders`.
-2. **Guest checkout:** a guest is never attached to a registered account by email alone. The backend normalizes the email (trim and case-fold), then under a tenant-scoped lock reuses the oldest matching customer not linked to a tenant user; otherwise it creates a guest customer. Reused customer details are not overwritten. The order keeps `user_id = null`, `user_type = "guest"`, and the normalized `X-Session-ID`. A matching registered account does not grant account access; if its customer is linked to a tenant user, the guest gets a separate guest customer.
-3. **Guest retries and subsequent orders:** PaymentIntent retries, Checkout Session browser/webhook completion, and offline order retries use the same `OrderController@store` customer resolution. Idempotent retries return the original order; a later order with the same email/store reuses the existing unlinked guest customer. Historical duplicate customer rows are not merged or deleted; the oldest matching unlinked row is used for new orders.
-4. **A guest registers later** (`POST /api/user/register` with the same email): the backend takes the **first** guest `customers` row with that email, converts it, and moves that row's guest orders to the new user. Guest orders linked to *other* guest rows (later guest checkouts with the same email) are **not** linked. Guests always look orders up via `GET /api/web/orders/order-detail?orderId=<order_number>&email=…` (or with `X-Session-ID`). Signed-in users only see orders whose `user_id` is theirs.
+2. **Guest whose checkout `email` matches a registered customer of this store:** (place-order fix, `GuestCheckoutCustomerResolver`) the order stays a **guest** order; it is not attached to the account and does not appear in that account's history.
+3. **Guest checkout:** the oldest unlinked `customers` row for this store + normalized email is reused (created with `user_type = "guest"` when none exists); an account's customer is never reused. The order has `user_id = null`, `user_type = "guest"` and `session_id` = the normalized `X-Session-ID`. After payment succeeds, if the store's `guest_account_created` template is enabled, a "create your account" email is sent with a link to `{base_url}/auth/signup`. The storefront needs that route.
+4. **A guest registers later** (`POST /api/user/register` with the same email): registration creates a **new** customer for the account and does **not** claim guest checkouts (the email is unverified; claiming them would expose a person's guest orders to anyone registering with their address). The guest customer row and its orders stay guest. Linking past guest orders to an account requires email verification first (business decision). Guests always look orders up via `GET /api/web/orders/order-detail?orderId=<order_number>&email=…` (or with `X-Session-ID`). Signed-in users only see orders whose `user_id` is theirs.
 
 ---
 
@@ -1072,27 +1080,28 @@ Duplicate case: all fields match after case-insensitive comparison with trimmed 
 
 #### Mismatches / caveats
 
-1. **Security: `check-token` returns the raw central `stores` row**, including `db_host`, `db_username`, `db_password_encrypted`, `db_port`, `tenant_database` and `provisioning_status`. It is `current_store_registry()` (a `DB::table` stdClass, so `Store::$hidden` does not apply). The frontend must not depend on it, and the backend should switch to `StoreResource`.
-2. **Customer 2FA is broken or not wired:** `customerLogin` passes a tenant `User` to `TwoFactorService` methods typed for `CentralUser`, causing a TypeError and 500. The `/api/2fa/*` routes have no tenant middleware and resolve `CentralUser` only. Effectively, customers have no 2FA.
-3. **Validation errors return 500** in `customer-login` (generic "Something went wrong during login.") and in `reset-password` (500 with the validation text). Other endpoints return 422.
-4. **Three different validation error shapes:** `{"status": false, "message": "Validation errors", "errors"}` (register), `{"status": false, "errors"}` (forgot-password), `{"errors"}` (account-settings, update-customer), and Laravel's default `{"message", "errors"}` (address store/update, place-order sessionId).
-5. **Envelope inconsistency:** middleware errors use `success`, controllers use `status`. Some 500s use `error` instead of `message`.
-6. Unreachable controller branches: `register` 409 "The store is not active.", `customerLogin`/`checkCustomerToken` 403 "The store is not active." and 404 "Invalid store.". The middleware returns **503 "Tenant database is not available."** first. `register` also reads `store_hash`/`storeHash` headers, which never takes effect.
-7. Customer registration requires `legacy_store_id` (422 otherwise), but `current_store_id()` falls back to the central id for stores without one. Customers cannot self-register on such stores.
-8. **Mixed key casing:** `customer-address/list` returns snake_case (`address_line_1`, `is_default`, `address_type`), while store/update return camelCase. `my-addresses` uses a third shape (`addressId`, `customerName`). In `list`, `type` means the record type and `address_type` means Residential/Commercial. In store/update, `type` means Residential/Commercial. `UserResource` mixes `is_owner`/`created_at` with camelCase. `StoreResource` has `user_id`. The register response `store` is a raw snake_case model. Password confirmation must be `password_confirmation` (snake_case).
-9. `CustomerResource` omits `city` and `zip`, although registration and checkout store them on `customers`.
-10. Registration field `suburb` is the city. There is no `city` alias. Registration does not create a `customer_addresses` row, so a new customer's address book is empty even when address fields were sent.
-11. **Password policy is inconsistent:** register needs at least 6 characters, reset-password at least 8, account-settings has no minimum for the new password but requires `currentPassword` of at least 7 characters. A customer whose password is 6 characters long cannot change it via account-settings (422 on `currentPassword`).
-12. `account-settings` email change updates `users.email` but **not** `customers.email`. Its uniqueness check is on all tenant `users`, not store-scoped. `update-customer` updates both. `update-customer` lets a signed-in shopper change the password **without the current password**. Neither endpoint revokes other sessions after a password change, whereas reset-password revokes all.
-13. `reset-password` uses `exists:users,email`, which is not store-scoped and reveals whether an email exists in the tenant DB (account enumeration). Forgot-password deliberately avoids this.
-14. Single-session login revokes only `customerToken`/`customer_login` tokens. The `auth_token` issued at registration stays valid for its 24 h.
-15. `expireAt` format differs: `Y-m-d H:i:s` (register, login) versus ISO-8601 (customer-profile, when the token has `expires_at`).
-16. **Guest order linking:** guest checkout does not resolve a registered customer by email. It reuses the oldest unlinked tenant customer for that normalized email/store, and leaves linked account customers untouched. Historical duplicate rows are preserved.
-17. `X-Session-ID` is normalized (quotes and whitespace stripped) only in place-order and order-detail. Cart and checkout-form use the raw value. `OrderController@show`/`showByOrderId` fall back to `session()->getId()` when the header is absent.
-18. `customer-address/update` cannot clear nullable fields (`isset()` skips `null`). Deleting the default address leaves no default.
-19. Cart transfer adds quantities without stock or limit checks.
-20. `POST /api/user/logout` duplicates `/api/web/customer/logout` (different messages).
-21. Not determined from code: whether the tenant `users` table actually contains the `two_factor_*` columns for every tenant (this affects only whether item 2 can trigger).
+1. **Fixed.** `check-token` (and the `register` response) no longer return the raw registry row: `store` is a whitelist of storefront-safe fields plus camelCase aliases; DB credentials, `tenant_database`, `provisioning_status` and `stripe_*` are not returned.
+2. **Fixed (login) / Requires decision (enabling customer 2FA).** `customerLogin` no longer calls `TwoFactorService` (no more TypeError 500); a customer's 2FA flag is ignored. Real customer 2FA needs tenant-aware pending tokens, store-scoped `/2fa` routes and an enable UI: product decision.
+3. **Fixed.** `customer-login` and `reset-password` validation failures return 422 with the standard `{message, errors}` body.
+4. **Not changed (out of this fix's scope).** register `{status, message, errors}`, forgot-password `{status, errors}`, account-settings/update-customer `{errors}` keep their existing shapes (changing them is a contract change); login/reset now use Laravel's `{message, errors}`.
+5. **Not changed (out of scope).** `success` (middleware) vs `status` (controllers); account-settings/update-customer 500 still use `error`. reset-password's 500 no longer leaks the exception message.
+6. **Not changed (out of scope).** Unreachable defensive branches remain; they are harmless.
+7. **Requires decision.** Customer registration still requires `legacy_store_id`; whether stores without one should accept customers is a product/tenancy decision.
+8. **Partly fixed.** `customer-address/list` items now also carry camelCase keys (`addressLine1`, `isDefault`, `addressType`, `recordType`…) and `data.customerAddresses`; `my-addresses` gained `id`, `firstName`, `lastName`, `companyName`, `phoneNumber`, `isDefault`, `addressType`; register/check-token `store` gained camelCase aliases. Old keys are kept, so `type` still means the record kind in `list`. `UserResource`/`StoreResource` casing and `password_confirmation` unchanged (contract).
+9. **Fixed.** `CustomerResource` now includes `city` and `zip`. (`Customer::$fillable` also gained `address_line_2`, `city`, `zip`: before, registration and checkout passed them to `create()` but they were silently dropped.)
+10. **Partly fixed.** `city` is accepted as an alias of `suburb`. Creating a `customer_addresses` row at registration was not added (requires decision: name/phone/default rules for that row).
+11. **Fixed.** Every new customer password needs at least 8 characters (register, reset, account-settings, update-customer). `currentPassword` is only verified, never length-checked, so customers with older 6–7 character passwords can still log in and change them.
+12. **Fixed.** account-settings updates `customers.email` too; update-customer requires `currentPassword` for a storefront password change and checks the shopper belongs to this store; a self-service password change revokes the customer's other tokens (current one kept). The account-settings uniqueness check is still tenant-wide on `users` (stricter than needed; unchanged).
+13. **Fixed.** `exists:users,email` removed; the reset is scoped to this store's customers; an unknown email returns the same 400 as a wrong token.
+14. **Fixed.** Login revokes earlier `customerToken`, `customer_login` and registration `auth_token` tokens.
+15. **Not changed (out of scope).** `expireAt` format still differs between login/register and customer-profile.
+16. **Fixed (place-order side by another change; registration side here).** Place-order reuses one unlinked guest customer per store + email and no longer attaches guest checkouts to an account by email. Registration no longer claims guest rows/orders by unverified email. **Requires decision:** linking past guest orders after email verification.
+17. **Not changed here** (session normalization belongs to the cart/checkout fixes).
+18. **Not changed (out of scope).**
+19. **Not changed (out of scope).**
+20. **Fixed (kept for compatibility).** Both logout routes stay and revoke the current token of any customer kind, including `auth_token`. `/api/web/customer/logout` is the canonical one.
+21. **Resolved.** The consolidated tenant schema defines all `two_factor_*` columns on `users`; with item 2 fixed, the flag no longer breaks login either way.
+22. **Fixed.** `api/*` errors are JSON even without `Accept: application/json` (401 instead of a redirect to a missing `login` route / 500; 422 JSON instead of a redirect).
 
 ### 8.2 Cart, checkout form, currencies, payment methods and shipping
 
@@ -1103,7 +1112,7 @@ Send `Accept: application/json` on every call. Several endpoints let Laravel's o
 #### Identity: guest vs signed-in (applies to cart, checkout form, shipping, coupons)
 
 - **Signed in:** send `Authorization: Bearer <token>`. The token always wins. When a valid token is present, `X-Session-ID` is ignored and rows are keyed by `user_id` (`CartController::resolveIdentity`, CartController.php:35).
-- **Guest:** send `X-Session-ID`. Rows are keyed by `session_id` with `user_id IS NULL`. The cart, checkout-form, saved-shipping-rate and coupon APIs store the header value **exactly as received**, quotes included, and do not normalize it. Send the same string on every call. Place-order normalizes the value (trims it and strips quotes), and the post-order cleanup matches both spellings (see "What is cleared after a successful order").
+- **Guest:** send `X-Session-ID`. Rows are keyed by `session_id` with `user_id IS NULL`. The cart, checkout-form, shipping-rates, saved-shipping-rate, coupon and cart-transfer APIs **normalize** the value (trim, strip surrounding quotes; `App\Support\GuestSession`), as place-order does, and store the normalized value. Rows saved earlier with the raw (quoted) value are still found: lookups match the normalized value, `"value"`, `'value'` and the header as received.
 - **Cart context (draft quotes):** a signed-in customer who loaded a merchant quote (`POST /api/web/cart/load-saved-quote`) has a current `quote_token` in `user_cart_contexts`. While a draft is active, every cart, checkout-form, shipping-rate and coupon endpoint works on **that draft's rows only** (`quote_token = token`, `isdraftcart = 1`). Otherwise they work on the normal cart (`quote_token` NULL/empty, `isdraftcart` 0/NULL). The frontend never sends the quote token to these endpoints. The server resolves it (`CartContextService::getCurrentQuoteToken`).
 - **Guest to customer:** `POST /api/web/cart/transfer` (Bearer + `X-Session-ID`) moves the guest's normal cart to the user. It is listed here for context only and is not detailed below.
 
@@ -1114,8 +1123,8 @@ This happens in `OrderController::store` (place-order), after the order is commi
 | Shopper | Cart rows | Saved shipping rate (`cart_shipping_rates`) | Checkout form |
 |---|---|---|---|
 | Guest | `GuestCheckoutCleanupService::clearGuestSession` soft-deletes the session's **normal** (non-draft) cart rows. For a Stripe Checkout Session order, only rows created before the session began are deleted, so items added later are kept. | Rows of that session whose `cart_ids` contain a deleted cart id are deleted. | All of the session's normal-context rows are deleted. |
-| Signed in, normal cart | The user's normal cart rows are soft-deleted and the context is reset to the normal cart. | **Not deleted.** It is invalidated the next time the cart changes. | The user's normal-context rows are deleted, plus the draft's rows when checking out a draft. |
-| Signed in, draft | The draft's cart rows (`quote_token`, `isdraftcart = 1`) are deleted and the context is reset to the normal cart. | Not deleted | Normal-context rows and the draft's rows are deleted. |
+| Signed in, normal cart | The user's normal cart rows are soft-deleted and the context is reset to the normal cart. | Deleted by `CartContextService::clearSavedShippingRate($storeId, $user, null)` once place-order calls it (coordinator wiring in `OrderController::store`; until then not deleted, invalidated by the next cart change). | The user's normal-context rows are deleted, plus the draft's rows when checking out a draft. |
+| Signed in, draft | The draft's cart rows (`quote_token`, `isdraftcart = 1`) are deleted and the context is reset to the normal cart. | Same method with the draft's quote token (only that draft's rate), once wired. | Normal-context rows and the draft's rows are deleted. |
 
 The guest session is matched by its normalized value, `"value"`, `'value'`, and the header value exactly as received (`GuestCheckoutCleanupService::sessionValues`).
 
@@ -1215,9 +1224,11 @@ Cart rows hold only `product_id` and `quantity`. The cart has **no currency**. P
 | 422 | `Minimum purchase quantity for this product is N.` | `quantity` is below `min_purchase_quantity`. This checks the request quantity, not the cart total. |
 | 422 | `Maximum purchase quantity for this product is N.` | `quantity` is above `max_purchase_quantity`. This checks the request quantity, not the cart total. |
 | 422 | `Only N item(s) available in stock.` | Only checked when both min and max are 0: existing quantity + `quantity` > `current_stock`. |
+| 422 | `This product is call for price.` | `purchasability_status` is not `available` (NULL included), or price ≤ 0. |
+| 422 | `This product is not available for purchase.` | `allow_purchase` is false. |
 | 500 | `Failed to add item to cart.` + `error` | Any other exception. |
 
-- **Frontend notes:** This endpoint does **not** check `visible_on_storefront`, `purchasability_status`, price > 0 or `allow_purchase` (add-by-sku does). The product lookup is not scoped to the store. Place-order rejects a product that is not the store's, so hide "add to cart" for call-for-price or non-purchasable products in the UI. The saved shipping rate is deleted after the item is added.
+- **Frontend notes:** Same product checks as add-by-sku: the product must belong to this store and be `visible_on_storefront` (otherwise 404 `Product not found.`), and pass the call-for-price and `allow_purchase` checks. The saved shipping rate is deleted after the item is added.
 - **Source:** `CartController@storeCart` (CartController.php:1370).
 
 #### POST /api/web/cart/add-by-sku
@@ -1279,9 +1290,11 @@ Cart rows hold only `product_id` and `quantity`. The cart has **no currency**. P
 | 404 | `Cart item not found` | The row is not in the shopper's current cart context. |
 | 404 | `Product not found.` | The product was deleted or is not this store's. |
 | 422 | min / max messages | Same as add-cart. |
-| **500** | `Failed to update cart item` + `error` (for example `"The quantity field must be at least 1."`) | **Validation errors become 500 here.** `ValidationException` is caught by the generic `catch (Exception)`. |
+| 422 | `{"status":false,"message":"Validation failed.","errors":{"quantity":[...]}}` | `quantity` missing or < 1 (was 500 before the fix). |
+| 422 | `Only N item(s) available in stock.` | Same stock rule as add-cart (min and max both 0): the new quantity > `current_stock`. |
+| 500 | `Failed to update cart item` + `error` | Any other exception. |
 
-- **Frontend notes:** There is **no stock check** on update (add-cart has one). Validate quantity ≥ 1 on the client. For a draft, the server also updates the draft line quantity and re-syncs the draft order. The saved shipping rate is deleted.
+- **Frontend notes:** For a draft, the server also updates the draft line quantity and re-syncs the draft order. The saved shipping rate is deleted.
 - **Source:** `CartController@updateCart` (CartController.php:1707).
 
 #### DELETE /api/web/cart/delete/{id}
@@ -1311,7 +1324,7 @@ Cart rows hold only `product_id` and `quantity`. The cart has **no currency**. P
 - **Request body:** None.
 - **Success response:** `200`
 ```json
-{ "status": true, "message": "Cart cleared successfully.", "data": { "deleted_items": 3 } }
+{ "status": true, "message": "Cart cleared successfully.", "data": { "deleted_items": 3, "deletedItems": 3 } }
 ```
 If the cart is already empty: `200` `{ "status": true, "message": "Cart is already empty." }`, with no `data`.
 - **Errors:**
@@ -1322,7 +1335,7 @@ If the cart is already empty: `200` `{ "status": true, "message": "Cart is alrea
 | 422 | `X-Session-ID header required for guest users.` | |
 | 500 | `Failed to clear cart.` + `error` | |
 
-- **Frontend notes:** `deleted_items` is snake_case. The saved shipping rate of the context is deleted. Clearing a draft cart deletes the draft order and resets the context.
+- **Frontend notes:** `deletedItems` is the camelCase alias of `deleted_items` (both returned). The saved shipping rate of the context is deleted. Clearing a draft cart deletes the draft order and resets the context.
 - **Source:** `CartController@clearCart` (CartController.php:1052).
 
 #### POST /api/web/cart/add/shipping-by-rate
@@ -1381,11 +1394,14 @@ If the cart is already empty: `200` `{ "status": true, "message": "Cart is alrea
       "total_charge": 8,
       "currency": "USD",
       "chargeTotal": 8,
-      "chargeCurrency": "USD"
-    }
+      "chargeCurrency": "USD",
+      "methodId": 33, "serviceType": "flat_rate", "methodType": "flat_rate", "totalCharge": 8
+    },
+    "methodId": 33
   }
 }
 ```
+  - `methodId` (top level and in `rate`), `serviceType`, `methodType` and `totalCharge` are camelCase aliases; the snake_case keys are kept.
   - `rate.currency`, `rate.chargeTotal` and `rate.chargeCurrency` are present only when the tenant has the currency columns **and** the row has a `currency`.
   - For a display-only currency, `total_charge` and `currency` are the display amount and code, and `chargeTotal` and `chargeCurrency` are the amount actually charged.
   - `method_id` is `null` for rows saved before the column existed.
@@ -1402,7 +1418,7 @@ If the cart is already empty: `200` `{ "status": true, "message": "Cart is alrea
 | 422 | `{"status":false,"message":"..."}`, one of: `A valid server-resolved shipping method is required.`, `A destination country is required to verify shipping.`, `Shipping rates could not be converted to the selected currency.`, `Shipping is unavailable for this destination and order.`, `The selected shipping method is not available for this destination.`, `Invalid product allocation for shipping quote.`, `A checkout product is unavailable for shipping quote.` | The re-quote failed (`CheckoutShippingQuoteService` or `ShippingPackageBuilder`). |
 | 500 | `Failed to save shipping rate` + `error` | |
 
-- **Frontend notes:** This record is for **restoring the UI only**. Order-calculate and place-order do not read it. They require `methodId`, `serviceType` and `destination` in their own request and re-quote. Each context has one saved rate: a new save replaces the previous one. For a draft, the server also writes the shipping cost (in the store default currency) to the draft order.
+- **Frontend notes:** This record is for **restoring the UI only** (by design: checkout stays server-quoted). Order-calculate and place-order do not read it. They require `methodId`, `serviceType` and `destination` in their own request and re-quote. Each context has one saved rate: a new save replaces the previous one. For a draft, the server also writes the shipping cost (in the store default currency) to the draft order.
 - **Source:** `CartController@saveShippingRate` (CartController.php:2439), `CheckoutShippingQuoteService::quote`, `ShippingDisplayCurrency`, `ShippingPackageBuilder`.
 
 #### GET /api/web/cart/get/shipping-by-rate
@@ -1447,7 +1463,7 @@ These endpoints store the shopper's in-progress billing and shipping form so it 
 - **Headers:** `X-Store-Hash`, and `Authorization` or `X-Session-ID`.
 - **Query parameters:** None.
 - **Request body:** None.
-- **Success response:** `200`. `data` is the raw `CheckoutFormData` model (snake_case columns), or `null`.
+- **Success response:** `200`. `data` is the `CheckoutFormData` columns (snake_case) plus a camelCase alias of each top-level key (`storeId`, `userId`, `sessionId`, `quoteToken`, `billingFormData`, `shippingFormData`, `createdAt`, `updatedAt`), or `null`. The saved form JSON is returned exactly as sent; `session_id` is now the normalized value.
 ```json
 {
   "status": true,
@@ -1498,10 +1514,10 @@ These endpoints store the shopper's in-progress billing and shipping form so it 
 | status | message / body | when |
 |---|---|---|
 | 400 | `Store not selected or token invalid.` | |
-| 422 | Laravel default `{"message":"...","errors":{"billingFormData":[...]}}` | A field is not an array. |
+| 422 | `{"status":false,"message":"Validation failed.","errors":{"billingFormData":[...]}}` | A field is not an array (JSON even without `Accept`). |
 | 422 | `Session ID is required for guest user.` | No identity. |
 
-- **Frontend notes:** Both fields are **replaced** on every save. A field you omit is saved as `null`, so always send both. Guests' rows are deleted after a successful order (see above).
+- **Frontend notes:** A guest row saved earlier under a quoted session is found and updated (to the normalized session). Both fields are **replaced** on every save. A field you omit is saved as `null`, so always send both. Guests' rows are deleted after a successful order (see above).
 - **Source:** `CheckoutFormDataController@store` (CheckoutFormDataController.php:22).
 
 ---
@@ -1538,37 +1554,27 @@ These endpoints store the shopper's in-progress billing and shipping form so it 
 - **Headers:** `X-Store-Hash`.
 - **Query parameters:** None.
 - **Request body:** None.
-- **Success response:** `200`. Each item uses the **dashboard** currency format (`formatCurrency`), not the smaller storefront format the other three endpoints use:
+- **Success response:** `200`. Each item is the **storefront currency object** (below) plus `enabled`, `autoUpdate` and `rateMode`:
 ```json
 {
   "status": true,
   "data": [
     {
-      "id": 2, "storeId": 4, "code": "USD", "name": "US Dollar", "symbol": "$",
-      "symbolLocation": "left", "decimalToken": ".", "thousandsToken": ",", "decimalPlaces": 2,
-      "exchangeRate": "1.000000", "isDefault": true, "isTransactional": true, "autoUpdate": false,
-      "defaultForCountries": ["US"], "enabled": true,
-      "createdAt": "2026-01-01T00:00:00.000000Z", "updatedAt": "2026-11-01T00:00:00.000000Z",
-      "isDisplayOnly": false, "rateMode": "base", "rateSource": "manual",
-      "rateUpdatedAt": null, "rateLastAttemptAt": null, "rateLastError": null
-    },
-    {
-      "id": 5, "storeId": 4, "code": "EUR", "name": "Euro", "symbol": "€",
-      "symbolLocation": "left", "decimalToken": ".", "thousandsToken": ",", "decimalPlaces": 2,
-      "exchangeRate": "0.920000", "isDefault": false, "isTransactional": false, "autoUpdate": true,
-      "defaultForCountries": ["DE", "FR"], "enabled": true,
-      "createdAt": "...", "updatedAt": "...",
-      "isDisplayOnly": true, "rateMode": "dynamic", "rateSource": "frankfurter",
-      "rateUpdatedAt": "2026-12-05T08:00:02.000000Z", "rateLastAttemptAt": "2026-12-05T08:00:02.000000Z", "rateLastError": null
+      "id": 5, "code": "EUR", "name": "Euro", "symbol": "€", "symbolLocation": "left",
+      "decimalToken": ".", "thousandsToken": ",", "decimalPlaces": 2,
+      "exchangeRate": "0.920000", "isDefault": false, "isTransactional": false, "isDisplayOnly": true,
+      "defaultForCountries": ["DE", "FR"], "rateUpdatedAt": "2026-12-05T08:00:02.000000Z",
+      "enabled": true, "autoUpdate": true, "rateMode": "dynamic"
     }
   ]
 }
 ```
-  - `exchangeRate` is a 6-decimal string (`decimal:6` cast).
+  - `exchangeRate` is a 6-decimal string; the default currency's is always `"1.000000"`.
   - `rateMode` is `base` (the default currency), `dynamic` (display-only with auto-update) or `static`.
-  - `defaultForCountries` may be `null` here. It is `[]` in the storefront format.
+  - `defaultForCountries` is `[]` when no country is mapped.
+  - No longer returned (internal): `storeId`, `rateSource`, `rateLastAttemptAt`, `rateLastError`, `createdAt`, `updatedAt`.
 - **Errors:** 400 `Missing store-id in headers.` when the store cannot be resolved.
-- **Frontend notes:** Use `exchangeRate` and `decimalPlaces` for display, or call `/currencies/convert`. This response includes internal tracking fields (`rateLastError`, `rateSource`, `storeId`). Do not rely on them.
+- **Frontend notes:** Use `exchangeRate` and `decimalPlaces` for display, or call `/currencies/convert`.
 - **Source:** `CurrencyController@allCurrencyWeb` (app/Http/Controllers/api/Admin/CurrencyController.php:253), `formatCurrency` (:46).
 
 ##### Storefront currency object (used by the three endpoints below)
@@ -1818,11 +1824,11 @@ When the dynamic-settings flag is off, Stripe stays listed with card only. Link 
 | destination.state | string | no | Send the state **code** (`CA` or `US-CA`) for state zones to match. |
 | destination.city | string | no | |
 | destination.postal_code | string | no | Alias `destination.postalCode`. Needed for ZIP zones and for FedEx. |
-| currency | string(3) | no | The **selected** currency. **The default is `USD`, not the store default.** Always send it. |
+| currency | string(3) | no | The **selected** currency. Default: the store's enabled default currency (`USD` only when the store has none), like shipping-by-rate and payment-methods. |
 | couponCode | string | no | Alias `coupon_code`. Only affects methods that use the discounted subtotal. Invalid codes are ignored here. |
 | package.total_weight, package.weight_unit, package.order_total, package.item_count, package.package_value | | no | **Dashboard only.** The storefront must not send these. The package is built from the cart. camelCase aliases are accepted. |
 
-- **Success response:** `200`. The rate keys are **snake_case**. `data.rates` is an **object**, and the list is `data.rates.rates`.
+- **Success response:** `200`. The rate keys are **snake_case**, and every snake_case key (in `data.rates`, each rate, `zone`, `origin`, `data.package`, also in the 422 failure body) has a **camelCase alias** with the same value (`totalCharge`, `methodId`, `serviceType`, `methodType`, `displayName`, `transitDays`, `deliveryDate`, `isFedex`, `countryCode`, `postalCode`, `totalWeight`, `weightUnit`, `itemCount`, ...). Values are unchanged. The example shows only the snake_case keys. `data.rates` is an **object**, and the list is `data.rates.rates`.
 ```json
 {
   "status": true,
@@ -1916,7 +1922,8 @@ When the dynamic-settings flag is off, Stripe stays listed with card only. Link 
 A coupon is **applied** by sending `coupon.couponCode` to order-calculate and place-order (OrderController.php:5013, :6823). Those endpoints compute the discount. The endpoint below only **validates** the code and prepares it. It does not return a discount amount for the cart.
 
 #### GET /api/web/coupons/get-couponcode
-- **Purpose:** Check that a coupon code exists, is enabled and not expired, and passes its product, category, minimum, usage-limit, location and shipping-method rules. It then records a pending usage for the shopper.
+- **Purpose:** Check that a coupon code exists, is enabled and not expired, and passes its product, category, minimum, usage-limit, location and shipping-method rules. **Read-only:** it creates no `coupon_usages` row and never changes a draft order.
+- **Applying a coupon:** `POST /api/web/coupons/apply-couponcode` (new; same parameters, checks and responses, `throttle:30,1`) additionally records the pending usage (`user_used = 0`, reused when one is pending) and, for an active draft, applies the coupon to the draft order. `GET /coupons/my-coupon-usage` returns that pending coupon; `DELETE /coupons/my-coupon-usage/{id?}` removes it.
 - **Auth:** Optional. Bearer, or `X-Session-ID`. One of them is required (see errors).
 - **Headers:** `X-Store-Hash`, and `Authorization` or `X-Session-ID`.
 - **Rate limit:** `throttle:30,1` (30 requests per minute).
@@ -1972,7 +1979,7 @@ A coupon is **applied** by sending `coupon.couponCode` to order-calculate and pl
 | 500 | `Something went wrong` + `error` | |
 
 - **Frontend notes:**
-  - **This GET has a side effect.** It creates a `coupon_usages` row (`user_used = 0`) for the user, session or draft if none is pending. For a draft, it also applies the coupon to the draft order. Do not call it on every keystroke.
+  - **Contract change:** the GET no longer records the coupon. A storefront that relied on it to remember the coupon (my-coupon-usage) or to apply it to a draft must call `POST /coupons/apply-couponcode` when the shopper applies the code. Usage limits count placed orders, not usage rows, so limits are unaffected.
   - A valid response here does not guarantee the discount at placement. Order-calculate and place-order re-check every rule with the real cart, destination and shipping method.
   - Remove a coupon with `DELETE /api/web/coupons/my-coupon-usage/{id?}` (not detailed here).
 - **Source:** `CouponCodeController@showWebCouponCode` (app/Http/Controllers/api/Admin/CouponCodeController.php:872), `checkCouponRules` (:401), `CouponDiscountCalculator`.
@@ -2007,31 +2014,31 @@ A coupon is **applied** by sending `coupon.couponCode` to order-calculate and pl
 
 #### Mismatches / caveats
 
-1. **`PUT /cart/update/{id}` returns 500 for validation errors.** `ValidationException` is caught by `catch (Exception)`, so a quantity of 0 or a missing quantity gives `500 "Failed to update cart item"` with the validation text in `error`. Other cart endpoints return 422.
-2. **`PUT /cart/update/{id}` has no stock check**, while add-cart and add-by-sku have one. Min/max checks look only at the request quantity, never at the accumulated cart quantity on add.
-3. **`POST /cart/add-cart` does not check purchasability.** It skips `visible_on_storefront`, `purchasability_status`, price > 0 and `allow_purchase`, and does not scope the product lookup to the store (`exists:products,id`, `Product::find`). `add-by-sku` does all of these checks.
-4. **Inconsistent saved-rate invalidation.** add-by-sku on a normal cart deletes only a saved rate whose `cart_ids` contains the new row id, so an existing saved rate survives a new item. add-cart and update delete the context's rate.
-5. **Inconsistent message punctuation.** Some messages end with a period and some don't: `Item added to cart successfully.` (add-cart) vs `Item added to cart successfully` (add-by-sku), and `Validation failed.` vs `Validation failed`. Do not match on message text.
-6. **Mixed key casing.**
+1. **`PUT /cart/update/{id}` returns 500 for validation errors.** `ValidationException` is caught by `catch (Exception)`, so a quantity of 0 or a missing quantity gives `500 "Failed to update cart item"` with the validation text in `error`. Other cart endpoints return 422. **Fixed:** now 422 `{status:false, message:"Validation failed.", errors}`.
+2. **`PUT /cart/update/{id}` has no stock check**, while add-cart and add-by-sku have one. Min/max checks look only at the request quantity, never at the accumulated cart quantity on add. **Fixed:** update now applies the add-cart stock rule to the new quantity. (Min/max on add still check the request quantity only: unchanged, not in scope.)
+3. **`POST /cart/add-cart` does not check purchasability.** It skips `visible_on_storefront`, `purchasability_status`, price > 0 and `allow_purchase`, and does not scope the product lookup to the store (`exists:products,id`, `Product::find`). `add-by-sku` does all of these checks. **Fixed:** add-cart now uses the store-scoped, visible-only lookup and the same call-for-price / allow_purchase checks (shared helper). **Requires decision:** products with NULL `purchasability_status` (dashboard products saved without the field) are now rejected by add-cart, as add-by-sku already did.
+4. **Inconsistent saved-rate invalidation.** add-by-sku on a normal cart deletes only a saved rate whose `cart_ids` contains the new row id, so an existing saved rate survives a new item. add-cart and update delete the context's rate. **Requires decision:** unchanged (not in the assigned findings); add-by-sku still leaves an older saved rate in place.
+5. **Inconsistent message punctuation.** Some messages end with a period and some don't: `Item added to cart successfully.` (add-cart) vs `Item added to cart successfully` (add-by-sku), and `Validation failed.` vs `Validation failed`. Do not match on message text. **Requires decision:** unchanged; message texts were kept for compatibility.
+6. **Mixed key casing.** **Fixed (additive):** `deletedItems`, saved-rate `methodId`/`rate.methodId|serviceType|methodType|totalCharge`, checkout-form top-level camelCase aliases, and camelCase aliases on every shipping-rate key were added; snake_case keys kept. The coupon response is unchanged.
    - `clear-all` returns snake_case `deleted_items`.
    - The saved-rate `data.method_id` and `rate.*` are snake_case, but `rate.chargeTotal` and `rate.chargeCurrency` are camelCase.
    - Checkout-form responses are raw snake_case model columns.
    - Shipping rates are snake_case with camelCase `shippingCharge`, `handlingFee`, `showHandlingFeeSeparately`, `chargeTotal`, `chargeCurrency` and `isDisplayOnlyCurrency`.
    - The coupon response is a raw model with camelCase columns plus `store_id`, `created_at` and `updated_at`.
-7. **The docs disagree with the code on shipping rate keys.** `docs/currency-module-frontend-integration.md` §C.6 says rates use camelCase `totalCharge` ("formerly `total_charge`"). The code (`CheckoutShippingController`, `ShippingRateService::responseRate`) and `docs/shipping-module-frontend-integration.md` return snake_case `total_charge`. Code wins.
-8. **Default currency differs between endpoints.** `get-shipping-rates` defaults `currency` to **`USD`** when it is omitted. `add/shipping-by-rate` defaults to the **store default currency**. `payment-methods` defaults to the enabled default currency. Always send `currency`.
-9. **Place-order and order-calculate map `destination.countryCode` but not `destination.postalCode`** to snake_case. The rates endpoint and `CheckoutShippingQuoteService` accept both spellings. Send `postal_code` to place-order and order-calculate.
-10. **The saved cart shipping rate is not used by checkout.** Order-calculate and place-order ignore `cart_shipping_rates` and require `methodId`, `serviceType` and `destination` in the request. For a signed-in normal cart, the saved rate is not deleted after an order.
-11. **`GET /currencies` uses the dashboard format** (`storeId`, `autoUpdate`, `rateSource`, `rateLastError`, `rateLastAttemptAt`, `rateMode`, `enabled`, `createdAt`). The other storefront currency endpoints use the smaller storefront format. Internal tracking fields are exposed publicly.
-12. **Laravel's default validation body.** `GET /currencies/for-country`, `GET /currencies/convert` and `POST /checkout-form/save` call `$request->validate()` without a try/catch. Errors come back in Laravel's default format (`{"message","errors"}`, no `status` key) and only when `Accept: application/json` is sent.
-13. **Coupon lookup has a side effect.** `GET /coupons/get-couponcode` creates `coupon_usages` rows, and for drafts it changes the draft order. The identity check (`Token or X-Session-ID is required`) runs only after all coupon rule checks. Its minimum-purchase check uses default-currency catalog prices and runs only when `cart` is sent.
-14. **`GET /customer-discounts` exposes the internal `orders.id`** as `orderId`, and has no route-level `auth:sanctum` (the controller enforces it).
-15. **Wallet methods can be listed as standalone entries.** `apple_pay` and `google_pay` exist in the payment catalog and are listed if the merchant enables and configures them. Place-order does not treat them as offline, so it would require a Stripe `paymentMethodId`. The intended storefront flow for these standalone entries is not determined from code. Stripe wallets are normally exposed via `stripe.paymentOptions`.
-16. **`payment-methods` `data.currency`** echoes the query value (`null` when omitted), while `chargeCurrency` is resolved. `storeId` (the tenant store id) is exposed but must not be sent back.
-17. **Namespace casing.** `CheckoutFormDataController` declares `namespace App\Http\Controllers\Api\Web` (capital `Api`) and `CheckoutShippingController` declares `App\Http\Controllers\API\FedEx`, while `routes/api.php` imports `api\...`. This works on case-insensitive filesystems or with an optimized classmap. Not determined from code whether it autoloads on a case-sensitive production host without a classmap.
-18. **Guest session ID is stored raw.** The cart, checkout-form and coupon endpoints store `X-Session-ID` verbatim, quotes included. Send exactly the same string on every call. Only place-order normalizes it, and only the post-order cleanup matches the quoted and unquoted spellings.
-19. **`GET /cart/list` `perPage` has no upper bound.**
-20. **Checkout-form rows expire after 24 hours on read.** GET deletes a row that has not been updated for 24 hours.
+7. **The docs disagree with the code on shipping rate keys.** `docs/currency-module-frontend-integration.md` §C.6 says rates use camelCase `totalCharge` ("formerly `total_charge`"). The code (`CheckoutShippingController`, `ShippingRateService::responseRate`) and `docs/shipping-module-frontend-integration.md` return snake_case `total_charge`. Code wins. **Fixed:** `docs/currency-module-frontend-integration.md` corrected (snake_case keys, camelCase aliases now also returned).
+8. **Default currency differs between endpoints.** `get-shipping-rates` defaults `currency` to **`USD`** when it is omitted. `add/shipping-by-rate` defaults to the **store default currency**. `payment-methods` defaults to the enabled default currency. Always send `currency`. **Fixed:** get-shipping-rates now defaults to the store's enabled default currency (USD only when none).
+9. **Place-order and order-calculate map `destination.countryCode` but not `destination.postalCode`** to snake_case. The rates endpoint and `CheckoutShippingQuoteService` accept both spellings. Send `postal_code` to place-order and order-calculate. **Requires decision:** OrderController (coordinator's area), not changed here.
+10. **The saved cart shipping rate is not used by checkout.** Order-calculate and place-order ignore `cart_shipping_rates` and require `methodId`, `serviceType` and `destination` in the request. For a signed-in normal cart, the saved rate is not deleted after an order. **Fixed (cleanup method) / by design (UI-only):** checkout stays server-quoted and the saved rate is documented as UI-only. `CartContextService::clearSavedShippingRate()` deletes a signed-in shopper's rate; it takes effect once place-order calls it.
+11. **`GET /currencies` uses the dashboard format** (`storeId`, `autoUpdate`, `rateSource`, `rateLastError`, `rateLastAttemptAt`, `rateMode`, `enabled`, `createdAt`). The other storefront currency endpoints use the smaller storefront format. Internal tracking fields are exposed publicly. **Fixed:** storefront currency object + `enabled`, `autoUpdate`, `rateMode`; internal fields removed.
+12. **Laravel's default validation body.** `GET /currencies/for-country`, `GET /currencies/convert` and `POST /checkout-form/save` call `$request->validate()` without a try/catch. Errors come back in Laravel's default format (`{"message","errors"}`, no `status` key) and only when `Accept: application/json` is sent. **Fixed for checkout-form** (standard 422 body); **Requires decision** for currencies (still Laravel's default 422 body; status code was already correct).
+13. **Coupon lookup has a side effect.** `GET /coupons/get-couponcode` creates `coupon_usages` rows, and for drafts it changes the draft order. The identity check (`Token or X-Session-ID is required`) runs only after all coupon rule checks. Its minimum-purchase check uses default-currency catalog prices and runs only when `cart` is sent. **Fixed:** GET is read-only; the write moved to new `POST /coupons/apply-couponcode`. Identity check now runs right after the rule checks (same 400). Minimum-purchase behaviour unchanged.
+14. **`GET /customer-discounts` exposes the internal `orders.id`** as `orderId`, and has no route-level `auth:sanctum` (the controller enforces it). **Requires decision:** OrderController, not in this area.
+15. **Wallet methods can be listed as standalone entries.** `apple_pay` and `google_pay` exist in the payment catalog and are listed if the merchant enables and configures them. Place-order does not treat them as offline, so it would require a Stripe `paymentMethodId`. The intended storefront flow for these standalone entries is not determined from code. Stripe wallets are normally exposed via `stripe.paymentOptions`. **Requires decision:** not in this area.
+16. **`payment-methods` `data.currency`** echoes the query value (`null` when omitted), while `chargeCurrency` is resolved. `storeId` (the tenant store id) is exposed but must not be sent back. **Requires decision:** not in this area.
+17. **Namespace casing.** `CheckoutFormDataController` declares `namespace App\Http\Controllers\Api\Web` (capital `Api`) and `CheckoutShippingController` declares `App\Http\Controllers\API\FedEx`, while `routes/api.php` imports `api\...`. This works on case-insensitive filesystems or with an optimized classmap. Not determined from code whether it autoloads on a case-sensitive production host without a classmap. **Requires decision:** unchanged (renaming namespaces is out of scope).
+18. **Guest session ID is stored raw.** The cart, checkout-form and coupon endpoints store `X-Session-ID` verbatim, quotes included. Send exactly the same string on every call. Only place-order normalizes it, and only the post-order cleanup matches the quoted and unquoted spellings. **Fixed:** cart, checkout-form, shipping rates, saved rate, coupons and cart transfer normalize via `App\Support\GuestSession`; old quoted rows are still matched.
+19. **`GET /cart/list` `perPage` has no upper bound.** **Requires decision:** unchanged (not assigned).
+20. **Checkout-form rows expire after 24 hours on read.** GET deletes a row that has not been updated for 24 hours. **Requires decision:** unchanged (existing behaviour).
 
 ### 8.3 Order calculation and order placement
 
@@ -2095,7 +2102,7 @@ Shared pricing rules (from `App\Services\CheckoutPricing`, `App\Services\Currenc
 | `isMultiAddress` | boolean | yes | Chooses between `products` (false) and `destinations` (true). |
 | `selectedCurrency` | object | yes | |
 | `selectedCurrency.id` | integer | yes | Must be an **enabled** currency of this store. Otherwise 404 `Currency not found`. |
-| `selectedCurrency.exchangeRate` | numeric | yes | Validated, then **ignored** (the store's rate is used). |
+| `selectedCurrency.exchangeRate` | numeric | no | Optional (no longer required). Accepted for compatibility and **ignored**: the store's rate is used. |
 | `products` | array (min 1) | when `isMultiAddress=false` | |
 | `products.*.product_id` | integer | yes | Must exist in `products` (validation `exists:products,id`), then must belong to this store. Otherwise 422 `Product not found.` |
 | `products.*.quantity` | integer ≥ 1 | yes | **snake_case only** (`productId` is not accepted). |
@@ -2105,12 +2112,13 @@ Shared pricing rules (from `App\Services\CheckoutPricing`, `App\Services\Currenc
 | `destination.country_code` / `destination.countryCode` | string(2) | no | `countryCode` is copied to `country_code` when only it is sent. |
 | `destination.state` | string ≤255 | no | |
 | `destination.city` | string ≤255 | no | |
-| `destination.postal_code` | string ≤50 | no | snake_case only. |
+| `destination.postal_code` / `destination.postalCode` | string ≤50 | no | Either spelling (`postal_code` wins if both are sent). |
 | `destinations` | array (min 1) | when `isMultiAddress=true` | |
 | `destinations.*.products` | array (min 1) | yes | Each item needs `product_id` (integer, exists) and `quantity` (integer ≥1). |
 | `destinations.*.methodId` / `method_id` | integer ≥1 | no | Can also come from `destinations.*.shippingData.methodId`/`method_id`, or from a numeric `destinations.*.shippingMethod`. |
 | `destinations.*.serviceType` / `service_type` | string ≤255 | no | Can also come from `shippingData.serviceType`/`service_type`. |
-| `destinations.*.destination` | object | no | `country_code` (string(2)) is required inside it when it is sent. See caveat: only `country_code` survives validation here. |
+| `destinations.*.destination` | object | no | `country_code`/`countryCode` (2), `state`, `city`, `postal_code`/`postalCode`. All are kept and used for the quote, exactly as in `place-order`. |
+| `destinations.*.country`, `.state`, `.city`, `.zip` | string | no | Address fallback for the quote when `destination` is absent (same as `place-order`). |
 | `destinations.*.shippingCost` | numeric ≥0 | no | Ignored. Replaced by the server quote. |
 | `destinations.*.shippingMethod`, `destinations.*.shippingData` | any | no | Used only as the fallback sources for method/service/destination listed above. |
 | `coupon` | object | no | |
@@ -2119,7 +2127,7 @@ Shared pricing rules (from `App\Services\CheckoutPricing`, `App\Services\Currenc
 | `shippingCost` | numeric | no | Not used as the fee. If it is non-zero and no method/destination is sent, the request fails with 422. |
 | `discountAmount` | numeric | no | Validated, **ignored**. |
 | `manualDiscount` | numeric | no | Validated, **ignored**. Only a server-side merchant draft supplies a manual discount. |
-| `orderId` | string of 1–20 digits | no | Regex `^\d{1,20}$`. It can be a draft's internal id or a placed order's number, including leading zeros ("0004"). Controls the `order_calculations` write. |
+| `orderId` | string of 1–20 digits | no | Regex `^\d{1,20}$`. A draft's internal id or a placed order's number (leading zeros kept, e.g. "0004"). A calculation row is written only when the order belongs to the **signed-in caller** in this store; otherwise it is ignored (`data.calculationRecorded: false`). |
 
 **Shipping rules (single address):**
 - `method_id` and `destination` both present: the rate is re-quoted on the server (`ShippingPackageBuilder` + `ShippingRateService::getCheckoutShippingRates` in the charge currency). The match is on `method_id`, and also on `service_type` when it is sent. `shippingCost` = the matched rate's `total_charge`.
@@ -2131,7 +2139,7 @@ Shared pricing rules (from `App\Services\CheckoutPricing`, `App\Services\Currenc
 
 **Coupon:** calculated by `CouponDiscountCalculator` on the converted lines, the shipping cost and the destination. It checks enabled, expiry, product applicability, minimum purchase, combinability with a manual discount, usage limits, location and shipping method. An invalid coupon makes the whole call fail with 422 (it is not silently dropped).
 
-**`order_calculations` write.** It happens only when `orderId` is filled. A new row is created (`order_id`, `store_id`, `currency_id`, `amount_decimal`, `amount_cents`, `shipping_cost`, `manual_discount`, `converted_coupon_discount`, `currency`, `coupon`, `matched_rate` (the full rate), `items`, `payload` = the full request). There is one exception: no row is written when `orderId` is the number of a **placed** order (`is_draft = 0`) that already has a calculation row (`place-order` writes that row). For drafts, every call adds a new row.
+**`order_calculations` write.** It happens only when `orderId` is filled **and** names an order of this store owned by the signed-in caller (`orders.user_id` = token user): a draft by internal id or a placed order by number. Guests and other shoppers never write rows. A new row is created (`order_id`, `store_id`, `currency_id`, `amount_decimal`, `amount_cents`, `shipping_cost`, `manual_discount`, `converted_coupon_discount`, `currency`, `coupon`, `matched_rate` (the full rate), `items`, `payload` = the full request). There is one exception: no row is written when `orderId` is the number of a **placed** order (`is_draft = 0`) that already has a calculation row (`place-order` writes that row). For drafts, every call adds a new row.
 
 **Success response:** `200`
 ```json
@@ -2208,13 +2216,13 @@ Field meaning:
 | 422 | `Destination N: <reason>` | Multi-address quote failed for destination N (1-based). `<reason>` is one of: `A valid server-resolved shipping method is required.`, `A destination country is required to verify shipping.`, `Shipping rates could not be converted to the selected currency.`, `Shipping is unavailable for this destination and order.`, `The selected shipping method is not available for this destination.`, or a package-builder message. |
 | 422 | `{status:false, message:"Product not found.", productId:<int>}` | Product exists but belongs to another store. |
 | 422 | coupon message | Coupon rejected by the calculator: `This coupon is not enabled.`, `This coupon has expired.`, `Product IDs are required to apply this coupon.`, `This coupon is not applicable to the products in your cart.`, `A minimum purchase of X is required to use this coupon.`, `This coupon cannot be combined with other discounts.`, `This coupon has reached its usage limit.`, `You have already used this coupon.`, `This coupon is not available for your shipping address.`, `This coupon is not available for the selected shipping method.` |
-| 500 | `{status:false, message:"Calculation failed", error:<exception message>}` | Any other exception. The raw exception message is returned. |
+| 500 | `{status:false, message:"Calculation failed", error:"An unexpected error occurred. Please try again or contact support."}` | Any other exception. The exception is logged; its text is never returned. |
 
 - **Frontend notes:**
   - Call it again whenever the cart, currency, shipping selection, address or coupon changes. Then pass `data.amount` unchanged to `place-order`.
   - Do not compute totals client-side for payment. The server ignores client prices, shipping fees, discounts and exchange rates.
   - For a display-only currency, show `displayAmountDecimal` / `displayShippingCost` in `displayCurrency`, and tell the shopper that the charge happens in `currency`.
-  - Send `orderId` only if you need a calculation record (for example, for a draft). It is not needed for normal checkout.
+  - Send `orderId` only if you need a calculation record for the signed-in shopper's own draft. It is not needed for normal checkout. `data.calculationRecorded` says whether a row was written.
 - **Source:** `App\Http\Controllers\api\Web\OrderController@calculate` (app/Http/Controllers/api/Web/OrderController.php:6710–7127). Services: `CheckoutPricing`, `CurrencyConverter`, `ShippingPackageBuilder`, `FedEx\ShippingRateService` (`getCheckoutShippingRates`, `responseRate`), `CheckoutShippingQuoteService` (multi-address, via `resolveMultiDestinationQuotes` :6641), `CouponDiscountCalculator`, `OrderCalculationRecorder::forOrderNumber`, `trustedDraft` (:6513).
 
 ---
@@ -2232,7 +2240,7 @@ Field meaning:
 | `X-Store-Hash` | yes | |
 | `X-Session-ID` | guests: yes | Same id as the guest cart. Used for the order's `session_id`, the post-order guest cart/checkout-form cleanup and coupon usage marking. |
 | `Authorization` | signed-in shoppers | |
-| `Idempotency-Key` | strongly recommended for card payments | Scopes the Stripe idempotency key (see "Idempotency"). Body field `checkout_id` is a fallback if the header is absent. |
+| `Idempotency-Key` | strongly recommended (card **and** offline) | One per checkout attempt. Card: scopes the Stripe idempotency key. Offline: a retry with the same key returns the order already placed. Body field `checkout_id` is a fallback if the header is absent. |
 | `Content-Type: application/json`, `Accept: application/json` | yes | |
 
 - **Query parameters:** None.
@@ -2307,7 +2315,7 @@ The offline variant (`offlinePayload()` in the same test) drops `paymentMethodId
 | `service_type` / `serviceType` | string | no | Narrows the match. `service_type` wins if both are sent. |
 | `destination` | object | required with `method_id`/`methodId` | |
 | `destination.country_code` / `countryCode` | string(2) | no (but needed for a real quote) | `countryCode` is copied to `country_code` when only it is sent. |
-| `destination.state` / `.city` / `.postal_code` | string | no | snake_case `postal_code` only. |
+| `destination.state` / `.city` / `.postal_code` (or `.postalCode`) | string | no | Either postal-code spelling; `postal_code` wins if both are sent. |
 | `shippingCost` | numeric | no | **Ignored.** Replaced by the matched rate's `total_charge`. |
 | `shippingMethod` | string ≤100 | no | Ignored in practice. Replaced by the matched rate's `service_type`. |
 | `shippingData` | any | no | Ignored in practice. Replaced by a server snapshot of the quoted rate. |
@@ -2337,7 +2345,7 @@ The offline variant (`offlinePayload()` in the same test) drops `paymentMethodId
 | `products` | array min 1 | when `isMultiAddress=false` | `products.*.product_id` (integer, `exists:products,id`), `products.*.quantity` (integer ≥1). snake_case keys only. The products come **from the request**, not from the server cart. |
 | `amount` | **integer** | **yes** | The total the shopper saw, in **Stripe minor units of the charge currency**: `data.amount` from `order-calculate`. It is compared to the server total, never charged. |
 | `selectedCurrency.id` | integer | yes | Enabled currency of this store. |
-| `selectedCurrency.exchangeRate` | numeric | yes | Validated, **ignored**. |
+| `selectedCurrency.exchangeRate` | numeric | no | Optional (was required). Accepted for compatibility, **ignored**: the store's rate is used. |
 | `coupon` | object | no | `{ id: integer, couponCode: string }` (both required when `coupon` is sent). |
 | `discountAmount` | numeric | no | Validated, **ignored**. |
 | `manualDiscount` | numeric | no | Validated, **ignored** (ECOMAPI-05). Only a server-side merchant draft supplies a manual discount. |
@@ -2356,7 +2364,7 @@ The offline variant (`offlinePayload()` in the same test) drops `paymentMethodId
 | `deviceType` | string ≤1000 | `orders.device_type` |
 | `userType` | string ≤100 | `orders.user_type` for non-guests (guests always get `"guest"`) |
 
-Alias summary: `methodId`→`method_id`, `serviceType`→`service_type`, `destination.countryCode`→`destination.country_code` (top level only). If both spellings are sent, the snake_case one wins. All other keys are accepted only in the casing shown above.
+Alias summary: `methodId`→`method_id`, `serviceType`→`service_type`, `destination.countryCode`→`destination.country_code`, `destination.postalCode`→`destination.postal_code` (top level and inside each `destinations[].destination`). If both spellings are sent, the snake_case one wins. All other keys are accepted only in the casing shown above.
 
 ##### Processing order (what the server does)
 
@@ -2387,7 +2395,7 @@ Alias summary: `methodId`→`method_id`, `serviceType`→`service_type`, `destin
    - Stored `total_amount` precision: card payments use card precision (`min(currency decimals, Stripe exponent)`), offline orders use the currency's own decimals.
 10. A DB transaction is opened on the tenant connection.
 11. The coupon usage limit is re-checked under a row lock.
-12. The customer is resolved or created.
+12. The customer is resolved or created. Signed-in: the account's customer. **Guest: never the registered account with the same email**; a guest customer of this store is reused for the same email (case-insensitive) or created. Offline checkouts first claim their idempotency row here (see "Idempotency").
 13. The order(s) are created with `order_number = null`.
 14. Stock is reserved per line with a conditional decrement. Oversell returns 422 and everything is rolled back.
 15. **Stripe:** the PaymentIntent is created or resumed, and its status is verified. **Offline:** this step is skipped.
@@ -2426,7 +2434,11 @@ Any early return, a `requires_action` result, or an exception before the commit 
     ```
     Note: there are no `risk_score` / `risk_level` keys in this variant.
   - If the recorded order belongs to someone else (a different user id, or for guests a different billing email), the request fails with 409 `This payment was already used for another order.`
-- **Offline orders have no idempotency protection.** A retried offline `place-order` creates a second order.
+- **Offline orders (fixed).** A retried or double-submitted offline `place-order` no longer creates a second order. The checkout claims a row in `checkout_idempotency_keys` inside its transaction, scoped to the shopper (account, or guest `X-Session-ID` + email) and:
+  - the `Idempotency-Key` header (or `checkout_id`): the same key always returns the first order with HTTP 200 `"Order already placed successfully."` and the same body shape. The same key with a **different** checkout returns 409 `{reason: "idempotency_key_reused"}`;
+  - without a key, the checkout content: an identical checkout within **120 seconds** returns the first order; after that the same cart can be ordered again.
+  - Concurrent identical requests wait for each other on the unique index; the second returns the first's order. A failed checkout (stock, coupon…) rolls its claim back, so its retry proceeds.
+- A concurrent request with the same card `Idempotency-Key` that Stripe is still processing returns 409 `{reason: "checkout_in_progress"}`; retry with the same key.
 - Use a new `Idempotency-Key` per checkout attempt, and the same key for network retries of that attempt. After a decline the shopper usually creates a new PaymentMethod, which changes the fallback key in any case. Reusing the same `Idempotency-Key` after a decline makes Stripe replay the original error (standard Stripe behaviour).
 
 ##### Success response — order placed (Stripe or offline)
@@ -2527,12 +2539,20 @@ When Stripe returns `requires_action` / `requires_source_action`, **nothing is s
 ```json
 {
   "status": "requires_action",
+  "requiresAction": true,
+  "message": "Additional authentication is required to complete the payment.",
   "payment_intent_client_secret": "pi_3ds_secret_…",
   "payment_intent_id": "pi_3ds",
-  "order_number": null
+  "payment_status": "requires_action",
+  "order_number": null,
+  "paymentIntentClientSecret": "pi_3ds_secret_…",
+  "paymentIntentId": "pi_3ds",
+  "paymentStatus": "requires_action",
+  "orderNumber": null,
+  "nextAction": { "type": "handle_card_action", "clientSecret": "pi_3ds_secret_…", "resubmitWith": { "paymentIntentId": "pi_3ds" } }
 }
 ```
-- `status` is the **string** `"requires_action"`, not a boolean. Check for it before checking `status === true`.
+- HTTP 200 is kept on purpose: the request did not fail, the payment needs the shopper. Branch on `requiresAction` (boolean, present in **every** place-order success/3DS body: `false` on success). The legacy `status: "requires_action"` string is kept for existing clients.
 - Next steps:
   1. Call `stripe.handleCardAction(payment_intent_client_secret)` with the **same Stripe.js instance** (same publishable key and connected account) that created the PaymentMethod.
   2. On success, **resubmit the same `place-order` payload** (same `paymentMethodId`, same cart, same `amount`) plus `"paymentIntentId": "<payment_intent_id>"`.
@@ -2544,9 +2564,10 @@ When Stripe returns `requires_action` / `requires_source_action`, **nothing is s
 
 | Status | Body | When |
 |---|---|---|
-| **500** | `{ "status": false, "message": "Order creation failed", "error": "Your card was declined.", "code": "card_declined", "decline_code": "generic_decline" }` | Stripe `CardException` (decline, incorrect CVC, expired…). `error` is Stripe's shopper-safe message. `code` and `decline_code` are present only when Stripe sends them. Everything is rolled back, and the failure is logged. **Note the HTTP code is 500, not 402/422.** |
+| **402** | `{ "status": false, "message": "Order creation failed", "reason": "payment_declined", "error": "Your card was declined.", "code": "card_declined", "decline_code": "generic_decline", "declineCode": "generic_decline" }` | Stripe `CardException` (decline, incorrect CVC, expired…). `error` is Stripe's shopper-safe message. `code` / `decline_code` / `declineCode` are present only when Stripe sends them. Everything is rolled back, and the failure is logged. (Was HTTP 500.) |
 | 422 | `{ "status": false, "message": "Payment verification failed.", "payment_status": "<stripe status>", "expected_status": "succeeded" \| "requires_capture" }` | The intent ended in a different status than the capture mode expects (e.g. `processing`, `requires_payment_method`, or authorised while automatic capture was expected). Everything is rolled back, and the intent is **released** (cancelled / refunded) by `releaseUnrecordedIntent`. |
-| 500 | `{ "status": false, "message": "Order creation failed", "error": "An unexpected error occurred. Please try again or contact support." }` | Any other exception (Stripe API error, DB error, **and also a request validation failure**, see caveats). With `APP_DEBUG=true` the body is `error` = exception message, plus `line` and `file`. If the PaymentIntent had already been created when the failure happened, the orders are rolled back and the intent is **released** (except for a Checkout Session completion, which is left for the webhook to retry). |
+| 422 | `{ "status": false, "message": "<first error>", "errors": { "<field>": ["…"] } }` | Request validation failed (was a generic 500). Nothing is written. |
+| 500 | `{ "status": false, "message": "Order creation failed", "error": "An unexpected error occurred. Please try again or contact support." }` | Any other exception (Stripe API error, DB error). With `APP_DEBUG=true` the body is `error` = exception message, plus `line` and `file`. If the PaymentIntent had already been created when the failure happened, the orders are rolled back and the intent is **released** (except for a Checkout Session completion, which is left for the webhook to retry). |
 
 ##### Offline method success
 
@@ -2597,6 +2618,7 @@ Any other 4xx except 409 from the inner `place-order` (stock, coupon limit, pric
 | 422 | `This saved card cannot be used for this checkout.` | PaymentMethod attached to a Customer that is not this signed-in shopper's (or saved cards are off). |
 | 422 | `Saving cards is available only to signed-in customers when the store enables saved cards.` | `savePaymentMethod: true` not allowed. |
 | 422 | `This payment does not match the current checkout. Start the payment again.` | 3DS resubmission mismatch (see above). |
+| 422 | same message, plus `reason: "express_payment_released"`, `paymentReleased: true` | An express-checkout intent no longer matches the checkout; its authorization was canceled (or charge refunded) once. Ask the shopper to pay again. |
 | 401 | `Current draft context is invalid or expired.` | Signed-in shopper's loaded quote token cannot be decoded. |
 | 403 | `Draft context does not belong to the authenticated user.` | Quote token for another store or user. |
 | 404 | `Draft order not found.` | The quote's draft order no longer exists or is no longer a draft. |
@@ -2613,11 +2635,14 @@ Any other 4xx except 409 from the inner `place-order` (stock, coupon limit, pric
 | 422 | `{ "status": false, "message": "Insufficient stock for <product name>.", "productId": <int> }` | A tracked-inventory product has less stock than the quantity (checked atomically). Everything is rolled back. |
 | 409 | `This payment was already used for another order.` | Idempotent replay of someone else's order. |
 | 422 | `Payment verification failed.` (+`payment_status`, `expected_status`) | See above. |
-| 500 | `Order creation failed` (+`error`, optionally `code`/`decline_code`, or `line`/`file` in debug) | Card decline, any exception, **and body validation errors**. |
+| 402 | `Order creation failed` + `reason: payment_declined`, `error`, `code`, `decline_code` | Card declined. |
+| 422 | Validation body `{status:false, message, errors}` | Invalid request body. |
+| 409 | `{reason: "idempotency_key_reused"}` / `{reason: "checkout_in_progress"}` | Offline key reused for another checkout / same key still being processed. |
+| 500 | `Order creation failed` (+`error`; `line`/`file` only with APP_DEBUG) | Unexpected server error. |
 
 ##### What is written (on success only; all inside one transaction)
 
-- **customers**: a signed-in shopper uses their authenticated `User.customer` relationship. A guest reuses the oldest unlinked customer matching normalized email and operational store ID, or creates a new `user_type = 'guest'` record. Guest data never attaches to a registered account by email alone.
+- **customers**: an existing customer is reused (signed-in user's customer, or the customer of a store user with role 2 and the same email). Otherwise a new one is created from the first address (`user_type = 'guest'` when the email has no store account).
 - **billing_information**: one per order. It holds the address, `payment_method` = `paymentMethod`, `shipping_method` = the matched `service_type` (multi: the rate `display_name`), and `shipping_data` = a snapshot of the quoted rate (`display_name`, `label`, `data`, `method_id`, `method_type`, `service_type`, `is_fedex`, `currency`, `transit_days`, `delivery_date`, `total_charge`, `shipping_charge`, `handling_fee`, `show_handling_fee_separately`, `breakdown`, `quoted_at`). For multi-address it holds the full rate.
 - **orders**: one for a single address, **one per destination** for multi-address. Fields: `status`, `shipping_cost`, `total_amount` (the server total), the charge-currency fields, the display-currency fields, `discountAmount` (coupon money discount), `coupon_code`, `is_multi_address`, `session_id` (guests; for a draft, the draft's own), plus the "other order fields" above. `order_number` is assigned after payment verification (`OrderNumberGenerator`). A merchant draft is **converted in place** (`is_draft = 0`, `isdrafturl = null`, its old items deleted) instead of creating a new order.
 - **order_items**: `product_id`, `quantity`, `price` = (draft line price if a draft is loaded, else catalog price) × rate, rounded. Stock (`products.current_stock`) is decremented.
@@ -2740,7 +2765,7 @@ The draft is used only for a signed-in shopper (guests never have one).
 - **Auth:** Bearer **required** (`auth:sanctum`).
 - **Headers:** `X-Store-Hash`, `Authorization`.
 - **Path parameter:** `id`: the draft's **internal** order id (drafts have no order number).
-- **Query parameters:** optional `isDraft=1|0`; omitted or `0` means placed order. **Request body:** None.
+- **Query parameters:** None. **Request body:** None.
 - **Success response:** `200`
   ```json
   { "status": true, "message": "Draft order deleted." }
@@ -2807,7 +2832,7 @@ All `/api/web/...` routes below need `X-Store-Hash`. See the global facts.
 |---|---|---|
 | **A. PaymentIntent (card element)**: `place-order` with `paymentMethodId` | Backend, inside place-order (`confirm: true`, manual confirmation) | place-order, in the same request. On a 3D Secure step it returns `status: "requires_action"`. The browser handles it and resubmits with `paymentIntentId`. |
 | **B. Checkout Session**: `POST /api/web/checkout/stripe-session`, then `place-order` with `checkoutSessionId` | Stripe (Checkout Session, `ui_mode: elements`) | `place-order` with `checkoutSessionId`, **or** the `checkout.session.completed` / `async_payment_succeeded` webhook, whichever comes first. Never two orders. |
-| **C. Express checkout**: `create-intent` / `update-intent` | Backend (`express-checkout/create-intent`) | **No order-creation step exists** (see Express checkout and the caveats list). |
+| **C. Express checkout**: `create-intent` / `update-intent` | Backend (`express-checkout/create-intent`), priced like place-order | `place-order` with `paymentIntentId` + `paymentMethodId` after the wallet confirmed the intent (see "How an express payment becomes an order"). No webhook creates express orders. |
 
 ---
 
@@ -2856,7 +2881,7 @@ Any other final status gets 422 *"Payment verification failed."* with `payment_s
 ---
 
 #### POST /api/web/checkout/stripe-session
-- **Purpose:** Validate and re-price the checkout exactly as place-order does, then create a Stripe Checkout Session (`ui_mode: "elements"`, `mode: "payment"`) for the server total. The checkout payload is stored encrypted until the session is paid. **No order, customer, payment or stock row is written.**
+- **Purpose:** Validate and re-price the checkout exactly as place-order does, then create a Stripe Checkout Session (Checkout Elements: `ui_mode: "custom"` on the Stripe API version stripe-php 17 pins, `"elements"` on stripe-php 20 / API dahlia; the same mode under its two names. `mode: "payment"`) for the server total. The checkout payload is stored encrypted until the session is paid. **No order, customer, payment or stock row is written.**
 - **Auth:** Optional. A guest must send `X-Session-ID`. A signed-in customer sends `Authorization: Bearer`; the session is then tied to that user (`user_id`).
 - **Headers:** `X-Store-Hash` (required). `X-Session-ID` (required for guests; quotes and whitespace are stripped; it becomes the session's `cart_session_id`). `Authorization` (optional). `Content-Type: application/json`. `Idempotency-Key` is not used: each call creates a new session.
 - **Throttle:** 60 requests/minute.
@@ -2934,7 +2959,8 @@ Any other final status gets 422 *"Payment verification failed."* with `payment_s
 | 422 | `{ "status": false, "message": "Amount mismatch. Order cannot be placed.", "calculated": 2500, "received": 999 }` | Browser `amount` differs from the server total by more than 1 minor unit |
 | 422 | Coupon, stock or product messages from place-order (e.g. `"Insufficient stock for Widget."`, `"Invalid coupon"` (404)) | Same checks as place-order |
 | 422 | `{ "status": false, "message": "currency PKR does not match the charge currency USD. Reload the payment methods and try again.", "chargeCurrency": "USD" }` | `currency` or `stripeCurrency` ≠ charge currency (e.g. a display-only currency). The message starts with the field name, `currency` or `stripeCurrency`. |
-| 502 | `"Stripe could not create the checkout session: <Stripe message>"` | Stripe API error while creating the session. The pending row is deleted. |
+| 503 | `{ "status": false, "message": "The payment provider is temporarily unavailable. Please try again in a moment.", "reason": "checkout_session_failed", "retryable": true, "referenceId": "<uuid>", "stripeErrorCode": null }` | Stripe outage, connection failure or rate limit while creating the session. Retry the same request. Nothing was written (the pending row is deleted). |
+| 500 | `{ "status": false, "message": "The payment could not be started. Please try again later or contact the store with reference <uuid>.", "reason": "checkout_session_failed", "retryable": false, "referenceId": "<uuid>", "stripeErrorCode": "<code or null>" }` | Stripe rejected the session (store configuration, account permissions, parameters) or another server error. Show the message; support finds the Stripe request id and error in the log by `referenceId`. Nothing was written. Never 502 (Cloudflare would replace a 502 with its own error page). |
 | 500 | Laravel default error | Any other exception from session creation (e.g. platform secret missing). Not caught by the controller. |
 
 - **Frontend notes:**
@@ -2997,12 +3023,12 @@ Any other final status gets 422 *"Payment verification failed."* with `payment_s
 | 422 | Laravel validation body (`errors.checkoutSessionId` / `errors.email`) | Bad `checkoutSessionId` format or invalid email |
 | 400 | `"Store not selected"` | – |
 | 404 | `"Checkout session not found."` | No pending checkout with this ID in this store |
-| 409 | `{ "status": false, "message": "This checkout session can no longer be completed.", "reason": "<failure_reason or status>" }` | Session already `expired` or `failed` without an order. `reason` is e.g. `session_expired`, `async_payment_failed`, `order_rejected_422`, `expired` or `failed`. |
+| 409 | `{ "status": false, "message": "This checkout session can no longer be completed.", "reason": "<failure_reason or status>" }` | Session already `expired` or `failed` without an order (a settled mismatch returns its 422 above instead). `reason` is e.g. `session_expired`, `async_payment_failed`, `order_rejected_422`, `expired` or `failed`. |
 | 403 | `"This checkout belongs to another customer."` | Wrong or missing user, or guest email mismatch |
 | 503 | `"The payment could not be confirmed with Stripe. Do not pay again; the order is created as soon as Stripe confirms it."` | Stripe unreachable, or the session's account or environment can no longer be used |
 | 409 | `{ "status": false, "message": "The payment for this checkout is not complete yet.", "reason": "awaiting_payment" }` | Delayed payment method still processing (marks the session `awaiting_payment`) |
 | 409 | `{ "status": false, "message": "This checkout session has not been paid.", "reason": "session_not_complete" }` | `reason` is one of `session_not_complete`, `session_expired` (also marks it expired), `session_not_found`, `payment_not_successful` |
-| 422 | `{ "status": false, "message": "This checkout session has not been paid.", "reason": "amount_mismatch" \| "session_mismatch" }` | Stripe's session or intent does not match the stored amount, currency, store or reference. Logged as critical. No order is created and the payment is **not** released automatically. |
+| 422 | `{ "status": false, "message": "This checkout session has not been paid.", "reason": "amount_mismatch" \| "session_mismatch", "paymentReleaseStatus": "..." }` | Stripe's session or intent does not match the stored amount, currency, store or reference. No order is created. The failure is recorded on the pending checkout (reason, Stripe IDs, details). The payment is released (authorization canceled / charge refunded, Stripe idempotency keys `release_cancel_<pi>` / `release_refund_<pi>`) **only** when Stripe confirms the intent belongs to this checkout (session and intent metadata `storeId`/`pendingCheckoutId`, the session's account, livemode, no payment row uses it); otherwise `manual_review`, never refunded. `paymentReleaseStatus`: `refunded`, `canceled`, `manual_review` (final: the session becomes `failed`, and every later place-order call, webhook and status read returns the same outcome without calling Stripe), or `not_charged`, `pending_release` (intent processing), `release_failed` (retried on the next call; the webhook answers 500 so Stripe redelivers). Rows with a release status are never pruned. |
 | 409 | `"The checkout data for this session is no longer available."` | Stored payload is gone |
 | 422 | `"The order total changed after payment. The payment is released and the order was not placed."` | Re-pricing at completion differs from the paid amount |
 | 4xx (not 409) | any place-order rejection (stock, coupon limit, product removed, ...) | The store rejects the paid checkout for good. The session is marked `failed` (`order_rejected_<status>`) and the payment is **released**: the authorization is cancelled or the charge refunded. |
@@ -3075,6 +3101,7 @@ Any other final status gets 422 *"Payment verification failed."* with `payment_s
 | `captureMethod` | `"automatic"`\|`"manual"` | |
 | `livemode` | bool | |
 | `expiresAt`, `completedAt` | ISO-8601\|null | |
+| `paymentReleaseStatus` | string\|null | Only for a paid session that did not match its checkout (see the place-order 422 above); null otherwise |
 
 - **Errors:**
 
@@ -3090,7 +3117,7 @@ Any other final status gets 422 *"Payment verification failed."* with `payment_s
 ---
 
 #### POST /api/web/stripe/express-checkout/create-intent
-- **Purpose:** Create a PaymentIntent for wallet / Express Checkout Element buttons (Apple Pay, Google Pay, Link, ...). The amount is products at catalog price plus a server-quoted shipping rate.
+- **Purpose:** Create a PaymentIntent for wallet / Express Checkout Element buttons (Apple Pay, Google Pay, Link, ...). The amount is computed exactly as place-order prices a single-destination checkout without a coupon: catalog prices converted to the charge currency with `CheckoutPricing` (store exchange rate, line rounding), plus the server-quoted shipping rate in that currency, rounded to card precision. It is created on the charge currency's connected account.
 - **Auth:** Optional. A Bearer token or `X-Session-ID` only scopes the idempotency key.
 - **Headers:** `X-Store-Hash` (required), `Content-Type: application/json`, `Idempotency-Key` (optional; without it a random UUID is used, so retries create new intents), `X-Session-ID` (optional).
 - **Query parameters:** None
@@ -3111,7 +3138,7 @@ Any other final status gets 422 *"Payment verification failed."* with `payment_s
 | `methodId` | int ≥ 1 | yes | Shipping method; the rate is re-quoted server-side |
 | `serviceType` | string | no | |
 | `destination` | object | yes | `country_code`/`countryCode` (2 characters), `state`, `city`, `postal_code` |
-| `currency` | string(3) | no | **Defaults to `USD`**, not to the store default |
+| `currency` | string(3) | no | An enabled store currency; defaults to the **store default currency**. A display-only currency is refused (422 with `chargeCurrency`); an unknown or disabled one is 404 `"Currency not found"`. |
 | `shippingCost`, `discountAmount`, `manualDiscount` | number | no | Accepted but **ignored**: discounts are forced to 0 and shipping is re-quoted |
 | `isMultiAddress` | bool | no | `true` returns 422 |
 | `destinations` | array | no | Accepted, unused |
@@ -3144,6 +3171,10 @@ Any other final status gets 422 *"Payment verification failed."* with `payment_s
 | 422 | `"Insufficient stock for <name>."` | |
 | 422 | shipping quote error message | `CheckoutShippingQuoteService` refused the method/destination |
 | 422 | `"Payment amount must be greater than zero."` | |
+| 404 | `"Currency not found"` | `currency` is not an enabled currency of the store |
+| 422 | `"Store default currency is not configured."` | No `currency` and no enabled default |
+| 422 | `{ "status": false, "message": "This currency is display-only. Use the charge currency for express checkout.", "chargeCurrency": "USD" }` | Display-only currency |
+| 422 | `"The selected currency has no valid exchange rate."` | |
 | 422 | `"Stripe is not enabled for this currency."` / `"No Stripe payment methods are enabled for this currency."` | |
 | 500 | `<Stripe error message>` | Stripe API error |
 | 500 | `"Unable to create payment."` | Any other error, including no connected account for the currency |
@@ -3158,25 +3189,33 @@ Any other final status gets 422 *"Payment verification failed."* with `payment_s
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `payment_intent_id` | string | yes | snake_case. It must be an intent of this store with `metadata.checkout_type = express_checkout`. |
+| `paymentIntentId` (or legacy `payment_intent_id`) | string `pi_...` | yes (one of them) | It must exist on the charge currency's account and carry `metadata.store_id` = this store and `metadata.checkout_type = express_checkout`; its currency must equal the charge currency. |
 
-- **Success response (as coded):** `200` `{ "status": true, "message": "Express Checkout PaymentIntent updated.", "data": { "payment_intent_id", "amount", "amount_cents", "currency", "status" } }`
+- **What it does:** re-prices with the same server quote as create-intent (client `shippingCost`/discounts ignored) and calls `PaymentIntent::update(<id>, { amount, metadata }, { stripe_account })` on the charge currency's account.
+- **Success response:** `200` `{ "status": true, "message": "Express Checkout PaymentIntent updated.", "data": { "payment_intent_id", "amount", "amount_cents", "currency", "status", "paymentIntentId", "amountCents" } }` (camelCase aliases added; snake_case keys kept)
 - **Errors:**
 
 | Status | Message / body | When |
 |---|---|---|
 | 422 | Laravel validation body | |
 | 400 | `"Store not selected."` | |
-| 403 | `"Invalid payment intent."` | Intent's store or checkout_type does not match |
+| 403 | `"Invalid payment intent."` | Intent not found on this currency's account, or its store / checkout_type does not match |
 | 422 | `"PaymentIntent currency does not match the requested currency."` | |
 | 422 | `{ "message": "PaymentIntent can no longer be updated.", "payment_status": "<status>" }` | Intent not in `requires_payment_method` / `requires_confirmation` |
 | 404 / 422 | product, stock, shipping, zero-amount messages as in create-intent | |
 | 422 | `"Unable to update payment amount."` | Stripe API error |
-| 500 | `"Unable to update Express Checkout."` | Any other error. **See caveat 1: the update call itself appears to always fail this way.** |
+| 404 / 422 | currency errors as in create-intent | |
+| 500 | `"Unable to update Express Checkout."` | Any other error |
 
 - **Source:** `StripePaymentController@updateExpressCheckoutIntent` (`:1942`)
 
-**How an express payment becomes an order:** Not determined from code. No endpoint creates an order from an express PaymentIntent. `docs/stripe-dynamic-frontend-integration.md` §G.2 states express checkout *"does not create orders yet"*. The only intent-resume path in place-order (`paymentIntentId`) is meant for 3D Secure resubmission. It requires the intent's `payment_method` to equal `paymentMethodId`, the amount to equal place-order's re-priced total, and `metadata.store_id` to match. It is not designed or tested for express intents. Webhooks do not create orders for express intents either.
+**How an express payment becomes an order** (verified by `tests/Feature/Mysql/StripeExpressCheckoutTest.php`):
+1. `create-intent` with the cart, `methodId`, `destination` and the charge `currency`. Initialise the Express Checkout Element with `amount_cents`/`currency` and `stripeAccount` of that currency.
+2. On a shipping-rate or address change in the wallet sheet: `update-intent` with `paymentIntentId`, then update the element with the returned `amountCents`.
+3. Confirm in the browser (`stripe.confirmPayment({ elements, clientSecret, redirect: "if_required" })`).
+4. `POST /api/web/orders/place-order` with the normal single-address payload (wallet name, email, address), the same products/`methodId`/`destination`/`selectedCurrency`, `amount` = `amount_cents`, `paymentIntentId` = the express intent and `paymentMethodId` = the intent's `payment_method`. place-order re-prices, verifies amount, currency, payment method and `metadata.store_id` on the same account, and records the order (no second PaymentIntent). A retry returns the same order.
+
+Limits: express pricing has no coupon or merchant-draft discount, so a cart with a coupon must not use express checkout (place-order would refuse the amount with 422 *"This payment does not match the current checkout."*, and that path does not release the intent). A shopper who pays and never reaches place-order has a payment without an order; no webhook creates one (express intents carry no stored checkout payload).
 
 ---
 
@@ -3250,7 +3289,7 @@ Connected-account events, with no tenant middleware. The signature is verified a
 | `payment_intent.payment_failed` | Open payment → `failed`. Order awaiting payment → `Payment Failed`, with a system log. |
 | `charge.refunded` | Refund recorded (`StripeRefundWebhookRecorder`) |
 
-Session events are ignored when the account, livemode or `metadata.storeId` do not match the pending checkout. A server error creating the order returns 500, so Stripe redelivers. Responses: `{ "received": true }` (plus `"duplicate": true`); 400 for a bad signature or environment mismatch; 409 when the event is in progress or the claim was lost; 500 when not configured or processing failed. Source: `StripeConnectWebhookController@handle` (`app/Http/Controllers/api/Web/StripeConnectWebhookController.php:22`), `App\Services\StripeCheckoutSessionWebhook`.
+Session events are ignored when the account, livemode or `metadata.storeId` do not match the pending checkout. A server error creating the order returns 500, so Stripe redelivers. A paid session that does not match its pending checkout runs the same recovery as place-order (record, release once if ownership is proven, else manual review); while the release is `pending_release` or `release_failed` the event returns 500 so Stripe redelivers it, and once the outcome is final every redelivery is acknowledged without another refund or cancel. Duplicate event IDs return `duplicate: true`; different events for the same session, and a webhook racing the browser completion, serialize on the pending-checkout row lock and produce one order (tests in `tests/Feature/Mysql/StripeCheckoutRecoveryTest.php`). Responses: `{ "received": true }` (plus `"duplicate": true`); 400 for a bad signature or environment mismatch; 409 when the event is in progress or the claim was lost; 500 when not configured or processing failed. Source: `StripeConnectWebhookController@handle` (`app/Http/Controllers/api/Web/StripeConnectWebhookController.php:22`), `App\Services\StripeCheckoutSessionWebhook`.
 
 ##### POST /api/stripe/webhook/{storeHash}/{environment}
 The per-store platform-account webhook. `storeHash` matches `store-[a-z0-9]{12}` and `environment` is `test|live`. The secret is the store's saved endpoint secret, falling back to the platform secret. A disabled endpoint returns 403. The first valid event marks the endpoint verified. Events with the wrong livemode get 400.
@@ -3268,19 +3307,19 @@ Both endpoints sit under `/api/dashboard` with `store.hash`, `tenant.database`, 
 ---
 
 #### Mismatches / caveats
-1. **`update-intent` looks broken.** It calls `$intent->update([...], $stripeOptions)` on an instance. In stripe-php 20.x, `PaymentIntent::update($id, $params, $opts)` is static, so the params array is passed as `$id`. The expected result is a `TypeError` caught as 500 `"Unable to update Express Checkout."`, and the amount is never updated. Not covered by tests.
-2. **Express checkout creates no order.** There is no order-creation endpoint or webhook for `checkout_type: express_checkout` intents (the existing docs agree). A shopper could be charged without an order.
-3. **Express pricing ignores currency conversion and coupons.** `currency` defaults to `USD`, not the store default. Products use `catalogPrice` (the base `price`) with no exchange rate even for a non-default currency, while shipping is quoted in `currency`. Discounts and coupons are forced to 0. The currency is not checked for being enabled or transactional.
-4. **Express endpoints use snake_case** for request (`payment_intent_id`, `products.*.product_id`) and response keys (`payment_intent_id`, `client_secret`, `amount_cents`, `capture_method`). Place-order's top-level response is snake_case too (`payment_intent_id`, `order_number`, ...). The Checkout Session endpoints and saved cards are camelCase.
-5. **Validation errors in the place-order payload** (also when sent to `checkout/stripe-session`) return **500** `"Order creation failed"` with a generic `error` (the real message only with `APP_DEBUG`), not 422. This is caught by the `catch (\Exception)` in `store()`, and the tests confirm it. Only the guest `X-Session-ID` check and the `currency`/`stripeCurrency` and `checkoutSessionId` validations give a normal Laravel 422.
-6. **Completing a guest Checkout Session needs the body `email`**, not `X-Session-ID`. The status endpoint accepts either `X-Session-ID` or `?email=`, so the two endpoints use different ownership rules.
-7. **`returnUrl` cannot be sent.** It is fixed to `<store frontend URL>/checkout/complete?session_id={CHECKOUT_SESSION_ID}`; the storefront must serve that path.
-8. **`docs/stripe-dynamic-frontend-integration.md` §D.8 says "one line item for the re-priced total".** The code now sends one line per product plus a `Shipping` line when they add up exactly and there is no discount; otherwise a single `"Order from <store>"` line.
-9. **On `amount_mismatch`/`session_mismatch` at completion** the order is not created and the payment is **not** released automatically (it is only logged as critical). On other permanent 4xx rejections the payment is released.
-10. **`checkoutStatus` stays `pending`** for a session that Stripe reports paid until the order exists. Use `paid` and `orderCreated` rather than `checkoutStatus`.
-11. **PaymentIntent creation metadata includes `order_number`**, but the number is assigned only after payment, so it is normally empty at creation. The post-order update adds it, and the `"Order #<n>"` description. That update is best effort and only logged on failure.
-12. **The express create-intent idempotency key uses a random UUID** when no `Idempotency-Key` header is sent, so network retries create duplicate intents.
-13. **The Checkout Session flow does not support saved cards** (`savePaymentMethod` is stripped). A Customer is created only when `createCustomerOnPaymentAttempt` is on (`customer_creation: always`).
+1. **Fixed.** `update-intent` now calls `PaymentIntent::update($id, $params, $opts)` statically on the charge currency's account (tested). Was: It calls `$intent->update([...], $stripeOptions)` on an instance. In stripe-php 20.x, `PaymentIntent::update($id, $params, $opts)` is static, so the params array is passed as `$id`. The expected result is a `TypeError` caught as 500 `"Unable to update Express Checkout."`, and the amount is never updated. Not covered by tests.
+2. **Fixed (via place-order) / Requires decision for abandoned payments.** Express intents are priced like place-order and complete through place-order with `paymentIntentId` (tested). When place-order no longer matches the confirmed express intent (cart, coupon or shipping changed), it answers 422 `{status:false, message, reason:"express_payment_released", paymentReleased:true}` and cancels the authorization (or refunds the charge) once, with the fixed `release_cancel_<pi>` / `release_refund_<pi>` idempotency keys, only when the intent's metadata names this store and `express_checkout`, it was read on this checkout's account and the request carries the intent's own PaymentMethod (tested); a payment never followed by place-order still has no order and no automatic release. Was: There is no order-creation endpoint or webhook for `checkout_type: express_checkout` intents (the existing docs agree). A shopper could be charged without an order.
+3. **Fixed for currency; coupons Requires decision.** Currency defaults to the store default, must be enabled and transactional, and prices are converted with `CheckoutPricing`; coupons are still not supported by express. Was: `currency` defaults to `USD`, not the store default. Products use `catalogPrice` (the base `price`) with no exchange rate even for a non-default currency, while shipping is quoted in `currency`. Discounts and coupons are forced to 0. The currency is not checked for being enabled or transactional.
+4. **Partly fixed.** `update-intent` accepts `paymentIntentId` and adds `paymentIntentId`/`amountCents`; create-intent and place-order top-level keys unchanged (owner constraint / API contract). Was: for request (`payment_intent_id`, `products.*.product_id`) and response keys (`payment_intent_id`, `client_secret`, `amount_cents`, `capture_method`). Place-order's top-level response is snake_case too (`payment_intent_id`, `order_number`, ...). The Checkout Session endpoints and saved cards are camelCase.
+5. **Fixed (coordinator, place-order).** Validation failures now return 422 `{status:false,message,errors}` in every stage. Was: **Validation errors in the place-order payload** (also when sent to `checkout/stripe-session`) return **500** `"Order creation failed"` with a generic `error` (the real message only with `APP_DEBUG`), not 422. This is caught by the `catch (\Exception)` in `store()`, and the tests confirm it. Only the guest `X-Session-ID` check and the `currency`/`stripeCurrency` and `checkoutSessionId` validations give a normal Laravel 422.
+6. **Requires decision.** Unchanged by design (completion proves ownership by email; status allows the session ID). **Completing a guest Checkout Session needs the body `email`**, not `X-Session-ID`. The status endpoint accepts either `X-Session-ID` or `?email=`, so the two endpoints use different ownership rules.
+7. **Requires decision.** Unchanged by design (prevents open redirects). **`returnUrl` cannot be sent.** It is fixed to `<store frontend URL>/checkout/complete?session_id={CHECKOUT_SESSION_ID}`; the storefront must serve that path.
+8. **Requires decision (doc only).** Code is correct; the older doc wording needs updating. **`docs/stripe-dynamic-frontend-integration.md` §D.8 says "one line item for the re-priced total".** The code now sends one line per product plus a `Shipping` line when they add up exactly and there is no discount; otherwise a single `"Order from <store>"` line.
+9. **Fixed.** The mismatch is recorded and the payment released once when ownership is proven, else `manual_review` (`paymentReleaseStatus`, tested). Was: the order is not created and the payment is **not** released automatically (it is only logged as critical). On other permanent 4xx rejections the payment is released.
+10. **Requires decision.** Unchanged by design (use `paid`/`orderCreated`; a mismatch now also shows `paymentReleaseStatus`). **`checkoutStatus` stays `pending`** for a session that Stripe reports paid until the order exists. Use `paid` and `orderCreated` rather than `checkoutStatus`.
+11. **Requires decision.** Unchanged (number assigned after payment by design). **PaymentIntent creation metadata includes `order_number`**, but the number is assigned only after payment, so it is normally empty at creation. The post-order update adds it, and the `"Order #<n>"` description. That update is best effort and only logged on failure.
+12. **Requires decision.** Not changed (create-intent kept minimal); send an `Idempotency-Key` header. Was: when no `Idempotency-Key` header is sent, so network retries create duplicate intents.
+13. **Requires decision.** Unchanged (product scope). **The Checkout Session flow does not support saved cards** (`savePaymentMethod` is stripped). A Customer is created only when `createCustomerOnPaymentAttempt` is on (`customer_creation: always`).
 
 ### 8.5 After the order: details, history, tracking
 
@@ -3291,16 +3330,16 @@ All routes below are under `/api/web/...` and need `X-Store-Hash`. Send `Accept:
 | Endpoint | Identifier | Notes |
 |---|---|---|
 | `GET orders/order-detail` | `orderId` = order number | Recommended endpoint for the thank-you page and the order page |
-| `POST orders/order-details` | `orderId` = order number | Response `id` is the **internal** `orders.id` |
-| `GET orders/show/{id}` | order number by default; internal id for a draft only with `?isDraft=1` | Omitted or `isDraft=0` means placed order |
+| `POST orders/order-details` | `orderId` (or `orderNumber`) = order number | Response `id` is the order number |
+| `GET orders/show/{id}` | order number (placed) or internal id (draft) | `?isDraft=1|0` chooses which one |
 | `GET orders/my-orders` | none (list) | `id` = order number |
 | `GET orders/my-orders-list` | none (list) | `id` = order number |
 | `GET customers/my-orders` | none (list) | `id` = order number (internal id for drafts) |
-| `GET order-items/order-items/{orderId}` | order number by default; internal id for a draft only with `?isDraft=1` | Scoped to the shopper and store |
+| `GET order-items/order-items/{orderId}` | order number (`?isDraft=1`: a draft's internal id) | A legacy internal `orders.id` is still accepted when no order has that number, only for the caller's own order |
 | `POST orders/track-order` | `orderNumber` + email | |
 | `GET shipments` | none (list) | `orderId` = order number |
 | `GET orders/customer/invoices/{ids}` | comma-separated order numbers | |
-| `POST orders/add-notes/{orderId}` | order number by default; internal id for a draft only with `?isDraft=1` | Omitted or `isDraft=0` means placed order |
+| `POST orders/add-notes/{orderId}` | order number, or internal id for a draft | `?isDraft=1|0` |
 | `POST orders/return-order` | `orderId` = order number | |
 
 The public order identifier is `orderNumber`, a string that may be zero-padded (for example `"0004"`). Keep it as a string. Never convert it to a number.
@@ -3309,12 +3348,13 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
 
 #### GET /api/web/orders/order-detail
 - **Purpose:** Read one placed order. Works for guests (thank-you page, guest order lookup) and for signed-in shoppers. This is the endpoint to use after checkout.
-- **Auth:** Optional. The route has no `auth:sanctum` middleware. The controller calls `auth('sanctum')->user()`:
-  - **Valid bearer token:** the order must belong to that user (`orders.user_id`). A matching session or email does **not** grant access. If a signed-in shopper looks up an order they placed as a guest (`user_id` NULL), the result is 404.
-  - **No usable token:** the request is treated as a guest. This covers placeholder headers such as `Authorization: Bearer null`, `Bearer undefined`, `Bearer ` (tested), and also an invalid or expired token. A guest must provide `X-Session-ID` and/or `email`. If neither is provided, the response is 404. The order is returned when **either** credential matches:
-    - `X-Session-ID` equals `orders.session_id`. The header is normalized the same way place-order normalizes it: surrounding whitespace and `"`/`'` are trimmed. Orders saved earlier with the quoted value (`"abc"` or `'abc'`) are also matched exactly.
-    - `email` equals the order's **billing information** email (`billing_informations.email`). The comparison ignores case and surrounding whitespace.
-  - Always scoped to the store (`store_id = current_store_id()`), `is_draft = 0`, and an exact `order_number`.
+- **Auth:** Optional. The route has no `auth:sanctum` middleware. Always scoped to the store (`store_id = current_store_id()`), `is_draft = 0`, and an exact `order_number`. Then (`App\Support\StorefrontOrderAccess::canRead`):
+  - **Identity:** a bearer token counts only when it resolves to a user of **this** store. No token, a placeholder (`Bearer null`, `Bearer undefined`, `Bearer `), an invalid/expired token or a token of another store's user = no identity (guest request, not 401).
+  - **Registered customer's order** (`orders.user_id` set): readable with the owner's token. A billing email **never** opens it. Without any token, the `X-Session-ID` that placed it also opens it (session_id is only stored for orders placed without a token). A signed-in shopper never reads another account's order, whatever session/email they send.
+  - **Guest order** (`orders.user_id` NULL): readable with or without a token when either credential matches:
+    - `X-Session-ID` equals `orders.session_id` (normalized: surrounding whitespace and `"`/`'` trimmed; legacy quoted values matched exactly);
+    - `email` equals the billing email (`billing_informations.email`, case-insensitive, trimmed) **and** the order is a genuine guest order: its customer record is not linked to a registered account (`users.customer_id`).
+  - No token, no session and no email: 404.
 - **Headers:** `X-Store-Hash` (required); `X-Session-ID` (guest, recommended); `Authorization: Bearer <token>` (signed-in); `Accept: application/json`.
 - **Query parameters:**
 
@@ -3353,6 +3393,9 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
     "displayShippingCost": 8,
     "createdAt": "2026-12-05T10:15:00.000000Z",
     "updatedAt": "2026-12-05T10:15:00.000000Z",
+    "createdAtIso": "2026-12-05T10:15:00+00:00",
+    "updatedAtIso": "2026-12-05T10:15:00+00:00",
+    "shippedAtIso": null,
     "billingAddress": {
       "name": "Ada Lovelace", "email": "ada@example.com", "phone": null,
       "addressLine1": "1 Main St", "addressLine2": null, "city": "Austin",
@@ -3384,30 +3427,32 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
   - `displayTotalAmount`, `displayShippingCost` and `products[].displayPrice` are **numbers**, rounded to the display currency's precision. They equal the charged values when `isDisplayOnlyCurrency` is false. `displayExchangeRate` is always a 6-decimal string.
   - `amountDecimal` is the saved checkout calculation total (`order_calculations.amount_decimal`, number). It is `null` when no calculation row exists, for example on legacy orders (tested). It is never back-filled.
   - `staffNotes` is always `null` here.
-  - `billingAddress` prefers the raw `orders.billing_address` JSON. Storefront order placement initializes it from the order's linked billing-information snapshot for all payment methods. Non-empty Stripe PaymentMethod billing fields override the corresponding submitted values; fields Stripe did not collect retain the submitted values. For older orders with no snapshot, the endpoint uses only the billing-information record linked to that order; if neither exists, it returns `null`.
+  - `billingAddress` is the raw `orders.billing_address` JSON. Storefront orders fill it only from the Stripe card's billing details (`name, email, phone, addressLine1, addressLine2, city, state, zip, country`). For offline/manual payments it is usually `null`.
   - `customer` is `null` for guest orders that are not linked to a customer.
-  - `products[]`: items whose product has been deleted are omitted. Each entry is the full `ProductResource` (catalog fields) plus `quantity`, `price` (order-time values, taking a saved quantity/price override if present) and `displayPrice`.
+  - `products[]`: items whose product has been deleted are omitted. Each entry is the `ProductResource` catalog fields **without** the merchant-only `costPrice`, `taxClass`, `taxProviderCode`, `stopProcessingRules`, plus `quantity`, `price` (order-time values, taking a saved quantity/price override if present) and `displayPrice`.
+  - `createdAtIso` / `updatedAtIso` / `shippedAtIso`: ISO-8601 with offset. The same keys exist on every order endpoint (use them instead of `createdAt`, whose format differs per endpoint).
 - **Errors:**
 
 | status | message / body | when |
 |---|---|---|
 | 422 | Laravel validation body (`errors.orderId` / `errors.email`) | `orderId` missing or blank, or `email` not a valid email |
-| 404 | `{"status":false,"message":"Order not found."}` | Guest without session and without email; no order matches number + store + not-draft + owner/session/email; draft order; order of another store or another shopper |
+| 404 | `{"status":false,"message":"Order not found."}` | No credential at all; no order matches number + store + not-draft; the access rules above refuse it (registered order by email, another shopper's order, other store, draft) |
 | 403 | `{"status":false,"message":"Store not found or unauthorized."}` | `current_store_id()` empty (store hash did not resolve) |
 | 500 | `{"status":false,"message":"Failed to retrieve order.","error":"<exception text>"}` | Any other exception (logged) |
 
 - **Frontend notes:**
-  - On the thank-you page, call this with the same `X-Session-ID` that was sent to place-order and the `order_number` from the place-order response. Also send the billing `email` as a fallback, because one valid credential is enough.
-  - Do not send `Authorization` with a real token for a guest order. A signed-in shopper can only see orders placed while signed in.
+  - On the thank-you page, call this with the same `X-Session-ID` that was sent to place-order and the `order_number` from the place-order response. Also send the billing `email` as a fallback for guest orders, because one valid credential is enough.
+  - Signed-in shoppers: send the token. Orders of their account open with the token; guest orders they placed open with the session or billing email even while signed in.
+  - Guest order lookup by number + email works only for genuine guest orders. A registered customer must sign in to see their orders.
   - Show `display*` amounts to the shopper when `isDisplayOnlyCurrency` is true. The charged amounts are what the card was charged.
   - A 404 is the same response for "does not exist" and "not yours". Do not retry automatically.
-- **Source:** `OrderController@detail` (app/Http/Controllers/api/Web/OrderController.php:657), `normalizeGuestSessionId` (:4530), `CurrencyPrecision`, `ProductResource`, `OrderCalculation`. Tests: `tests/Feature/Mysql/OrderDetailAccessTest.php`, `tests/Feature/Mysql/StripeCheckoutFlowsTest.php` (guest tests around lines 1141–1241, 1456, 1507–1540).
+- **Source:** `OrderController@detail`, `App\Support\StorefrontOrderAccess`, `App\Support\GuestSession`, `StorefrontOrderResource::sanitizeProduct`, `CurrencyPrecision`, `ProductResource`, `OrderCalculation`. Tests: `tests/Feature/Mysql/StorefrontOrderAfterPlacementTest.php`, `tests/Feature/Mysql/OrderDetailAccessTest.php`, `tests/Feature/Mysql/StripeCheckoutFlowsTest.php` (guest tests around lines 1141–1241, 1456, 1507–1540).
 
 ---
 
 #### POST /api/web/orders/order-details
 - **Purpose:** Legacy order-detail variant with a different response shape (`order` is an array holding one object). Prefer `GET order-detail`.
-- **Auth:** Bearer required (`auth:sanctum` group). The order must belong to the user (`user_id`). The guest/session branch in the code is unreachable because of the middleware.
+- **Auth:** Bearer required (`auth:sanctum` group). The order must belong to the signed-in shopper of this store (`user_id`; a token of another store's user matches nothing). The dead guest/session branch was removed.
 - **Headers:** `X-Store-Hash`, `Authorization: Bearer <token>`, `Content-Type: application/json`.
 - **Query parameters:** None.
 - **Request body:**
@@ -3416,7 +3461,7 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
 ```
 | field | type | required | notes |
 |---|---|---|---|
-| `orderId` | string | effectively yes | **Order number**. Not validated. If it is missing, the response is "not found". Matched exactly against `order_number`. There is no `is_draft` filter, but drafts have no number. |
+| `orderId` (alias `orderNumber`) | string | effectively yes | **Order number** of a placed order (trimmed, exact; drafts excluded). Not validated: missing → 404. |
 
 - **Success response:** `200`
 ```json
@@ -3425,7 +3470,7 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
   "message": "Order detail retrieved successfully",
   "order": [
     {
-      "id": 3187,
+      "id": "1001",
       "orderNumber": "1001",
       "status": "Awaiting fulfillment",
       "shippingCost": "10.00",
@@ -3447,7 +3492,10 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
       "customerId": 12,
       "customerGroup": null,
       "receiveOffers": 0,
-      "customer": { "...": "CustomerResource" },
+      "customer": { "...": "CustomerResource without notes" },
+      "createdAtIso": "2026-12-05T10:15:00+00:00",
+      "updatedAtIso": "2026-12-05T10:15:00+00:00",
+      "shippedAtIso": null,
       "billingInformation": {
         "firstName": "Ada", "lastName": "Lovelace", "phone": null, "companyName": null,
         "addressLine1": "1 Main St", "addressLine2": null, "city": "Austin", "state": "TX",
@@ -3458,7 +3506,7 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
         "method": "card", "cardType": null, "cardholderName": null, "creditCardNo": null,
         "ccv2Value": null, "expirationMonth": null, "expirationYear": null, "emailInvoice": null
       },
-      "products": [ { "...": "ProductListResource of the catalog product" } ],
+      "products": [ { "...": "ProductListResource of the catalog product, without costPrice/taxClass/taxProviderCode/stopProcessingRules" } ],
       "shippingDestinations": [
         {
           "address": { "firstName": "Ada", "...": "billing address fields + email" },
@@ -3471,7 +3519,9 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
 }
 ```
   Field notes:
-  - `id` is the **internal `orders.id`**.
+  - `id` is the public order id (the order number). It used to be the internal `orders.id`.
+  - `staffNotes` is always `null`.
+  - `products[]` skips items whose product was deleted (they used to make the whole response fail with 500).
   - `status` is passed through `ucfirst()`. It is otherwise the stored value.
   - `carrierCode` and `carrierName` both come from `orders.shipping_provider`.
   - `shippingDestinations` always contains a single group, built from the **billing** information, not from a shipping address.
@@ -3479,25 +3529,26 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
 
 | status | message / body | when |
 |---|---|---|
-| **200** | `{"status":false,"message":"Order not found or access denied"}` | No matching order. Note the HTTP status is 200, not 404. |
+| 404 | `{"status":false,"message":"Order not found or access denied"}` | No matching order of this shopper in this store (was HTTP 200 with the same body) |
 | 401 | `{"message":"Unauthenticated."}` | No or invalid token (middleware) |
-| 500 | `{"status":false,"message":"Failed to retrieve order detail","error":"..."}` | Any exception, for example an item whose product was deleted (`ProductListResource` on null) |
+| 500 | `{"status":false,"message":"Failed to retrieve order detail","error":"..."}` | Other exception |
 
-- **Frontend notes:** Check `status`, not only the HTTP code. Do not use `order[0].id` as an identifier. Use `orderNumber`.
-- **Source:** `OrderController@showByOrderId` (OrderController.php:964), `CustomerResource`, `ProductListResource`, `OrderCalculation`.
+- **Frontend notes:** Prefer `GET order-detail`. `order[0].id` and `orderNumber` are both the order number.
+- **Source:** `OrderController@showByOrderId`, `StorefrontOrderAccess`, `StorefrontOrderResource::sanitizeCustomer/sanitizeProduct`, `ProductListResource`, `OrderCalculation`. Tests: `StorefrontOrderAfterPlacementTest::test_order_details_uses_the_order_number_and_404_when_not_found`.
 
 ---
 
 #### GET /api/web/orders/show/{id}
 - **Purpose:** One order of the signed-in shopper in the `OrderResource` shape (the same shape as items of `my-orders`).
-- **Auth:** Bearer required. Storefront requests are scoped to `user_id` = the token's user. The guest/session branch is unreachable.
+- **Auth:** Bearer required. Storefront requests are scoped to `user_id` = the token's user, who must belong to this store (another store's token matches nothing). The dead guest/session branch was removed.
+- **Response resource:** storefront requests get `StorefrontOrderResource` (dashboard `show-order/{id}` keeps `OrderResource`).
 - **Headers:** `X-Store-Hash`, `Authorization: Bearer <token>`.
 - **Path parameter `{id}`:** the **order number** for placed orders, or the **internal id** for a draft order (drafts have no number). Resolution is done by `Order::findByPublicIdOrFail`.
 - **Query parameters:**
 
 | name | type | required | notes |
 |---|---|---|---|
-| `isDraft` | `1`/`0`/`true`/`false` | no | Omitted or `0` looks up only a placed order by number. `1` looks up only a draft by internal id. |
+| `isDraft` | `1`/`0`/`true`/`false` | no | `0` looks up only a placed order by number. `1` looks up only a draft by internal id. If omitted, both lookups run. When both match, the response is 409. |
 
 - **Request body:** None.
 - **Success response:** `200`
@@ -3528,7 +3579,6 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
     "couponCode": null,
     "manualDiscount": 0,
     "newsletter": false,
-    "ipAddress": "203.0.113.5",
     "orderPlaceCountry": "US",
     "isSaveAddressForShipping": false,
     "isSaveAddressForBilling": false,
@@ -3541,11 +3591,11 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
     "carrierName": null,
     "shippedAt": null,
     "payment": {
-      "id": 77, "payment_intent_id": "pi_...", "payment_status": "requires_capture",
-      "amount": "50.00", "discountAmount": "0.00", "risk_score": 12, "risk_level": "normal"
+      "payment_status": "requires_capture", "amount": "50.00", "discountAmount": "0.00",
+      "paymentStatus": "requires_capture"
     },
     "billingInformation": {
-      "id": 901, "storeId": 4, "customerId": 12, "userId": 33, "firstName": "Ada", "lastName": "Lovelace",
+      "firstName": "Ada", "lastName": "Lovelace",
       "companyName": null, "email": "ada@example.com", "phone": null, "addressLine1": "1 Main St",
       "addressLine2": null, "city": "Austin", "state": "TX", "zip": "78701", "country": "US",
       "paymentMethod": "card", "shippingMethod": "FEDEX_GROUND", "shippingData": "FedEx Ground",
@@ -3560,15 +3610,19 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
     "products": [
       { "id": 55, "name": "Lamp", "sku": "LMP-1", "price": "12.50", "quantity": 3, "image": [], "...": "see OrderResource" }
     ],
-    "customer": { "...": "CustomerResource or null" },
+    "customer": { "...": "CustomerResource without notes, or null" },
     "shippingDestinations": [],
     "createdAt": "2026-12-05 10:15:00",
-    "updatedAt": "2026-12-05 10:15:00"
+    "updatedAt": "2026-12-05 10:15:00",
+    "createdAtIso": "2026-12-05T10:15:00+00:00",
+    "updatedAtIso": "2026-12-05T10:15:00+00:00",
+    "shippedAtIso": null
   }
 }
 ```
   Field notes:
   - `id` is the order number, or the internal id for drafts.
+  - Removed on the storefront (merchant-only): `ipAddress`; `payment.id`, `payment.payment_intent_id`, `payment.risk_score`, `payment.risk_level`; `billingInformation.id/storeId/customerId/userId`; `customer.notes`; `products[].costPrice/taxClass/taxProviderCode/stopProcessingRules`. `staffNotes` is always `null`. `payment.paymentStatus` was added (camelCase copy of `payment_status`).
   - `billingAddress` is normalized here: it comes from `orders.billing_address`, falling back to the billing information.
   - `payment` keys are **snake_case**.
   - `products[].price` and `products[].quantity` are the order-item values. The resource also writes the catalog `price` first, but the item price overwrites it.
@@ -3579,19 +3633,20 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
 | status | message / body | when |
 |---|---|---|
 | 404 | `{"status":false,"message":"Order not found or access denied"}` | No match for this user/store |
+| 409 | `{"status":false,"message":"This identifier matches both a draft and a placed order. Send isDraft=1 for the draft or isDraft=0 for the order."}` | `isDraft` omitted and the value matches both a placed order number and a draft id |
 | 422 | `{"status":false,"message":"isDraft must be 1 or 0."}` | `isDraft` present but not boolean |
 | 403 | `{"status":false,"message":"Store not found or unauthorized."}` | Store did not resolve |
 | 401 | `{"message":"Unauthenticated."}` | No or invalid token |
 | 500 | `{"status":false,"message":"Failed to retrieve order detail","error":"..."}` | Other exception |
 
-- **Frontend notes:** Placed orders resolve by order number when `isDraft` is omitted. Send `?isDraft=1` only for a draft internal id.
-- **Source:** `OrderController@show` (OrderController.php:893), `findSharedOrder` (:6402), `Order::findByPublicIdOrFail` (app/Models/Order.php:199), `OrderResource`.
+- **Frontend notes:** Always send `?isDraft=0` when opening a placed order by its number. That avoids the 409 ambiguity, which can only happen when the shopper owns both a draft whose internal id equals one of their order numbers. This rule is intentional (never guess between the two identifier types).
+- **Source:** `OrderController@show`, `StorefrontOrderResource`, `findSharedOrder` (:6402), `Order::findByPublicIdOrFail` (app/Models/Order.php:199), `OrderResource`.
 
 ---
 
 #### GET /api/web/orders/my-orders
 - **Purpose:** Paginated order history of the signed-in shopper, as full `OrderResource` objects. Drafts are excluded.
-- **Auth:** Bearer required. Storefront requests always add `user_id = <token user>`.
+- **Auth:** Bearer required. Storefront requests always add `user_id = <token user>` (a user of this store; another store's token lists nothing). Items are `StorefrontOrderResource` (same fields as `GET orders/show/{id}` above).
 - **Headers:** `X-Store-Hash`, `Authorization: Bearer <token>`.
 - **Query parameters:** The action is shared with the dashboard, so it accepts many filters. The ones that make sense for a shopper:
 
@@ -3631,7 +3686,7 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
 
 #### GET /api/web/orders/my-orders-list
 - **Purpose:** Light list for dropdowns, such as "which order is this message/return about". It returns `orderNumber`, date and a formatted label.
-- **Auth:** **The route has no auth middleware**, but the controller itself calls `auth('sanctum')->user()` and returns 401 when there is no valid token. In practice a Bearer token is required. The customer is identified only by the token's user id (`orders.user_id`). `X-Session-ID` is not used, so guests cannot use this endpoint.
+- **Auth:** **The route has no auth middleware**, but the controller itself calls `auth('sanctum')->user()` and returns 401 when there is no valid token. In practice a Bearer token is required. The customer is identified only by the token's user id (`orders.user_id`); a token of another store's user gets the same 401. `X-Session-ID` is not used, so guests cannot use this endpoint.
 - **Headers:** `X-Store-Hash`, `Authorization: Bearer <token>`.
 - **Query parameters:** None. Returns all non-draft orders of the user, newest first, with no pagination.
 - **Request body:** None.
@@ -3645,6 +3700,7 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
       "id": "1001",
       "orderNumber": "1001",
       "createdAt": "Dec 05, 2026",
+      "createdAtIso": "2026-12-05T10:15:00+00:00",
       "totalAmount": "50.00",
       "label": "Order #1001 - Placed on Dec 05, 2026 for $50.00"
     }
@@ -3696,13 +3752,19 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
       "products": [
         { "id": 55, "name": "Lamp", "quantity": 1, "price": "25.00", "image": [ { "...": "ProductImageResource" } ] }
       ],
-      "amountDecimal": 25
+      "amountDecimal": 25,
+      "orderNumber": "0004",
+      "totalAmount": "25.00",
+      "isDraft": false,
+      "createdAtIso": "2026-12-05T10:15:00+00:00",
+      "updatedAtIso": "2026-12-05T10:15:00+00:00"
     }
   ]
 }
 ```
   Field notes:
-  - The keys are **mixed case**: `order_number`, `total_amount`, `created_at` and `updated_at` are snake_case. Everything else is camelCase.
+  - The legacy snake_case keys `order_number`, `total_amount`, `created_at`, `updated_at` are kept; camelCase `orderNumber`, `totalAmount`, `isDraft`, `createdAtIso`, `updatedAtIso` (and `returnRequest.createdAtIso`) were added. Use the camelCase ones.
+  - Scoped to the token's user **of this store** (another store's token returns an empty list).
   - `returnRequest` is `null` when no return request exists.
   - Items whose product has been deleted are removed.
   - `amountDecimal` is the latest `order_calculations` row for the order number, or `null`. Calculations are matched **by order number** (keyed with leading zeros stripped, so `"0004"` matches stored `4`), never by internal id (tested in `StripeCheckoutFlowsTest`).
@@ -3720,10 +3782,10 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
 
 #### GET /api/web/order-items/order-items/{orderId}
 - **Purpose:** The line items of one of the shopper's orders.
-- **Auth:** Bearer required. Scoped to `user_id` and the store.
+- **Auth:** Bearer required. Scoped to the token's user (of this store) and the store.
 - **Headers:** `X-Store-Hash`, `Authorization: Bearer <token>`.
-- **Path parameter `{orderId}`:** the placed order's public order number by default. For a draft, pass its internal `orders.id` and `?isDraft=1`. Lookup is scoped to the authenticated shopper and current store, with no implicit internal-ID fallback.
-- **Query parameters:** optional `isDraft=1|0`; omitted or `0` means placed order. **Request body:** None.
+- **Path parameter `{orderId}`:** the **order number** of a placed order. With `?isDraft=1`: a draft's internal id. Backward compatibility: when no order with that number exists (and no `isDraft` hint), a legacy internal `orders.id` is still accepted, only for an order the caller owns in this store. The order number always wins over the legacy id.
+- **Query parameters:** `isDraft` (`1`/`0`, optional; `0` = order number only, no legacy fallback; invalid → 422 `{"status":false,"message":"isDraft must be 1 or 0."}`). **Request body:** None.
 - **Success response:** `200`
 ```json
 {
@@ -3732,20 +3794,21 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
   "orderNumber": "1001",
   "isDraft": false,
   "data": [
-    { "id": 4410, "product_id": 55, "product": { "...": "ProductResource" }, "quantity": 3, "price": "12.50" }
+    { "id": 4410, "product_id": 55, "productId": 55, "product": { "...": "ProductResource without costPrice/taxClass/taxProviderCode/stopProcessingRules" }, "quantity": 3, "price": "12.50" }
   ]
 }
 ```
-  `product_id` is snake_case. `product` is the full `ProductResource`. Its keys are camelCase. Order-level quantity/price overrides are **not** applied here, unlike `order-detail`.
+  `product_id` is kept; `productId` was added. `product` is `null` when the product was deleted. Order-level quantity/price overrides are **not** applied here, unlike `order-detail`.
 - **Errors:**
 
 | status | message / body | when |
 |---|---|---|
-| 404 | `{"status":false,"message":"Order not found or access denied."}` | No placed order number, or explicitly selected draft, for this user/store |
+| 404 | `{"status":false,"message":"Order not found or access denied."}` | No such order of this user in this store |
+| 422 | `{"status":false,"message":"isDraft must be 1 or 0."}` | Bad `isDraft` |
 | 401 | `{"message":"Unauthenticated."}` | No or invalid token |
 
-- **Frontend notes:** Pass the public order number for placed orders. Draft internal IDs require `?isDraft=1`.
-- **Source:** `OrderItemController@webIndex` (app/Http/Controllers/api/Web/OrderItemController.php:141), `OrderItemResource`.
+- **Frontend notes:** Send the order number. `order-detail` (`products[]`) is still the richer source.
+- **Source:** `OrderItemController@webIndex`, `OrderItemResource`, `StorefrontOrderResource::sanitizeProduct`.
 
 ---
 
@@ -3760,8 +3823,10 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
 ```
 | field | type | required | notes |
 |---|---|---|---|
-| `orderNumber` | string | yes | max 255. Order number, matched exactly against `order_number`. |
-| `email` | string (email) | yes | Compared with `=` against `billing_informations.email`. It is **not** trimmed or lower-cased, so the result depends on DB collation. |
+| `orderNumber` | string | yes | max 255. Trimmed, then matched exactly against `order_number` of a placed (non-draft) order. |
+| `email` | string (email) | yes | Trimmed; compared case-insensitively with `billing_informations.email`. |
+
+- **Ownership (new):** the billing email must match **and** the same rules as `GET order-detail` must allow it: the email alone opens only a **genuine guest order** (no `user_id`, customer not linked to an account). A registered customer's order also needs the owner's token (optional `Authorization` header; or, without a token, the `X-Session-ID` that placed it).
 
 - **Success response:** `200`
 ```json
@@ -3771,24 +3836,24 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
   "data": { "status": "Shipped", "products": ["Lamp", "Desk"] }
 }
 ```
-  There is no tracking number, carrier or dates in the response. Drafts are not explicitly excluded, but they have no number.
+  There is no tracking number, carrier or dates in the response. Drafts are excluded.
 - **Errors:**
 
 | status | message / body | when |
 |---|---|---|
-| 404 | `{"status":false,"message":"Order not found with provided details."}` | No order with that number + billing email in this store |
-| **500** | `{"status":false,"message":"Something went wrong.","error":"The order number field is required."}` | **Validation failures**: missing or invalid `orderNumber`/`email`. The `ValidationException` is caught by the generic `catch (\Exception)`, so the response is 500, not 422. |
+| 404 | `{"status":false,"message":"Order not found with provided details."}` | No placed order with that number + billing email in this store, or the ownership rules refuse it (registered customer's order without the owner's token) |
+| 422 | `{"status":false,"message":"...","errors":{"orderNumber":[...],"email":[...]}}` | Missing or invalid `orderNumber`/`email` (was 500). JSON regardless of `Accept`. |
 | 429 | Laravel throttle response | More than 20 requests per minute |
 | 500 | `{"status":false,"message":"Something went wrong.","error":"..."}` | Other exception |
 
-- **Frontend notes:** Validate `orderNumber` and `email` client-side, because server validation errors come back as 500. Trim and lowercase the email the same way the user typed it at checkout.
-- **Source:** `OrderController@trackOrder` (OrderController.php:8280).
+- **Frontend notes:** Show field errors from `errors`. A registered customer should sign in to see their orders.
+- **Source:** `OrderController@trackOrder`, `StorefrontOrderAccess`. Tests: `StorefrontOrderAfterPlacementTest::test_track_order_*`.
 
 ---
 
 #### GET /api/web/shipments
 - **Purpose:** Shipments of the signed-in shopper's own orders, with tracking numbers and the full order.
-- **Auth:** Bearer required. Storefront requests are scoped to `order.user_id = <token user>`.
+- **Auth:** Bearer required. Storefront requests are scoped to `order.user_id = <token user>` and `order.store_id` = this store (another store's token lists nothing). The nested `order` is a `StorefrontOrderResource` (no merchant-only fields).
 - **Headers:** `X-Store-Hash`, `Authorization: Bearer <token>`.
 - **Query parameters:**
 
@@ -3817,41 +3882,44 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
       "shippedTo": "Ada Lovelace",
       "dateShipped": "2026-12-06",
       "shippingMethod": "FEDEX_GROUND",
-      "trackingCarrier": null,
+      "trackingCarrier": "UPS",
       "shippedBy": "Warehouse",
       "packingSlipNotes": null,
       "trackingNumber": "794600000000",
       "createdAt": "Dec 06, 2026",
       "orderDate": "Dec 05, 2026",
+      "dateShippedIso": "2026-12-06",
+      "createdAtIso": "2026-12-06T09:00:00+00:00",
+      "orderDateIso": "2026-12-05T10:15:00+00:00",
       "orderProducts": [
         { "productName": "Lamp", "quantity": 3, "price": "12.50", "total": 37.5, "productUrl": "/lamp" }
       ],
-      "order": { "...": "OrderResource (see GET orders/show/{id})" }
+      "order": { "...": "StorefrontOrderResource (see GET orders/show/{id})" }
     }
   ],
   "pagination": { "total": 1, "page": 1, "pageSize": 20, "lastPage": 1 }
 }
 ```
-  `orderId` is the order number. The shipment `id` is an internal shipment id, which is fine to use for display.
+  `orderId` is the order number. The shipment `id` is an internal shipment id, which is fine to use for display. `trackingCarrier` now reads the real column `shipments.tracking_carrie` (it was always `null`); the nested `order.carrierCode/carrierName` also use it. The dashboard `update-shipment` now saves `trackingCarrier` to that column too (it was silently dropped).
 - **Errors:** `401 {"message":"Unauthenticated."}` when there is no or an invalid token. Other exceptions are not caught, so they produce Laravel's default 500.
-- **Source:** `ShipmentController@index` (app/Http/Controllers/api/Web/ShipmentController.php:24), `whereOrderNumberRange` (:769), `ShipmentResource`.
+- **Source:** `ShipmentController@index`, `whereOrderNumberRange`, `StorefrontShipmentResource`, `ShipmentResource`.
 
 ---
 
 #### GET /api/web/orders/customer/invoices/{ids} (brief)
-- **Auth:** Bearer required. The user must also be a customer (`userRole === 2`).
+- **Auth:** Bearer required. The user must also be a customer (`userRole === 2`) of this store (another store's token → 403).
 - **Path `{ids}`:** comma-separated **order numbers**, for example `1001,1002`. Trimmed, blanks dropped, de-duplicated. Only the user's own non-draft orders in this store are included.
 - **Success:** `200` **PDF download**, not JSON. The filename is `invoice-<orderNumber>.pdf` for one order, or `invoices-YYYYMMDD-HHMMSS.pdf` for several. Fetch it as a blob.
 - **Errors:** `403 {"status":false,"message":"Unauthorized. Customer access only."}` (not a customer role); `422 {"status":false,"message":"Please provide at least one order id."}`; `404 {"status":false,"message":"Invoice not found."}` (none of the numbers belong to the user); `401` from middleware. Other errors are uncaught and produce Laravel's default 500.
 - **Source:** `OrderController@downloadCustomerInvoice` (OrderController.php:13658).
 
 #### POST /api/web/orders/add-notes/{orderId} (brief)
-- **Auth:** Bearer required. Only the shopper's own orders (`user_id`).
-- **Path `{orderId}`:** the placed order number by default, or a draft's internal id with `?isDraft=1`. `isDraft=0` also selects a placed order by number.
+- **Auth:** Bearer required. Only the shopper's own orders (`user_id`) in this store (another store's token matches nothing).
+- **Path `{orderId}`:** the order number, or a draft's internal id. `?isDraft=1|0` selects which, with the same 409/422 rules as `GET orders/show/{id}`.
 - **Body:** `{ "note": "Please leave at the door" }`. `note` is required, string, max 1000.
-- **Success:** `200 {"status":true,"message":"Note added successfully.","data":{"id":15,"note":"Please leave at the door","user":{"name":"Ada","email":"ada@example.com"},"created_at":"2026-12-05 10:20:00"}}`. Note that `created_at` is snake_case.
-- **Errors:** `422` validation (`errors.note`); `422 {"status":false,"message":"isDraft must be 1 or 0."}`; `404` Laravel default for an uncaught `ModelNotFoundException` (`{"message":"No query results for model [App\\Models\\Order] ..."}`); `401` from middleware.
-- **Source:** `OrderController@addOrderNote` (OrderController.php:8320), `OrderNoteResource`.
+- **Success:** `200 {"status":true,"message":"Note added successfully.","data":{"id":15,"note":"Please leave at the door","user":{"name":"Ada","email":"ada@example.com"},"created_at":"2026-12-05 10:20:00","createdAtIso":"2026-12-05T10:20:00+00:00"}}`. `created_at` is kept; `createdAtIso` was added.
+- **Errors:** `422` validation (`errors.note`); `422 {"status":false,"message":"isDraft must be 1 or 0."}`; `409` ambiguous identifier (message as above); `404 {"status":false,"message":"Order not found."}` (was Laravel's default `ModelNotFoundException` body); `401` from middleware.
+- **Source:** `OrderController@addOrderNote`, `OrderNoteResource`.
 
 #### POST /api/web/orders/return-order (brief)
 - **Auth:** Bearer required. Only the shopper's own placed order.
@@ -3860,105 +3928,122 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
 { "orderId": "1001", "reason": "Damaged", "returnAction": "Refund", "comments": "Box crushed", "isSubmit": true }
 ```
   `orderId` is required and is the **order number**. `reason`, `returnAction` and `comments` are optional strings (max 500 each). `isSubmit` is an optional boolean (default false).
-- **Success:** `200 {"status":true,"message":"Return request submitted successfully.","data":{ReturnRequest}}`. `data` contains: `id`, `orderId` (order number), `orderNumber`, `customerId`, `customerName`, `reason`, `returnAction`, `comments`, `status` (`"Pending"`), `is_submit` (snake_case), `createdAt` (`Y-m-d H:i:s`), and `product[]` (a `ProductResource` per item). The server also sends a "Return Requested" email when that template is enabled.
+- **Success:** `200 {"status":true,"message":"Return request submitted successfully.","data":{ReturnRequest}}`. `data` contains: `id`, `orderId` (order number), `orderNumber`, `customerId`, `customerName`, `reason`, `returnAction`, `comments`, `status` (`"Pending"`), `is_submit` (kept) and `isSubmit` (added), `createdAt` (`Y-m-d H:i:s`) and `createdAtIso` (added, ISO-8601), and `product[]` (`ProductResource` per item, without `costPrice/taxClass/taxProviderCode/stopProcessingRules`). The order must belong to the token's user of this store. The server also sends a "Return Requested" email when that template is enabled.
 - **Errors:** `422` validation; `404 {"status":false,"message":"Order not found."}`; `422 {"status":false,"message":"The order id has already been taken.","errors":{"orderId":["The order id has already been taken."]}}` (only one return request is allowed per order); `401`. No try/catch, so other errors produce Laravel's default 500.
 - **Source:** `OrderController@submitReturnRequest` (OrderController.php:8119), `ReturnRequestResource`.
 
 #### GET /api/web/orders/customer-return-requests (brief)
 - **Auth:** Bearer required. Returns the return requests on the shopper's own orders in this store, newest first, 20 per page (`?page=`).
-- **Success:** `200 {"status":true,"data":[ReturnRequest, ...]}`, in the same item shape as return-order. **No pagination metadata is returned**: the paginator is wrapped inside a plain array, so only the items are serialized.
+- **Success:** `200 {"status":true,"data":[ReturnRequest, ...]}`, in the same (sanitized) item shape as return-order. Scoped to orders of the token's user in this store. **No pagination metadata is returned**: the paginator is wrapped inside a plain array, so only the items are serialized.
 - **Source:** `OrderController@listReturnRequestsForCustomer` (OrderController.php:8218).
 
 ---
 
 #### Mismatches / caveats
-1. `GET order-items/order-items/{orderId}` looks up placed orders by public order number by default. Draft lookup requires the internal `orders.id` and `?isDraft=1`; no implicit internal-ID fallback is performed.
-2. **Internal id exposed:** `POST orders/order-details` returns `order[0].id` = internal `orders.id`. Drafts (`orders/show/{id}`, `add-notes`, `customers/my-orders?isDraft=1`) are deliberately addressed by internal id, because they have no number. Other internal ids also appear in responses: `payment.id`, `billingInformation.id/userId/customerId`, `customer.id`, and `order-items` `id`.
-3. **`POST orders/order-details` returns HTTP 200 with `status:false`** for "not found". Its `paymentMethod.creditCardNo/ccv2Value/cardType/...` keys read columns that do not exist on `billing_informations`, so they are always `null`. Its `products[]` uses `ProductListResource` with `->additional([...])`, which is not serialized when nested, so `products[].quantity`/`price` are the **catalog** product's values, not the ordered quantity/price (use `shippingDestinations[0].products` for those). It has no `display*` currency fields. Its `shippingDestinations` is built from the billing address. `carrierCode` and `carrierName` both come from `shipping_provider`.
-4. **`track-order` validation errors return 500** ("Something went wrong.") instead of 422, because `ValidationException` is caught by `catch (\Exception)`. The email comparison is not trimmed or lower-cased, unlike `order-detail`.
-5. **`order-detail` guest/auth rules:** a valid token disables the session/email fallback. A signed-in shopper cannot open an order they placed as a guest (404). Invalid, expired and placeholder tokens (`Bearer null|undefined|""`) are silently treated as guest, not 401. The guest email is matched against `billing_informations.email` only, not `orders.email`.
-6. **Leaky fields for shopper-facing endpoints:**
-   - `OrderResource` (`my-orders`, `show`, `shipments[].order`) returns `staffNotes`, `ipAddress`, `payment.risk_score/risk_level`, `payment.payment_intent_id`, and product `costPrice`, `currentStock`, `taxClass`.
-   - `order-detail` and `return-order` `products[]` (`ProductResource`) return `costPrice`.
-   - `CustomerResource` returns `notes`.
-   - `order-details` returns `staffNotes`.
-7. **Casing is inconsistent:**
-   - `customers/my-orders` uses `order_number`, `total_amount`, `created_at` and `updated_at` next to camelCase keys, under a top-level `orders` key.
-   - `OrderResource.payment` keys are snake_case.
-   - `order-items` has `product_id`; `add-notes` has `created_at`; return requests have `is_submit`.
-   - `order-detail` returns `createdAt`/`updatedAt` as ISO 8601. `OrderResource` returns `Y-m-d H:i:s`. `my-orders-list` and shipments return `M d, Y`.
-8. **`order-detail` field oddities:** `billingAddress` prefers the stored JSON. New storefront orders persist it for offline and Stripe payment methods. Historical rows without a snapshot fall back only to their linked billing information; rows with neither remain `null`. `OrderResource.billingAddress` uses the same source precedence. `staffNotes` is hard-coded `null`. `customer.addressLine1` reads `customers.address_line_1`, while `CustomerResource` reads `customers.address`. Which column exists was not determined from code.
-9. **`GET orders/show/{id}`:** `isMessage` is always 0 (no `withExists`). `shippingDestinations` is always `[]`. The guest/session branch in `show` and `showByOrderId` is dead code under `auth:sanctum`, and it falls back to `session()->getId()`.
-10. **`my-orders-list` has no auth middleware** but returns its own 401 (`"User not authenticated."`). On a 500 it returns the raw exception text as `message`.
-11. **`ShipmentResource.trackingCarrier`** reads `tracking_carrier`. The model column is `tracking_carrie`, so it is always `null`. Inside the nested `order`, the shipment relation is selected without `tracking_carrie`, so `order.carrierCode/carrierName` fall back to the order's `tracking_carrier_code/name`. `pageSize` is unbounded.
-12. **`my-orders` sortBy:** the input is lower-cased, so the camelCase map keys (`orderId`, `orderTotal`, `Total`, `Date`, `Status`) never match. Use snake_case or lowercase values.
-13. **`customer-return-requests`** paginates (20) but returns no pagination metadata. `customers/my-orders` silently drops orders whose resource throws.
-14. **Uncaught errors:** `add-notes` 404 and the errors of `return-order`, `invoices` and `shipments` are not wrapped in try/catch. They use Laravel's default exception JSON (send `Accept: application/json`).
+1. **Fixed.** `order-items/{orderId}` takes the order number; a legacy internal id is accepted only as a fallback for the caller's own order.
+2. **Fixed** for orders: `order-details` `id` is the order number; storefront `payment.id` and `billingInformation.id/userId/customerId/storeId` removed. **By design:** drafts keep internal ids (no number); `customer.id` kept (used by `customers/update-customer/{id}`); order-item `id` and shipment `id` are line/shipment ids, not order ids. `customer-discounts` `orderId` is a draft id (now flagged `isDraft: true`).
+3. **Fixed:** not found is 404. **Unchanged (not in scope):** its `paymentMethod.creditCardNo/ccv2Value/cardType/...` keys read columns that do not exist on `billing_informations`, so they are always `null`. Its `products[]` uses `ProductListResource` with `->additional([...])`, which is not serialized when nested, so `products[].quantity`/`price` are the **catalog** product's values, not the ordered quantity/price (use `shippingDestinations[0].products` for those). It has no `display*` currency fields. Its `shippingDestinations` is built from the billing address. `carrierCode` and `carrierName` both come from `shipping_provider`.
+4. **Fixed.** `track-order` validation errors are 422 with `errors`; the email is trimmed and case-insensitive; drafts excluded; registered customers' orders need the owner's token.
+5. **Fixed.** `order-detail` rules are explicit (see the endpoint): guest credentials work with or without a token for guest orders; a billing email never opens a registered customer's order; placeholder/invalid/other-store tokens are deliberately treated as guest (no 401), which is safe because guest credentials only open guest orders. The email is still matched against `billing_informations.email` only.
+6. **Fixed.** Storefront order endpoints use `StorefrontOrderResource` (or the same sanitizer): no `ipAddress`, payment internals, billing internal ids, `customer.notes`, product `costPrice/taxClass/taxProviderCode/stopProcessingRules`; `staffNotes` always `null`. `currentStock` is kept (public catalog data). The dashboard `OrderResource` is unchanged.
+7. **Fixed additively** (legacy keys kept): `customers/my-orders` adds `orderNumber/totalAmount/isDraft/createdAtIso/updatedAtIso`; `payment.paymentStatus`; `order-items` `productId`; `add-notes` `createdAtIso`; return requests `isSubmit/createdAtIso`. Every order endpoint now has ISO-8601 `createdAtIso` (+ `updatedAtIso`/`shippedAtIso` where applicable; shipments `dateShippedIso/createdAtIso/orderDateIso`). **Requires decision:** removing the legacy snake_case / `M d, Y` keys is an API contract change.
+8. **Unchanged (not in scope), `order-detail` field oddities:** `billingAddress` is the raw stored JSON. It is often `null` for non-card orders. `OrderResource.billingAddress`, by contrast, falls back to the billing information. `staffNotes` is hard-coded `null`. `customer.addressLine1` reads `customers.address_line_1`, while `CustomerResource` reads `customers.address`. Which column exists was not determined from code.
+9. **Partly fixed:** the dead guest/session branches (and the `session()->getId()` fallback) in `show` and `showByOrderId` were removed. **Unchanged (not in scope):** `isMessage` always 0 and `shippingDestinations` always `[]` on `show`. The 409 on an ambiguous id without `?isDraft` is kept on purpose (never guess; only possible when the shopper owns both).
+10. **Unchanged (not in scope):** `my-orders-list` has no auth middleware but returns its own 401 (also for another store's token); its 500 still returns the raw exception text.
+11. **Fixed:** `trackingCarrier` reads `shipments.tracking_carrie`; the nested order's shipment relation now selects it; dashboard `update-shipment` writes it. **Unchanged:** `pageSize` is unbounded.
+12. **Unchanged (not in scope), `my-orders` sortBy:** the input is lower-cased, so the camelCase map keys (`orderId`, `orderTotal`, `Total`, `Date`, `Status`) never match. Use snake_case or lowercase values.
+13. **Unchanged (not in scope):** `customer-return-requests` paginates (20) but returns no pagination metadata. `customers/my-orders` silently drops orders whose resource throws.
+14. **Partly fixed:** storefront `add-notes` 404 is now `{"status":false,"message":"Order not found."}`. **Unchanged:** the errors of `return-order`, `invoices` and `shipments` are not wrapped in try/catch.
+15. **Fixed (new):** every storefront order endpoint ignores a token whose user belongs to another store (no identity / no orders), on top of `orders.store_id` scoping. They use Laravel's default exception JSON (send `Accept: application/json`).
 
 ---
 
-## 9. Known mismatches and inconsistent contracts
+## 9. Audit findings: final status
 
-These were found while reading the code for this document. Nothing was changed. Each endpoint section in §8 ends with its full "Mismatches / caveats" list; this is the consolidated, prioritised view.
+The first version of this document (commit b29b68d) listed 38 mismatches found while reading the code. All 38 have been worked through. This section gives the final status of each one; the endpoint sections in §8 describe the corrected behaviour, and their "Mismatches / caveats" lists carry the same Fixed / Requires decision tags.
 
-### 9.1 Security / data exposure (backend follow-up recommended)
-1. `POST /api/web/customer/check-token` returns the raw central `stores` row, including `db_host`, `db_username`, `db_password_encrypted`, `db_port` and `tenant_database`.
-2. Order endpoints leak internal fields: `staffNotes`, `ipAddress`, risk data, `payment_intent_id`, product `costPrice`. Some also expose the internal `orders.id` (`POST order-details`, `customer-discounts` `orderId`; `order-items/{orderId}` *requires* it).
-3. A guest checkout using a registered customer's email attaches the order to that account without login. The follow-up user lookup is not store-scoped.
-4. `order-calculate` writes `order_calculations` rows for any `orderId` without an ownership check, and its 500 returns the raw exception message.
-5. `load-saved-quote` does not compare the token's `store_id` with the resolved store. `place-order` does check it later (403).
-6. `reset-password`'s email check reveals whether an account exists. `update-customer` changes the password without the current one.
+Status values:
+- **Fixed**: changed in the backend; a regression test exists (see "Verification" below for which tests have run).
+- **Partly fixed**: the defect is fixed; a follow-on feature needs a business decision.
+- **Requires decision**: left unchanged because the right behaviour is a business choice. The reason is given.
+- **Not a defect**: the behaviour is intended; documented.
+
+### 9.1 Security / data exposure
+
+| # | Finding | Status | What changed (frontend impact in **bold**) |
+|---|---|---|---|
+| 1 | check-token returned the raw central `stores` row (DB credentials) | Fixed | check-token and register return a whitelisted `store` object (`storeId`, `storeHash`, `baseUrl`, …). **`tenant_database`, `provisioning_status`, `db_*` and `stripe_*` are gone.** |
+| 2 | Order endpoints leaked staff notes, IP, risk data, PI id, cost price; internal `orders.id` exposed | Fixed | Storefront order responses (place-order, Checkout Session order, my-orders, show, order-detail, order-details, order-items, shipments, returns, saved quote) use `StorefrontOrderResource`: **no `ipAddress`, payment `id`/`payment_intent_id`/`risk_score`/`risk_level`, billing ids, `customer.notes`, product `costPrice`/tax config; `staffNotes` is always null.** `order-details` `id` and `order-items/{orderId}` use the **order number** (drafts: `?isDraft=1` + draft id). Dashboard `OrderResource` unchanged. |
+| 3 | Guest checkout with a registered email attached the order to that account; unscoped user lookup; email alone opened any order | Fixed | Guests are never attached to an account; guest orders reuse one unlinked guest customer per email (`GuestCheckoutCustomerResolver`). Order access (`StorefrontOrderAccess::canRead`): **a registered customer's order needs that customer's token** (or the session that placed it without a token); a guest order opens with its session, or its billing email if not linked to an account. A token from another store is no identity. |
+| 4 | `order-calculate` wrote `order_calculations` for any `orderId`; 500 leaked the exception | Fixed | The row is written only for the caller's own draft (by id, signed in) or placed order (by number). **New `data.calculationRecorded`.** 500 returns a generic message. |
+| 5 | `load-saved-quote` did not compare the token's store | Fixed | **403 "This quote belongs to another store."** |
+| 6 | reset-password revealed account existence; update-customer changed the password without the current one | Fixed | Unknown email and bad token both give **400 "This password reset token is invalid."**. update-customer: only the shopper's own record; **password change needs `currentPassword`** (422 missing / 403 wrong). |
 
 ### 9.2 Broken or unusable flows
-7. **Customer 2FA does not work.** `customerLogin` passes a tenant `User` into `TwoFactorService`, which is typed for `CentralUser` (500). The `/api/2fa/*` routes have no store middleware. Do not build an OTP screen.
-8. **Express checkout:** `create-intent` has no matching order-creation step, defaults to USD and does no currency conversion. `update-intent` calls a static Stripe method on an instance (500). Use the `place-order` PaymentIntent flow instead.
-9. **Offline orders have no idempotency.** A retry creates a duplicate order.
-10. Checkout Session completions that fail with `amount_mismatch` / `session_mismatch` (422) are logged but the payment is **not** released automatically.
 
-### 9.3 HTTP status codes that do not match the error
-11. `place-order` and `stripe-session` body validation failures return **500** "Order creation failed" (no field errors). The same happens for `customer-login`, `reset-password` (500 with the validation text), `cart/update/{id}` and `track-order`.
-12. Card declines return **500** (with `error`, `code`, `decline_code`) instead of 402/422.
-13. 3D Secure returns **200** with the string `status: "requires_action"`.
-14. `POST order-details` returns 200 with `status: false` when the order is not found.
-15. Some controller branches (409/403 "store not active") can never run, because the middleware answers 503 first.
-16. Without `Accept: application/json`, an auth failure redirects to a missing `login` route (500), and some validation errors return HTML/redirects.
+| # | Finding | Status | What changed |
+|---|---|---|---|
+| 7 | Customer 2FA login was a 500 | Partly fixed | Login works; a customer's 2FA flag is ignored (logged). **Requires decision:** real customer 2FA needs store-scoped verify/resend routes and enrolment UI. Do not build an OTP screen. |
+| 8 | Express checkout: no order step, USD default, `update-intent` 500 | Fixed | `update-intent` works (static `PaymentIntent::update` on the charge currency's account; server amount; intent from another account → **403**; accepts `paymentIntentId`; adds `data.paymentIntentId`/`amountCents`). `create-intent`/`update-intent` price with the same rules as place-order: **default = store default currency, converted prices; display-only currency → 422 with `chargeCurrency`; unknown/disabled → 404.** Completion: **call `place-order` with `paymentIntentId` + `paymentMethodId`** (the intent's PaymentMethod). If the checkout no longer matches the confirmed intent (cart, coupon or shipping changed), place-order returns **422 with `reason:"express_payment_released"`, `paymentReleased:true`**, and the authorization is canceled (or the charge refunded) once, idempotently, only when the intent is provably this store's express intent and the caller holds its PaymentMethod. **Requires decision:** an express payment that never reaches place-order is not released automatically (cleanup job or forced manual capture); coupons are not priced by express checkout. |
+| 9 | Offline orders had no idempotency | Fixed | `checkout_idempotency_keys` claim row in the checkout transaction. **Send `Idempotency-Key`** (or `checkout_id`): same key → same order (200 "Order already placed successfully."), same key with a different checkout → **409 `idempotency_key_reused`**, in progress → **409 `checkout_in_progress`**. Without a key, an identical checkout within 120 s returns the first order. |
+| 10 | Paid Checkout Sessions rejected for `amount_mismatch` / `session_mismatch` were not released | Fixed | The completion records the reason and, inside a locked tenant transaction, re-reads the PaymentIntent on the checkout's own account. **`amount_mismatch` with proven ownership** (session id and metadata store/pending checkout match, same account and livemode, no `payments` row uses the intent or session) → authorization **canceled** or charge **refunded** with fixed idempotency keys. **`session_mismatch` or unproven ownership → `manual_review`, never refunded.** Final outcomes are stored; every retry, webhook redelivery and status read returns the same 422 (adds **`paymentReleaseStatus`**, also on `GET checkout/stripe-session/{id}`) without calling Stripe again. A failed release is retried by the webhook (500 → Stripe redelivers). Duplicate webhooks and a webhook racing the browser create exactly one order (verified by tests). |
+
+### 9.3 HTTP status codes
+
+| # | Finding | Status | What changed |
+|---|---|---|---|
+| 11 | Validation failures returned 500 (place-order, stripe-session, customer-login, reset-password, cart/update, track-order) | Fixed | **422 `{status:false, message, errors}`** (Laravel `{message, errors}` on login/reset). |
+| 12 | Card declines returned 500 | Fixed | **402 `{status:false, reason:"payment_declined", error, code, decline_code, declineCode}`.** A concurrent request with the same Stripe idempotency key → **409 `checkout_in_progress`**. |
+| 13 | 3D Secure returned 200 with a string status | Fixed (shape) | Still 200 (it is not an error), legacy keys kept, plus **`requiresAction:true`, `paymentIntentId`, `paymentIntentClientSecret`, `orderNumber:null`, `nextAction{type:"handle_card_action", clientSecret, resubmitWith{paymentIntentId}}`**. Success bodies carry `requiresAction:false`, `orderNumber`, `orderNumbers`, `paymentIntentId`, `paymentStatus`, `captureMethod`. |
+| 14 | `order-details` not found was 200 | Fixed | **404**, same body. |
+| 15 | Unreachable 409/403 "store not active" branches | Not a defect | The middleware answers 503 first; branches kept as defensive checks. |
+| 16 | No `Accept` header → redirect to missing `login` route (500) / HTML | Fixed | All `api/*` errors render JSON (**401/422/404 JSON** without `Accept`). |
 
 ### 9.4 Fields accepted but ignored, or not accepted
-17. `place-order` validates but ignores `selectedCurrency.exchangeRate` (required!), `shippingCost`, `discountAmount`, `manualDiscount`, `currency`, `shippingMethod`, `shippingData`.
-18. `destination.postalCode` is not mapped (only `postal_code`), while `countryCode` is.
-19. `returnUrl` cannot be sent for Checkout Sessions (server-built).
-20. `orders.manual_discount` is never written: the code uses the non-fillable key `manualDiscount`.
-21. Multi-address `order-calculate` may drop destination `state`/`city`/`postal_code` during validation. It can then quote differently from `place-order` and cause "Amount mismatch". This was inferred from Laravel's `validated()` behaviour and is not covered by a test.
-22. Draft orders: order-item prices use the draft's line prices, while the charged total uses catalog prices.
+
+| # | Finding | Status | What changed |
+|---|---|---|---|
+| 17 | `selectedCurrency.exchangeRate` required but ignored; other ignored fields | Fixed | **`exchangeRate` is optional** (the server rate is used). `shippingCost`, `discountAmount`, `manualDiscount`, `currency`, `shippingMethod`, `shippingData` are still accepted for compatibility and **documented as ignored**. |
+| 18 | `destination.postalCode` not mapped | Fixed | **`postalCode`/`countryCode` and `postal_code`/`country_code` both accepted** (single and multi-address, calculate and place-order). |
+| 19 | `returnUrl` cannot be sent for Checkout Sessions | Not a defect | Built on the server on purpose (no open redirect). |
+| 20 | `orders.manual_discount` never written | Fixed | Written under its column name. |
+| 21 | Multi-address `order-calculate` dropped destination fields | Fixed | Validation rules added for `destinations.*.country/state/city/zip` and `destination.*` aliases; covered by a test. |
+| 22 | Draft line prices vs catalog charge | Requires decision | Which price is authoritative for a merchant quote (custom draft price or catalog) is a pricing policy decision. Unchanged. |
 
 ### 9.5 Data inconsistencies
-23. Multi-address: every order's `total_amount` is the **whole** checkout total, and `payments.amount` = N × total. The Stripe charge itself is correct.
-24. `trackingCarrier` is always `null`: the column is spelled `tracking_carrie`.
-25. Every guest order creates a new `customers` row. Registration links only the first guest row's orders.
-26. An account-settings email change does not update `customers.email`.
-27. The saved cart shipping rate is never used by checkout, and for signed-in normal carts it is not deleted after an order.
-28. `GET coupons/get-couponcode` has side effects: it creates `coupon_usages` rows and can change a draft order.
-29. `cart/add-cart` skips the purchasability, visibility and call-for-price checks and the store-scoped product lookup that `add-by-sku` performs. `cart/update` has no stock check.
 
-### 9.6 Contract inconsistencies (casing, defaults, docs)
-30. snake_case and camelCase are mixed:
-    - `place-order` uses snake_case top-level keys with a camelCase `data[]`;
-    - shipping rates return `total_charge`, while `docs/currency-module-frontend-integration.md` says `totalCharge`;
-    - address endpoints have three shapes (`customer-address/list` snake_case, `store`/`update` camelCase, `my-addresses` a third);
-    - checkout-form returns raw model columns;
-    - `deleted_items`.
-31. Errors come in three shapes: `success` (middleware), `status` (controllers) and the Laravel `errors` body. Date formats also differ between order endpoints.
-32. Currency defaults differ: `get-shipping-rates` defaults to **USD**, while `shipping-by-rate` and `payment-methods` default to the store default.
-33. Password rules differ: register needs at least 6 characters, reset at least 8, and the account-settings new password has no minimum but `currentPassword` must be at least 7.
-34. `customer-address/list`: `type` and `address_type` mean different things. `CustomerResource` has no `city`/`zip`. Registration's `suburb` is the city, and registration creates no address-book entry.
-35. `X-Session-ID` is normalized only by `place-order`, `stripe-session` and `order-detail`. Cart and checkout-form store it raw.
-36. `GET /api/web/currencies` returns the dashboard format, including internal fields such as `rateLastError`.
-37. `order-detail`: a valid token disables the guest fallback, and placeholder tokens are treated as guests. `show/{id}` defaults to a placed order number; use `?isDraft=1` for a draft internal id.
-38. `POST /api/user/logout` duplicates `POST /api/web/customer/logout`. Each login revokes earlier login tokens, but not the `auth_token` issued at registration.
+| # | Finding | Status | What changed |
+|---|---|---|---|
+| 23 | Multi-address: each order had the whole total; `payments.amount` = N × total | Fixed | Discounts split in proportion to each destination's gross; **each order's `total_amount` is its own share**; `payments.amount` = the charge; per-order `order_calculations`. |
+| 24 | `trackingCarrier` always null | Fixed | Reads/writes the `tracking_carrie` column. |
+| 25 | Guest orders create customer rows; registration links only the first | Partly fixed | One guest customer per email. Registration no longer claims guest rows/orders (an unverified email must not take them). **Requires decision:** linking past guest orders after email verification. |
+| 26 | Account email change did not update `customers.email` | Fixed | Both updated. |
+| 27 | Saved cart shipping rate never used and not deleted for signed-in carts | Fixed | Deleted after place-order for the checked-out context (normal cart or draft). Documented as UI-only: checkout always re-quotes. |
+| 28 | `GET get-couponcode` had side effects | Fixed | **GET is read-only. New `POST /api/web/coupons/apply-couponcode`** records the pending coupon (same checks/responses). |
+| 29 | add-cart skipped product checks; update had no stock check | Fixed (one decision) | Same checks as add-by-sku; update checks stock (**422 "Only N item(s) available in stock."**; other-store/hidden product → 404). **Requires decision:** products with NULL `purchasability_status` are now refused as call-for-price, like add-by-sku. |
 
-### 9.7 Not determined from code
-- The order number format and zero-padding policy (tests show `"1001"`; `"0108"`-style numbers exist in data).
-- How standalone `apple_pay` / `google_pay` payment-method catalog entries are meant to be paid. `place-order` treats them as Stripe and requires `paymentMethodId`.
+### 9.6 Contract inconsistencies
+
+| # | Finding | Status | What changed |
+|---|---|---|---|
+| 30 | Mixed snake/camelCase | Fixed (additive) | camelCase aliases added next to existing keys: place-order top level (`orderNumber`, `paymentIntentId`, …), shipping rates at every depth (**`totalCharge`**), saved rate, cart, checkout-form, addresses. Old keys kept. |
+| 31 | Three error shapes; mixed date formats | Partly fixed | ISO-8601 `*Iso` date keys added on order endpoints. The middleware `success` shape and legacy `M d, Y` keys are kept for compatibility. |
+| 32 | `get-shipping-rates` defaulted to USD | Fixed | **Store default currency** (USD only if the store has none). |
+| 33 | Password rules differed | Fixed | **8 characters minimum** for every new password; `currentPassword` only checked against the hash. |
+| 34 | Address shapes; `CustomerResource` without city/zip | Partly fixed | camelCase keys on address list and my-addresses; `CustomerResource` `city`/`zip`; register accepts `city`. **Requires decision:** creating an address-book row at registration. |
+| 35 | `X-Session-ID` normalized only in some endpoints | Fixed | `GuestSession` helper used by cart, checkout-form, shipping rates, coupons, place-order and order lookups; rows saved with quotes are still found. |
+| 36 | `/web/currencies` returned the dashboard format | Fixed | **Storefront-safe currency objects**; internal fields removed; `defaultForCountries` is `[]` not null. |
+| 37 | order-detail token/guest rules; `show/{id}` ambiguity | Fixed | Rules as in #3; guest credentials work with or without a token. `show/{id}` 409 kept for the ambiguous case (`?isDraft` resolves it). |
+| 38 | Duplicate logout routes; registration token not revoked | Fixed | Both routes kept and revoke the current token; login revokes the registration token; a password change signs out other devices. |
+
+### 9.7 Still not determined from code
+- The order number format and zero-padding policy.
+- How standalone `apple_pay` / `google_pay` catalog entries are meant to be paid (`place-order` treats them as Stripe).
 - What `stripeEnvironment` contains in platform mode.
-- Whether every tenant `users` table has the `two_factor_*` columns.
-- Whether the controllers whose namespace casing does not match (`Api\Web`, `API\FedEx`) autoload on a case-sensitive host.
+- Whether controllers with mismatched namespace casing (`Api\Web`, `API\FedEx`) autoload on a case-sensitive host.
+
+### 9.8 Migrations
+
+Two tenant migrations; run them on every tenant (`php artisan` tenant migration command / `TenantMigrationRunner`) before deploying the code:
+- `2026_12_05_000001_create_checkout_idempotency_keys_table`
+- `2026_12_05_000101_add_payment_release_to_stripe_checkout_sessions_table`

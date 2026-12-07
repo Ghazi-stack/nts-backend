@@ -215,43 +215,42 @@ class StripeExpressCheckoutTest extends MysqlIntegrationTestCase
 
     public function test_express_intent_that_no_longer_matches_the_checkout_is_released_once(): void
     {
-        // The wallet authorized 24.00 for one item; the shopper then checks
-        // out two, so the intent cannot become this order.
-        $authorized = $this->intent('requires_capture', 2400);
+        // The wallet authorized 20.00 before the checkout changed; the
+        // checkout now costs 24.00, so the intent cannot become this order.
+        $authorized = $this->intent('requires_capture', 2000);
         $this->stripeApi
             ->on('GET', '/v1/payment_intents/pi_ex', $authorized)
-            ->on('POST', '/v1/payment_intents/pi_ex/cancel', $this->intent('canceled', 2400))
+            ->on('POST', '/v1/payment_intents/pi_ex/cancel', $this->intent('canceled', 2000))
             ->on('GET', '/v1/payment_methods/pm_wallet', ['id' => 'pm_wallet', 'object' => 'payment_method', 'type' => 'card', 'billing_details' => ['address' => []]]);
 
-        $payload = $this->expressOrderPayload(['products' => [['product_id' => $this->productId, 'quantity' => 2]]]);
+        $payload = $this->expressOrderPayload();
         $headers = ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-express', 'Idempotency-Key' => 'express-2'];
 
         $this->postJson('/api/web/orders/place-order', $payload, $headers)
             ->assertStatus(422)
             ->assertJsonPath('status', false)
+            ->assertJsonPath('message', 'This payment does not match the current checkout. Start the payment again.')
             ->assertJsonPath('reason', 'express_payment_released')
             ->assertJsonPath('paymentReleased', true);
         $this->assertSame(1, $this->stripeRequestCount('POST', '/v1/payment_intents/pi_ex/cancel'));
         $this->assertSame([0, 0], [DB::table('orders')->count(), DB::table('payments')->count()]);
 
         // A retry re-reads the intent (now canceled) and cancels nothing again.
-        $this->stripeApi->on('GET', '/v1/payment_intents/pi_ex', $this->intent('canceled', 2400));
+        $this->stripeApi->on('GET', '/v1/payment_intents/pi_ex', $this->intent('canceled', 2000));
         $this->postJson('/api/web/orders/place-order', $payload, $headers)->assertStatus(422);
         $this->assertSame(1, $this->stripeRequestCount('POST', '/v1/payment_intents/pi_ex/cancel'));
     }
 
     public function test_mismatched_express_intent_is_not_released_without_its_payment_method(): void
     {
-        $this->stripeApi->on('GET', '/v1/payment_intents/pi_ex', $this->intent('requires_capture', 2400))
+        $this->stripeApi->on('GET', '/v1/payment_intents/pi_ex', $this->intent('requires_capture', 2000))
             ->on('GET', '/v1/payment_methods/pm_someone_else', ['id' => 'pm_someone_else', 'object' => 'payment_method', 'type' => 'card', 'billing_details' => ['address' => []]]);
 
         // The caller does not hold the intent's PaymentMethod: nothing is released.
-        $payload = $this->expressOrderPayload([
-            'paymentMethodId' => 'pm_someone_else',
-            'products' => [['product_id' => $this->productId, 'quantity' => 2]],
-        ]);
+        $payload = $this->expressOrderPayload(['paymentMethodId' => 'pm_someone_else']);
         $this->postJson('/api/web/orders/place-order', $payload, ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-express'])
             ->assertStatus(422)
+            ->assertJsonPath('message', 'This payment does not match the current checkout. Start the payment again.')
             ->assertJsonMissingPath('paymentReleased');
         $this->assertSame(0, $this->stripeRequestCount('POST', '/v1/payment_intents/pi_ex/cancel'));
     }
