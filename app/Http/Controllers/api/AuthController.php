@@ -1675,17 +1675,14 @@ class AuthController extends Controller
 
             $city = $request->input('suburb') ?? $request->input('city');
 
-            // Only the oldest guest row is converted and only its orders are
-            // linked (deterministic). Linking more guest checkouts by an
-            // unverified email would let anyone who registers with someone
-            // else's address read that person's guest orders, so this is
-            // deliberately not widened until email verification exists.
-            $existingGuestCustomer = Customer::where('store_id', $legacyStoreId)
-                ->where('email', $request->email)
-                ->where('user_type', 'guest')
-                ->orderBy('id')
-                ->first();
-
+            // Guest checkouts are NOT claimed at registration. The email is
+            // unverified, and place-order now keeps every guest checkout of an
+            // email on one unlinked customer row (GuestCheckoutCustomerResolver),
+            // so converting that row would hand all of someone's guest orders
+            // (addresses, items) to whoever registers with their address.
+            // Guest orders stay readable through order-detail (order number +
+            // email or X-Session-ID). Linking them to the account needs email
+            // verification first (business decision).
             $user = User::create([
                 'name'          => trim($request->firstName . ' ' . $request->lastName),
                 'email'         => $request->email,
@@ -1698,49 +1695,23 @@ class AuthController extends Controller
                 'store_id'      => $legacyStoreId,
             ]);
 
-            if ($existingGuestCustomer) {
-                $existingGuestCustomer->update([
-                    'first_name'      => $request->firstName,
-                    'last_name'       => $request->lastName,
-                    'phone'           => $request->phoneNumber,
-                    'company_name'    => $request->companyName,
-                    'address'         => $request->addressLine1,
-                    'address_line_2'  => $request->addressLine2,
-                    'city'            => $city,
-                    'country'         => $request->country,
-                    'state'           => $request->state,
-                    'zip'             => $request->zip,
-                    'user_type'       => null,
-                ]);
-
-                $customer = $existingGuestCustomer;
-
-                Order::where('store_id', $legacyStoreId)
-                    ->where('customer_id', $customer->id)
-                    ->where('user_type', 'guest')
-                    ->update([
-                        'user_id'   => $user->id,
-                        'user_type' => null,
-                    ]);
-            } else {
-                $customer = Customer::create([
-                    'store_id'              => $legacyStoreId,
-                    'first_name'            => $request->firstName,
-                    'last_name'             => $request->lastName,
-                    'email'                 => $request->email,
-                    'phone'                 => $request->phoneNumber,
-                    'company_name'          => $request->companyName,
-                    'address'               => $request->addressLine1,
-                    'address_line_2'        => $request->addressLine2,
-                    'city'                  => $city,
-                    'country'               => $request->country,
-                    'state'                 => $request->state,
-                    'zip'                   => $request->zip,
-                    'store_credit'          => 0,
-                    'receive_review_emails' => false,
-                    'force_password_reset'  => false,
-                ]);
-            }
+            $customer = Customer::create([
+                'store_id'              => $legacyStoreId,
+                'first_name'            => $request->firstName,
+                'last_name'             => $request->lastName,
+                'email'                 => $request->email,
+                'phone'                 => $request->phoneNumber,
+                'company_name'          => $request->companyName,
+                'address'               => $request->addressLine1,
+                'address_line_2'        => $request->addressLine2,
+                'city'                  => $city,
+                'country'               => $request->country,
+                'state'                 => $request->state,
+                'zip'                   => $request->zip,
+                'store_credit'          => 0,
+                'receive_review_emails' => false,
+                'force_password_reset'  => false,
+            ]);
 
             $user->customer_id = $customer->id;
             $user->save();

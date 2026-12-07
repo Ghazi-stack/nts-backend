@@ -23,6 +23,11 @@ class Customer extends Model
         'customer_group',
         'phone',
         'address',
+        // Existing columns that registration/checkout already pass to
+        // create(); without them city, zip and line 2 were silently dropped.
+        'address_line_2',
+        'city',
+        'zip',
         'store_credit',
         'receive_review_emails',
         'force_password_reset',

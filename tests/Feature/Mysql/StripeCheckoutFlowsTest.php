@@ -691,6 +691,27 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertOfflineOrderRecorded('Bank deposit');
     }
 
+    public static function otherOfflinePaymentMethods(): array
+    {
+        return [
+            'check' => ['check', 'Check', ['payment_information' => 'Mail the check.']],
+            'money order' => ['money_order', 'Money order', ['payment_information' => 'Mail the money order.']],
+            'pay in store' => ['pay_in_store', 'Pay in-store', ['payment_information' => 'Visit our store.']],
+        ];
+    }
+
+    /** @dataProvider otherOfflinePaymentMethods */
+    public function test_check_money_order_and_pay_in_store_persist_billing_address(string $code, string $label, array $configuration): void
+    {
+        $this->offlineMethod($code, $label, $configuration);
+
+        $this->placeOrder($this->offlinePayload($code, $label))
+            ->assertOk()
+            ->assertJsonPath('status', true);
+
+        $this->assertOfflineOrderRecorded($label);
+    }
+
     public function test_offline_order_never_calls_stripe_even_with_a_payment_method_id(): void
     {
         $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
@@ -754,11 +775,12 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         }
         $payload['paymentMethodId'] = '';
 
-        // Existing behaviour: validation errors from this endpoint are
-        // reported through its generic failure response.
+        // Validation errors are 422 with field errors (they were a 500
+        // "Order creation failed" before).
         $response = $this->placeOrder($payload);
-        $response->assertJsonPath('status', false)
-            ->assertJsonPath('error', 'The payment method id field is required.');
+        $response->assertStatus(422)
+            ->assertJsonPath('status', false)
+            ->assertJsonValidationErrors(['paymentMethodId']);
         $this->assertSame(0, DB::table('orders')->count());
         $this->assertSame(0, DB::table('payments')->count());
         $this->assertSame([], $this->stripeApi->requests);
@@ -780,8 +802,41 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $this->assertSame('pi_ok', DB::table('payments')->value('stripe_session_id'));
         $this->assertSame('authorized', DB::table('payments')->value('payment_status'));
+        $this->assertSame(
+            '1 Test Street',
+            json_decode((string) DB::table('orders')->value('billing_address'), true)['addressLine1']
+        );
+        $orderNumber = DB::table('orders')->value('order_number');
+        $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
+            'X-Store-Hash' => self::STORE_HASH,
+            'X-Session-ID' => 'guest-session-from-test',
+        ])->assertOk()->assertJsonPath('data.billingAddress.addressLine1', '1 Test Street');
         $intentRequest = collect($this->stripeApi->requests)->firstWhere('path', '/v1/payment_intents');
         $this->assertNotNull($intentRequest, 'The PaymentIntent must still be created.');
+    }
+
+    public function test_non_empty_stripe_billing_details_override_the_checkout_snapshot(): void
+    {
+        $paymentMethod = $this->paymentMethod('pm_card');
+        $paymentMethod['billing_details']['email'] = 'stripe@example.test';
+        $paymentMethod['billing_details']['address'] = [
+            'line1' => 'Stripe Billing Street',
+            'line2' => null,
+            'city' => 'San Francisco',
+            'state' => 'CA',
+            'postal_code' => '94105',
+            'country' => 'US',
+        ];
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $paymentMethod)
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_billing', 'requires_capture'));
+
+        $this->placeOrder()->assertOk();
+        $saved = json_decode((string) DB::table('orders')->value('billing_address'), true);
+        $this->assertSame('stripe@example.test', $saved['email']);
+        $this->assertSame('Stripe Billing Street', $saved['addressLine1']);
+        $this->assertSame('San Francisco', $saved['city']);
+        $this->assertSame('US', $saved['country']);
     }
 
     // ================================================================
@@ -1150,14 +1205,57 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $orderNumber = DB::table('orders')->value('order_number');
         $this->assertSame('guest-session-normalized', DB::table('orders')->value('session_id'));
+        $savedBilling = json_decode((string) DB::table('orders')->value('billing_address'), true);
+        $this->assertSame('1 Test Street', $savedBilling['addressLine1']);
+        $this->assertSame('ada@example.test', $savedBilling['email']);
         $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
             'X-Store-Hash' => self::STORE_HASH,
             'X-Session-ID' => 'guest-session-normalized',
-        ])->assertOk()->assertJsonPath('status', true);
+        ])->assertOk()
+            ->assertJsonPath('status', true)
+            ->assertJsonPath('data.billingAddress.addressLine1', '1 Test Street')
+            ->assertJsonPath('data.billingAddress.country', 'GB');
         $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
             'X-Store-Hash' => self::STORE_HASH,
             'X-Session-ID' => 'another-guest-session',
         ])->assertNotFound();
+    }
+
+    public function test_legacy_order_without_an_associated_billing_record_returns_null_address(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk();
+
+        $order = DB::table('orders')->first();
+        DB::table('orders')->where('id', $order->id)->update([
+            'billing_information_id' => null,
+            'billing_address' => null,
+        ]);
+        DB::table('billing_information')->where('id', $order->billing_information_id)->delete();
+
+        $this->getJson('/api/web/orders/order-detail?orderId=' . $order->order_number, [
+            'X-Store-Hash' => self::STORE_HASH,
+            'X-Session-ID' => 'guest-session-from-test',
+        ])->assertOk()
+            ->assertJsonPath('status', true)
+            ->assertJsonPath('data.billingAddress', null);
+    }
+
+    public function test_legacy_order_uses_its_linked_billing_record_when_snapshot_is_missing(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk();
+
+        $order = DB::table('orders')->first();
+        DB::table('orders')->where('id', $order->id)->update(['billing_address' => null]);
+
+        $this->getJson('/api/web/orders/order-detail?orderId=' . $order->order_number, [
+            'X-Store-Hash' => self::STORE_HASH,
+            'X-Session-ID' => 'guest-session-from-test',
+        ])->assertOk()
+            ->assertJsonPath('data.billingAddress.name', 'Ada Lovelace')
+            ->assertJsonPath('data.billingAddress.email', 'ada@example.test')
+            ->assertJsonPath('data.billingAddress.addressLine1', '1 Test Street');
     }
 
     public function test_guest_card_order_is_readable_right_after_place_order_with_the_same_session(): void
@@ -1634,7 +1732,12 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             ->assertJsonPath('captureMethod', 'manual')
             // Stripe fraud data is for the merchant only.
             ->assertJsonPath('risk_score', null)
-            ->assertJsonPath('risk_level', null);
+            ->assertJsonPath('risk_level', null)
+            // The order body is the storefront shape: no merchant-only fields.
+            ->assertJsonMissingPath('data.0.ipAddress')
+            ->assertJsonPath('data.0.staffNotes', null)
+            ->assertJsonMissingPath('data.0.payment.payment_intent_id')
+            ->assertJsonMissingPath('data.0.payment.risk_score');
         // The merchant still has it.
         $this->assertSame(12, (int) DB::table('payments')->value('risk_score'));
     }
@@ -1695,6 +1798,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             ->assertJsonPath('message', 'Order already placed successfully.')
             ->assertJsonPath('order_number', '1001');
         $this->assertSame(1, DB::table('orders')->count());
+        $this->assertSame(1, DB::table('billing_information')->count(), 'A duplicate offline submission does not create another billing record.');
         $this->assertSame(1, DB::table('customers')->count());
 
         $this->travel(\App\Services\OfflineCheckoutIdempotency::FINGERPRINT_WINDOW_SECONDS + 5)->seconds();
@@ -1702,6 +1806,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             ->assertJsonPath('message', 'Order placed successfully.')
             ->assertJsonPath('order_number', '1002');
         $this->assertSame(2, DB::table('orders')->count());
+        $this->assertSame(2, DB::table('billing_information')->count(), 'Each new order gets one related billing record.');
         $this->assertSame(1, DB::table('customers')->count(), 'A later offline order with the same email reuses the guest customer.');
     }
 
@@ -1767,6 +1872,8 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $order = DB::table('orders')->first();
         $this->assertSame($customerId, (int) $order->customer_id);
         $this->assertSame($userId, (int) $order->user_id);
+        $this->assertSame('1 Test Street', json_decode((string) $order->billing_address, true)['addressLine1']);
+        $this->assertSame($customerId, (int) DB::table('billing_information')->where('id', $order->billing_information_id)->value('customer_id'));
         $this->assertSame(1, DB::table('customers')->count());
     }
 
@@ -1844,6 +1951,38 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame(1, DB::table('customers')->where('store_id', self::STORE_ID + 1)->whereRaw('LOWER(TRIM(email)) = ?', ['same@example.test'])->count());
         $this->assertSame([self::STORE_ID, self::STORE_ID, self::STORE_ID + 1], DB::table('customers')->whereRaw('LOWER(TRIM(email)) = ?', ['same@example.test'])->orderBy('store_id')->orderBy('id')->pluck('store_id')->all());
         $this->assertSame('Historical duplicate', DB::table('customers')->where('id', $historicalDuplicate)->value('first_name'), 'Historical duplicate rows remain untouched.');
+    }
+
+    public function test_multi_address_offline_orders_keep_each_billing_snapshot(): void
+    {
+        $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
+        $this->shippingCharge(5.0);
+        $destination = fn (string $firstName, string $addressLine1, int $quantity) => [
+            'firstName' => $firstName, 'lastName' => 'Lovelace', 'addressLine1' => $addressLine1,
+            'city' => 'London', 'state' => 'LDN', 'zip' => 'N1', 'country' => 'GB',
+            'methodId' => 1, 'serviceType' => 'GROUND', 'destination' => ['countryCode' => 'GB', 'postalCode' => 'N1'],
+            'products' => [['product_id' => $this->productId, 'quantity' => $quantity]],
+        ];
+        $destinations = [
+            $destination('Ada', '1 Ada Street', 1),
+            $destination('Byron', '2 Byron Road', 2),
+        ];
+        $payload = $this->offlinePayload('cash_on_delivery', 'Cash on delivery', [
+            'isMultiAddress' => true,
+            'destinations' => $destinations,
+            'amount' => 8500,
+        ]);
+        $this->calculate($payload)->assertOk()->assertJsonPath('data.amount', 8500);
+
+        $this->placeOrder($payload)->assertOk()->assertJsonPath('orderNumbers', ['1001', '1002']);
+        $orders = DB::table('orders')->orderBy('id')->get();
+        $this->assertCount(2, $orders);
+        $billingAddresses = $orders->map(fn ($order) => json_decode((string) $order->billing_address, true))->all();
+        $this->assertSame(['Ada Lovelace', 'Byron Lovelace'], array_column($billingAddresses, 'name'));
+        $this->assertSame(['1 Ada Street', '2 Byron Road'], array_column($billingAddresses, 'addressLine1'));
+        $this->assertSame(['ada@example.test', 'ada@example.test'], array_column($billingAddresses, 'email'));
+        $this->assertSame(2, DB::table('billing_information')->count());
+        $this->assertSame(0, DB::table('payments')->count(), 'Offline orders do not create Stripe payments.');
     }
 
     public function test_multi_address_orders_store_their_own_totals_and_one_payment_for_the_charge(): void
@@ -2101,10 +2240,16 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         ]);
         $this->assertSame('Awaiting Fulfillment', DB::table('orders')->value('status'));
         $this->assertSame(9, (int) DB::table('products')->value('current_stock'));
+        $sessionOrder = DB::table('orders')->first();
+        $this->assertSame('1 Test Street', json_decode((string) $sessionOrder->billing_address, true)['addressLine1']);
         $pending = DB::table('stripe_checkout_sessions')->first();
         $this->assertSame(['completed', (int) DB::table('orders')->value('id'), 'pi_gb'], [$pending->status, (int) $pending->order_id, $pending->payment_intent_id]);
         $this->assertSame('guest-session-from-test', DB::table('orders')->value('session_id'));
         $this->assertNull($pending->payload);
+        $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
+            'X-Store-Hash' => self::STORE_HASH,
+            'X-Session-ID' => 'guest-session-from-test',
+        ])->assertOk()->assertJsonPath('data.billingAddress.addressLine1', '1 Test Street');
 
         // Retried place-order and a late webhook return the same order.
         $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])
@@ -2139,6 +2284,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])
             ->assertOk()->assertJsonPath('order_number', $orderNumber);
         $this->assertSame([1, 1], [DB::table('orders')->count(), DB::table('payments')->count()]);
+        $this->assertSame(1, DB::table('billing_information')->count(), 'Webhook redelivery and browser retry do not duplicate billing records.');
     }
 
     public function test_unpaid_failed_and_expired_sessions_never_create_an_order(): void
@@ -2789,9 +2935,21 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame('guest-session-from-test', $order->session_id);
         $this->assertSame('Awaiting Payment', $order->status);
         $this->assertSame(0, (int) $order->is_draft);
+        $billingAddress = json_decode((string) $order->billing_address, true);
+        $this->assertSame('Ada Lovelace', $billingAddress['name']);
+        $this->assertSame('ada@example.test', $billingAddress['email']);
+        $this->assertSame('1 Test Street', $billingAddress['addressLine1']);
+        $this->assertSame('London', $billingAddress['city']);
+        $this->assertSame('LDN', $billingAddress['state']);
+        $this->assertSame('N1', $billingAddress['zip']);
+        $this->assertSame('GB', $billingAddress['country']);
         $this->assertSame(1, DB::table('order_items')->where('order_id', $order->id)->count());
         $this->assertSame(9, (int) DB::table('products')->value('current_stock'));
-        $this->assertSame($label, DB::table('billing_information')->where('id', $order->billing_information_id)->value('payment_method'));
+        $billing = DB::table('billing_information')->where('id', $order->billing_information_id)->first();
+        $this->assertNotNull($billing);
+        $this->assertSame($label, $billing->payment_method);
+        $this->assertSame((int) $order->customer_id, (int) $billing->customer_id);
+        $this->assertSame($billing->address_line_1, $billingAddress['addressLine1']);
         // No gateway transaction: nothing for Stripe capture/refund/webhooks.
         $this->assertSame(0, DB::table('payments')->count());
         $this->assertSame([], $this->stripeApi->requests, 'An offline order must not call Stripe.');

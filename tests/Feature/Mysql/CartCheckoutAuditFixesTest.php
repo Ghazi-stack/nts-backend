@@ -286,7 +286,7 @@ class CartCheckoutAuditFixesTest extends MysqlIntegrationTestCase
             'password' => bcrypt('secret123'), 'userRole' => 2, 'created_at' => now(), 'updated_at' => now(),
         ]);
         $rate = fn (array $attrs) => DB::table('cart_shipping_rates')->insertGetId($attrs + [
-            'store_id' => self::STORE_ID, 'cart_ids' => json_encode([1]), 'country' => 'US', 'service_type' => 'flat_rate',
+            'store_id' => self::STORE_ID, 'cart_ids' => json_encode([1]), 'country' => 'US', 'state' => 'CA', 'zip' => '93313', 'service_type' => 'flat_rate',
             'method_type' => 'flat_rate', 'total_charge' => 12.5, 'created_at' => now(), 'updated_at' => now(),
         ]);
         $normal = $rate(['user_id' => $this->shopper->id]);

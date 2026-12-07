@@ -178,7 +178,8 @@ class StripeConnectedPaymentService
             || $paymentMethod !== $expected['paymentMethodId']
             || $intentStore === null
             || (string) $intentStore !== (string) $expected['storeId']) {
-            throw new \App\Exceptions\StripePaymentIntentMismatchException($mismatch);
+            // Read on this checkout's account: the caller may need to release it.
+            throw \App\Exceptions\StripePaymentIntentMismatchException::forIntent($mismatch, $intent);
         }
 
         // Manual confirmation: after the customer completes the next

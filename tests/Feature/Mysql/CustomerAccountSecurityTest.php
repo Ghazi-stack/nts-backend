@@ -279,20 +279,26 @@ class CustomerAccountSecurityTest extends MysqlIntegrationTestCase
 
     // ------------------------------------------------------------ finding 25: guest rows at registration
 
-    public function test_registration_links_only_the_oldest_guest_row_of_that_email(): void
+    public function test_registration_never_claims_guest_checkouts_by_an_unverified_email(): void
     {
-        $oldest = $this->guestCustomer('ada@example.test');
-        $newer = $this->guestCustomer('ada@example.test');
-        $oldestOrder = $this->guestOrder($oldest->id);
-        $newerOrder = $this->guestOrder($newer->id);
+        $guest = $this->guestCustomer('ada@example.test');
+        $guestOrder = $this->guestOrder($guest->id);
 
-        $userId = $this->request('POST', '/api/user/register', [
-            'userRole' => 2, 'firstName' => 'Ada', 'email' => 'ada@example.test', 'password' => 'secret12',
-        ])->assertCreated()->assertJsonPath('customer.id', $oldest->id)->json('user.id');
+        $response = $this->request('POST', '/api/user/register', [
+            'userRole' => 2, 'firstName' => 'Mallory', 'email' => 'ada@example.test', 'password' => 'secret12',
+        ])->assertCreated();
 
-        $this->assertSame($userId, (int) DB::table('orders')->where('id', $oldestOrder)->value('user_id'));
-        // Not widened: other guest checkouts are not attached by an unverified email.
-        $this->assertNull(DB::table('orders')->where('id', $newerOrder)->value('user_id'));
+        // A new customer for the account; the guest row and its order stay guest.
+        $this->assertNotSame($guest->id, $response->json('customer.id'));
+        $this->assertSame('guest', $guest->fresh()->user_type);
+        $this->assertSame('Guest', $guest->fresh()->first_name);
+        $this->assertNull(DB::table('orders')->where('id', $guestOrder)->value('user_id'));
+        $this->assertSame('guest', DB::table('orders')->where('id', $guestOrder)->value('user_type'));
+
+        // The new account cannot list the guest order.
+        $token = $response->json('token');
+        $orders = $this->request('GET', '/api/web/customers/my-orders', token: $token)->assertOk()->getContent();
+        $this->assertStringNotContainsString((string) (600000 + $guest->id), $orders);
     }
 
     // ------------------------------------------------------------ finding 34: address shapes

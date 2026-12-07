@@ -816,7 +816,8 @@ class OrderController extends Controller
                     'shippedAtIso' => \App\Support\StorefrontOrderAccess::iso($order->shipped_at),
 
                     // Order table JSON column.
-                    'billingAddress' => $order->billing_address,
+                    'billingAddress' => $order->billing_address
+                        ?: $this->billingAddressSnapshot($order->billingInformation),
 
                     'customer' => $order->customer ? [
                         'id' => $order->customer->id,
@@ -4588,15 +4589,46 @@ class OrderController extends Controller
             'payment_status' => null,
             'capture_method' => $pending->capture_method,
             'order_number' => $orders->first()?->order_number,
-            'data' => \App\Http\Resources\OrderResource::collection($orders),
+            'data' => \App\Http\Resources\StorefrontOrderResource::collection($orders),
         ]);
     }
 
     private function normalizeGuestSessionId(?string $sessionId): ?string
     {
-        $sessionId = trim((string) $sessionId, " \t\n\r\0\x0B\"'");
+        return \App\Support\GuestSession::normalize($sessionId);
+    }
 
-        return $sessionId === '' ? null : $sessionId;
+    /**
+     * Keep an order-scoped billing snapshot using the same public shape as
+     * Stripe billing details. This is copied from the billing record created
+     * for this order, never from the customer's mutable profile.
+     */
+    private function billingAddressSnapshot(?BillingInformation $billing): ?array
+    {
+        if (!$billing) {
+            return null;
+        }
+
+        $name = trim(implode(' ', array_filter([
+            $billing->first_name,
+            $billing->last_name,
+        ], fn ($part) => is_string($part) && trim($part) !== '')));
+
+        $snapshot = [
+            'name'         => $name !== '' ? $name : null,
+            'email'        => $billing->email,
+            'phone'        => $billing->phone,
+            'addressLine1' => $billing->address_line_1,
+            'addressLine2' => $billing->address_line_2,
+            'city'         => $billing->city,
+            'state'        => $billing->state,
+            'zip'          => $billing->zip,
+            'country'      => $billing->country,
+        ];
+
+        return collect($snapshot)->filter(fn ($value) => $value !== null && $value !== '')->isNotEmpty()
+            ? $snapshot
+            : null;
     }
 
    public function store(Request $request)
@@ -5551,7 +5583,10 @@ class OrderController extends Controller
                         ->whereRaw('LOWER(email) = ?', [$orderEmail])
                         ->where(function ($q) use ($userId, $sessionId) {
                             if ($userId) $q->orWhere('user_id', $userId);
-                            if ($sessionId) $q->orWhere('session_id', $sessionId);
+                            // Rows saved with the quoted or the normalized
+                            // X-Session-ID spelling both belong to this guest.
+                            $sessionValues = \App\Support\GuestSession::spellings($sessionId, [$sessionId]);
+                            if ($sessionValues) $q->orWhereIn('session_id', $sessionValues);
                         })
                         ->update(['user_used' => 1]);
                 }
@@ -5608,6 +5643,7 @@ class OrderController extends Controller
                     'user_id'                => $user?->id ?? $existingDraft?->user_id,
                     'customer_id'            => $customer->id,
                     'billing_information_id' => $billing->id,
+                    'billing_address'        => $this->billingAddressSnapshot($billing),
                     'status'                 => $localOrderStatus,
                     'shipping_cost'          => $shippingCost,
                     'comments'               => $validated['comments'] ?? null,
@@ -5699,6 +5735,7 @@ class OrderController extends Controller
                         'user_id'                => $user?->id ?? $existingDraft?->user_id,
                         'customer_id'            => $customer->id,
                         'billing_information_id' => $billing->id,
+                        'billing_address'        => $this->billingAddressSnapshot($billing),
                         'status'                 => $localOrderStatus,
                         'shipping_cost'          => $dest['shippingCost'],
                         'comments'               => $validated['comments'] ?? null,
@@ -5782,10 +5819,33 @@ class OrderController extends Controller
                         'storeId' => $storeId,
                     ], $stripeOptions);
                 } catch (\App\Exceptions\StripePaymentIntentMismatchException $mismatch) {
-                    return response()->json([
+                    // An express-checkout intent was already confirmed by the
+                    // wallet, so a checkout that no longer matches it (cart,
+                    // coupon or shipping changed) would leave the money held
+                    // with no order. Release it, but only when it is provably
+                    // this store's express intent, read on this checkout's
+                    // account, and the caller holds its PaymentMethod.
+                    // releaseUnrecordedIntent re-reads the intent's state,
+                    // skips intents that already have an order and uses
+                    // fixed idempotency keys, so retries never release twice.
+                    $paymentReleased = false;
+                    $mismatchIntent = $mismatch->intent;
+                    if ($mismatchIntent
+                        && (string) ($mismatchIntent->metadata['checkout_type'] ?? '') === 'express_checkout'
+                        && (string) ($mismatchIntent->metadata['store_id'] ?? '') === (string) $storeId
+                        && (is_string($mismatchIntent->payment_method)
+                            ? $mismatchIntent->payment_method
+                            : ($mismatchIntent->payment_method->id ?? null)) === $validated['paymentMethodId']) {
+                        $connectedStripe->releaseUnrecordedIntent($mismatchIntent, $stripeOptions, 'express_checkout_mismatch');
+                        $paymentReleased = true;
+                    }
+
+                    return response()->json(array_filter([
                         'status' => false,
                         'message' => $mismatch->getMessage(),
-                    ], 422);
+                        'reason' => $paymentReleased ? 'express_payment_released' : null,
+                        'paymentReleased' => $paymentReleased ?: null,
+                    ], fn ($value) => $value !== null), 422);
                 }
             } else {
             // ECOMAPI-20 scoping for every Stripe object of this attempt.
@@ -6034,9 +6094,21 @@ class OrderController extends Controller
             }
             } // end Stripe risk data and billing details
 
+            $stripeBillingDetails = array_filter(
+                $stripeBillingDetails ?? [],
+                fn ($value) => $value !== null && $value !== ''
+            );
             if ($stripeBillingDetails) {
                 foreach ($orders as $ord) {
-                    $ord->update(['billing_address' => $stripeBillingDetails]);
+                    // Stripe's card details are the most specific billing
+                    // source when present. Keep the checkout snapshot for
+                    // fields Stripe did not collect.
+                    $ord->update([
+                        'billing_address' => array_replace(
+                            $ord->billing_address ?? [],
+                            $stripeBillingDetails
+                        ),
+                    ]);
                 }
             }
 
@@ -6418,6 +6490,8 @@ class OrderController extends Controller
                                 ->where('quote_token', $draftQuoteToken)
                                 ->where('isdraftcart', 1)
                                 ->delete();
+                            // The draft's saved shipping selection is spent too.
+                            $this->cartContext->clearSavedShippingRate((int) $storeId, $cartUser, $draftQuoteToken);
                             $sessionId = $cartUser ? null : $request->header('X-Session-ID');
                             $this->cartContext->setNormalCart($storeId, $cartUser, $sessionId);
                         }
@@ -6432,6 +6506,8 @@ class OrderController extends Controller
                                 $q->where('isdraftcart', 0)->orWhereNull('isdraftcart');
                             })
                             ->delete();
+                        // The normal cart's saved shipping selection is spent too.
+                        $this->cartContext->clearSavedShippingRate((int) $storeId, $cartUser, null);
                         $sessionId = $cartUser ? null : $request->header('X-Session-ID');
                         $this->cartContext->setNormalCart($storeId, $cartUser, $sessionId);
                     }
@@ -6616,7 +6692,7 @@ class OrderController extends Controller
             'paymentIntentId'  => $body['payment_intent_id'] ?? null,
             'paymentStatus'    => $body['payment_status'] ?? null,
             'captureMethod'    => $body['capture_method'] ?? null,
-            'data'             => \App\Http\Resources\OrderResource::collection($orders),
+            'data'             => \App\Http\Resources\StorefrontOrderResource::collection($orders),
         ]);
     }
 
@@ -10492,7 +10568,10 @@ class OrderController extends Controller
             $alreadyLoggedIn = true;
             $authToken = null;
 
-            $data = (new OrderResource($order))->resolve();
+            // The shopper reads this quote: no staff notes, IP address or
+            // payment internals (paymentMethod.paymentIntentId / riskLevel
+            // stay in the shape, as null).
+            $data = (new \App\Http\Resources\StorefrontOrderResource($order))->resolve();
 
             unset($data['products']);
 
