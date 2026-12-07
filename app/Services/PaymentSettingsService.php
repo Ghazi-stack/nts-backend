@@ -788,14 +788,13 @@ class PaymentSettingsService
             $stored['currencySettings'] = $currencySettings;
 
             if ($methodCode === 'stripe' && $stripeConnection) {
-                $previousConnectionConfiguration = is_array($stripeConnection->configuration) ? $stripeConnection->configuration : [];
                 $stripeConnection->configuration = $entry;
                 $stripeConnection->available_countries = $entry['available_countries'] ?? $stripeConnection->available_countries ?? $method->available_countries;
                 $stripeConnection->is_enabled = $isEnabled;
                 $stripeConnection->is_configured = $isConfigured;
                 $stripeConnection->save();
 
-                $eligibilityCheck = [$stripeConnection, $previousConnectionConfiguration];
+                $eligibilityCheck = $stripeConnection;
             }
 
             $method->configuration = $stored;
@@ -805,16 +804,14 @@ class PaymentSettingsService
         });
 
         // Saved: re-check the eligibility of every option (card, wallets,
-        // Link, Adaptive Pricing) for the saved settings, on the connection's
-        // own account and environment, after the response. Every part when
-        // an option or the Payment Method Configuration changed; otherwise
-        // only missing or stale parts (StripeWalletEligibilityRefresher).
+        // Link, Adaptive Pricing) from Stripe, on the connection's own
+        // account and environment, after the response - on every save,
+        // changed or not (StripeWalletEligibilityRefresher).
         if ($eligibilityCheck !== null) {
             app(StripeWalletEligibilityRefresher::class)->scheduleAfterSettingsSave(
                 $storeId,
                 $currency,
-                $eligibilityCheck[0],
-                $eligibilityCheck[1]
+                $eligibilityCheck
             );
         }
 

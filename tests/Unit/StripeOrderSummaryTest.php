@@ -122,10 +122,16 @@ class StripeOrderSummaryTest extends TestCase
         $this->assertSame('usd', $items[0]['price_data']['currency']);
         $this->assertSame(4249, array_sum(array_map(fn ($i) => $i['price_data']['unit_amount'] * $i['quantity'], $items)));
 
-        // A discount cannot be a negative Checkout Session line: one order line instead.
+        $this->assertSame(0, StripeOrderSummary::checkoutSessionDiscount($lines));
+
+        // A discount cannot be a negative line: the products stay itemized
+        // and the discount is the session's own (applied as a coupon).
         $discounted = StripeOrderSummary::lines($this->items(), 7.5, 2.49, 4000, $this->currency('USD', 2));
-        $this->assertNotNull($discounted);
-        $this->assertNull(StripeOrderSummary::checkoutSessionLineItems($discounted, 'USD'));
+        $discountedItems = StripeOrderSummary::checkoutSessionLineItems($discounted, 'USD');
+        $this->assertSame(['Brake Pad Set', 'Oil Filter', 'Shipping'], array_map(fn ($i) => $i['price_data']['product_data']['name'], $discountedItems));
+        $this->assertSame(249, StripeOrderSummary::checkoutSessionDiscount($discounted));
+        $this->assertSame(4000, array_sum(array_map(fn ($i) => $i['price_data']['unit_amount'] * $i['quantity'], $discountedItems)) - 249);
+        $this->assertSame(0, StripeOrderSummary::checkoutSessionDiscount(null));
     }
 
     public function test_multi_address_orders_have_no_single_shipping_contact(): void

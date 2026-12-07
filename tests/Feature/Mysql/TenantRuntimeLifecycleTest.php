@@ -390,6 +390,125 @@ class TenantRuntimeLifecycleTest extends MysqlIntegrationTestCase
     // Helpers
     // ---------------------------------------------------------------
 
+    // ---------------------------------------------------------------
+    // Stripe payment eligibility refresh (after the response)
+    // ---------------------------------------------------------------
+
+    /**
+     * The eligibility check is dispatched with afterResponse(), so it runs
+     * after ConnectTenantDatabase has already released the tenant
+     * connection (host, database and login cleared). It must connect to its
+     * own store's tenant (stores.legacy_store_id) itself, record the result
+     * there, and leave the released state as it found it.
+     */
+    public function test_eligibility_refresh_after_the_tenant_was_released_runs_in_its_own_store(): void
+    {
+        $this->stripeEligibilitySetup();
+        // What ConnectTenantDatabase leaves behind once the response is built.
+        app(TenantCredentialResolver::class)->disconnect();
+        DB::setDefaultConnection('central');
+
+        // Without its tenant, the refresh's first query cannot run at all.
+        try {
+            \App\Models\StoreStripeCurrencyConnection::query()->first();
+            $this->fail('The released tenant connection must not reach a database.');
+        } catch (\Illuminate\Database\QueryException $released) {
+            // No SQLSTATE: the connector refuses before reaching a server.
+            $this->assertStringContainsString('Database hosts array is empty', (string) $released->getPrevious()?->getMessage());
+        }
+
+        (new \App\Jobs\RefreshStripeWalletEligibility(4, 'USD', 'acct_usd_sandbox', 'sandbox', false))
+            ->handle(app(\App\Services\StripeWalletEligibilityRefresher::class));
+
+        // Recorded in store 4's own tenant database (with its own login).
+        $status = json_decode((string) DB::connection('central')->table(self::TENANT_DB . '.store_stripe_currency_connections')
+            ->where('store_id', 4)->where('currency', 'USD')->value('account_status'), true);
+        $this->assertTrue($status['chargesEnabled']);
+        $this->assertSame('active', $status['cardPayments']);
+        $this->assertArrayNotHasKey('refreshFailures', $status);
+        // The released state is restored: no tenant is left connected.
+        $this->assertNull(config('database.connections.tenant.database'));
+        $this->assertSame('central', DB::getDefaultConnection());
+        DB::setDefaultConnection('tenant');
+    }
+
+    /**
+     * Connected to another store's tenant (e.g. nested in its request): the
+     * check still runs in its own store's tenant and restores the other.
+     */
+    public function test_eligibility_refresh_never_runs_in_another_stores_tenant(): void
+    {
+        $this->stripeEligibilitySetup();
+        app(TenantCredentialResolver::class)->connectByStoreHash(self::HASH_B);
+
+        (new \App\Jobs\RefreshStripeWalletEligibility(4, 'USD', 'acct_usd_sandbox', 'sandbox', false))
+            ->handle(app(\App\Services\StripeWalletEligibilityRefresher::class));
+
+        $status = json_decode((string) DB::connection('central')->table(self::TENANT_DB . '.store_stripe_currency_connections')
+            ->where('store_id', 4)->where('currency', 'USD')->value('account_status'), true);
+        $this->assertTrue($status['chargesEnabled']);
+        $this->assertSame(self::TENANT_B_DB, DB::connection('tenant')->getDatabaseName(), 'The other tenant is restored.');
+    }
+
+    /**
+     * A database failure during the check is logged with its SQLSTATE,
+     * driver code, connection and the failing statement (no bindings, no
+     * credentials), keeps the last result and never blocks the next check.
+     */
+    public function test_eligibility_refresh_database_failure_is_logged_with_its_sql_context(): void
+    {
+        $this->stripeEligibilitySetup();
+        \Illuminate\Support\Facades\Log::spy();
+        app(TenantCredentialResolver::class)->disconnect();
+
+        // Run directly (not through the job) on the released connection.
+        $this->assertNull(app(\App\Services\StripeWalletEligibilityRefresher::class)->refresh(4, 'USD', 'acct_usd_sandbox', 'sandbox', false));
+
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('warning')->withArgs(
+            fn ($message, $context = []) => $message === 'Stripe payment eligibility could not be refreshed.'
+                && $context['exception_type'] === \Illuminate\Database\QueryException::class
+                && $context['db_connection'] === 'tenant'
+                && array_key_exists('sqlstate', $context)
+                && str_contains($context['db_message'], 'Database hosts array is empty')
+                && str_contains((string) $context['sql'], 'store_stripe_currency_connections')
+                && str_starts_with((string) $context['origin'], 'app/')
+                && !str_contains(json_encode($context), 'pw-a')
+        )->once();
+
+        // Nothing is left locked or pending: the next check runs normally.
+        $this->assertTrue(\Illuminate\Support\Facades\Cache::lock('probe-' . uniqid(), 5)->get());
+        (new \App\Jobs\RefreshStripeWalletEligibility(4, 'USD', 'acct_usd_sandbox', 'sandbox', false))
+            ->handle(app(\App\Services\StripeWalletEligibilityRefresher::class));
+        $status = json_decode((string) DB::connection('central')->table(self::TENANT_DB . '.store_stripe_currency_connections')
+            ->where('store_id', 4)->where('currency', 'USD')->value('account_status'), true);
+        $this->assertTrue($status['chargesEnabled']);
+    }
+
+    /** Store 4 (store A) with a sandbox USD connection and Stripe answering read-only calls. */
+    private function stripeEligibilitySetup(): void
+    {
+        config(['services.stripe.connect.sandbox.secret' => 'sk_test_connect_platform']);
+        $stripe = new \Tests\Support\FakeStripeHttpClient();
+        \Stripe\ApiRequestor::setHttpClient($stripe);
+        $stripe
+            ->on('GET', '/v1/accounts/acct_usd_sandbox', [
+                'id' => 'acct_usd_sandbox', 'object' => 'account', 'country' => 'US', 'default_currency' => 'usd',
+                'charges_enabled' => true, 'details_submitted' => true, 'capabilities' => ['card_payments' => 'active'],
+            ])
+            ->on('GET', '/v1/country_specs/US', ['id' => 'US', 'object' => 'country_spec', 'supported_payment_currencies' => ['usd']])
+            ->on('GET', '/v1/payment_method_domains', ['object' => 'list', 'url' => '/v1/payment_method_domains', 'has_more' => false, 'data' => []]);
+
+        DB::connection('central')->table(self::TENANT_DB . '.store_stripe_currency_connections')->insert([
+            'store_id' => 4, 'currency' => 'USD', 'stripe_account_id' => 'acct_usd_sandbox',
+            'connection_type' => 'standard', 'livemode' => false, 'is_connected' => true,
+            'is_enabled' => true, 'is_configured' => true,
+            'configuration' => json_encode(['payment_methods' => ['card' => true]]),
+            'account_status' => json_encode(['chargesEnabled' => false, 'cardPayments' => 'inactive']),
+            'credentials' => json_encode(['stripe_user_id' => 'acct_usd_sandbox', 'livemode' => false]),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+    }
+
     private function product(string $database, int $storeId, string $name, string $url): int
     {
         $id = DB::table("{$database}.products")->insertGetId([

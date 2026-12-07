@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use RuntimeException;
 use Stripe\Checkout\Session;
+use Stripe\Coupon;
 use Stripe\Exception\InvalidRequestException;
 use Stripe\PaymentIntent;
 
@@ -32,7 +33,7 @@ class StripeCheckoutSessionService
      * on the payment once the order exists (OrderController), so the
      * receipt Stripe sends carries the order number.
      *
-     * @param array{storeId:int, amount:int, currency:string, captureMethod:string, paymentMethodTypes:array, paymentMethodConfigurationId:?string, adaptivePricing:bool, statementDescriptor:?string, createCustomer:bool, stripeOptions:array, livemode:bool, productName:string, returnUrl:string} $quote
+     * @param array{storeId:int, amount:int, currency:string, captureMethod:string, paymentMethodTypes:array, paymentMethodConfigurationId:?string, adaptivePricing:bool, statementDescriptor:?string, createCustomer:bool, stripeOptions:array, livemode:bool, productName:string, returnUrl:string, lineItems?:?array, discountAmount?:int} $quote
      */
     public function create(array $quote, array $payload, ?int $userId, ?string $cartSessionId): array
     {
@@ -72,13 +73,16 @@ class StripeCheckoutSessionService
             'metadata' => $metadata,
         ], fn ($value) => $value !== null);
 
+        // Each product and the shipping as their own lines, with the order
+        // discount as a single-use coupon, when they add up exactly to the
+        // quoted amount (StripeOrderSummary); otherwise one order line.
+        [$lineItems, $discounts] = $this->lineItems($quote, $options, $pending->reference);
+
         $parameters = array_filter([
             'ui_mode' => self::elementsUiMode(),
             'mode' => 'payment',
-            // Each product and the shipping as their own lines when they add
-            // up exactly to the quoted amount (StripeOrderSummary); otherwise
-            // one line for the whole order.
-            'line_items' => $this->lineItems($quote),
+            'line_items' => $lineItems,
+            'discounts' => $discounts,
             // No customer_email: the storefront sets it with
             // checkout.updateEmail, which is what lets Link recognise a
             // returning shopper.
@@ -93,11 +97,28 @@ class StripeCheckoutSessionService
         ], fn ($value) => $value !== null);
 
         try {
-            $session = Session::create($parameters, array_merge($options, [
-                // One new session per call (the storefront abandons the old
-                // one); the key only makes the SDK's own retries safe.
-                'idempotency_key' => 'checkout_session_' . $pending->reference,
-            ]));
+            try {
+                $session = Session::create($parameters, array_merge($options, [
+                    // One new session per call (the storefront abandons the old
+                    // one); the key only makes the SDK's own retries safe.
+                    'idempotency_key' => 'checkout_session_' . $pending->reference,
+                ]));
+            } catch (InvalidRequestException $exception) {
+                if ($discounts === null || !str_starts_with((string) ($exception->getStripeParam() ?? ''), 'discounts')) {
+                    throw $exception;
+                }
+                // Stripe refused the discount on this session (e.g. with
+                // Adaptive Pricing): the whole order as one line instead.
+                Log::warning('Stripe Checkout Session discount refused; one order line is used.', [
+                    'store_id' => $quote['storeId'],
+                    'stripe_error_param' => $exception->getStripeParam(),
+                ]);
+                $parameters['line_items'] = $this->orderLine($quote);
+                unset($parameters['discounts']);
+                $session = Session::create($parameters, array_merge($options, [
+                    'idempotency_key' => 'checkout_session_' . $pending->reference . '_order_line',
+                ]));
+            }
         } catch (\Throwable $exception) {
             $pending->delete();
 
@@ -521,19 +542,40 @@ class StripeCheckoutSessionService
      * The quote's itemized lines, used only when they total the quoted
      * amount exactly; otherwise the single order line.
      */
-    private function lineItems(array $quote): array
+    /**
+     * The session's line items and discounts: the itemized lines when they
+     * minus the order discount add up exactly to the quoted amount, the
+     * discount as a single-use coupon on the session's own account (Stripe
+     * has no negative line items); otherwise one line for the whole order.
+     *
+     * @return array{0: array<int, array>, 1: ?array<int, array>}
+     */
+    private function lineItems(array $quote, array $options, string $reference): array
     {
         $items = $quote['lineItems'] ?? null;
+        $discount = max(0, (int) ($quote['discountAmount'] ?? 0));
         if (is_array($items) && $items !== []) {
             $total = 0;
             foreach ($items as $item) {
                 $total += (int) ($item['price_data']['unit_amount'] ?? 0) * (int) ($item['quantity'] ?? 0);
             }
-            if ($total === (int) $quote['amount']) {
-                return $items;
+            if ($total - $discount === (int) $quote['amount']) {
+                if ($discount === 0) {
+                    return [$items, null];
+                }
+                $coupon = $this->orderDiscountCoupon($quote, $discount, $options, $reference);
+                if ($coupon !== null) {
+                    return [$items, [['coupon' => $coupon]]];
+                }
             }
         }
 
+        return [$this->orderLine($quote), null];
+    }
+
+    /** The whole order as one line. */
+    private function orderLine(array $quote): array
+    {
         return [[
             'price_data' => [
                 'currency' => strtolower($quote['currency']),
@@ -542,5 +584,33 @@ class StripeCheckoutSessionService
             ],
             'quantity' => 1,
         ]];
+    }
+
+    /**
+     * A coupon for this one checkout's discount (amount off, in the order
+     * currency, redeemable once, expiring with the session). Null when
+     * Stripe refuses it: the order is then shown as one line.
+     */
+    private function orderDiscountCoupon(array $quote, int $discount, array $options, string $reference): ?string
+    {
+        try {
+            $coupon = Coupon::create([
+                'amount_off' => $discount,
+                'currency' => strtolower($quote['currency']),
+                'duration' => 'once',
+                'max_redemptions' => 1,
+                'redeem_by' => now()->addHours(25)->getTimestamp(),
+                'name' => 'Order discount',
+            ], array_merge($options, ['idempotency_key' => 'checkout_coupon_' . $reference]));
+
+            return is_string($coupon->id ?? null) ? $coupon->id : null;
+        } catch (\Throwable $exception) {
+            Log::warning('Stripe Checkout Session discount coupon could not be created; one order line is used.', [
+                'store_id' => $quote['storeId'],
+                'exception_type' => get_class($exception),
+            ]);
+
+            return null;
+        }
     }
 }

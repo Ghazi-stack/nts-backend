@@ -121,6 +121,10 @@ class StorefrontPaymentMethodsTest extends TestCase
             ->with(self::STORE_HASH)
             ->andReturn($store);
         $tenantResolver->shouldReceive('disconnect')->zeroOrMoreTimes();
+        // One shared test database stands in for every store's tenant: the
+        // after-response eligibility check "connects" its store's tenant.
+        $tenantResolver->shouldReceive('runForStoreId')->zeroOrMoreTimes()
+            ->andReturnUsing(fn (int $storeId, callable $callback) => $callback((object) ['legacy_store_id' => $storeId]));
         $this->app->instance(TenantCredentialResolver::class, $tenantResolver);
 
         // Apply the real tenant migrations that extend this schema.
@@ -2452,7 +2456,11 @@ class StorefrontPaymentMethodsTest extends TestCase
         $requestsBefore = count($this->stripeApi->requests);
         $options();
         $this->assertGreaterThan($requestsBefore, count($this->stripeApi->requests), 'The stale results were checked again.');
-        $this->assertSame($verified, $row()->account_status);
+        $kept = $row()->account_status;
+        // The failed parts are recorded (so they are retried); nothing else changes.
+        $this->assertSame(['account', 'domain'], array_keys($kept['refreshFailures']));
+        unset($kept['refreshFailures']);
+        $this->assertSame($verified, $kept);
         [$on, $why] = $options();
         $this->assertSame([true, true, false, true], [$on['card'], $on['link'], $on['applePay'], $on['googlePay']]);
 

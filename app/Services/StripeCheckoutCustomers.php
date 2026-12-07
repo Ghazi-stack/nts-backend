@@ -217,6 +217,65 @@ class StripeCheckoutCustomers
         return $customer->id;
     }
 
+    /**
+     * The Stripe Customer a guest's direct PaymentIntent belongs to: one
+     * per store, account context, mode and checkout email, reused for that
+     * email's later guest checkouts instead of a new Customer each time.
+     * Only a Customer this backend created for guest checkouts of this store
+     * is reused (metadata purpose guest_checkout, store_id): never a
+     * signed-in shopper's saved-cards Customer, and no card is ever saved
+     * on it (setup_future_usage needs a signed-in shopper). The list API
+     * filters by exact, case-sensitive email and is read-after-write
+     * consistent, so the email is stored lowercase. Best effort: null when
+     * Stripe cannot be read or written; the payment then proceeds without a
+     * Customer, as before.
+     *
+     * @param array{name?: ?string, phone?: ?string} $details
+     */
+    public function guestCustomer(int $storeId, string $email, array $details, array $stripeOptions): ?string
+    {
+        $email = strtolower(trim($email));
+        if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            return null;
+        }
+        unset($stripeOptions['idempotency_key']);
+
+        try {
+            $existing = Customer::all(['email' => $email, 'limit' => 20], $stripeOptions);
+            foreach ($existing->data ?? [] as $customer) {
+                $metadata = $customer->metadata ?? null;
+                if (($metadata['purpose'] ?? null) === 'guest_checkout'
+                    && (string) ($metadata['store_id'] ?? '') === (string) $storeId
+                    && empty($customer->deleted)) {
+                    $this->updateDetails($customer->id, ['email' => null] + $details, $stripeOptions);
+
+                    return $customer->id;
+                }
+            }
+
+            // Concurrent first checkouts of one email get the same Customer
+            // (Stripe keeps an idempotency key for 24 hours).
+            $customer = Customer::create([
+                'email' => $email,
+                'metadata' => ['store_id' => (string) $storeId, 'purpose' => 'guest_checkout'],
+            ], $this->withKey($stripeOptions, 'guest_customer_' . hash(
+                'sha256',
+                implode('|', [$storeId, self::accountKey($stripeOptions), self::livemode() ? 'live' : 'test', $email])
+            )));
+            $this->updateDetails($customer->id, ['email' => null] + $details, $stripeOptions);
+
+            return $customer->id;
+        } catch (\Throwable $e) {
+            Log::warning('Stripe guest customer could not be resolved; the payment continues without one.', [
+                'store_id' => $storeId,
+                'account_key' => self::accountKey($stripeOptions),
+                'exception_type' => get_class($e),
+            ]);
+
+            return null;
+        }
+    }
+
     /** Customer a PaymentMethod (or PaymentIntent) is attached to, if any. */
     public static function customerOf(object $stripeObject): ?string
     {

@@ -195,9 +195,16 @@ class StripeConnectWebhookController extends Controller
                 );
                 // Capabilities changed in Stripe: re-check every payment
                 // option of this account (domain and configuration too)
-                // after the response.
+                // after the response, read from Stripe (the event may be
+                // older than the account's current state). Never throttled.
                 app(\App\Services\StripeWalletEligibilityRefresher::class)
                     ->scheduleForStore($storeId, (string) $accountId, $eventLivemode);
+            } elseif ($event->type === 'capability.updated') {
+                // A capability (card_payments, link_payments, ...) has a new
+                // status or requirements: the same full re-check of this
+                // account in the event's environment, read from Stripe.
+                app(\App\Services\StripeWalletEligibilityRefresher::class)
+                    ->scheduleForStore($storeId, (string) $accountId, isset($event->livemode) ? (bool) $event->livemode : null);
             }
 
             // Charge events (e.g. charge.refunded) reference their intent.

@@ -5090,6 +5090,31 @@ class OrderController extends Controller
                     $stripeCustomerId = $stripeCustomers->existingSavedCustomer((int) $storeId, (int) $storeShopper->id, $accountDetails, $stripeOptions);
                 }
             }
+
+            // A signed-in shopper's direct PaymentIntent always belongs to
+            // their one Customer on this account (stripe_customers, created
+            // once, details from their account), whatever the saved-cards
+            // setting, so the Stripe Dashboard shows who paid. Not for a
+            // 3D Secure resubmission (its intent keeps its Customer), nor
+            // when the store asks for a new Customer per attempt (handled
+            // when the intent is created). Recorded here, before the
+            // transaction, so a decline never loses the link. Best effort.
+            if ($stripeCustomerId === null && $storeShopper && empty($validated['paymentIntentId'])
+                && ($savedCardsShopper || !($stripeSettings['active'] && ($stripeSettings['settings']['createCustomerOnPaymentAttempt'] ?? false)))) {
+                try {
+                    $stripeCustomerId = $stripeCustomers->ensureSavedCustomer(
+                        (int) $storeId,
+                        (int) $storeShopper->id,
+                        \App\Services\StripeCheckoutCustomers::accountDetails($storeShopper, $validated),
+                        $stripeOptions
+                    );
+                } catch (\Throwable $customerError) {
+                    Log::warning('Stripe customer of a signed-in shopper could not be resolved; the payment continues without one.', [
+                        'store_id' => $storeId,
+                        'exception_type' => get_class($customerError),
+                    ]);
+                }
+            }
             } // end PaymentIntent-only customer handling
             } // end Stripe-only checks
 
@@ -5450,9 +5475,11 @@ class OrderController extends Controller
                         && (bool) ($stripeSettings['effective']['adaptivePricing'] ?? false),
                     'statementDescriptor' => $settingsActive ? ($stripeSettings['settings']['statementDescriptor'] ?? null) : null,
                     'createCustomer' => $settingsActive && ($stripeSettings['settings']['createCustomerOnPaymentAttempt'] ?? false),
-                    // Products and shipping as separate lines (null: one
-                    // order line, e.g. when a discount applies).
+                    // Products and shipping as separate lines, and the order
+                    // discount applied to them (null: one order line, when
+                    // the lines cannot reproduce the amount exactly).
                     'lineItems' => \App\Services\StripeOrderSummary::checkoutSessionLineItems($stripeSummaryLines, (string) $currencyCode),
+                    'discountAmount' => \App\Services\StripeOrderSummary::checkoutSessionDiscount($stripeSummaryLines),
                     // This checkout's shipping address for the PaymentIntent
                     // (null for multi-address orders: no single address).
                     'shipping' => \App\Services\StripeOrderSummary::shipping($validated),
@@ -5922,6 +5949,20 @@ class OrderController extends Controller
                 ));
             }
 
+            // Every direct PaymentIntent belongs to a Stripe Customer, so the
+            // Stripe Dashboard shows who paid (Checkout Sessions have their
+            // own). A signed-in shopper's Customer is resolved before the
+            // transaction (above). A guest: one reusable Customer per
+            // checkout email, never a new one for each payment (that is
+            // createCustomerOnPaymentAttempt, above). Best effort: Stripe
+            // failing here never blocks the payment.
+            if ($stripeCustomerId === null && !($storeShopper ?? null)) {
+                $stripeCustomerId = $stripeCustomers->guestCustomer((int) $storeId, (string) $orderEmail, [
+                    'name' => $stripeCustomerName,
+                    'phone' => $validated['phone'] ?? null,
+                ], $stripeOptions);
+            }
+
             $paymentMethodConfigurationId = $stripeSettings['active']
                 ? ($stripeSettings['settings']['paymentMethodConfigurationId'] ?? null)
                 : null;
@@ -5958,12 +5999,19 @@ class OrderController extends Controller
             ], fn ($value) => $value !== null);
 
             $intent = $connectedStripe->createPaymentIntent($intentParameters + [
-                // Only what processing reads: binds the intent to this store
-                // (3DS resubmission, webhook retry guard). Order, customer
-                // and product details are not copied into metadata.
-                'metadata' => [
+                // Direct PaymentIntent (no Checkout Session): its metadata is
+                // the only record in Stripe of what it paid for. store_id
+                // binds it to this store (3DS resubmission, webhook retry
+                // guard); order_number and customer_id follow once the order
+                // exists (describeStripePayment). No description (it has its
+                // own field), product lists or contact details.
+                'metadata' => array_filter([
                     'store_id' => (string) $storeId,
-                ],
+                    'currency' => strtoupper((string) $currencyCode),
+                    'customer_id' => isset($storeShopper->customer_id) && $storeShopper->customer_id
+                        ? (string) $storeShopper->customer_id
+                        : null,
+                ], fn ($value) => $value !== null),
             ], array_merge($stripeOptions, [
                 // ECOMAPI-20: scoped to store + shopper; no random fallback.
                 'idempotency_key' => $this->scopedIdempotencyKey(
@@ -6319,7 +6367,17 @@ class OrderController extends Controller
                     ($stripeSettings['active'] ?? false) && ($stripeSettings['settings']['sendReceiptEmail'] ?? false)
                         ? ($validated['email'] ?? null)
                         : null,
-                    $stripeOptions
+                    $stripeOptions,
+                    // Direct and express PaymentIntents get the order's
+                    // identifiers (Stripe merges metadata, so store_id and
+                    // the express keys stay). Checkout Session payments keep
+                    // their own storeId/pendingCheckoutId metadata unchanged.
+                    $this->checkoutSessionStage === 'complete' ? null : array_filter([
+                        'order_number' => (string) $generatedOrderNumber,
+                        'customer_id' => isset($orders[0]) && $orders[0]->customer_id
+                            ? (string) $orders[0]->customer_id
+                            : null,
+                    ], fn ($value) => $value !== null && $value !== '')
                 );
             }
 
@@ -6848,7 +6906,12 @@ class OrderController extends Controller
      * Description and receipt email of a placed order's Stripe payment (see
      * the call in store()). Never throws.
      */
-    private function describeStripePayment(object $intent, string $paymentIntentId, ?string $description, ?string $receiptEmail, array $stripeOptions): void
+    /**
+     * @param array<string, string>|null $metadata order identifiers merged
+     *        into the PaymentIntent's metadata (null: none, e.g. Checkout
+     *        Session payments)
+     */
+    private function describeStripePayment(object $intent, string $paymentIntentId, ?string $description, ?string $receiptEmail, array $stripeOptions, ?array $metadata = null): void
     {
         $receiptEmail = is_string($receiptEmail) && trim($receiptEmail) !== '' && empty($intent->receipt_email)
             ? trim($receiptEmail)
@@ -6859,6 +6922,7 @@ class OrderController extends Controller
             $update = array_filter([
                 'description' => $description,
                 'receipt_email' => $captured ? null : $receiptEmail,
+                'metadata' => $metadata ?: null,
             ], fn ($value) => $value !== null);
             if ($update !== []) {
                 \Stripe\PaymentIntent::update($paymentIntentId, $update, $stripeOptions);
@@ -6881,6 +6945,36 @@ class OrderController extends Controller
             } catch (\Throwable $exception) {
                 Log::warning('Could not set the Stripe receipt email.', [
                     'payment_intent_id' => $paymentIntentId,
+                    'exception_type' => get_class($exception),
+                ]);
+            }
+        }
+    }
+
+    /**
+     * Dashboard (admin) orders paid by card: once committed, each order's
+     * own PaymentIntent (its payments row) gets the order's identifiers in
+     * its metadata (Stripe merges metadata; store_id, currency and
+     * customer_id set at creation stay). Best effort: a failure is logged
+     * and never fails the placed order.
+     *
+     * @param iterable<Order> $orders
+     */
+    private function tagDashboardIntents(iterable $orders, array $stripeOptions): void
+    {
+        foreach ($orders as $order) {
+            $intentId = Payment::where('order_id', $order->id)->value('stripe_session_id');
+            if (!is_string($intentId) || !str_starts_with($intentId, 'pi_') || empty($order->order_number)) {
+                continue;
+            }
+            try {
+                \Stripe\PaymentIntent::update($intentId, ['metadata' => array_filter([
+                    'order_number' => (string) $order->order_number,
+                    'customer_id' => $order->customer_id ? (string) $order->customer_id : null,
+                ], fn ($value) => $value !== null)], $stripeOptions);
+            } catch (\Throwable $exception) {
+                Log::warning('Could not set the Stripe payment metadata of a dashboard order.', [
+                    'payment_intent_id' => $intentId,
                     'exception_type' => get_class($exception),
                 ]);
             }
@@ -9817,8 +9911,12 @@ class OrderController extends Controller
                         'payment_method_types' => ['card'],
                         'confirm'              => true,
                         'capture_method'       => 'manual',
+                        // order_number follows after the commit
+                        // (tagDashboardIntents).
                         'metadata'             => [
                             'store_id' => (string) $storeId,
+                            'currency' => strtoupper((string) $currencyCode),
+                            'customer_id' => (string) $customer->id,
                         ],
                     ], $stripeOptions, 'dashboard_payment_');
                 } catch (\App\Exceptions\StripePaymentIntentMismatchException $mismatch) {
@@ -10249,6 +10347,9 @@ class OrderController extends Controller
 
             DB::commit();
             $order->refresh();
+            if ($intent !== null && isset($stripeOptions)) {
+                $this->tagDashboardIntents([$order], $stripeOptions);
+            }
             return response()->json([
                 'status'  => true,
                 'message' => 'Order placed successfully.',
@@ -13096,8 +13197,12 @@ class OrderController extends Controller
                             'payment_method_types' => ['card'],
                             'confirm'              => true,
                             'capture_method'       => 'manual',
+                            // order_number follows after the commit
+                            // (tagDashboardIntents).
                             'metadata'             => [
                                 'store_id' => (string) $storeId,
+                                'currency' => strtoupper((string) $currencyCode),
+                                'customer_id' => (string) $customer->id,
                             ],
                         // One key per destination: each destination is its own intent.
                         ], $stripeOptions, 'dashboard_new_customer_payment_' . $destinationIndex . '_');
@@ -13647,6 +13752,10 @@ class OrderController extends Controller
             }
 
             DB::commit();
+
+            if (isset($stripeOptions) && $pendingIntents !== []) {
+                $this->tagDashboardIntents($orders, $stripeOptions);
+            }
 
             $sendWelcomeEmail();
 

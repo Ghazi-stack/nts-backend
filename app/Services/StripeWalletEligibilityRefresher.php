@@ -510,10 +510,45 @@ class StripeWalletEligibilityRefresher
                 'stripe_account_id' => $accountId,
                 'environment' => $environment,
                 'exception_type' => get_class($exception),
-            ]);
+            ] + self::failureContext($exception));
 
             return null;
         }
+    }
+
+    /**
+     * What went wrong, without credentials or data: for a database error
+     * its SQLSTATE, driver code, database message (logins masked), the
+     * connection and the statement with placeholders (never the bindings);
+     * and the application file and line it came from.
+     */
+    private static function failureContext(Throwable $exception): array
+    {
+        $context = [];
+        if ($exception instanceof \Illuminate\Database\QueryException) {
+            $errorInfo = is_array($exception->errorInfo ?? null) ? $exception->errorInfo : [];
+            $message = $errorInfo[2] ?? $exception->getPrevious()?->getMessage() ?? '';
+            $context = [
+                'db_connection' => $exception->getConnectionName(),
+                'sqlstate' => $errorInfo[0] ?? null,
+                'driver_code' => $errorInfo[1] ?? null,
+                'db_message' => mb_substr((string) preg_replace("/'[^']*'@'[^']*'/", "'***'@'***'", (string) $message), 0, 300),
+                'sql' => mb_substr($exception->getSql(), 0, 500),
+            ];
+        } else {
+            $context['message'] = mb_substr($exception->getMessage(), 0, 300);
+        }
+
+        $root = base_path('app') . DIRECTORY_SEPARATOR;
+        foreach (array_merge([['file' => $exception->getFile(), 'line' => $exception->getLine()]], $exception->getTrace()) as $frame) {
+            $file = (string) ($frame['file'] ?? '');
+            if (str_starts_with($file, $root)) {
+                $context['origin'] = 'app/' . str_replace(DIRECTORY_SEPARATOR, '/', substr($file, strlen($root))) . ':' . ($frame['line'] ?? '?');
+                break;
+            }
+        }
+
+        return $context;
     }
 
     private static function accountIsStale(?array $accountStatus, array $wanted): bool

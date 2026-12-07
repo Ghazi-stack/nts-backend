@@ -167,14 +167,15 @@ class StripeOrderSummary
 
     /**
      * Checkout Session `line_items`: one per product plus a separate
-     * shipping line. Discounts cannot be a negative line in a Checkout
-     * Session, so a discounted order keeps the single order line.
+     * shipping line. A discount cannot be a negative line: it is applied as
+     * the session's discount (checkoutSessionDiscount), so the products
+     * stay itemized.
      *
      * @return array<int, array<string, mixed>>|null
      */
     public static function checkoutSessionLineItems(?array $lines, string $currencyCode): ?array
     {
-        if ($lines === null || $lines['discountAmount'] > 0) {
+        if ($lines === null) {
             return null;
         }
         $currency = strtolower($currencyCode);
@@ -204,6 +205,12 @@ class StripeOrderSummary
         }
 
         return $lineItems;
+    }
+
+    /** The order discount (minor units) the Checkout Session lines leave out; 0 without one. */
+    public static function checkoutSessionDiscount(?array $lines): int
+    {
+        return $lines !== null ? max(0, (int) $lines['discountAmount']) : 0;
     }
 
     private static function clean(mixed $value): ?string

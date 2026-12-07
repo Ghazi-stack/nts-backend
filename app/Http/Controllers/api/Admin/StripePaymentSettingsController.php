@@ -85,6 +85,21 @@ class StripePaymentSettingsController extends Controller
         $configuration = $dashboard['configuration'];
         $connection = $dashboard['connection'];
         $credentials = $connection['credentials'] ?? [];
+        // Every time the merchant opens the settings: a full eligibility
+        // check of this currency's connected account from Stripe (account
+        // capabilities, payment method domain, Payment Method Configuration)
+        // after this response. This response shows the last verified result;
+        // the next read shows the new one. Never throttled; a check already
+        // running is followed by one more (StripeWalletEligibilityRefresher).
+        // PUT answers through this method too: its save already scheduled
+        // the check (PaymentSettingsService::saveCurrencyConfiguration).
+        if ($request->isMethod('GET')) {
+            app(\App\Services\StripeWalletEligibilityRefresher::class)->scheduleForDashboard(
+                $storeId,
+                $dashboard['connectionCurrency'],
+                $connection
+            );
+        }
 
         $resolvedSettings = app(
             \App\Services\PaymentSettingsService::class

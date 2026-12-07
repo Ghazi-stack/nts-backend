@@ -89,6 +89,10 @@ class StripeDynamicIntegrationTest extends TestCase
         $tenantResolver = Mockery::mock(TenantCredentialResolver::class);
         $tenantResolver->shouldReceive('connectByStoreHash')->andReturnUsing(fn ($hash) => $stores[$hash] ?? null);
         $tenantResolver->shouldReceive('disconnect')->zeroOrMoreTimes();
+        // One shared test database stands in for every store's tenant: the
+        // after-response eligibility check "connects" its store's tenant.
+        $tenantResolver->shouldReceive('runForStoreId')->zeroOrMoreTimes()
+            ->andReturnUsing(fn (int $storeId, callable $callback) => $callback((object) ['legacy_store_id' => $storeId]));
         $this->app->instance(TenantCredentialResolver::class, $tenantResolver);
 
         $this->stripeApi = new FakeStripeHttpClient();
@@ -550,14 +554,22 @@ class StripeDynamicIntegrationTest extends TestCase
         $charges = fn (string $currency) => StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency($currency)->first()->account_status['chargesEnabled'];
         $this->assertSame([false, true], [$charges('GBP'), $charges('EUR')], 'A test-mode event never changes the live connection.');
 
-        // Repeated changes inside the throttle period: one check.
+        // A second change seconds later is never throttled away: checked again.
         $this->connectWebhook($this->event('evt_caps_2', 'account.updated', $this->accountPayload('acct_gb', 'GB', true), 'acct_gb'))->assertOk();
-        $this->assertSame(1, $jobs('GBP', 'sandbox'));
+        $this->assertSame(2, $jobs('GBP', 'sandbox'));
+        // The redelivered event is a duplicate: applied (and checked) once.
+        $this->connectWebhook($this->event('evt_caps_2', 'account.updated', $this->accountPayload('acct_gb', 'GB', true), 'acct_gb'))->assertOk()->assertJsonPath('duplicate', true);
+        $this->assertSame(2, $jobs('GBP', 'sandbox'));
 
-        // Settings saved for the currency (an option switched on): checked again.
-        $this->travel(\App\Services\StripeWalletEligibilityRefresher::SETTINGS_THROTTLE_SECONDS + 1)->seconds();
+        // A capability changed (capability.updated): checked again, sandbox only.
+        $this->connectWebhook($this->event('evt_cap_link', 'capability.updated', [
+            'id' => 'link_payments', 'object' => 'capability', 'account' => 'acct_gb', 'status' => 'active', 'requested' => true,
+        ], 'acct_gb'))->assertOk();
+        $this->assertSame([3, 0], [$jobs('GBP', 'sandbox'), $jobs('EUR', 'live')]);
+
+        // Settings saved for the currency right away: checked again.
         $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk();
-        $this->assertSame([2, 0], [$jobs('GBP', 'sandbox'), $jobs('EUR', 'live')]);
+        $this->assertSame([4, 0], [$jobs('GBP', 'sandbox'), $jobs('EUR', 'live')]);
     }
 
     /**
@@ -688,11 +700,11 @@ class StripeDynamicIntegrationTest extends TestCase
     }
 
     /**
-     * PUT stripe/configuration: a change to what decides eligibility (an
-     * option, Link, the Payment Method Configuration) schedules a full check
-     * after the response; an unchanged save only re-checks missing or stale
-     * data; nothing is asked from Stripe while saving; each connection is
-     * checked in its own environment.
+     * PUT and GET stripe/configuration: every call schedules a full check of
+     * the currency's connection after the response, changed or not and
+     * however often (never throttled away); nothing is asked from Stripe
+     * while the request runs; each connection is checked in its own
+     * environment.
      */
     public function test_saving_stripe_settings_schedules_the_eligibility_check_the_change_needs(): void
     {
@@ -708,27 +720,95 @@ class StripeDynamicIntegrationTest extends TestCase
                 && ($onlyIfStale === null || $job->onlyIfStale === $onlyIfStale)
         )->count();
 
-        // Nothing that decides eligibility changed, and it is fresh: no check.
+        // Nothing that decides eligibility changed, and it is fresh: still a
+        // full check (the merchant may have changed something in Stripe),
+        // for the sandbox connection only, after the response.
         $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'ACME STORE']])->assertOk();
-        $this->assertSame(0, $jobs('GBP', 'sandbox') + $jobs('EUR', 'live'));
-
-        // Google Pay switched on: every part, for the sandbox connection only,
-        // scheduled after the response - the save itself never calls Stripe.
-        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk();
         $this->assertSame([1, 0], [$jobs('GBP', 'sandbox', false), $jobs('EUR', 'live')]);
-        $this->assertSame([], $this->stripeApi->requests);
 
-        // Saved again unchanged: the domain result is still missing, so a
-        // check of the stale parts only; a further save is throttled.
+        // Google Pay switched on, and saved again seconds later: each save checks.
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk();
         $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'ACME SHOP']])->assertOk();
-        $this->assertSame([1, 1], [$jobs('GBP', 'sandbox', false), $jobs('GBP', 'sandbox', true)]);
-        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'ACME STORE']])->assertOk();
-        $this->assertSame(2, $jobs('GBP', 'sandbox'));
-
-        // The live currency's save checks the live connection only.
-        $this->saveSettings(['currency' => 'EUR', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk();
-        $this->assertSame([1, 2], [$jobs('EUR', 'live', false), $jobs('GBP', 'sandbox')]);
+        $this->assertSame(3, $jobs('GBP', 'sandbox', false));
         $this->assertSame([], $this->stripeApi->requests);
+
+        // Opening the settings (GET) checks too, every time, for the
+        // requested currency's own connection.
+        $this->saveSettings(['currency' => 'GBP'], 'show')->assertOk();
+        $this->assertSame(4, $jobs('GBP', 'sandbox', false));
+        $this->saveSettings(['currency' => 'GBP'], 'show')->assertOk();
+        $this->assertSame(5, $jobs('GBP', 'sandbox', false));
+
+        // The live currency checks the live connection only.
+        $this->saveSettings(['currency' => 'EUR', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk();
+        $this->assertSame([1, 5], [$jobs('EUR', 'live', false), $jobs('GBP', 'sandbox', false)]);
+        $this->assertSame([], $this->stripeApi->requests);
+    }
+
+    /**
+     * A full check asked for while another check of the same connection is
+     * running is not dropped: it runs once the running check ends, so a
+     * change made in Stripe meanwhile is read. A stale-only check that finds
+     * one running is skipped.
+     */
+    public function test_a_check_requested_while_one_runs_is_run_after_it(): void
+    {
+        $this->connect('GBP', 'acct_gb', status: $this->chargeable('GBP'));
+        $refresher = app(\App\Services\StripeWalletEligibilityRefresher::class);
+        $reads = 0;
+        $this->mock(\App\Services\StripeAccountStatusService::class, function ($mock) use (&$reads, $refresher) {
+            $mock->shouldReceive('fetch')->andReturnUsing(function () use (&$reads, $refresher) {
+                $reads++;
+                if ($reads === 1) {
+                    // Concurrent triggers while this check runs: a stale-only
+                    // one is skipped, a full one is queued; neither reads Stripe.
+                    $this->assertNull($refresher->refresh(self::STORE_ID, 'GBP', 'acct_gb', 'sandbox', true));
+                    $this->assertNull($refresher->refresh(self::STORE_ID, 'GBP', 'acct_gb', 'sandbox', false));
+                }
+
+                return ['chargesEnabled' => $reads > 1, 'cardPayments' => $reads > 1 ? 'active' : 'inactive',
+                    'country' => 'GB', 'supportedCurrencies' => ['GBP'], 'verifiedAt' => now()->toIso8601String()];
+            });
+        });
+
+        $status = $refresher->refresh(self::STORE_ID, 'GBP', 'acct_gb', 'sandbox', false);
+
+        // The queued check ran after the first one and recorded the latest state.
+        $this->assertSame(2, $reads);
+        $this->assertTrue($status['chargesEnabled']);
+        $this->assertTrue(StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first()->account_status['chargesEnabled']);
+    }
+
+    /**
+     * Stripe failing during a check keeps the last verified result, logs it
+     * and marks the part stale so the next read retries it; a later
+     * successful check clears that.
+     */
+    public function test_a_failed_check_keeps_the_last_verified_result_and_is_retried(): void
+    {
+        $verified = $this->chargeable('GBP') + ['verifiedAt' => now()->toIso8601String()];
+        $this->connect('GBP', 'acct_gb', status: $verified);
+        $refresher = app(\App\Services\StripeWalletEligibilityRefresher::class);
+        $record = fn () => StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first()->account_status;
+        $wanted = ['card' => true, 'applePay' => false, 'googlePay' => false, 'link' => false];
+        $this->assertSame([], \App\Services\StripeWalletEligibilityRefresher::staleParts($record(), null, null, $wanted));
+
+        // Stripe unavailable (no route registered: every read fails).
+        $refresher->refresh(self::STORE_ID, 'GBP', 'acct_gb', 'sandbox', false);
+        $status = $record();
+        $this->assertTrue($status['chargesEnabled'], 'The last verified result is kept.');
+        $this->assertSame($verified['verifiedAt'], $status['verifiedAt']);
+        $this->assertArrayHasKey('account', $status['refreshFailures']);
+        $this->assertSame(['account'], \App\Services\StripeWalletEligibilityRefresher::staleParts($status, null, null, $wanted));
+
+        // Stripe answers again: the latest capabilities are recorded and the failure cleared.
+        $this->stripeApi
+            ->on('GET', '/v1/accounts/acct_gb', $this->accountPayload('acct_gb', 'GB', false))
+            ->on('GET', '/v1/country_specs/GB', ['id' => 'GB', 'object' => 'country_spec', 'supported_payment_currencies' => ['gbp']]);
+        $refresher->refresh(self::STORE_ID, 'GBP', 'acct_gb', 'sandbox', true);
+        $status = $record();
+        $this->assertFalse($status['chargesEnabled']);
+        $this->assertArrayNotHasKey('refreshFailures', $status);
     }
 
     /**
@@ -1768,7 +1848,8 @@ class StripeDynamicIntegrationTest extends TestCase
 
     private function saveSettings(array $body, string $method = 'update')
     {
-        $request = Request::create('/api/dashboard/payment-settings/stripe/configuration', $method === 'show' ? 'GET' : 'PUT', $method === 'show' ? [] : $body);
+        // GET: the body is the query (e.g. currency).
+        $request = Request::create('/api/dashboard/payment-settings/stripe/configuration', $method === 'show' ? 'GET' : 'PUT', $body);
         $request->attributes->set('resolved_store', DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->first());
         $request->attributes->set('store_hash', self::STORE_HASH);
         $this->app->instance('request', $request);
