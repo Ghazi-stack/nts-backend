@@ -244,7 +244,7 @@ class CustomerAddressController extends Controller
             'addressLine1' => 'required|string|max:255',
             'addressLine2' => 'nullable|string|max:255',
             'city'         => 'required|string|max:100',
-            'state'        => 'required|string|max:100',
+            'state'        => 'nullable|string|max:100',
             'zip'          => 'nullable|string|max:30',
             'country'      => 'required|string|max:100',
             'isDefault'    => 'nullable|boolean',
@@ -275,7 +275,7 @@ class CustomerAddressController extends Controller
         $addressLine1 = strtolower(trim($validated['addressLine1']));
         $addressLine2 = strtolower(trim($validated['addressLine2'] ?? ''));
         $city         = strtolower(trim($validated['city']));
-        $state        = strtolower(trim($validated['state']));
+        $state        = strtolower(trim($validated['state'] ?? ''));
         $zip          = strtolower(trim($validated['zip'] ?? ''));
         $country      = strtolower(trim($validated['country']));
         $type         = strtolower(trim($validated['type'] ?? 'Residential'));
@@ -351,7 +351,7 @@ class CustomerAddressController extends Controller
             'address_line_1' => $validated['addressLine1'],
             'address_line_2' => $validated['addressLine2'] ?? null,
             'city'           => $validated['city'],
-            'state'          => $validated['state'],
+            'state'          => $validated['state'] ?? null,
             'zip'            => $validated['zip'] ?? null,
             'country'        => $validated['country'],
             'is_default'     => $validated['isDefault'] ?? false,

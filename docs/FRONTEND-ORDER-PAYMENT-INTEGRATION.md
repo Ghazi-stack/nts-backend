@@ -373,7 +373,7 @@ sequenceDiagram
 
 ### 4.6 What Stripe shows for each payment (backend-set)
 - Description `Order # <order_number> for <billing email>`, set after the order is numbered.
-- Metadata: `store_id` only (express: plus `checkout_type`, `currency`; Checkout Sessions: `storeId`, `pendingCheckoutId`).
+- Metadata (direct PaymentIntents): `store_id`, `currency`, `customer_id`, and `order_number` once the order exists (express also `checkout_type`). Checkout Sessions: `storeId`, `pendingCheckoutId`.
 - Itemized summary: PaymentIntent `amount_details` (products, shipping, discount), or Checkout Session lines (products + `Shipping`). Sent only when the lines add up exactly to the charge.
 
 ### 4.7 Webhooks, polling and recovery
@@ -2851,13 +2851,13 @@ Built in `OrderController::store()` (`app/Http/Controllers/api/Web/OrderControll
 | `payment_method_types` | Sent only when no Payment Method Configuration is set. `["card"]` if card, Apple Pay or Google Pay is on, plus `"link"` when Link is effectively on. Settings inactive: `["card"]`. No enabled types: 422 *"No Stripe payment methods are enabled for this currency."* |
 | `automatic_payment_methods` | `{ "enabled": true, "allow_redirects": "never" }`, only when a Payment Method Configuration is set |
 | `payment_method_configuration` | `settings.paymentMethodConfigurationId`, when set and settings are active |
-| `customer` | The signed-in shopper's saved-cards Customer, when saved cards are on. It is created if the shopper saves a card or `createCustomerOnPaymentAttempt` is on; otherwise only an existing one is reused. Otherwise a new per-attempt Customer when `createCustomerOnPaymentAttempt` is on. For a saved card, the card's own Customer after an ownership check. Omitted otherwise. |
+| `customer` | Always set when Stripe can provide one. Signed-in shopper: their one Customer on that account (created once; also used for saved cards). Guest: one reusable Customer per checkout email (`purpose: guest_checkout`). With `createCustomerOnPaymentAttempt` on (and saved cards off for signed-in shoppers): a new per-attempt Customer. For a saved card, the card's own Customer after an ownership check. Omitted only when Stripe could not provide one (the payment is never blocked). |
 | `setup_future_usage` | `"on_session"` when `savePaymentMethod: true` and the card is not already saved. This needs a signed-in customer and saved cards on; otherwise 422. |
 | `receipt_email` | Not sent at creation. Set after the order exists (see below). |
 | `statement_descriptor_suffix` | `settings.statementDescriptor`, when settings are active |
 | `shipping` | `{ name, phone?, address{ line1, line2?, city?, state?, postal_code?, country? } }` from the single-address checkout (`StripeOrderSummary::shipping`). Null (omitted) for multi-address orders or when the name or `addressLine1` is empty. The country comes from `destination.country_code`/`countryCode`, otherwise from a 2-letter `country`. |
 | `amount_details` | `{ line_items[{product_name, product_code?, quantity, unit_cost}], shipping{amount, to_postal_code?}, discount_amount?, enforce_arithmetic_validation: false }`. Sent only when the lines add up exactly to the amount charged. If Stripe rejects `amount_details`, the intent is created again without it. |
-| `metadata` (at creation) | `{ store_id }` only: it binds the intent to the store (3DS resubmission, webhook retry guard). No order, customer or product details. |
+| `metadata` (at creation) | `{ store_id, currency, customer_id? }`: `store_id` binds the intent to the store (3DS resubmission, webhook retry guard); `customer_id` (tenant `customers.id`) for a signed-in shopper. No description, products or contact details. |
 | Request options | `stripe_account` = the currency's connected account (Connect mode), or none (platform mode). `idempotency_key` = `payment_s<storeId>_<sha256>` scoped to the shopper and the `Idempotency-Key` header (or body `checkout_id`). Without either, it is scoped to paymentMethodId + amount + currency. |
 
 **After the order is committed** (best effort; a failure is only logged), `PaymentIntent::update` is called on the same account:
@@ -2866,10 +2866,9 @@ Built in `OrderController::store()` (`app/Http/Controllers/api/Web/OrderControll
 |---|---|
 | `description` | `"Order # <order_number> for <billing email>"`, e.g. `Order # 600106 for test@test.com` |
 | `receipt_email` | The checkout `email`, only when settings are active, `sendReceiptEmail` is on, the payment is not yet captured and has no receipt email. When it is already captured, `Charge::update(latest_charge, { receipt_email, description })` is called instead and Stripe sends the receipt then. |
+| `metadata` (merged by Stripe) | `{ order_number, customer_id }` (Checkout Session payments: none) |
 
-No metadata is added after the order exists.
-
-The same post-order update is applied to the Checkout Session's PaymentIntent in path B.
+The same description and receipt update is applied to the Checkout Session's PaymentIntent in path B; its metadata is not changed.
 
 **Capture behaviour** (paths A and B):
 
