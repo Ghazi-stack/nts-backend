@@ -433,7 +433,7 @@ class CustomerAddressController extends Controller
             'addressLine1' => 'sometimes|string|max:255',
             'addressLine2' => 'sometimes|nullable|string|max:255',
             'city'         => 'sometimes|string|max:100',
-            'state'        => 'sometimes|string|max:100',
+            'state'        => 'sometimes|nullable|string|max:100',
             'zip'          => 'sometimes|nullable|string|max:30',
             'country'      => 'sometimes|string|max:100',
             'isDefault'    => 'sometimes|nullable|boolean',
