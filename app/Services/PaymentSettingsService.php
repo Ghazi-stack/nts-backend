@@ -696,13 +696,17 @@ class PaymentSettingsService
         ?array $availableCountries = null
     ): StorePaymentMethod {
         $currency = strtoupper(trim($currency));
+        // Set inside the transaction; the eligibility check is scheduled
+        // only once the save is committed.
+        $eligibilityCheck = null;
 
-        return DB::connection('tenant')->transaction(function () use (
+        $saved = DB::connection('tenant')->transaction(function () use (
             $storeId,
             $methodCode,
             $currency,
             $configuration,
-            $availableCountries
+            $availableCountries,
+            &$eligibilityCheck
         ) {
             $method = StorePaymentMethod::forStore($storeId)
                 ->where('method_code', $methodCode)
@@ -784,25 +788,14 @@ class PaymentSettingsService
             $stored['currencySettings'] = $currencySettings;
 
             if ($methodCode === 'stripe' && $stripeConnection) {
+                $previousConnectionConfiguration = is_array($stripeConnection->configuration) ? $stripeConnection->configuration : [];
                 $stripeConnection->configuration = $entry;
                 $stripeConnection->available_countries = $entry['available_countries'] ?? $stripeConnection->available_countries ?? $method->available_countries;
                 $stripeConnection->is_enabled = $isEnabled;
                 $stripeConnection->is_configured = $isConfigured;
                 $stripeConnection->save();
 
-                // Wallet switches or the Payment Method Configuration may
-                // have changed: re-check Apple Pay / Google Pay eligibility
-                // after the response (read-only, throttled).
-                if ($stripeConnection->is_connected && $stripeConnection->stripe_account_id) {
-                    try {
-                        app(StripeWalletEligibilityRefresher::class)->schedule($storeId, $currency, [
-                            'stripeAccountId' => $stripeConnection->stripe_account_id,
-                            'environment' => $stripeConnection->livemode ? 'live' : 'sandbox',
-                        ], true);
-                    } catch (\Throwable) {
-                        // Never fails saving the settings; the next read retries.
-                    }
-                }
+                $eligibilityCheck = [$stripeConnection, $previousConnectionConfiguration];
             }
 
             $method->configuration = $stored;
@@ -810,6 +803,22 @@ class PaymentSettingsService
 
             return $method->fresh();
         });
+
+        // Saved: re-check the eligibility of every option (card, wallets,
+        // Link, Adaptive Pricing) for the saved settings, on the connection's
+        // own account and environment, after the response. Every part when
+        // an option or the Payment Method Configuration changed; otherwise
+        // only missing or stale parts (StripeWalletEligibilityRefresher).
+        if ($eligibilityCheck !== null) {
+            app(StripeWalletEligibilityRefresher::class)->scheduleAfterSettingsSave(
+                $storeId,
+                $currency,
+                $eligibilityCheck[0],
+                $eligibilityCheck[1]
+            );
+        }
+
+        return $saved;
     }
 
     /** Enable one configured currency, preserving every other entry. */

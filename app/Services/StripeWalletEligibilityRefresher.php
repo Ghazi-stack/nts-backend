@@ -176,6 +176,66 @@ class StripeWalletEligibilityRefresher
     }
 
     /**
+     * The settings that decide what is read from Stripe: the options switched
+     * on (domain part) and the Payment Method Configuration (configuration
+     * part). Adaptive Pricing and the transaction type are decided from the
+     * settings and the account part alone, so they are not listed.
+     */
+    public static function eligibilityInputs(array $configuration): array
+    {
+        return [
+            'options' => self::wantedOptions($configuration),
+            'paymentMethodConfigurationId' => StripePaymentSettingsResolver::paymentMethodConfigurationId(
+                $configuration['payment_method_configuration_id'] ?? null
+            ),
+        ];
+    }
+
+    /**
+     * After a currency's Stripe settings were saved (and committed): when
+     * an eligibility input changed, every part of that connection is checked
+     * (merchant change); otherwise only parts that are missing or stale.
+     * The connection's own environment is used (testMode must match it when
+     * saving). Runs after the response; never fails the save.
+     */
+    public function scheduleAfterSettingsSave(int $storeId, string $currency, StoreStripeCurrencyConnection $connection, array $previousConfiguration): bool
+    {
+        if (!$connection->is_connected || !$connection->stripe_account_id) {
+            return false;
+        }
+
+        try {
+            $saved = is_array($connection->configuration) ? $connection->configuration : [];
+            $target = [
+                'stripeAccountId' => $connection->stripe_account_id,
+                'environment' => $connection->livemode ? 'live' : 'sandbox',
+                'accountStatus' => is_array($connection->account_status) ? $connection->account_status : null,
+            ];
+            if (self::eligibilityInputs($previousConfiguration) !== self::eligibilityInputs($saved)) {
+                return $this->schedule($storeId, $currency, $target, true);
+            }
+            $inputs = self::eligibilityInputs($saved);
+
+            return $this->scheduleIfNeeded(
+                $storeId,
+                $currency,
+                $target,
+                StripeWalletEligibilityService::storefrontDomain($storeId),
+                $inputs['paymentMethodConfigurationId'],
+                $inputs['options']
+            );
+        } catch (Throwable $exception) {
+            Log::warning('Stripe eligibility check could not be scheduled after a settings save.', [
+                'store_id' => $storeId,
+                'currency' => $currency,
+                'exception_type' => get_class($exception),
+            ]);
+
+            return false;
+        }
+    }
+
+    /**
      * Schedule a full check of every connected Stripe currency of a store
      * (optionally one account and environment): its storefront URL changed,
      * or Stripe reported an account change. Never fails the caller.

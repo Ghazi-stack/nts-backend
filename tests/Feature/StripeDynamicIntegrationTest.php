@@ -554,10 +554,92 @@ class StripeDynamicIntegrationTest extends TestCase
         $this->connectWebhook($this->event('evt_caps_2', 'account.updated', $this->accountPayload('acct_gb', 'GB', true), 'acct_gb'))->assertOk();
         $this->assertSame(1, $jobs('GBP', 'sandbox'));
 
-        // Settings saved for the currency: checked again.
+        // Settings saved for the currency (an option switched on): checked again.
         $this->travel(\App\Services\StripeWalletEligibilityRefresher::SETTINGS_THROTTLE_SECONDS + 1)->seconds();
-        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'ACME STORE']])->assertOk();
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk();
         $this->assertSame([2, 0], [$jobs('GBP', 'sandbox'), $jobs('EUR', 'live')]);
+    }
+
+    /**
+     * PUT stripe/configuration: a change to what decides eligibility (an
+     * option, Link, the Payment Method Configuration) schedules a full check
+     * after the response; an unchanged save only re-checks missing or stale
+     * data; nothing is asked from Stripe while saving; each connection is
+     * checked in its own environment.
+     */
+    public function test_saving_stripe_settings_schedules_the_eligibility_check_the_change_needs(): void
+    {
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update(['base_url' => 'https://shop.example.test']);
+        $fresh = fn (string $currency) => $this->chargeable($currency) + ['linkPayments' => 'active', 'verifiedAt' => now()->toIso8601String()];
+        $this->connect('GBP', 'acct_gb', status: $fresh('GBP'));
+        $this->connect('EUR', 'acct_eu_live', true, $fresh('EUR'));
+        \Illuminate\Support\Facades\Bus::fake([\App\Jobs\RefreshStripeWalletEligibility::class]);
+        $jobs = fn (string $currency, string $environment, ?bool $onlyIfStale = null) => \Illuminate\Support\Facades\Bus::dispatchedAfterResponse(
+            \App\Jobs\RefreshStripeWalletEligibility::class,
+            fn ($job) => $job->storeId === self::STORE_ID && $job->currency === $currency
+                && $job->stripeAccountId === ($currency === 'EUR' ? 'acct_eu_live' : 'acct_gb') && $job->environment === $environment
+                && ($onlyIfStale === null || $job->onlyIfStale === $onlyIfStale)
+        )->count();
+
+        // Nothing that decides eligibility changed, and it is fresh: no check.
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'ACME STORE']])->assertOk();
+        $this->assertSame(0, $jobs('GBP', 'sandbox') + $jobs('EUR', 'live'));
+
+        // Google Pay switched on: every part, for the sandbox connection only,
+        // scheduled after the response - the save itself never calls Stripe.
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk();
+        $this->assertSame([1, 0], [$jobs('GBP', 'sandbox', false), $jobs('EUR', 'live')]);
+        $this->assertSame([], $this->stripeApi->requests);
+
+        // Saved again unchanged: the domain result is still missing, so a
+        // check of the stale parts only; a further save is throttled.
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'ACME SHOP']])->assertOk();
+        $this->assertSame([1, 1], [$jobs('GBP', 'sandbox', false), $jobs('GBP', 'sandbox', true)]);
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'ACME STORE']])->assertOk();
+        $this->assertSame(2, $jobs('GBP', 'sandbox'));
+
+        // The live currency's save checks the live connection only.
+        $this->saveSettings(['currency' => 'EUR', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk();
+        $this->assertSame([1, 2], [$jobs('EUR', 'live', false), $jobs('GBP', 'sandbox')]);
+        $this->assertSame([], $this->stripeApi->requests);
+    }
+
+    /**
+     * The check scheduled by a settings save runs after the response, with
+     * the settings just saved, on the connection's own account and with the
+     * key of its own environment (read-only).
+     */
+    public function test_the_check_after_a_settings_save_uses_the_saved_settings_and_its_own_environment(): void
+    {
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update(['base_url' => 'https://shop.example.test']);
+        $this->connect('GBP', 'acct_gb', status: $this->chargeable('GBP') + ['verifiedAt' => now()->toIso8601String()]);
+        $this->stripeApi
+            ->on('GET', '/v1/accounts/acct_gb', $this->accountPayload('acct_gb', 'GB', true))
+            ->on('GET', '/v1/country_specs/GB', ['id' => 'GB', 'object' => 'country_spec', 'supported_payment_currencies' => ['gbp']])
+            ->on('GET', '/v1/payment_method_domains', ['object' => 'list', 'has_more' => false, 'url' => '/v1/payment_method_domains', 'data' => [[
+                'id' => 'pmd_shop', 'object' => 'payment_method_domain', 'domain_name' => 'shop.example.test', 'enabled' => true,
+                'apple_pay' => ['status' => 'inactive'], 'google_pay' => ['status' => 'active'], 'link' => ['status' => 'active'],
+                'livemode' => false, 'created' => 1,
+            ]]]);
+
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk();
+        // The response is complete before Stripe is asked anything.
+        $this->assertSame([], $this->stripeApi->requests);
+
+        $this->app->terminate();
+
+        $requests = $this->stripeApi->requests;
+        $this->assertContains('/v1/payment_method_domains', array_column($requests, 'path'));
+        $this->assertSame(['GET'], array_values(array_unique(array_column($requests, 'method'))));
+        foreach (array_keys($requests) as $i) {
+            $this->assertSame('Bearer sk_test_connect_platform', $this->stripeApi->authorizationFor($i));
+            // The account itself is read as the platform; everything else on it.
+            if (!in_array($requests[$i]['path'], ['/v1/country_specs/GB', '/v1/accounts/acct_gb'], true)) {
+                $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($i));
+            }
+        }
+        $wallets = StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first()->account_status['wallets'];
+        $this->assertSame(['acct_gb', 'shop.example.test', 'active'], [$wallets['accountId'], $wallets['domain'], $wallets['googlePay']['status']]);
     }
 
     public function test_connect_webhook_accepts_the_live_endpoint_secret_and_rejects_unknown_ones(): void
