@@ -35,18 +35,25 @@ use Throwable;
  * Payment Method Configuration, failed, or is older than its lifetime
  * (ACTIVE_TTL_MINUTES when everything it covers is active, otherwise
  * INACTIVE_TTL_MINUTES so a change made in Stripe shows up within minutes).
- * Merchant changes (settings saved, account connected, storefront URL
- * changed, account.updated) check every part.
+ * Merchant triggers check every part, every time: the Stripe configuration
+ * API (GET and PUT stripe/configuration), an account connected or
+ * reconnected, the storefront URL changed, and Stripe's account.updated and
+ * capability.updated events. They are never throttled away: a trigger that
+ * arrives while a check of the same connection is running queues one more
+ * full check, run as soon as the running one ends (PENDING_SECONDS), so a
+ * change made in Stripe during a check is still read.
  *
- * The check runs after the response is sent (RefreshStripeWalletEligibility),
- * at most once per store, currency, account, environment and domain every
- * THROTTLE_SECONDS, and under a lock: shoppers never wait for Stripe and
- * Stripe is not asked repeatedly. Only read-only calls are made, on the
- * currency's own connected account with the key of its own environment.
- * A part Stripe could not read keeps its last verified result (and stays
- * stale, so it is retried); an option is never marked available from a
- * failed or missing check. Registering a domain stays an explicit merchant
- * action (POST stripe/connect/wallet-domain).
+ * The check runs after the response is sent (RefreshStripeWalletEligibility)
+ * and under a lock per store, currency, account, environment and domain.
+ * Storefront reads only schedule stale parts, at most once every
+ * THROTTLE_SECONDS: shoppers never wait for Stripe and Stripe is not asked
+ * repeatedly. Only read-only calls are made, on the currency's own
+ * connected account with the key of its own environment. A part Stripe
+ * could not read keeps its last verified result and is recorded in
+ * refreshFailures, which makes it stale, so the next read retries it; an
+ * option is never marked available from a failed or missing check.
+ * Registering a domain stays an explicit merchant action
+ * (POST stripe/connect/wallet-domain).
  */
 class StripeWalletEligibilityRefresher
 {
@@ -67,11 +74,14 @@ class StripeWalletEligibilityRefresher
      */
     public const MAX_AGE_DAYS = 7;
 
-    /** At most one background check per connection and domain in this period. */
+    /** Storefront reads schedule at most one stale-part check per connection and domain in this period. */
     public const THROTTLE_SECONDS = 300;
 
-    /** Repeated merchant changes schedule at most one check in this period. */
-    public const SETTINGS_THROTTLE_SECONDS = 30;
+    /** How long a merchant trigger that found a check running waits to be run. */
+    public const PENDING_SECONDS = 300;
+
+    /** Checks one refresh() call runs at most: the first and the queued re-runs. */
+    public const MAX_RUNS = 3;
 
     /**
      * The options a store's settings switch on, which decide what must be
@@ -100,7 +110,9 @@ class StripeWalletEligibilityRefresher
     public static function staleParts(?array $accountStatus, ?string $storefrontDomain, ?string $paymentMethodConfigurationId, array $wanted): array
     {
         $stale = [];
-        if (self::accountIsStale($accountStatus, $wanted)) {
+        // A part whose last check failed is retried on the next read.
+        $failures = is_array($accountStatus['refreshFailures'] ?? null) ? $accountStatus['refreshFailures'] : [];
+        if (self::accountIsStale($accountStatus, $wanted) || isset($failures[self::PART_ACCOUNT])) {
             $stale[] = self::PART_ACCOUNT;
         }
         $wallets = is_array($accountStatus['wallets'] ?? null) ? $accountStatus['wallets'] : null;
@@ -113,12 +125,12 @@ class StripeWalletEligibilityRefresher
         // Only when an option that uses the domain is switched on and the
         // store has a storefront URL to check.
         if ($storefrontDomain !== null && $domainOptions !== []
-            && self::domainIsStale($accountStatus, $wallets, $storefrontDomain, $domainOptions)) {
+            && (self::domainIsStale($accountStatus, $wallets, $storefrontDomain, $domainOptions) || isset($failures[self::PART_DOMAIN]))) {
             $stale[] = self::PART_DOMAIN;
         }
 
         if ($paymentMethodConfigurationId !== null
-            && self::configurationIsStale($wallets, $paymentMethodConfigurationId, array_keys(array_filter($wanted)))) {
+            && (self::configurationIsStale($wallets, $paymentMethodConfigurationId, array_keys(array_filter($wanted))) || isset($failures[self::PART_CONFIGURATION]))) {
             $stale[] = self::PART_CONFIGURATION;
         }
 
@@ -150,10 +162,10 @@ class StripeWalletEligibilityRefresher
 
     /**
      * Schedule a background check of one currency connection. A merchant
-     * change checks every part and is throttled for
-     * SETTINGS_THROTTLE_SECONDS only, so an earlier storefront-triggered
-     * check never swallows it; otherwise only the parts still stale when it
-     * runs are checked.
+     * trigger checks every part and is never throttled (a check already
+     * running for the connection queues one more full check instead, see
+     * refresh()); a storefront read checks only the parts still stale when
+     * it runs, at most once every THROTTLE_SECONDS.
      */
     public function schedule(int $storeId, string $currency, array $connection, bool $merchantChange = false): bool
     {
@@ -165,8 +177,8 @@ class StripeWalletEligibilityRefresher
         $currency = strtoupper($currency);
         $domain = StripeWalletEligibilityService::storefrontDomain($storeId);
 
-        $throttleKey = 'stripe_eligibility_scheduled:' . self::scope($storeId, $currency, $accountId, $environment, $domain) . ($merchantChange ? ':merchant' : '');
-        if (!Cache::add($throttleKey, true, $merchantChange ? self::SETTINGS_THROTTLE_SECONDS : self::THROTTLE_SECONDS)) {
+        if (!$merchantChange
+            && !Cache::add('stripe_eligibility_scheduled:' . self::scope($storeId, $currency, $accountId, $environment, $domain), true, self::THROTTLE_SECONDS)) {
             return false;
         }
 
@@ -192,40 +204,52 @@ class StripeWalletEligibilityRefresher
     }
 
     /**
-     * After a currency's Stripe settings were saved (and committed): when
-     * an eligibility input changed, every part of that connection is checked
-     * (merchant change); otherwise only parts that are missing or stale.
-     * The connection's own environment is used (testMode must match it when
-     * saving). Runs after the response; never fails the save.
+     * After a currency's Stripe settings were saved (and committed): every
+     * part of that connection is checked again, whether or not a setting
+     * changed, so a change the merchant made in Stripe shows up after any
+     * save. The connection's own environment is used (testMode must match
+     * it when saving). Runs after the response; never fails the save.
      */
-    public function scheduleAfterSettingsSave(int $storeId, string $currency, StoreStripeCurrencyConnection $connection, array $previousConfiguration): bool
+    public function scheduleAfterSettingsSave(int $storeId, string $currency, StoreStripeCurrencyConnection $connection): bool
     {
         if (!$connection->is_connected || !$connection->stripe_account_id) {
             return false;
         }
 
         try {
-            $saved = is_array($connection->configuration) ? $connection->configuration : [];
-            $target = [
+            return $this->schedule($storeId, $currency, [
                 'stripeAccountId' => $connection->stripe_account_id,
                 'environment' => $connection->livemode ? 'live' : 'sandbox',
-                'accountStatus' => is_array($connection->account_status) ? $connection->account_status : null,
-            ];
-            if (self::eligibilityInputs($previousConfiguration) !== self::eligibilityInputs($saved)) {
-                return $this->schedule($storeId, $currency, $target, true);
-            }
-            $inputs = self::eligibilityInputs($saved);
-
-            return $this->scheduleIfNeeded(
-                $storeId,
-                $currency,
-                $target,
-                StripeWalletEligibilityService::storefrontDomain($storeId),
-                $inputs['paymentMethodConfigurationId'],
-                $inputs['options']
-            );
+            ], true);
         } catch (Throwable $exception) {
             Log::warning('Stripe eligibility check could not be scheduled after a settings save.', [
+                'store_id' => $storeId,
+                'currency' => $currency,
+                'exception_type' => get_class($exception),
+            ]);
+
+            return false;
+        }
+    }
+
+    /**
+     * GET stripe/configuration: a full check of the currency's connection
+     * every time the merchant opens it, after the response (the response
+     * shows the last verified result; the next one shows the new result).
+     * Platform mode and legacy store-wide accounts have no currency
+     * connection to record, so nothing is scheduled. Never fails the caller.
+     */
+    public function scheduleForDashboard(int $storeId, ?string $currency, ?array $connection): bool
+    {
+        if ($currency === null || !is_array($connection) || !empty($connection['legacy'])
+            || empty($connection['isConnected'])) {
+            return false;
+        }
+
+        try {
+            return $this->schedule($storeId, $currency, $connection, true);
+        } catch (Throwable $exception) {
+            Log::warning('Stripe eligibility check could not be scheduled for the dashboard.', [
                 'store_id' => $storeId,
                 'currency' => $currency,
                 'exception_type' => get_class($exception),
@@ -260,6 +284,15 @@ class StripeWalletEligibilityRefresher
             Log::warning('Stripe eligibility checks could not be scheduled.', [
                 'store_id' => $storeId,
                 'exception_type' => get_class($exception),
+                'message' => $exception->getMessage(),
+                'sql_state' => $exception instanceof \Illuminate\Database\QueryException
+                    ? ($e->errorInfo[0] ?? null)
+                    : null,
+                'error_code' => $exception instanceof \Illuminate\Database\QueryException
+                    ? ($e->errorInfo[1] ?? null)
+                    : null,
+                'file' => $exception->getFile(),
+                'line' => $exception->getLine(),
             ]);
         }
 
@@ -269,8 +302,15 @@ class StripeWalletEligibilityRefresher
     /**
      * Read the eligibility from Stripe for the connection that is current for
      * this store and currency, and record it. Read-only against Stripe.
-     * Skipped (null) when another check is running, the connection changed
-     * since it was scheduled, or the environment's key is missing.
+     *
+     * One check per connection and domain at a time (a lock). A full check
+     * (merchant trigger) that finds another one running is not dropped: it
+     * is queued (PENDING_SECONDS) and the running caller runs one more full
+     * check once it ends, so what changed in Stripe meanwhile is read. A
+     * stale-only check (storefront read) that finds one running is skipped:
+     * the running check covers it. Null when skipped or queued, the
+     * connection changed since it was scheduled, or the environment's key is
+     * missing.
      *
      * @return array|null the recorded account status
      */
@@ -278,11 +318,38 @@ class StripeWalletEligibilityRefresher
     {
         $currency = strtoupper($currency);
         $domain = StripeWalletEligibilityService::storefrontDomain($storeId);
-        $lock = Cache::lock('stripe_eligibility_refresh:' . self::scope($storeId, $currency, $accountId, $environment, $domain), 60);
-        if (!$lock->get()) {
-            return null;
+        $scope = self::scope($storeId, $currency, $accountId, $environment, $domain);
+        $lock = Cache::lock('stripe_eligibility_refresh:' . $scope, 60);
+        $pendingKey = 'stripe_eligibility_pending:' . $scope;
+        $result = null;
+
+        for ($run = 0; $run < self::MAX_RUNS; $run++) {
+            if (!$lock->get()) {
+                if (!$onlyIfStale) {
+                    Cache::put($pendingKey, true, self::PENDING_SECONDS);
+                }
+
+                return $result;
+            }
+            try {
+                // Triggers from now on are covered only by a later run.
+                Cache::forget($pendingKey);
+                $result = $this->refreshLocked($storeId, $currency, $accountId, $environment, $domain, $onlyIfStale);
+            } finally {
+                $lock->release();
+            }
+            if (!Cache::get($pendingKey)) {
+                return $result;
+            }
+            // A full check was asked for while this one ran.
+            $onlyIfStale = false;
         }
 
+        return $result;
+    }
+
+    private function refreshLocked(int $storeId, string $currency, string $accountId, string $environment, ?string $domain, bool $onlyIfStale): ?array
+    {
         try {
             $livemode = $environment === 'live';
             $record = StoreStripeCurrencyConnection::forStore($storeId)
@@ -387,6 +454,23 @@ class StripeWalletEligibilityRefresher
                 }
             }
 
+            // Failed parts stay stale (retried on the next read) until a
+            // check of that part succeeds. Without a verified result there
+            // is nothing to protect: a missing status is stale anyway, and
+            // stays missing (never a status made of failures only).
+            $failures = is_array($status['refreshFailures'] ?? null) ? $status['refreshFailures'] : [];
+            foreach ($checked as $part) {
+                unset($failures[$part]);
+            }
+            foreach (empty($previous) ? [] : array_keys($failed) as $part) {
+                $failures[$part] = now()->toIso8601String();
+            }
+            if ($failures === []) {
+                unset($status['refreshFailures']);
+            } else {
+                $status['refreshFailures'] = $failures;
+            }
+
             if ($status !== ($previous ?? [])) {
                 $record->account_status = $status;
                 $record->save();
@@ -428,8 +512,6 @@ class StripeWalletEligibilityRefresher
             ]);
 
             return null;
-        } finally {
-            $lock->release();
         }
     }
 
