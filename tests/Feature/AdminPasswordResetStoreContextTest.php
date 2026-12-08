@@ -253,6 +253,52 @@ class AdminPasswordResetStoreContextTest extends TestCase
         $this->assertNull($this->resetRow($this->shared));
     }
 
+    public function test_a_store_url_saved_without_a_scheme_is_a_full_link(): void
+    {
+        Mail::fake();
+
+        DB::connection('central')->table('stores')->where('store_hash', self::SERVERBLINK_HASH)
+            ->update(['base_url' => 'serverblink.example.test/']);
+
+        $this->forgot($this->shared, self::SERVERBLINK_HASH)->assertOk();
+
+        $this->assertBrandedFor($this->onlyForgotMail(), 'Serverblink', self::SERVERBLINK_HASH, 'https://serverblink.example.test');
+    }
+
+    public function test_a_store_without_a_url_never_gets_another_stores_url(): void
+    {
+        Mail::fake();
+
+        DB::connection('central')->table('stores')->where('store_hash', self::SERVERBLINK_HASH)
+            ->update(['base_url' => null]);
+
+        $this->forgot($this->shared, self::SERVERBLINK_HASH)->assertOk();
+
+        $mail = $this->onlyForgotMail();
+        $this->assertSame('Serverblink', $mail->storeName);
+        $this->assertSame('#', $mail->storePath);
+        $this->assertStringNotContainsString('newtownspares', $mail->render());
+
+        parse_str((string) parse_url($mail->resetLink, PHP_URL_QUERY), $query);
+        $this->assertSame(self::SERVERBLINK_HASH, $query['storeHash']);
+    }
+
+    public function test_reset_link_parameters_are_url_encoded(): void
+    {
+        Mail::fake();
+
+        $plus = $this->user('first+last@example.test', 'Plus Address');
+        DB::connection('central')->table('store_user')->insert(['user_id' => $plus->id, 'store_id' => 2, 'is_active' => true]);
+
+        $this->forgot($plus, self::SERVERBLINK_HASH)->assertOk();
+        $mail = $this->onlyForgotMail();
+
+        $this->assertStringContainsString('&email=first%2Blast%40example.test&', $mail->resetLink);
+        $this->assertBrandedFor($mail, 'Serverblink', self::SERVERBLINK_HASH, 'https://serverblink.example.test');
+
+        $this->reset($plus, $this->tokenFrom($mail), self::SERVERBLINK_HASH)->assertOk();
+    }
+
     // ------------------------------------------------------- token scoping
 
     public function test_a_token_from_one_store_fails_through_the_other_stores_flow(): void

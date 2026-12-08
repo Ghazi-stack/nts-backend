@@ -751,19 +751,17 @@ class AuthController extends Controller
 
 
                 try {
-                    $resetToken = Password::broker('central_users')->createToken($user);
-
-                    $resetLink =
-                        rtrim(config('app.dashboard_url'), '/') . '/forgot-password?token='
-                        . $resetToken
-                        . '&email=' . urlencode($user->email);
+                    // The link sets the password through this store: a
+                    // store-bound central token and storeHash in the link.
+                    $accessStore = $this->centralStoreForHash($registryStore->store_hash ?? null);
+                    $resetLink = $this->adminResetLink($user, $accessStore);
 
                     Mail::to($user->email)->send(
                         new StoreAccessMail(
                             $user->name,
                             $user->email,
                             $resetLink,
-                            $legacyStoreId
+                            $accessStore
                         )
                     );
                 } catch (\Throwable $mailError) {
@@ -1503,20 +1501,17 @@ class AuthController extends Controller
                     $central->commit();
 
                     try {
-                        $resetToken = Password::broker('central_users')
-                            ->createToken($existingUser);
-
-                        $resetLink =
-                            rtrim(config('app.dashboard_url'), '/') . '/forgot-password?token='
-                            . $resetToken
-                            . '&email=' . urlencode($existingUser->email);
+                        // Store-bound link for the store access was granted to
+                        // (never the central stores.id as a store ID).
+                        $accessStore = $this->centralStoreForHash($registryStore->store_hash ?? null);
+                        $resetLink = $this->adminResetLink($existingUser, $accessStore);
 
                         Mail::to($existingUser->email)->send(
                             new StoreAccessMail(
                                 $existingUser->name,
                                 $existingUser->email,
                                 $resetLink,
-                                $registryStoreId
+                                $accessStore
                             )
                         );
                     } catch (\Throwable $mailError) {
@@ -1604,19 +1599,17 @@ class AuthController extends Controller
                 $central->commit();
 
                 try {
-                    $resetToken = Password::broker('central_users')->createToken($user);
-
-                    $resetLink =
-                        rtrim(config('app.dashboard_url'), '/') . '/forgot-password?token='
-                        . $resetToken
-                        . '&email=' . urlencode($user->email);
+                    // Store-bound link for the store access was granted to
+                    // (never the central stores.id as a store ID).
+                    $accessStore = $this->centralStoreForHash($registryStore->store_hash ?? null);
+                    $resetLink = $this->adminResetLink($user, $accessStore);
 
                     Mail::to($user->email)->send(
                         new StoreAccessMail(
                             $request->firstName,
                             $user->email,
                             $resetLink,
-                            $registryStoreId
+                            $accessStore
                         )
                     );
                 } catch (\Throwable $mailError) {
@@ -5166,6 +5159,19 @@ class AuthController extends Controller
             // token or email (ECOMAPI-18).
             $resetContext = $user ? $this->adminResetContext($request, $user) : null;
 
+            // Diagnostics only (no email address): a reset with no store, or
+            // with a store that was not accepted, is not store branded.
+            if ($user && ($resetContext === null || $resetContext['store'] === null)) {
+                $requestedStoreHash = $this->requestStoreHash($request);
+
+                Log::info('Admin password reset without store context', [
+                    'storeHashSent' => $requestedStoreHash !== null,
+                    'storeHash' => is_string($requestedStoreHash) ? $requestedStoreHash : null,
+                    'accepted' => $resetContext !== null,
+                    'snakeCaseStoreHashSent' => $request->has('store_hash'),
+                ]);
+            }
+
             // ECOMAPI-18: identical response whether or not the account exists.
             if (!$user || $resetContext === null) {
                 return response()->json([
@@ -5176,30 +5182,8 @@ class AuthController extends Controller
 
             $resetStore = $resetContext['store'];
 
-            $central = DB::connection('central');
-            $central->table('password_reset_tokens')
-                ->where('email', $user->email)
-                ->delete();
-
-            $plainToken = Str::random(64);
-
-            // Tokens stay central, but the stored hash binds the token to
-            // the requesting store: it verifies only through that store.
-            $central->table('password_reset_tokens')->insert([
-                'email' => $user->email,
-                'token' => Hash::make($this->adminResetTokenSubject($resetContext['scope'], $plainToken)),
-                'created_at' => Carbon::now(),
-            ]);
-
-            $resetLink = rtrim(config('app.dashboard_url'), '/') .
-            '/forgot-password?token=' . urlencode($plainToken) .
-            '&email=' . urlencode($user->email);
-
-            // The reset page reads storeHash from the link and sends it back
-            // with the reset submission, so the token verifies for this store.
-            if ($resetStore) {
-                $resetLink .= '&storeHash=' . urlencode((string) $resetStore->store_hash);
-            }
+            // Store-bound central token, and a link carrying storeHash.
+            $resetLink = $this->adminResetLink($user, $resetStore);
 
             // The mail gets the resolved store itself, never request or
             // global state, so a queued copy keeps this store's context.
@@ -5440,14 +5424,14 @@ class AuthController extends Controller
         }
 
         if ($storeHash === null) {
-            return ['store' => null, 'scope' => 'platform'];
+            return ['store' => null, 'scope' => $this->adminResetScope(null)];
         }
 
         $store = $this->adminResetStores($user)->first(
             fn (Store $store) => hash_equals((string) $store->store_hash, $storeHash)
         );
 
-        return $store ? ['store' => $store, 'scope' => 'store:' . $store->store_hash] : null;
+        return $store ? ['store' => $store, 'scope' => $this->adminResetScope($store)] : null;
     }
 
     /**
@@ -5503,6 +5487,54 @@ class AuthController extends Controller
         }
 
         return $headerHash ?? $bodyHash;
+    }
+
+    /** Token scope of a store (by its store hash), or "platform" for none. */
+    private function adminResetScope(?Store $store): string
+    {
+        return $store ? 'store:' . $store->store_hash : 'platform';
+    }
+
+    /**
+     * Issue an admin (dashboard) password-reset token and return its link.
+     *
+     * The token stays in central password_reset_tokens (one per email: a new
+     * one replaces the old) and is bound to the store, so it verifies only
+     * through that store's reset. The link is the dashboard reset page with
+     * token, email and, for a store, storeHash, all URL-encoded:
+     * {DASHBOARD_URL}/forgot-password?token=...&email=...&storeHash=...
+     */
+    private function adminResetLink(CentralUser $user, ?Store $store): string
+    {
+        $central = DB::connection('central');
+        $central->table('password_reset_tokens')
+            ->where('email', $user->email)
+            ->delete();
+
+        $plainToken = Str::random(64);
+
+        $central->table('password_reset_tokens')->insert([
+            'email' => $user->email,
+            'token' => Hash::make($this->adminResetTokenSubject($this->adminResetScope($store), $plainToken)),
+            'created_at' => Carbon::now(),
+        ]);
+
+        $query = ['token' => $plainToken, 'email' => $user->email];
+
+        if ($store) {
+            $query['storeHash'] = (string) $store->store_hash;
+        }
+
+        return rtrim((string) config('app.dashboard_url'), '/')
+            . '/forgot-password?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+    }
+
+    /** Central Store for a store hash, as a model (mail branding, links). */
+    private function centralStoreForHash(?string $storeHash): ?Store
+    {
+        return is_string($storeHash) && $storeHash !== ''
+            ? Store::on('central')->where('store_hash', $storeHash)->first()
+            : null;
     }
 
     /**

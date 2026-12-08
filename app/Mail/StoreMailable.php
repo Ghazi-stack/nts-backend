@@ -16,6 +16,24 @@ abstract class StoreMailable extends Mailable
         );
     }
 
+    /**
+     * The store's own URL (central stores.base_url), with a scheme, or null
+     * when the store has none. base_url may be saved without a scheme
+     * ("serverblink.com"), which an email client would treat as a relative
+     * link; it is normalized the same way as store_frontend_url(). Never
+     * another store's URL: a store without one has no link.
+     */
+    protected function storeUrl(?Store $store): ?string
+    {
+        $url = rtrim(trim((string) ($store?->base_url ?? '')), '/');
+
+        if ($url === '') {
+            return null;
+        }
+
+        return preg_match('#^https?://#i', $url) ? $url : 'https://' . $url;
+    }
+
     protected function findStoreByLegacyId(int $legacyStoreId): Store
     {
         return Store::on('central')

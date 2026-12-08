@@ -56,7 +56,21 @@ The store is read only from `X-Store-Hash` or `storeHash`. A snake_case
 {DASHBOARD_URL}/forgot-password?token=TOKEN&email=EMAIL&storeHash=STORE_HASH
 ```
 
-`storeHash` is present only when the request named a store.
+`storeHash` is present only when the request named a store. All parameters
+are URL-encoded (`first+last@example.com` → `first%2Blast%40example.com`).
+
+The same link (same page, store-bound token, `storeHash`) is in the **Store
+Access** email sent when a store owner adds a staff user, or gives an existing
+user access to a store: it is for the store access was granted to.
+
+`DASHBOARD_URL` is `config('app.dashboard_url')`. The dashboard is shared by
+all stores; there is no per-store dashboard URL in the central `stores`
+table, so the store is carried by `storeHash`.
+
+The store link in the email (`storePath`, the logo/name link) is the store's
+central `stores.base_url`. A value saved without a scheme (`store.com`) is
+sent as `https://store.com`. A store with no `base_url` gets no link (`#`);
+another store's URL is never used.
 
 ## 3. Reset password
 

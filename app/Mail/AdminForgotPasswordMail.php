@@ -50,7 +50,8 @@ class AdminForgotPasswordMail extends StoreMailable
         // configured on this route (same as StoreAccessMail).
         $this->logoUrl = null;
 
-        $this->storePath = rtrim($this->store?->base_url ?? '#', '/');
+        // Store link in the email; '#' (no link) when the store has no URL.
+        $this->storePath = $this->storeUrl($this->store) ?? '#';
     }
 
     public function build()

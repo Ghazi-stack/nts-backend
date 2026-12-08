@@ -21,18 +21,25 @@ class StoreAccessMail extends StoreMailable
     public $store;
     public $storeName;
 
-    public function __construct($userName, $userEmail, $resetLink, $storeId)
+    /**
+     * @param Store|int|string|null $store the store access is granted to:
+     *        the central Store itself, or its operational ID
+     *        (stores.legacy_store_id). Never a central stores.id.
+     */
+    public function __construct($userName, $userEmail, $resetLink, Store|int|string|null $store)
     {
         $this->userName = $userName;
         $this->userEmail = $userEmail;
         $this->resetLink = $resetLink;
 
-        // Look up the central store using legacy_store_id.
-        $this->store = $this->findStoreByLegacyId((int) $storeId);
-
-        // Fall back to the primary ID if no legacy ID match exists.
-        if (!$this->store) {
-            $this->store = Store::on('central')->find($storeId);
+        if ($store instanceof Store) {
+            $this->store = $store;
+        } else {
+            // Operational store ID only: no lookup by central stores.id.
+            $legacyStoreId = (int) $store;
+            $this->store = $legacyStoreId > 0
+                ? Store::on('central')->where('legacy_store_id', $legacyStoreId)->first()
+                : null;
         }
 
         $this->storeName = $this->store?->name ?? 'Store';
@@ -41,10 +48,8 @@ class StoreAccessMail extends StoreMailable
         // connection has been configured.
         $this->logoUrl = null;
 
-        $this->storePath = rtrim(
-            $this->store?->base_url ?? '#',
-            '/'
-        );
+        // Store link in the email; '#' (no link) when the store has no URL.
+        $this->storePath = $this->storeUrl($this->store) ?? '#';
 
         $this->loginLink = rtrim(config('app.dashboard_url'), '/') . '/login';
     }

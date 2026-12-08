@@ -73,7 +73,7 @@ class PasswordResetSuccessMail extends StoreMailable
     private function storePathFor(?Store $store): string
     {
         // The confirmation is still sent without a storefront URL.
-        return !empty($store?->base_url) ? rtrim($store->base_url, '/') : '#';
+        return $this->storeUrl($store) ?? '#';
     }
 
     public function build()

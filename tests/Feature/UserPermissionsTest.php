@@ -221,6 +221,43 @@ class UserPermissionsTest extends TestCase
         $this->assertSame(\App\Models\Permission::idsForRole('sales_staff'), $this->storeUserPermissionIds($sara));
     }
 
+    public function test_the_store_access_email_links_to_this_stores_reset(): void
+    {
+        \Illuminate\Support\Facades\Mail::fake();
+        DB::connection('central')->table('stores')->where('id', self::STORE_ID)
+            ->update(['base_url' => 'store.example.com']);
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+
+        $this->dashboard()->postJson('/api/dashboard/user/register', [
+            'firstName' => 'Sara',
+            'email' => 'sara@example.com',
+            'userRole' => 3,
+            'role' => 'sales_staff',
+        ], $this->headers())->assertStatus(201);
+
+        $mails = \Illuminate\Support\Facades\Mail::sent(\App\Mail\StoreAccessMail::class)->values();
+        $this->assertCount(1, $mails);
+        $mail = $mails[0];
+
+        $this->assertSame(self::STORE_HASH, $mail->store->store_hash);
+        $this->assertSame('https://store.example.com', $mail->storePath);
+        $this->assertStringStartsWith(rtrim(config('app.dashboard_url'), '/') . '/forgot-password?', $mail->resetLink);
+
+        parse_str((string) parse_url($mail->resetLink, PHP_URL_QUERY), $query);
+        $this->assertSame(['token', 'email', 'storeHash'], array_keys($query));
+        $this->assertSame('sara@example.com', $query['email']);
+        $this->assertSame(self::STORE_HASH, $query['storeHash']);
+
+        // The link's token sets the password only through this store.
+        $reset = fn (array $store) => $this->postJson('/api/admin/reset-password', [
+            'email' => 'sara@example.com', 'token' => $query['token'],
+            'password' => 'new-password-1', 'password_confirmation' => 'new-password-1',
+        ] + $store);
+
+        $reset([])->assertStatus(400);
+        $reset(['storeHash' => $query['storeHash']])->assertOk();
+    }
+
     // ------------------------------------------------------------ store owner
 
     public function test_seeder_gives_existing_owners_every_permission(): void
