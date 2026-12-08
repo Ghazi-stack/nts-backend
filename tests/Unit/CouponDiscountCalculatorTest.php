@@ -31,6 +31,12 @@ class CouponDiscountCalculatorTest extends TestCase
             {
                 return $this->customer;
             }
+
+            /** Store default currency: USD. */
+            protected function defaultCurrencyCode(int|string|null $storeId): ?string
+            {
+                return 'USD';
+            }
         };
     }
 
@@ -287,5 +293,61 @@ class CouponDiscountCalculatorTest extends TestCase
         $this->assertSame('US', CouponDiscountCalculator::countryCode(' us '));
         $this->assertNull(CouponDiscountCalculator::countryCode('United States'));
         $this->assertNull(CouponDiscountCalculator::countryCode(null));
+    }
+
+    // ---- Currency: only the currency the coupon was created in ----
+
+    public function test_coupon_applies_to_orders_in_its_currency(): void
+    {
+        $result = $this->calculator()->calculate($this->coupon(['currencyCode' => 'USD']), $this->cart(), ['currencyCode' => 'USD']);
+
+        $this->assertTrue($result['valid']);
+        $this->assertSame(10.0, $result['discount']);
+    }
+
+    public function test_coupon_is_rejected_for_orders_in_another_currency(): void
+    {
+        $result = $this->calculator()->calculate($this->coupon(['currencyCode' => 'USD']), $this->cart(), ['currencyCode' => 'GBP', 'exchangeRate' => 0.8]);
+
+        $this->assertFalse($result['valid']);
+        $this->assertSame('This coupon can only be used for orders in USD.', $result['message']);
+        $this->assertSame(0.0, $result['discount']);
+    }
+
+    public function test_every_discount_type_is_rejected_in_another_currency(): void
+    {
+        foreach (['per_total_discount', 'per_item_discount', 'percentage_discount', 'shipping_discount', 'free_shipping'] as $type) {
+            $result = $this->calculator()->calculate(
+                $this->coupon(['currencyCode' => 'USD', 'discountType' => $type]),
+                $this->cart(),
+                ['currencyCode' => 'EUR', 'shippingCost' => 15]
+            );
+            $this->assertFalse($result['valid'], $type);
+        }
+    }
+
+    public function test_coupon_without_currency_uses_the_store_default_currency(): void
+    {
+        $this->assertTrue($this->calculator()->calculate($this->coupon([]), $this->cart(), ['currencyCode' => 'USD'])['valid']);
+        $this->assertTrue($this->calculator()->calculate($this->coupon([]), $this->cart())['valid']);
+        $this->assertSame(
+            'This coupon can only be used for orders in USD.',
+            $this->calculator()->calculate($this->coupon([]), $this->cart(), ['currencyCode' => 'GBP'])['message']
+        );
+    }
+
+    public function test_order_without_currency_is_in_the_store_default_currency(): void
+    {
+        // Coupon created when GBP was the default; the store default is now USD.
+        $result = $this->calculator()->calculate($this->coupon(['currencyCode' => 'GBP']), $this->cart());
+
+        $this->assertFalse($result['valid']);
+        $this->assertSame('This coupon can only be used for orders in GBP.', $result['message']);
+        $this->assertTrue($this->calculator()->calculate($this->coupon(['currencyCode' => 'GBP']), $this->cart(), ['currencyCode' => 'GBP'])['valid']);
+    }
+
+    public function test_currency_codes_are_compared_case_insensitively(): void
+    {
+        $this->assertTrue($this->calculator()->calculate($this->coupon(['currencyCode' => 'usd']), $this->cart(), ['currencyCode' => 'Usd'])['valid']);
     }
 }

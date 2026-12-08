@@ -1939,6 +1939,7 @@ A coupon is **applied** by sending `coupon.couponCode` to order-calculate and pl
 | countryCode, state, postalCode | string | no | Checked against the coupon's location limits when sent. |
 | shippingMethodId | integer | no | Checked against the coupon's shipping-method limits when sent. |
 | shippingCost | number | no | Shipping cost in the default currency. Used only for `calculatedDiscount` / `shippingDiscount` of `shipping_discount` and `free_shipping` coupons; defaults to 0. |
+| currencyId (or currencyCode) | integer (string) | no | **New.** The shopper's selected currency. When sent, a coupon of another currency is rejected here (see `currencyCode` below). A display-only currency counts as the store default currency, as at checkout. When omitted, the store default currency is assumed. |
 
 - **Request body:** None.
 - **Success response:** `200`. `data` is the raw `coupon_code` row. Its columns are camelCase in the database, apart from `store_id`, `created_at` and `updated_at`.
@@ -1958,6 +1959,7 @@ A coupon is **applied** by sending `coupon.couponCode` to order-calculate and pl
     "limitTotalUses": false, "limitUsesPerCustomer": true,
     "maxTotalUses": null, "maxUsesPerCustomer": 1,
     "allowedLocations": null, "allowedShippingMethodIds": null,
+    "currencyCode": "USD",
     "created_at": "...", "updated_at": "...",
     "applicableProductIds": [145],
     "calculatedDiscount": 10.0, "itemDiscount": 10.0, "shippingDiscount": 0.0,
@@ -1968,6 +1970,7 @@ A coupon is **applied** by sending `coupon.couponCode` to order-calculate and pl
   - `discountType` is one of `per_total_discount`, `per_item_discount`, `percentage_discount`, `shipping_discount`, `free_shipping`.
   - `applicableCategoryIds` is present only for category coupons. `applicableProductIds` is present only for product coupons.
   - Amounts are in the store default currency.
+  - **Currency (new):** `currencyCode` is the currency the coupon was created in (the store default currency on its creation day; existing coupons were given the store's default currency when the column was added). Its amounts are in that currency, and **it applies only to orders charged in that currency**. In any other charge currency, every endpoint (this one when `currencyId` is sent, order-calculate, place-order, dashboard orders, draft orders) rejects it with `This coupon can only be used for orders in USD.` (the coupon's code). A display-only currency is charged in the store default currency, so the coupon applies there when it is in the default currency. Admin coupon responses (add, list, show, update) also return `currencyCode`.
   - **New fields (added, existing fields unchanged):** `calculatedDiscount`, `itemDiscount` and `shippingDiscount` are the discount for the products sent, by the coupon's type (same `CouponDiscountCalculator` as checkout; catalog prices; quantities from `cart`, else 1 each; shipping from `shippingCost`). They are `null` when no products were sent. `freeShipping` is `true` for a `free_shipping` coupon. For display only: the charged discount is the `convertedCouponDiscount` that order-calculate returns.
   - Discount types: `per_total_discount` = amount off the items subtotal (once per order, at most the subtotal); `per_item_discount` = amount off each eligible unit (at most its price); `percentage_discount` = percent off the eligible items; `shipping_discount` = amount off shipping only (at most the shipping cost); `free_shipping` = the whole shipping cost. The minimum purchase (items subtotal) applies to every type.
 - **Errors:**
@@ -1980,6 +1983,7 @@ A coupon is **applied** by sending `coupon.couponCode` to order-calculate and pl
 | 400 | `This coupon is not enabled.` / `This coupon has expired.` | |
 | 400 | `Product IDs are required to apply this coupon.` | The coupon is limited to products or categories and no ids were sent. |
 | 400 | `This coupon is not applicable to the products in your cart.` | No product or category matches. |
+| 400 | `This coupon can only be used for orders in USD.` | `currencyId` / `currencyCode` was sent and its charge currency is not the coupon's currency. Order-calculate and place-order return the same message with 422. |
 | 400 | One of: `A minimum purchase of X is required to use this coupon.`, `This coupon cannot be combined with other discounts.`, `This coupon has reached its usage limit.`, `You have already used this coupon.`, `This coupon is not available for your shipping address.`, `This coupon is not available for the selected shipping method.` | A `CouponDiscountCalculator` rule failed. |
 | 400 | `Token or X-Session-ID is required` | No identity. This is checked **after** the rule checks. |
 | 429 | Laravel throttle response | More than 30 calls per minute. |

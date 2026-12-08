@@ -18,6 +18,7 @@ class CouponCode extends Model
         'couponCode',
         'couponName',
         'discountAmount',
+        'currencyCode',
         'discountType',
         'enabled',
         'excludeCartDiscounts',

@@ -165,6 +165,9 @@ class CouponCodeController extends Controller
                     ? '0'
                     : (string) ($validated['discountAmount'] ?? 0),
                 'minimumPurchase'      => (string) ($validated['minimumPurchase'] ?? 0),
+                // The coupon is in the store default currency of today and
+                // applies only to orders charged in it.
+                'currencyCode'         => ($code = app(\App\Services\CurrencyPrecision::class)->defaultCurrency($storeId)?->code) ? strtoupper((string) $code) : null,
                 'expiration'           => $validated['expiration'] ?? null,
 
                 'enabled'              => $request->has('enabled') ? $request->boolean('enabled') : true,
@@ -250,6 +253,8 @@ class CouponCodeController extends Controller
 
         $coupon->discountAmount  = $coupon->discountAmount !== null ? (float) $coupon->discountAmount : 0;
         $coupon->minimumPurchase = $coupon->minimumPurchase !== null ? (float) $coupon->minimumPurchase : 0;
+        // Currency of the coupon's amounts; the only order currency it applies to.
+        $coupon->currencyCode    = app(\App\Services\CouponDiscountCalculator::class)->couponCurrencyCode($coupon);
 
         return $coupon;
     }
@@ -421,6 +426,8 @@ class CouponCodeController extends Controller
 
         return app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $items, $context + [
             'checkMinimum'     => !empty($quantities),
+            // Optional: the shopper's currency, so a coupon of another currency is rejected here too.
+            'currencyCode'     => $this->couponChargeCurrencyCode($storeId, $request),
             // Optional: lets the response show a shipping / free shipping discount.
             'shippingCost'     => is_numeric($request->input('shippingCost')) ? max(0.0, (float) $request->input('shippingCost')) : 0.0,
             'countryCode'      => $request->input('countryCode'),
@@ -428,6 +435,35 @@ class CouponCodeController extends Controller
             'postalCode'       => $request->input('postalCode'),
             'shippingMethodId' => $request->input('shippingMethodId'),
         ]);
+    }
+
+    /**
+     * Charge currency code of the optional `currencyId` (or `currencyCode`)
+     * request value, as checkout charges it: a display-only currency is
+     * charged in the store default currency. Null when not sent or unknown
+     * (the calculator then uses the store default currency).
+     */
+    private function couponChargeCurrencyCode($storeId, Request $request): ?string
+    {
+        $currencyId   = $request->input('currencyId');
+        $currencyCode = strtoupper(trim((string) $request->input('currencyCode', '')));
+        if (empty($currencyId) && $currencyCode === '') {
+            return null;
+        }
+
+        $currency = \App\Models\Currency::where('store_id', $storeId)
+            ->when(!empty($currencyId), fn ($q) => $q->where('id', (int) $currencyId), fn ($q) => $q->where('code', $currencyCode))
+            ->where('enabled', true)
+            ->first();
+        if (!$currency) {
+            return null;
+        }
+
+        if (!$currency->is_default && !$currency->is_transactional) {
+            $currency = \App\Models\Currency::where('store_id', $storeId)->where('is_default', true)->first() ?? $currency;
+        }
+
+        return strtoupper((string) $currency->code);
     }
 
     private function normalizeIds($ids): array

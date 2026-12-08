@@ -13,8 +13,14 @@ use Illuminate\Support\Facades\DB;
  * those cart items are eligible (categories: only the selected ones, not
  * their sub-categories). The cart must contain at least one eligible item.
  *
- * Discount types (coupon amounts are in the store's base currency and are
- * converted with the order's exchange rate; percentages are not):
+ * Currency: a coupon is created in the store default currency of that time
+ * (coupon_code.currencyCode) and applies only to orders charged in that
+ * currency (context currencyCode; the store default currency when not
+ * given). A coupon without a currency uses the store default currency.
+ *
+ * Discount types (coupon amounts are in the coupon's currency; the order's
+ * exchange rate is applied as before, which is 1 for the coupon's currency
+ * while it is the store default; percentages are not converted):
  *  - per_item_discount   amount off each eligible item (x quantity), never more than the item price
  *  - percentage_discount percent off the eligible items' subtotal
  *  - per_total_discount  amount off the order subtotal (all items), never more than the subtotal
@@ -40,13 +46,14 @@ class CouponDiscountCalculator
     public const MSG_CUSTOMER_LIMIT    = 'You have already used this coupon.';
     public const MSG_LOCATION          = 'This coupon is not available for your shipping address.';
     public const MSG_SHIPPING          = 'This coupon is not available for the selected shipping method.';
+    public const MSG_CURRENCY          = 'This coupon can only be used for orders in %s.';
 
     /**
      * @param array<int, array{product_id: int, quantity: int, price?: float, category_ids?: int[]}> $items
      *        price = unit price in the order currency
      * @param array{
      *   shippingCost?: float, exchangeRate?: float, decimals?: int, manualDiscount?: float,
-     *   userId?: int|null, email?: string|null,
+     *   userId?: int|null, email?: string|null, currencyCode?: string|null,
      *   countryCode?: string|null, state?: string|null, postalCode?: string|null, shippingMethodId?: int|null,
      *   requireDestination?: bool, checkMinimum?: bool
      * } $context requireDestination: fail a location limit when the country
@@ -71,6 +78,11 @@ class CouponDiscountCalculator
 
         if (!empty($coupon->expiration) && strtotime((string) $coupon->expiration) < strtotime(date('Y-m-d'))) {
             return $this->fail(self::MSG_EXPIRED);
+        }
+
+        // ---- Currency (only the currency the coupon was created in) ----
+        if ($message = $this->currencyError($coupon, $context)) {
+            return $this->fail($message);
         }
 
         // ---- Applies to (products / categories) ----
@@ -173,6 +185,33 @@ class CouponDiscountCalculator
     }
 
     // ------------------------------------------------------------ rules
+
+    /**
+     * The coupon's currency (store default currency when it has none), e.g. "USD";
+     * null when neither is known.
+     */
+    public function couponCurrencyCode(CouponCode $coupon): ?string
+    {
+        $code = strtoupper(trim((string) ($coupon->currencyCode ?? '')));
+
+        return $code !== '' ? $code : $this->defaultCurrencyCode($coupon->store_id ?? current_store_id());
+    }
+
+    /** Error when the order is charged in a currency other than the coupon's. */
+    private function currencyError(CouponCode $coupon, array $context): ?string
+    {
+        $couponCurrency = $this->couponCurrencyCode($coupon);
+        $orderCurrency  = strtoupper(trim((string) ($context['currencyCode'] ?? '')));
+        if ($orderCurrency === '') {
+            $orderCurrency = (string) $this->defaultCurrencyCode($coupon->store_id ?? current_store_id());
+        }
+
+        if ($couponCurrency === null || $orderCurrency === '' || $couponCurrency === $orderCurrency) {
+            return null;
+        }
+
+        return sprintf(self::MSG_CURRENCY, $couponCurrency);
+    }
 
     private function usageLimitError(CouponCode $coupon, array $context): ?string
     {
@@ -446,6 +485,14 @@ class CouponDiscountCalculator
             })
             ->when($this->lockingReads, fn ($query) => $query->sharedLock())
             ->count();
+    }
+
+    /** The store's default currency code (e.g. "USD"), or null. */
+    protected function defaultCurrencyCode(int|string|null $storeId): ?string
+    {
+        $code = app(CurrencyPrecision::class)->defaultCurrency($storeId)?->code;
+
+        return $code ? strtoupper((string) $code) : null;
     }
 
     // ------------------------------------------------------------ helpers

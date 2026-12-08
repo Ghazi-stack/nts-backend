@@ -5240,7 +5240,7 @@ class OrderController extends Controller
                         $this->shippingMerchandiseDiscount(
                             $coupon ?? null,
                             $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces),
-                            ['exchangeRate' => $exchangeRate, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => auth('sanctum')->user()?->id, 'email' => $validated['email'] ?? null],
+                            ['exchangeRate' => $exchangeRate, 'currencyCode' => $currencyCode, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => auth('sanctum')->user()?->id, 'email' => $validated['email'] ?? null],
                             (float) $exchangeRate,
                             (float) $manualDiscountBase
                         )
@@ -5265,6 +5265,7 @@ class OrderController extends Controller
             $couponUser = auth('sanctum')->user();
             $couponContext = [
                 'exchangeRate'       => $exchangeRate,
+                'currencyCode'       => $currencyCode,
                 'decimals'           => $decimalPlaces,
                 'manualDiscount'     => (float) $manualDiscount,
                 'userId'             => $couponUser?->id,
@@ -7720,7 +7721,7 @@ class OrderController extends Controller
                         $this->shippingMerchandiseDiscount(
                             $coupon ?? null,
                             $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces, $catalog),
-                            ['exchangeRate' => $exchangeRate, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email],
+                            ['exchangeRate' => $exchangeRate, 'currencyCode' => $currency->code, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email],
                             (float) $exchangeRate,
                             (float) $manualDiscountBase
                         ),
@@ -7782,7 +7783,7 @@ class OrderController extends Controller
                         $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
                             (int) $storeId,
                             $validated['products'],
-                            $this->shippingMerchandiseDiscount($coupon ?? null, $this->couponItems($items), ['exchangeRate' => $exchangeRate, 'decimals' => $decimalPlaces, 'manualDiscount' => $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase)
+                            $this->shippingMerchandiseDiscount($coupon ?? null, $this->couponItems($items), ['exchangeRate' => $exchangeRate, 'currencyCode' => $currency->code, 'decimals' => $decimalPlaces, 'manualDiscount' => $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase)
                         );
                     } catch (\RuntimeException $e) {
                         return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
@@ -7840,6 +7841,7 @@ class OrderController extends Controller
                     $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($items), [
                         'shippingCost'     => $shippingCost,
                         'exchangeRate'     => $exchangeRate,
+                        'currencyCode'     => $currency->code,
                         'decimals'         => $decimalPlaces,
                         'manualDiscount'   => $manualDiscount,
                         'userId'           => $couponUser?->id,
@@ -7889,6 +7891,7 @@ class OrderController extends Controller
                     $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($items), [
                         'shippingCost'   => array_sum(array_map(fn($d) => (float) ($d['shippingCost'] ?? 0), $validated['destinations'])),
                         'exchangeRate'   => $exchangeRate,
+                        'currencyCode'   => $currency->code,
                         'decimals'       => $decimalPlaces,
                         'manualDiscount' => $manualDiscount,
                         'userId'         => $couponUser?->id,
@@ -10041,6 +10044,9 @@ class OrderController extends Controller
                 $currencySymbol = $request->input('selectedCurrency.symbol', '$');
                 $exchangeRate   = (float) $request->input('selectedCurrency.exchangeRate', 1);
             }
+            // Coupon currency check: only a currency the request names; else
+            // the store default currency (CouponDiscountCalculator).
+            $couponCurrencyCode = ($currencyId || $request->filled('selectedCurrency.code')) ? $currencyCode : null;
 
             // Coupon
             $discount = 0;
@@ -10154,7 +10160,7 @@ class OrderController extends Controller
                         $this->shippingMerchandiseDiscount(
                             $coupon ?? null,
                             $this->couponItems($products),
-                            ['exchangeRate' => $exchangeRate, 'manualDiscount' => (float) $manualDiscount, 'userId' => $customerUser->id, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null],
+                            ['exchangeRate' => $exchangeRate, 'currencyCode' => $couponCurrencyCode, 'manualDiscount' => (float) $manualDiscount, 'userId' => $customerUser->id, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null],
                             (float) $exchangeRate,
                             (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0)
                         ),
@@ -10202,6 +10208,7 @@ class OrderController extends Controller
                 $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($products), [
                     'shippingCost'     => (float) $shippingCost,
                     'exchangeRate'     => $exchangeRate,
+                    'currencyCode'     => $couponCurrencyCode,
                     'manualDiscount'   => $manualDiscount,
                     'userId'           => $customerUser->id,
                     'email'            => $billingInfo['email'] ?? $customer->email,
@@ -13185,6 +13192,9 @@ class OrderController extends Controller
                 $currencyCode   = 'USD';
                 $currencySymbol = '$';
             }
+            // Coupon currency check: the selected currency; without one, the
+            // store default currency (CouponDiscountCalculator).
+            $couponCurrencyCode = $currencyId ? $currencyCode : null;
 
             // ===== COUPON =====
             $discount = 0;
@@ -13282,7 +13292,7 @@ class OrderController extends Controller
                         $this->shippingMerchandiseDiscount(
                             $coupon ?? null,
                             $this->couponLinesFor((int) $storeId, $validated['products'], (float) $exchangeRate, 2),
-                            ['exchangeRate' => $exchangeRate, 'manualDiscount' => (float) $manualDiscount, 'userId' => null, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null],
+                            ['exchangeRate' => $exchangeRate, 'currencyCode' => $couponCurrencyCode, 'manualDiscount' => (float) $manualDiscount, 'userId' => null, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null],
                             (float) $exchangeRate,
                             (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0)
                         ),
@@ -13391,6 +13401,7 @@ class OrderController extends Controller
             $couponContext = fn($address) => [
                 'shippingCost'     => (float) $shippingCost,
                 'exchangeRate'     => $exchangeRate,
+                'currencyCode'     => $couponCurrencyCode,
                 'manualDiscount'   => $manualDiscount,
                 'userId'           => $storeUser->id ?? null,
                 'email'            => $validated['email'],

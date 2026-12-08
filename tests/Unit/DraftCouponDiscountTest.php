@@ -25,6 +25,11 @@ class DraftCouponDiscountTest extends TestCase
             {
                 return 0;
             }
+
+            protected function defaultCurrencyCode(int|string|null $storeId): ?string
+            {
+                return 'USD';
+            }
         };
 
         return new class($calculator, $coupon) extends DraftCouponDiscount {
@@ -104,5 +109,12 @@ class DraftCouponDiscountTest extends TestCase
         $this->assertNull($this->service(null)->calculate(1, 'TYPED-BY-MERCHANT', $this->items(), 15));
         $this->assertNull($this->service($this->coupon([]))->calculate(1, null, $this->items(), 15));
         $this->assertNull($this->service($this->coupon([]))->calculate(1, '  ', $this->items(), 15));
+    }
+
+    public function test_coupon_of_another_currency_gives_nothing(): void
+    {
+        // Drafts are in the store default currency (USD here).
+        $this->assertSame(0.0, $this->service($this->coupon(['currencyCode' => 'GBP']))->calculate(1, 'SAVE', $this->items(), 15));
+        $this->assertSame(10.0, $this->service($this->coupon(['currencyCode' => 'USD']))->calculate(1, 'SAVE', $this->items(), 15));
     }
 }
