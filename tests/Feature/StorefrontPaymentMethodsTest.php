@@ -2035,10 +2035,11 @@ class StorefrontPaymentMethodsTest extends TestCase
         DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update(['base_url' => null]);
         $this->assertSame([false, 'storefront_domain_missing', false, 'storefront_domain_missing'], $reasons());
 
-        // Verified again, but the merchant switched the Stripe provider off for Apple Pay.
+        // Verified again. A store-wide provider record switched off no longer
+        // overrides the currency's Stripe setting (the one preference).
         $this->verifiedWallets('USD');
         StorePaymentMethodProvider::forStore(self::STORE_ID)->where('method_code', 'apple_pay')->update(['is_enabled' => false]);
-        $this->assertSame([false, 'wallet_provider_disabled', true, null], $reasons());
+        $this->assertSame([true, null, true, null], $reasons());
 
         // Switched off in the Stripe settings themselves.
         StorePaymentMethodProvider::forStore(self::STORE_ID)->where('method_code', 'apple_pay')->update(['is_enabled' => true]);
@@ -2558,6 +2559,493 @@ class StorefrontPaymentMethodsTest extends TestCase
             StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->value('configuration'),
             \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('USD')->value('configuration'),
         ]);
+    }
+
+    // ------------------------------------------------------------ wallet providers per currency
+
+    /** Full Stripe checks the refresher was asked for: [storeId, currency, accountId, environment, onlyIfStale]. */
+    private array $eligibilityRefreshes = [];
+
+    /**
+     * Stripe for PKR (charged in PKR) on its own connected account with
+     * verified wallets, next to the fixture's USD account. USD stays the
+     * store's default currency. Stripe is never called: the refresher's
+     * check is recorded instead, unless $realRefresher.
+     */
+    private function pkrStripeStore(bool $realRefresher = false): void
+    {
+        $this->suppliedRecordsStore(true);
+        DB::connection('tenant')->table('currencies')->where('code', 'PKR')->update(['is_transactional' => true]);
+        $pkrStripe = [
+            'transaction_type' => 'authorize_capture',
+            'payment_methods' => ['card' => true, 'link' => false, 'apple_pay' => true, 'google_pay' => true],
+        ];
+        $method = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->firstOrFail();
+        $configuration = $method->configuration;
+        $configuration['currencySettings']['PKR'] = ['isEnabled' => true, 'isConfigured' => true] + $pkrStripe;
+        $method->configuration = $configuration;
+        $method->save();
+        $this->currencyConnection('PKR', 'acct_pkr_supplied', true, true, $pkrStripe);
+        $this->verifiedWallets('PKR');
+
+        if (!$realRefresher) {
+            $this->eligibilityRefreshes = [];
+            $refresher = Mockery::mock(\App\Services\StripeWalletEligibilityRefresher::class)->makePartial();
+            $refresher->shouldReceive('refresh')->andReturnUsing(
+                function (int $storeId, string $currency, string $accountId, string $environment, bool $onlyIfStale = false) {
+                    $this->eligibilityRefreshes[] = [$storeId, $currency, $accountId, $environment, $onlyIfStale];
+
+                    return null;
+                }
+            );
+            $this->app->instance(\App\Services\StripeWalletEligibilityRefresher::class, $refresher);
+        }
+    }
+
+    private function walletProviders(string $wallet, ?string $currency): array
+    {
+        $query = $currency !== null ? '?currency=' . $currency : '';
+        $response = $this->dashboard()
+            ->getJson('/api/dashboard/payment-settings/' . $wallet . '/providers' . $query, ['X-Store-Hash' => self::STORE_HASH])
+            ->assertOk()
+            ->assertJsonPath('status', true);
+
+        return collect($response->json('data'))->keyBy('providerCode')->all();
+    }
+
+    private function walletState(string $wallet, string $currency): array
+    {
+        $stripe = $this->walletProviders($wallet, $currency)['stripe'];
+
+        return [$stripe['isEnabled'], $stripe['isAvailable'], $stripe['unavailableReason']];
+    }
+
+    private function stripeResolved(string $currency): array
+    {
+        return $this->dashboard()
+            ->getJson('/api/dashboard/payment-settings/stripe/configuration?currency=' . $currency, ['X-Store-Hash' => self::STORE_HASH])
+            ->assertOk()
+            ->json('data.resolvedSettings');
+    }
+
+    private function putStripeWallets(string $currency, array $paymentMethods)
+    {
+        return $this->dashboard()->putJson('/api/dashboard/payment-settings/stripe/configuration', [
+            'currency' => $currency, 'configuration' => ['paymentMethods' => $paymentMethods],
+        ], ['X-Store-Hash' => self::STORE_HASH])->assertOk();
+    }
+
+    private function switchWalletProvider(string $action, string $wallet, string $provider, ?string $currency)
+    {
+        $query = $currency !== null ? '?currency=' . $currency : '';
+
+        return $this->dashboard()->patchJson(
+            '/api/dashboard/payment-settings/' . $wallet . '/providers/' . $provider . '/' . $action . $query,
+            [],
+            ['X-Store-Hash' => self::STORE_HASH]
+        );
+    }
+
+    private function storefrontWallet(string $currency, string $option): array
+    {
+        $response = $this->storefrontStripe($currency, 'US')->assertJsonPath('data.paymentMethods.0.methodCode', 'stripe');
+
+        return [
+            $response->json('data.paymentMethods.0.paymentOptions.' . $option),
+            $response->json('data.paymentMethods.0.paymentOptionReasons.' . $option),
+        ];
+    }
+
+    private function storedWalletSwitch(string $currency, string $walletCode): ?bool
+    {
+        $method = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->firstOrFail();
+        $value = $method->configuration['currencySettings'][$currency]['payment_methods'][$walletCode] ?? null;
+
+        return $value === null ? null : (bool) $value;
+    }
+
+    /**
+     * Each currency's providers report exactly that currency's Stripe
+     * configuration (resolvedSettings: the saved preference and the
+     * effective result), never the default currency's account.
+     */
+    public function test_wallet_providers_follow_each_currencys_stripe_configuration(): void
+    {
+        $this->pkrStripeStore();
+        // USD (the default currency): Apple Pay not verified on the domain.
+        $this->verifiedWallets('USD', 'inactive');
+
+        foreach (['google_pay' => 'googlePay', 'apple_pay' => 'applePay'] as $wallet => $key) {
+            foreach (['PKR', 'USD', 'EUR'] as $currency) {
+                $resolved = $this->stripeResolved($currency);
+                $stripe = $this->walletProviders($wallet, $currency)['stripe'];
+                $active = (bool) ($resolved['active'] ?? false);
+                $expectedAvailable = (bool) ($resolved['effective'][$key] ?? false);
+
+                $this->assertSame($currency, $stripe['currency'], "$wallet $currency");
+                $this->assertSame($expectedAvailable, $stripe['isAvailable'], "$wallet $currency");
+                $this->assertSame($expectedAvailable, $stripe['storefrontAvailable'], "$wallet $currency");
+                $this->assertSame(
+                    $expectedAvailable ? null : ($active ? $resolved['effective'][$key . 'UnavailableReason'] : $resolved['reason']),
+                    $stripe['unavailableReason'],
+                    "$wallet $currency"
+                );
+                if ($active) {
+                    $this->assertSame($resolved['settings']['paymentMethods'][$key], $stripe['isEnabled'], "$wallet $currency");
+                }
+            }
+        }
+
+        // PKR: its own verified account; both wallets on and available.
+        $this->assertSame([true, true, null], $this->walletState('apple_pay', 'PKR'));
+        $this->assertTrue($this->walletProviders('apple_pay', 'PKR')['stripe']['isConnected']);
+        // USD: Apple Pay on but blocked by its own account's domain check.
+        $this->assertSame([true, false, 'payment_method_domain_inactive'], $this->walletState('apple_pay', 'USD'));
+        $this->assertFalse($this->walletProviders('apple_pay', 'USD')['stripe']['isEligible']);
+        $this->assertSame([true, true, null], $this->walletState('google_pay', 'USD'));
+        // EUR: no Stripe connection for EUR, never USD's or PKR's.
+        $eur = $this->walletProviders('google_pay', 'EUR')['stripe'];
+        $this->assertSame([false, false, 'stripe_currency_connection_missing'], [$eur['isConnected'], $eur['isAvailable'], $eur['unavailableReason']]);
+        // No currency: the store's default currency (USD).
+        $this->assertSame('USD', $this->walletProviders('apple_pay', null)['stripe']['currency']);
+        $this->assertSame([true, false, 'payment_method_domain_inactive'], [
+            $this->walletProviders('apple_pay', null)['stripe']['isEnabled'],
+            $this->walletProviders('apple_pay', null)['stripe']['isAvailable'],
+            $this->walletProviders('apple_pay', null)['stripe']['unavailableReason'],
+        ]);
+
+        // The storefront agrees for each currency.
+        $this->assertSame([true, null], $this->storefrontWallet('PKR', 'applePay'));
+        $this->assertSame([false, 'payment_method_domain_inactive'], $this->storefrontWallet('USD', 'applePay'));
+    }
+
+    /**
+     * Google Pay's preference is the currency's Stripe setting
+     * paymentMethods.googlePay (PUT stripe/configuration): the providers,
+     * the Stripe configuration and the storefront follow it at once, per
+     * currency.
+     */
+    public function test_google_pay_follows_the_stripe_configuration_of_each_currency(): void
+    {
+        $this->pkrStripeStore();
+
+        // Off for PKR: disabled though eligible; USD unchanged.
+        $this->putStripeWallets('PKR', ['googlePay' => false]);
+        $this->assertSame([false, false, 'wallet_disabled_in_settings'], $this->walletState('google_pay', 'PKR'));
+        $this->assertTrue($this->walletProviders('google_pay', 'PKR')['stripe']['isEligible']);
+        $this->assertSame([false, 'wallet_disabled_in_settings'], $this->storefrontWallet('PKR', 'googlePay'));
+        $this->assertSame([true, true, null], $this->walletState('google_pay', 'USD'));
+        $this->assertSame([true, null], $this->storefrontWallet('USD', 'googlePay'));
+
+        // On for PKR: reflected immediately everywhere.
+        $this->putStripeWallets('PKR', ['googlePay' => true]);
+        $this->assertSame([true, true, null], $this->walletState('google_pay', 'PKR'));
+        $this->assertTrue($this->stripeResolved('PKR')['effective']['googlePay']);
+        $this->assertSame([true, null], $this->storefrontWallet('PKR', 'googlePay'));
+        // Apple Pay and the other PKR settings were not touched.
+        $this->assertTrue($this->storedWalletSwitch('PKR', 'apple_pay'));
+        $this->assertSame('authorize_capture', $this->stripeResolved('PKR')['settings']['transactionType']);
+
+        // Stripe eligibility fails for PKR: enabled, but unavailable with its reason.
+        $this->verifiedWallets('PKR', 'active', 'inactive');
+        $this->assertSame([true, false, 'payment_method_domain_inactive'], $this->walletState('google_pay', 'PKR'));
+        $this->assertSame([false, 'payment_method_domain_inactive'], $this->storefrontWallet('PKR', 'googlePay'));
+        $this->assertSame([true, true, null], $this->walletState('google_pay', 'USD'));
+
+        // The provider endpoints save the same setting (no second switch).
+        $this->verifiedWallets('PKR');
+        $this->switchWalletProvider('disable', 'google_pay', 'stripe', 'PKR')->assertOk()
+            ->assertJsonPath('data.currency', 'PKR')->assertJsonPath('data.isEnabled', false);
+        $this->assertFalse($this->storedWalletSwitch('PKR', 'google_pay'));
+        $this->assertFalse($this->stripeResolved('PKR')['settings']['paymentMethods']['googlePay']);
+        $this->assertSame([true, true, null], $this->walletState('google_pay', 'USD'));
+    }
+
+    /**
+     * Apple Pay: the provider endpoints save the currency's own preference
+     * (its Stripe setting paymentMethods.applePay); the Stripe
+     * configuration and the storefront reflect it; other currencies are
+     * unchanged; a store-wide provider record never overrides it.
+     */
+    public function test_apple_pay_preference_is_saved_per_currency_by_its_provider_endpoints(): void
+    {
+        $this->pkrStripeStore();
+
+        // Off for PKR only.
+        $this->switchWalletProvider('disable', 'apple_pay', 'stripe', 'PKR')->assertOk()
+            ->assertJsonPath('data.methodCode', 'apple_pay')->assertJsonPath('data.currency', 'PKR')
+            ->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isAvailable', false)
+            ->assertJsonPath('data.unavailableReason', 'wallet_disabled_in_settings');
+        $this->assertFalse($this->stripeResolved('PKR')['effective']['applePay']);
+        $this->assertSame([false, 'wallet_disabled_in_settings'], $this->storefrontWallet('PKR', 'applePay'));
+        $this->assertSame([true, true, null], $this->walletState('apple_pay', 'USD'));
+        $this->assertSame([true, null], $this->storefrontWallet('USD', 'applePay'));
+
+        // On again for PKR: provider listing, Stripe configuration and storefront agree.
+        $this->switchWalletProvider('enable', 'apple_pay', 'stripe', 'PKR')->assertOk()
+            ->assertJsonPath('data.currency', 'PKR')->assertJsonPath('data.isEnabled', true)
+            ->assertJsonPath('data.isAvailable', true)->assertJsonPath('data.unavailableReason', null)
+            ->assertJsonPath('data.isConnected', true)->assertJsonPath('data.storefrontAvailable', true);
+        $resolved = $this->stripeResolved('PKR');
+        $this->assertSame([true, true, null], [$resolved['settings']['paymentMethods']['applePay'], $resolved['effective']['applePay'], $resolved['effective']['applePayUnavailableReason']]);
+        $this->assertSame([true, true, null], $this->walletState('apple_pay', 'PKR'));
+        $this->assertSame([true, null], $this->storefrontWallet('PKR', 'applePay'));
+
+        // Off for USD does not touch PKR.
+        $this->switchWalletProvider('disable', 'apple_pay', 'stripe', 'USD')->assertOk();
+        $this->assertSame([false, false, 'wallet_disabled_in_settings'], $this->walletState('apple_pay', 'USD'));
+        $this->assertSame([true, true, null], $this->walletState('apple_pay', 'PKR'));
+        $this->assertSame([false, true], [$this->storedWalletSwitch('USD', 'apple_pay'), $this->storedWalletSwitch('PKR', 'apple_pay')]);
+        // Google Pay and the other settings of each currency are kept.
+        $this->assertSame([true, true], [$this->storedWalletSwitch('USD', 'google_pay'), $this->storedWalletSwitch('PKR', 'google_pay')]);
+        $this->assertTrue($this->stripeResolved('USD')['settings']['paymentMethods']['card']);
+
+        // A store-wide provider record switched off does not override PKR's preference.
+        StorePaymentMethodProvider::forStore(self::STORE_ID)->where('method_code', 'apple_pay')->update(['is_enabled' => false]);
+        $this->assertSame([true, true, null], $this->walletState('apple_pay', 'PKR'));
+        $this->assertSame([true, null], $this->storefrontWallet('PKR', 'applePay'));
+
+        // Without a currency: the default currency (USD).
+        $this->switchWalletProvider('enable', 'apple_pay', 'stripe', null)->assertOk()->assertJsonPath('data.currency', 'USD');
+        $this->assertTrue($this->storedWalletSwitch('USD', 'apple_pay'));
+    }
+
+    /**
+     * Enabling is allowed only when that currency's account and domain pass
+     * Stripe's wallet eligibility; a preference enabled while ineligible
+     * stays unavailable with the reason.
+     */
+    public function test_wallet_enable_follows_the_eligibility_of_the_requested_currency(): void
+    {
+        $this->pkrStripeStore();
+        $this->switchWalletProvider('disable', 'apple_pay', 'stripe', 'USD')->assertOk();
+        $this->verifiedWallets('USD', 'inactive');
+
+        // USD's own failing check blocks enabling for USD; nothing is saved.
+        $this->switchWalletProvider('enable', 'apple_pay', 'stripe', 'USD')->assertStatus(422)
+            ->assertJsonPath('message', 'This provider has not passed the required wallet eligibility checks for USD (payment_method_domain_inactive).');
+        $this->assertFalse($this->storedWalletSwitch('USD', 'apple_pay'));
+        // PKR's verified account is eligible: enabling is allowed although USD is not.
+        $this->switchWalletProvider('disable', 'apple_pay', 'stripe', 'PKR')->assertOk();
+        $this->switchWalletProvider('enable', 'apple_pay', 'stripe', 'PKR')->assertOk()->assertJsonPath('data.isAvailable', true);
+
+        // Enabled while ineligible (Stripe configuration): enabled, unavailable, with the reason.
+        $this->putStripeWallets('USD', ['applePay' => true]);
+        $this->assertSame([true, false, 'payment_method_domain_inactive'], $this->walletState('apple_pay', 'USD'));
+        $this->assertSame([false, 'payment_method_domain_inactive'], $this->storefrontWallet('USD', 'applePay'));
+
+        // No Stripe connection for EUR.
+        $this->switchWalletProvider('enable', 'apple_pay', 'stripe', 'EUR')->assertStatus(422)
+            ->assertJsonPath('message', 'Connect this provider before enabling it.');
+        // Not a store currency, or not a currency code.
+        $this->switchWalletProvider('enable', 'apple_pay', 'stripe', 'JPY')->assertStatus(422)
+            ->assertJsonPath('message', "The currency JPY is not one of the store's currencies.");
+        $this->switchWalletProvider('disable', 'apple_pay', 'stripe', 'JPY')->assertStatus(422);
+        $this->switchWalletProvider('enable', 'apple_pay', 'stripe', 'PK1')->assertStatus(422);
+        $this->dashboard()->getJson('/api/dashboard/payment-settings/apple_pay/providers?currency=TOOLONG', ['X-Store-Hash' => self::STORE_HASH])
+            ->assertStatus(422);
+    }
+
+    /**
+     * The provider listing, enable and disable check the requested
+     * currency's own connection with Stripe before deciding, once per
+     * request; the Stripe configuration endpoints keep their full check.
+     */
+    public function test_wallet_provider_endpoints_refresh_the_requested_currencys_connection_once(): void
+    {
+        $this->pkrStripeStore();
+        $full = fn () => array_values(array_filter($this->eligibilityRefreshes, fn ($refresh) => $refresh[4] === false));
+        $run = function (callable $request) use ($full) {
+            $this->eligibilityRefreshes = [];
+            $request();
+
+            return $full();
+        };
+
+        $this->assertSame([[self::STORE_ID, 'PKR', 'acct_pkr_supplied', 'sandbox', false]],
+            $run(fn () => $this->walletProviders('google_pay', 'PKR')));
+        $this->assertSame([[self::STORE_ID, 'USD', 'acct_usd_supplied', 'sandbox', false]],
+            $run(fn () => $this->walletProviders('apple_pay', 'USD')));
+        // Enable and disable: one check, before deciding; the save adds none.
+        $this->assertSame([[self::STORE_ID, 'PKR', 'acct_pkr_supplied', 'sandbox', false]],
+            $run(fn () => $this->switchWalletProvider('enable', 'apple_pay', 'stripe', 'PKR')->assertOk()));
+        $this->assertSame([[self::STORE_ID, 'USD', 'acct_usd_supplied', 'sandbox', false]],
+            $run(fn () => $this->switchWalletProvider('disable', 'apple_pay', 'stripe', 'USD')->assertOk()));
+        // No connection for EUR: nothing to check.
+        $this->assertSame([], $run(fn () => $this->walletProviders('apple_pay', 'EUR')));
+        // GET and PUT stripe/configuration: a full check of that currency's connection.
+        $this->assertSame([[self::STORE_ID, 'PKR', 'acct_pkr_supplied', 'sandbox', false]],
+            $run(fn () => $this->stripeResolved('PKR')));
+        $this->assertSame([[self::STORE_ID, 'PKR', 'acct_pkr_supplied', 'sandbox', false]],
+            $run(fn () => $this->putStripeWallets('PKR', ['googlePay' => true])));
+    }
+
+    /**
+     * The check records Stripe's account and domain status only: the
+     * merchant's preferences are never changed, and a Stripe failure keeps
+     * the last verified result and every setting.
+     */
+    public function test_wallet_refresh_never_changes_preferences_and_survives_stripe_failures(): void
+    {
+        $this->pkrStripeStore(true);
+        $connection = fn () => \App\Models\StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('PKR')->firstOrFail();
+        $accountPart = collect($connection()->account_status)->except(['wallets', 'refreshFailures'])->all();
+        $settingsBefore = [$connection()->configuration, StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->value('configuration')];
+
+        // Stripe now reports Apple Pay inactive on the domain.
+        $this->partialMock(\App\Services\StripeAccountStatusService::class, fn ($mock) => $mock->shouldReceive('fetch')
+            ->with('acct_pkr_supplied', 'sandbox', Mockery::any())->andReturn($accountPart));
+        $eligibility = Mockery::mock(\App\Services\StripeWalletEligibilityService::class)->makePartial();
+        $eligibility->shouldReceive('fetch')->andReturn([
+            'domain' => 'shop.example.test', 'domainChecked' => true, 'domainId' => 'pmd_test_1', 'domainEnabled' => true,
+            'applePay' => ['status' => 'inactive', 'error' => 'Domain not verified'],
+            'googlePay' => ['status' => 'active', 'error' => null],
+            'accountId' => 'acct_pkr_supplied', 'verifiedAt' => now()->toIso8601String(),
+        ]);
+        $this->app->instance(\App\Services\StripeWalletEligibilityService::class, $eligibility);
+
+        // The listing uses the fresh result; the preference stays on.
+        $this->assertSame([true, false, 'payment_method_domain_inactive'], $this->walletState('apple_pay', 'PKR'));
+        $this->assertSame('inactive', $connection()->account_status['wallets']['applePay']['status']);
+        $this->assertSame($settingsBefore, [$connection()->configuration, StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'stripe')->value('configuration')]);
+
+        // Stripe cannot be read: the last verified result and every setting are kept.
+        $this->verifiedWallets('PKR');
+        $this->partialMock(\App\Services\StripeAccountStatusService::class, fn ($mock) => $mock->shouldReceive('fetch')
+            ->andThrow(new \RuntimeException('Stripe is unavailable')));
+        $eligibility = Mockery::mock(\App\Services\StripeWalletEligibilityService::class)->makePartial();
+        $eligibility->shouldReceive('fetch')->andReturn(['domainError' => 'Stripe is unavailable']);
+        $this->app->instance(\App\Services\StripeWalletEligibilityService::class, $eligibility);
+
+        $this->assertSame([true, true, null], $this->walletState('google_pay', 'PKR'));
+        $this->switchWalletProvider('enable', 'apple_pay', 'stripe', 'PKR')->assertOk()->assertJsonPath('data.isAvailable', true);
+        $this->assertSame('active', $connection()->account_status['wallets']['applePay']['status']);
+        $this->assertSame($settingsBefore[0], $connection()->configuration);
+    }
+
+    /** PayPal is excluded: not a wallet provider, and it cannot be enabled. */
+    public function test_paypal_is_not_offered_as_a_wallet_provider_or_dashboard_method(): void
+    {
+        $this->pkrStripeStore();
+        DB::connection('tenant')->table('store_payment_methods')->insert([
+            'store_id' => self::STORE_ID, 'method_code' => 'paypal', 'category' => 'online', 'display_name' => 'PayPal',
+            'is_enabled' => true, 'is_configured' => true, 'available_currencies' => json_encode(['*']),
+            'configuration' => json_encode(['client_id' => 'merchant-id']), 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $headers = ['X-Store-Hash' => self::STORE_HASH];
+
+        foreach (['google_pay', 'apple_pay'] as $wallet) {
+            $this->assertSame(['stripe'], array_keys($this->walletProviders($wallet, 'PKR')));
+            $this->switchWalletProvider('enable', $wallet, 'paypal', 'PKR')->assertStatus(422)
+                ->assertJsonPath('message', 'Unsupported wallet provider.');
+            $this->switchWalletProvider('disable', $wallet, 'paypal', 'PKR')->assertNotFound();
+        }
+
+        // Dashboard listing, catalog, setup and the method's own endpoints.
+        $listed = collect($this->dashboard()->getJson('/api/dashboard/payment-settings?currency=USD', $headers)->assertOk()->json('data'))
+            ->flatten(1)->pluck('methodCode')->all();
+        $this->assertNotContains('paypal', $listed);
+        $this->assertContains('stripe', $listed);
+        $catalog = $this->dashboard()->getJson('/api/dashboard/payment-settings/catalog', $headers)->assertOk()->json('data');
+        $this->assertArrayNotHasKey('paypal', $catalog);
+        $this->assertArrayHasKey('stripe', $catalog);
+        $this->assertNotContains('paypal', $catalog['google_pay']['supportedProviders'] ?? []);
+        $this->dashboard()->getJson('/api/dashboard/payment-settings/paypal/setup', $headers)->assertNotFound();
+        $this->dashboard()->getJson('/api/dashboard/payment-settings/paypal', $headers)->assertNotFound();
+        $this->dashboard()->patchJson('/api/dashboard/payment-settings/paypal/enable', [], $headers)->assertNotFound();
+
+        // The merchant's PayPal row itself is kept.
+        $this->assertTrue(DB::connection('tenant')->table('store_payment_methods')->where('method_code', 'paypal')->exists());
+    }
+
+    // ------------------------------------------------------------ PayPal defaults
+
+    public function test_default_payment_methods_never_include_paypal_however_often_seeded(): void
+    {
+        // As the tenant migration: one row per store and method.
+        Schema::connection('tenant')->table('store_payment_methods', fn (Blueprint $table) => $table->unique(['store_id', 'method_code']));
+        $seeder = new \Database\Seeders\PaymentMethodsSeeder();
+        $seeder->run(self::STORE_ID);
+        $seeder->run(self::STORE_ID);
+        (new \Database\Seeders\PaymentMethodsCurrencyBackfillSeeder())->run(self::STORE_ID);
+
+        $codes = DB::connection('tenant')->table('store_payment_methods')->where('store_id', self::STORE_ID)->pluck('method_code')->all();
+        $this->assertNotContains('paypal', $codes);
+        $this->assertEqualsCanonicalizing(
+            ['bank_deposit', 'cash_on_delivery', 'check', 'money_order', 'pay_in_store', 'apple_pay', 'google_pay', 'stripe'],
+            $codes
+        );
+        $this->assertSame(['paypal'], \Database\Seeders\PaymentMethodsSeeder::excludedCodes());
+        // PayPal's catalog entry and integration code stay.
+        $this->assertNotNull(config('payment_methods.methods.paypal'));
+
+        // Re-including it in the defaults is a configuration change only.
+        config(['payment_methods.excludedDefaults' => []]);
+        (new \Database\Seeders\PaymentMethodsSeeder())->run(self::STORE_ID + 1);
+        $this->assertTrue(DB::connection('tenant')->table('store_payment_methods')->where('store_id', self::STORE_ID + 1)->where('method_code', 'paypal')->exists());
+    }
+
+    /**
+     * Existing stores: only PayPal rows still exactly as the seeder created
+     * them are removed; merchant-configured PayPal is kept.
+     */
+    public function test_pruning_removes_only_untouched_default_paypal_rows(): void
+    {
+        $paypal = function (int $storeId, array $overrides = []) {
+            return DB::connection('tenant')->table('store_payment_methods')->insertGetId($overrides + [
+                'store_id' => $storeId, 'method_code' => 'paypal', 'category' => 'online', 'display_name' => 'PayPal',
+                'is_enabled' => false, 'is_configured' => false, 'available_countries' => null,
+                'available_currencies' => json_encode(['*']), 'configuration' => null, 'credentials' => null,
+                'created_at' => now(), 'updated_at' => now(),
+            ]);
+        };
+        (new \Database\Seeders\PaymentMethodsSeeder())->run(self::STORE_ID);
+        $untouched = $paypal(self::STORE_ID);
+        $configured = $paypal(self::STORE_ID + 1, ['configuration' => json_encode(['client_id' => 'merchant-id'])]);
+        $enabled = $paypal(self::STORE_ID + 2, ['is_enabled' => true]);
+        $credentials = $paypal(self::STORE_ID + 3, ['credentials' => 'encrypted-merchant-secret']);
+        $limited = $paypal(self::STORE_ID + 4, ['available_currencies' => json_encode(['USD'])]);
+        $bareDefault = $paypal(self::STORE_ID + 5, ['available_currencies' => null]);
+        $count = fn () => DB::connection('tenant')->table('store_payment_methods')->count();
+        $before = $count();
+
+        // Dry run: reported, nothing deleted.
+        $this->assertSame(['removed' => [$untouched], 'kept' => []], \Database\Seeders\PaymentMethodsSeeder::pruneExcludedDefaults(self::STORE_ID, true));
+        $this->assertSame($before, $count());
+
+        foreach ([self::STORE_ID => [$untouched], self::STORE_ID + 5 => [$bareDefault]] as $storeId => $removed) {
+            $this->assertSame(['removed' => $removed, 'kept' => []], \Database\Seeders\PaymentMethodsSeeder::pruneExcludedDefaults($storeId));
+        }
+        foreach ([self::STORE_ID + 1 => $configured, self::STORE_ID + 2 => $enabled, self::STORE_ID + 3 => $credentials, self::STORE_ID + 4 => $limited] as $storeId => $id) {
+            $this->assertSame(['removed' => [], 'kept' => [$id]], \Database\Seeders\PaymentMethodsSeeder::pruneExcludedDefaults($storeId));
+        }
+
+        $this->assertSame($before - 2, $count());
+        $this->assertEqualsCanonicalizing([$configured, $enabled, $credentials, $limited],
+            DB::connection('tenant')->table('store_payment_methods')->where('method_code', 'paypal')->pluck('id')->all());
+        // The store's other default methods are untouched.
+        $this->assertSame(8, DB::connection('tenant')->table('store_payment_methods')->where('store_id', self::STORE_ID)->count());
+    }
+
+    /** The tenant command, store by store, with a dry run. */
+    public function test_prune_command_removes_untouched_default_paypal_per_store(): void
+    {
+        DB::connection('tenant')->table('store_payment_methods')->insert([
+            'store_id' => self::STORE_ID, 'method_code' => 'paypal', 'category' => 'online', 'display_name' => 'PayPal',
+            'is_enabled' => false, 'is_configured' => false, 'available_currencies' => json_encode(['*']),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $resolver = Mockery::mock(TenantCredentialResolver::class);
+        $resolver->shouldReceive('connectByStoreHash')->with(self::STORE_HASH)
+            ->andReturn((object) ['legacy_store_id' => self::STORE_ID]);
+        $resolver->shouldReceive('disconnect');
+        $this->app->instance(TenantCredentialResolver::class, $resolver);
+        $exists = fn () => DB::connection('tenant')->table('store_payment_methods')->where('method_code', 'paypal')->exists();
+
+        $this->artisan('tenants:prune-excluded-payment-methods', ['--dry-run' => true])->assertSuccessful();
+        $this->assertTrue($exists());
+        $this->artisan('tenants:prune-excluded-payment-methods', ['--store-hash' => self::STORE_HASH])->assertSuccessful();
+        $this->assertFalse($exists());
     }
 
     /**
@@ -3262,6 +3750,8 @@ class StorefrontPaymentMethodsTest extends TestCase
 
     public function test_paypal_is_enabled_only_once_its_credentials_are_complete(): void
     {
+        // PayPal's integration, with PayPal re-included in the defaults.
+        config(['payment_methods.excludedDefaults' => []]);
         $this->method('paypal', false, false, [], [], null, ['*']);
         $headers = ['X-Store-Hash' => self::STORE_HASH];
 
@@ -4123,6 +4613,8 @@ class StorefrontPaymentMethodsTest extends TestCase
      */
     public function test_disabling_a_method_removes_its_configuration_and_credentials_and_it_can_be_reconfigured(string $code, array $payload): void
     {
+        // PayPal's integration, with PayPal re-included in the defaults.
+        config(['payment_methods.excludedDefaults' => []]);
         $headers = ['X-Store-Hash' => self::STORE_HASH];
         $url = "/api/dashboard/payment-settings/{$code}";
         $this->method($code, false, false, [], [], null, ['*']);

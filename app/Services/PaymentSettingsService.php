@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\StorePaymentMethod;
 use App\Models\StorePaymentMethodProvider;
 use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
 use RuntimeException;
 
 class PaymentSettingsService
@@ -333,7 +334,11 @@ class PaymentSettingsService
         int $storeId,
         ?string $currency = null
     ): array {
-        $methods = $this->getMethods($storeId);
+        // Methods excluded from the defaults (e.g. PayPal) are not listed,
+        // even where a merchant-configured row was kept.
+        $methods = $this->getMethods($storeId)
+            ->reject(fn ($method) => $this->isExcludedMethod((string) $method->method_code))
+            ->values();
 
         // Without a selected currency, show offline methods only.
         if ($currency === null || trim($currency) === '') {
@@ -392,6 +397,43 @@ class PaymentSettingsService
     public function getCatalog(): array
     {
         return config('payment_methods.methods', []);
+    }
+
+    /**
+     * Methods temporarily excluded (config payment_methods.excludedDefaults,
+     * e.g. PayPal): never seeded, untouched default rows removed by
+     * app:migrate-all-tenants, and hidden from the dashboard. Their catalog
+     * entries and integration code stay (order history still reads them);
+     * removing a code from the list restores the method.
+     */
+    public function isExcludedMethod(string $methodCode): bool
+    {
+        return in_array(
+            $methodCode,
+            array_map('strval', (array) config('payment_methods.excludedDefaults', [])),
+            true
+        );
+    }
+
+    /** The catalog shown in the dashboard: without excluded methods or providers. */
+    public function getDashboardCatalog(): array
+    {
+        $methods = [];
+
+        foreach ($this->getCatalog() as $code => $method) {
+            if ($this->isExcludedMethod((string) ($method['methodCode'] ?? $code))) {
+                continue;
+            }
+            if (isset($method['supportedProviders']) && is_array($method['supportedProviders'])) {
+                $method['supportedProviders'] = array_values(array_filter(
+                    $method['supportedProviders'],
+                    fn ($provider) => !$this->isExcludedMethod((string) $provider)
+                ));
+            }
+            $methods[$code] = $method;
+        }
+
+        return $methods;
     }
 
     public function getCatalogMethod(string $methodCode): ?array
@@ -1122,13 +1164,60 @@ class PaymentSettingsService
 
 
     /**
-     * Return wallet provider options from the catalog and tenant records.
-     * Availability is never inferred just from catalog support.
+     * Wallet provider options for one currency. Providers excluded from the
+     * defaults (config payment_methods.excludedDefaults, e.g. PayPal) are
+     * not offered.
+     *
+     * Stripe, for the requested currency only (no other currency's account,
+     * settings or result is used):
+     * - isEnabled: the merchant's preference, the currency's Stripe setting
+     *   paymentMethods.applePay / googlePay (PUT stripe/configuration and
+     *   the provider enable/disable endpoints both save it).
+     * - isEligible: whether the currency's account and storefront domain
+     *   would serve the wallet, whatever the preference.
+     * - isAvailable / unavailableReason: exactly
+     *   GET stripe/configuration resolvedSettings.effective and the
+     *   storefront (StripePaymentSettingsResolver).
+     * The currency's connection is checked with Stripe first, once per
+     * request (StripeWalletEligibilityRefresher::refreshForDashboard()).
+     *
+     * Without a currency, the store's default currency
+     * (StripeCurrencyConnectionResolver), as the Stripe settings endpoints.
      */
     public function getWalletProviders(
         int $storeId,
-        string $methodCode
+        string $methodCode,
+        ?string $currency = null
     ): array {
+        $providerCodes = $this->walletProviderCodes($methodCode);
+        $currency = $this->walletCurrency($storeId, $currency);
+
+        $records = StorePaymentMethodProvider::forStore($storeId)
+            ->where('method_code', $methodCode)
+            ->get()
+            ->keyBy('provider_code');
+
+        $result = [];
+
+        foreach ($providerCodes as $providerCode) {
+            $result[] = $this->walletProviderStatus(
+                $storeId,
+                $methodCode,
+                $providerCode,
+                $currency,
+                $records->get($providerCode)
+            );
+        }
+
+        return $result;
+    }
+
+    /**
+     * The wallet's providers offered in the dashboard: the catalog's, minus
+     * those excluded from the defaults.
+     */
+    private function walletProviderCodes(string $methodCode): array
+    {
         $catalogMethod = $this->getCatalogMethod($methodCode);
 
         if (
@@ -1138,158 +1227,270 @@ class PaymentSettingsService
             throw new RuntimeException('Wallet payment method not found.');
         }
 
-        $supportedProviders = $catalogMethod['supportedProviders'] ?? [];
+        return array_values(array_filter(
+            $catalogMethod['supportedProviders'] ?? [],
+            fn ($providerCode) => !$this->isExcludedMethod((string) $providerCode)
+        ));
+    }
 
-        $records = StorePaymentMethodProvider::forStore($storeId)
-            ->where('method_code', $methodCode)
-            ->get()
-            ->keyBy('provider_code');
-
-        $result = [];
-
-        foreach ($supportedProviders as $providerCode) {
-            $record = $records->get($providerCode);
-
-            $connected = false;
-            // Nothing set the stored is_available flag (it defaults to false
-            // and no eligibility check wrote it), so wallets could never be
-            // enabled. For Stripe it is now the real eligibility check of the
-            // default currency's account (StripeWalletEligibilityService).
-            $available = (bool) ($record?->is_available ?? false);
-            $unavailableReason = $available ? null : 'wallet_eligibility_unverified';
-
-            if ($providerCode === 'stripe') {
-                $status = $this->getStripeConnectionStatus($storeId);
-                $connected = $status['connected'];
-                $eligibility = $this->stripeWalletEligibility($storeId, $methodCode);
-                $available = $connected && $eligibility['available'];
-                $unavailableReason = $connected ? $eligibility['reason'] : 'not_connected';
-            }
-
-            // PayPal remains disconnected until its connection flow
-            // and credential verification are implemented.
-            if ($providerCode === 'paypal') {
-                $connected = false;
-            }
-
-            $result[] = [
-                'providerCode' => $providerCode,
-                'isEnabled' => (bool) ($record?->is_enabled ?? false),
-                'isAvailable' => $available,
-                'unavailableReason' => $available ? null : $unavailableReason,
-                'isConnected' => $connected,
-                'configuration' => $record?->configuration ?? [],
+    /** One provider's state for one currency (see getWalletProviders()). */
+    private function walletProviderStatus(
+        int $storeId,
+        string $methodCode,
+        string $providerCode,
+        ?string $currency,
+        ?StorePaymentMethodProvider $record
+    ): array {
+        if ($providerCode === 'stripe') {
+            $stripe = $this->stripeWalletStatus($storeId, $methodCode, $currency);
+        } else {
+            // A provider without a wallet integration remains disconnected
+            // until its connection flow and credential verification exist.
+            $stripe = [
+                'connected' => false,
+                'enabled' => (bool) ($record?->is_enabled ?? false),
+                'eligible' => false,
+                'eligibilityReason' => 'provider_not_connected',
+                'available' => false,
+                'reason' => 'provider_not_connected',
             ];
         }
 
-        return $result;
+        return [
+            'providerCode' => $providerCode,
+            'currency' => $currency,
+            'isEnabled' => $stripe['enabled'],
+            'isEligible' => $stripe['eligible'],
+            'isAvailable' => $stripe['available'],
+            'unavailableReason' => $stripe['available'] ? null : $stripe['reason'],
+            'isConnected' => $stripe['connected'],
+            // Kept for existing clients: the same as isAvailable.
+            'storefrontAvailable' => $stripe['available'],
+            'configuration' => $record?->configuration ?? [],
+        ];
+    }
+
+    /** The requested currency (upper case), or the store's default currency. */
+    private function walletCurrency(int $storeId, ?string $currency): ?string
+    {
+        $currency = $currency !== null ? strtoupper(trim($currency)) : '';
+
+        return $currency !== ''
+            ? $currency
+            : app(StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
     }
 
     /**
-     * Apple Pay / Google Pay eligibility of the Stripe account connected for
-     * the store's default currency, regardless of the wallet switch.
-     *
-     * @return array{available: bool, reason: ?string}
+     * The currency a wallet preference is saved for: the requested one, or
+     * the store's default currency. It must be one of the store's currencies.
      */
-    private function stripeWalletEligibility(int $storeId, string $methodCode): array
+    private function walletSwitchCurrency(int $storeId, ?string $currency): string
     {
-        $walletKey = $methodCode === 'apple_pay' ? 'applePay' : 'googlePay';
-        $platformMode = !StripeConnectAccountResolver::connectEnabled();
-        $currency = app(StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
-        $accountStatus = null;
-        if (!$platformMode && $currency) {
-            try {
-                $accountStatus = app(StripeCurrencyConnectionResolver::class)->resolve($storeId, $currency)['accountStatus'] ?? null;
-            } catch (\RuntimeException) {
-                return ['available' => false, 'reason' => 'stripe_currency_connection_inconsistent'];
-            }
+        $resolved = $this->walletCurrency($storeId, $currency);
+
+        if ($resolved === null) {
+            throw new InvalidArgumentException(
+                'A currency is required: the store has no single default currency.'
+            );
         }
 
-        return StripeWalletEligibilityService::availability(
-            $walletKey,
-            true,
-            $platformMode,
-            $accountStatus,
-            StripeWalletEligibilityService::storefrontDomain($storeId),
-            $currency ? StripeWalletEligibilityService::paymentMethodConfigurationFor($storeId, $currency) : null
-        );
+        $exists = DB::connection('tenant')
+            ->table('currencies')
+            ->where('store_id', $storeId)
+            ->where('code', $resolved)
+            ->exists();
+
+        if (!$exists) {
+            throw new InvalidArgumentException(
+                "The currency {$resolved} is not one of the store's currencies."
+            );
+        }
+
+        return $resolved;
     }
 
+    /**
+     * Stripe's Apple Pay / Google Pay state for one currency, read from
+     * StripePaymentSettingsResolver (the source of
+     * resolvedSettings.effective and of the storefront) after a check of
+     * that currency's connection with Stripe; never computed here a second
+     * time.
+     *
+     * @return array{connected: bool, enabled: bool, eligible: bool, eligibilityReason: ?string, available: bool, reason: ?string}
+     */
+    private function stripeWalletStatus(int $storeId, string $methodCode, ?string $currency): array
+    {
+        $walletKey = $methodCode === 'apple_pay' ? 'applePay' : 'googlePay';
+
+        if ($currency === null) {
+            // Several default currencies, or none: nothing to resolve.
+            return [
+                'connected' => false, 'enabled' => false, 'eligible' => false,
+                'eligibilityReason' => 'currency_not_resolved', 'available' => false, 'reason' => 'currency_not_resolved',
+            ];
+        }
+
+        if (!StripeConnectAccountResolver::connectEnabled()) {
+            // Legacy platform mode charges the platform account.
+            $connected = StripePlatformKeys::legacy()['key'] !== null;
+        } else {
+            try {
+                $connection = app(StripeCurrencyConnectionResolver::class)->resolve($storeId, $currency);
+            } catch (RuntimeException) {
+                // Tenant and central records disagree.
+                return [
+                    'connected' => false, 'enabled' => $this->storedWalletPreference($storeId, $currency, $walletKey),
+                    'eligible' => false, 'eligibilityReason' => 'stripe_currency_connection_inconsistent',
+                    'available' => false, 'reason' => 'stripe_currency_connection_inconsistent',
+                ];
+            }
+            $connected = (bool) ($connection['isConnected'] ?? false);
+            // Current account and domain status before deciding.
+            app(StripeWalletEligibilityRefresher::class)->refreshForDashboard(
+                $storeId,
+                $currency,
+                is_array($connection) ? $connection : null
+            );
+        }
+
+        $resolved = app(StripePaymentSettingsResolver::class)->resolve($storeId, $currency);
+        if (!($resolved['active'] ?? false)) {
+            $reason = (string) ($resolved['reason'] ?? 'stripe_settings_inactive');
+
+            return [
+                'connected' => $connected,
+                'enabled' => $this->storedWalletPreference($storeId, $currency, $walletKey),
+                'eligible' => false,
+                'eligibilityReason' => $reason,
+                'available' => false,
+                'reason' => $reason,
+            ];
+        }
+
+        $available = (bool) ($resolved['effective'][$walletKey] ?? false);
+        $eligibility = $resolved['walletEligibility'][$walletKey] ?? ['available' => false, 'reason' => 'wallet_eligibility_unverified'];
+
+        return [
+            'connected' => $connected,
+            'enabled' => (bool) ($resolved['settings']['paymentMethods'][$walletKey] ?? false),
+            'eligible' => (bool) ($eligibility['available'] ?? false),
+            'eligibilityReason' => $eligibility['reason'] ?? null,
+            'available' => $available,
+            'reason' => $available
+                ? null
+                : ($resolved['effective'][$walletKey . 'UnavailableReason'] ?? 'wallet_eligibility_unverified'),
+        ];
+    }
+
+    /**
+     * The saved preference when Stripe settings cannot be resolved for the
+     * currency (not connected): the currency's own Stripe settings entry.
+     */
+    private function storedWalletPreference(int $storeId, string $currency, string $walletKey): bool
+    {
+        $method = StorePaymentMethod::forStore($storeId)->where('method_code', 'stripe')->first();
+        $entry = $method?->configuration['currencySettings'][$currency] ?? null;
+        $walletCode = $walletKey === 'applePay' ? 'apple_pay' : 'google_pay';
+
+        return is_array($entry) && (bool) ($entry['payment_methods'][$walletCode] ?? false);
+    }
+
+    /**
+     * Turns the wallet on for one currency (default: the store's default
+     * currency) only: saves that currency's Stripe setting
+     * paymentMethods.applePay / googlePay, exactly as PUT
+     * stripe/configuration does. Allowed only when the provider is connected
+     * and the currency's account and domain pass Stripe's wallet eligibility
+     * (checked with Stripe first). Other currencies are unchanged.
+     *
+     * @return array the provider's state for that currency (getWalletProviders())
+     */
     public function enableWalletProvider(
         int $storeId,
         string $methodCode,
-        string $providerCode
-    ): StorePaymentMethodProvider {
-        return DB::connection('tenant')->transaction(function () use (
-            $storeId,
-            $methodCode,
-            $providerCode
-        ) {
-            $providers = $this->getWalletProviders($storeId, $methodCode);
+        string $providerCode,
+        ?string $currency = null
+    ): array {
+        if (!in_array($providerCode, $this->walletProviderCodes($methodCode), true)) {
+            throw new RuntimeException('Unsupported wallet provider.');
+        }
 
-            $provider = collect($providers)->firstWhere(
-                'providerCode',
-                $providerCode
+        $currency = $this->walletSwitchCurrency($storeId, $currency);
+        // Only Stripe has a wallet integration; any other provider is never connected.
+        $stripe = $providerCode === 'stripe'
+            ? $this->stripeWalletStatus($storeId, $methodCode, $currency)
+            : ['connected' => false];
+
+        if (!$stripe['connected']) {
+            throw new RuntimeException(
+                'Connect this provider before enabling it.'
             );
+        }
 
-            if (!$provider) {
-                throw new RuntimeException('Unsupported wallet provider.');
-            }
+        if (!$stripe['eligible']) {
+            throw new RuntimeException(
+                'This provider has not passed the required wallet eligibility checks for '
+                . $currency . ' (' . ($stripe['eligibilityReason'] ?? 'wallet_eligibility_unverified') . ').'
+            );
+        }
 
-            if (!$provider['isConnected']) {
-                throw new RuntimeException(
-                    'Connect this provider before enabling it.'
-                );
-            }
+        $this->saveWalletPreference($storeId, $methodCode, $currency, true);
 
-            if (!$provider['isAvailable']) {
-                throw new RuntimeException(
-                    'This provider has not passed the required wallet eligibility checks.'
-                );
-            }
-
-            $record = StorePaymentMethodProvider::forStore($storeId)
-                ->where('method_code', $methodCode)
-                ->where('provider_code', $providerCode)
-                ->lockForUpdate()
-                ->first();
-
-            if (!$record) {
-                // No provider row was ever created for wallets: the first
-                // enable creates it once the provider passed the checks above.
-                $record = new StorePaymentMethodProvider([
-                    'store_id' => $storeId,
-                    'method_code' => $methodCode,
-                    'provider_code' => $providerCode,
-                ]);
-            }
-
-            $record->is_enabled = true;
-            $record->is_available = true;
-            $record->save();
-
-            return $record->fresh();
-        });
+        return $this->walletProviderResult($storeId, $methodCode, $providerCode, $currency);
     }
 
+    /**
+     * Turns the wallet off for one currency (default: the store's default
+     * currency) only, in that currency's Stripe settings. Never blocked by
+     * eligibility. Other currencies are unchanged.
+     *
+     * @return array the provider's state for that currency (getWalletProviders())
+     */
     public function disableWalletProvider(
         int $storeId,
         string $methodCode,
-        string $providerCode
-    ): StorePaymentMethodProvider {
+        string $providerCode,
+        ?string $currency = null
+    ): array {
+        try {
+            $supported = in_array($providerCode, $this->walletProviderCodes($methodCode), true);
+        } catch (RuntimeException) {
+            $supported = false;
+        }
+        if (!$supported || $providerCode !== 'stripe') {
+            throw new RuntimeException('Wallet provider record not found.');
+        }
+
+        $currency = $this->walletSwitchCurrency($storeId, $currency);
+        // The connection is checked with Stripe before the save, so the
+        // save does not schedule a second check (refreshForDashboard()).
+        $this->stripeWalletStatus($storeId, $methodCode, $currency);
+        $this->saveWalletPreference($storeId, $methodCode, $currency, false);
+
+        return $this->walletProviderResult($storeId, $methodCode, $providerCode, $currency);
+    }
+
+    /**
+     * One wallet switch in one currency's Stripe settings
+     * (saveCurrencyConfiguration(), as PUT stripe/configuration); every
+     * other setting and currency is kept.
+     */
+    private function saveWalletPreference(int $storeId, string $methodCode, string $currency, bool $enabled): void
+    {
+        $this->saveCurrencyConfiguration($storeId, 'stripe', $currency, [
+            'payment_methods' => [$methodCode => $enabled],
+        ]);
+    }
+
+    private function walletProviderResult(int $storeId, string $methodCode, string $providerCode, string $currency): array
+    {
         $record = StorePaymentMethodProvider::forStore($storeId)
             ->where('method_code', $methodCode)
             ->where('provider_code', $providerCode)
             ->first();
 
-        if (!$record) {
-            throw new RuntimeException('Wallet provider record not found.');
-        }
-
-        $record->is_enabled = false;
-        $record->save();
-
-        return $record->fresh();
+        return ['methodCode' => $methodCode]
+            + $this->walletProviderStatus($storeId, $methodCode, $providerCode, $currency, $record);
     }
 
     public function connectStripeAccount(

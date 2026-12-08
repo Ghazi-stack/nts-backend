@@ -146,10 +146,21 @@ class StripePaymentSettingsResolver
         // Apple Pay and Google Pay: switched on in the settings AND verified
         // usable on the charging account for the storefront domain.
         $wallets = [];
+        // The same rule with the switch taken as on: whether the account and
+        // domain would serve the wallet (wallet provider enable).
+        $walletEligibility = [];
         foreach (StripeWalletEligibilityService::WALLETS as $walletKey => $walletCode) {
             $wallets[$walletKey] = StripeWalletEligibilityService::availability(
                 $walletKey,
                 (bool) ($paymentMethods[$walletCode] ?? false),
+                $platformMode,
+                $connection['accountStatus'] ?? null,
+                $storefrontDomain,
+                $paymentMethodConfigurationId
+            );
+            $walletEligibility[$walletKey] = StripeWalletEligibilityService::availability(
+                $walletKey,
+                true,
                 $platformMode,
                 $connection['accountStatus'] ?? null,
                 $storefrontDomain,
@@ -206,6 +217,10 @@ class StripePaymentSettingsResolver
                 'googlePay' => $wallets['googlePay']['available'],
                 'googlePayUnavailableReason' => $wallets['googlePay']['reason'],
             ],
+            // Account and domain eligibility of each wallet whatever its
+            // settings switch ({available, reason}); effective above is what
+            // checkout applies.
+            'walletEligibility' => $walletEligibility,
             'settings' => [
                 'transactionType' => $transactionType,
                 'testMode' => !$livemode,

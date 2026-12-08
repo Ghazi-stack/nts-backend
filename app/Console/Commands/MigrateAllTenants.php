@@ -96,6 +96,7 @@ class MigrateAllTenants extends Command
                 $this->ensureDefaultCurrency($store);
                 $this->ensureDefaultUrlSettings($store);
                 $this->ensureDefaultMiscellaneousSettings($store);
+                $this->pruneExcludedPaymentMethods($store);
 
                 Log::info('Tenant migrations completed', [
                     'store_id' => $store->id,
@@ -187,6 +188,49 @@ class MigrateAllTenants extends Command
         } catch (Throwable $e) {
             report($e);
             $this->warn("Default URL settings check failed for store ID {$store->id}: {$e->getMessage()}");
+        }
+    }
+
+    /**
+     * Removes the untouched default rows of payment methods excluded from the
+     * defaults (config payment_methods.excludedDefaults, e.g. PayPal), with
+     * the same rules as tenants:prune-excluded-payment-methods: a row a
+     * merchant enabled, configured or restricted is kept and reported.
+     * Repeatable; not fatal (rerun
+     * `php artisan tenants:prune-excluded-payment-methods --store-hash=<hash>`).
+     */
+    private function pruneExcludedPaymentMethods(object $store): void
+    {
+        $legacyStoreId = (int) ($store->legacy_store_id ?? 0);
+        if ($legacyStoreId < 1 || \Database\Seeders\PaymentMethodsSeeder::excludedCodes() === []) {
+            return;
+        }
+
+        try {
+            if (!\Illuminate\Support\Facades\Schema::connection('tenant')->hasTable('store_payment_methods')) {
+                return;
+            }
+
+            $result = \Database\Seeders\PaymentMethodsSeeder::pruneExcludedDefaults($legacyStoreId);
+            $removed = count($result['removed']);
+            $kept = count($result['kept']);
+
+            if ($removed > 0) {
+                $this->info("Excluded default payment methods removed for store ID {$store->id}: {$removed}.");
+            }
+            if ($kept > 0) {
+                $this->warn("Merchant-configured excluded payment methods kept for store ID {$store->id}: {$kept}.");
+            }
+            if ($removed > 0 || $kept > 0) {
+                Log::info('Excluded default payment methods pruned', [
+                    'store_id' => $store->id,
+                    'removed' => $result['removed'],
+                    'kept' => $result['kept'],
+                ]);
+            }
+        } catch (Throwable $e) {
+            report($e);
+            $this->warn("Excluded payment method cleanup failed for store ID {$store->id}: {$e->getMessage()}");
         }
     }
 

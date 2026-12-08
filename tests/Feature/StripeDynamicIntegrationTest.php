@@ -567,9 +567,11 @@ class StripeDynamicIntegrationTest extends TestCase
         ], 'acct_gb'))->assertOk();
         $this->assertSame([3, 0], [$jobs('GBP', 'sandbox'), $jobs('EUR', 'live')]);
 
-        // Settings saved for the currency right away: checked again.
+        // Settings saved for the currency right away: checked again, now
+        // before the response (no check is left for after it).
         $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk();
-        $this->assertSame([4, 0], [$jobs('GBP', 'sandbox'), $jobs('EUR', 'live')]);
+        $this->assertSame([3, 0], [$jobs('GBP', 'sandbox'), $jobs('EUR', 'live')]);
+        $this->assertContains('/v1/accounts/acct_gb', array_column($this->stripeApi->requests, 'path'));
     }
 
     /**
@@ -700,49 +702,130 @@ class StripeDynamicIntegrationTest extends TestCase
     }
 
     /**
-     * PUT and GET stripe/configuration: every call schedules a full check of
-     * the currency's connection after the response, changed or not and
-     * however often (never throttled away); nothing is asked from Stripe
-     * while the request runs; each connection is checked in its own
-     * environment.
+     * PUT and GET stripe/configuration: every call checks the currency's
+     * connection with Stripe in full before its response is built, changed
+     * or not and however often (never throttled away), once per request,
+     * each connection in its own environment. Nothing is left for after the
+     * response.
      */
-    public function test_saving_stripe_settings_schedules_the_eligibility_check_the_change_needs(): void
+    public function test_stripe_settings_check_the_currency_connection_before_the_response(): void
     {
         DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update(['base_url' => 'https://shop.example.test']);
         $fresh = fn (string $currency) => $this->chargeable($currency) + ['linkPayments' => 'active', 'verifiedAt' => now()->toIso8601String()];
         $this->connect('GBP', 'acct_gb', status: $fresh('GBP'));
         $this->connect('EUR', 'acct_eu_live', true, $fresh('EUR'));
         \Illuminate\Support\Facades\Bus::fake([\App\Jobs\RefreshStripeWalletEligibility::class]);
-        $jobs = fn (string $currency, string $environment, ?bool $onlyIfStale = null) => \Illuminate\Support\Facades\Bus::dispatchedAfterResponse(
-            \App\Jobs\RefreshStripeWalletEligibility::class,
-            fn ($job) => $job->storeId === self::STORE_ID && $job->currency === $currency
-                && $job->stripeAccountId === ($currency === 'EUR' ? 'acct_eu_live' : 'acct_gb') && $job->environment === $environment
-                && ($onlyIfStale === null || $job->onlyIfStale === $onlyIfStale)
-        )->count();
+        $accountReads = function (string $accountId, string $secret) {
+            $reads = 0;
+            foreach ($this->stripeApi->requests as $i => $request) {
+                if ($request['path'] === '/v1/accounts/' . $accountId) {
+                    $this->assertSame('Bearer ' . $secret, $this->stripeApi->authorizationFor($i));
+                    $reads++;
+                }
+            }
+
+            return $reads;
+        };
+        $call = function (array $body, string $method = 'update') use ($accountReads) {
+            $this->stripeApi->requests = [];
+            $this->saveSettings($body, $method)->assertOk();
+
+            return [$accountReads('acct_gb', 'sk_test_connect_platform'), $accountReads('acct_eu_live', 'sk_live_connect_platform')];
+        };
 
         // Nothing that decides eligibility changed, and it is fresh: still a
         // full check (the merchant may have changed something in Stripe),
-        // for the sandbox connection only, after the response.
-        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'ACME STORE']])->assertOk();
-        $this->assertSame([1, 0], [$jobs('GBP', 'sandbox', false), $jobs('EUR', 'live')]);
-
+        // once, for the sandbox connection only.
+        $this->assertSame([1, 0], $call(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'ACME STORE']]));
         // Google Pay switched on, and saved again seconds later: each save checks.
-        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk();
-        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'ACME SHOP']])->assertOk();
-        $this->assertSame(3, $jobs('GBP', 'sandbox', false));
-        $this->assertSame([], $this->stripeApi->requests);
+        $this->assertSame([1, 0], $call(['currency' => 'GBP', 'configuration' => ['paymentMethods' => ['googlePay' => true]]]));
+        $this->assertSame([1, 0], $call(['currency' => 'GBP', 'configuration' => ['statementDescriptor' => 'ACME SHOP']]));
+        // Opening the settings (GET) checks too, every time.
+        $this->assertSame([1, 0], $call(['currency' => 'GBP'], 'show'));
+        $this->assertSame([1, 0], $call(['currency' => 'GBP'], 'show'));
+        // The live currency checks the live connection with the live key only.
+        $this->assertSame([0, 1], $call(['currency' => 'EUR', 'configuration' => ['paymentMethods' => ['googlePay' => true]]]));
+        $this->assertSame([0, 1], $call(['currency' => 'EUR'], 'show'));
 
-        // Opening the settings (GET) checks too, every time, for the
-        // requested currency's own connection.
-        $this->saveSettings(['currency' => 'GBP'], 'show')->assertOk();
-        $this->assertSame(4, $jobs('GBP', 'sandbox', false));
-        $this->saveSettings(['currency' => 'GBP'], 'show')->assertOk();
-        $this->assertSame(5, $jobs('GBP', 'sandbox', false));
+        // Never a second full check after the response. (Parts this fake
+        // Stripe could not serve are retried later as stale-only checks,
+        // throttled, as any failed part is.)
+        $this->assertCount(0, \Illuminate\Support\Facades\Bus::dispatchedAfterResponse(
+            \App\Jobs\RefreshStripeWalletEligibility::class,
+            fn ($job) => $job->onlyIfStale === false
+        ));
+    }
 
-        // The live currency checks the live connection only.
-        $this->saveSettings(['currency' => 'EUR', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk();
-        $this->assertSame([1, 5], [$jobs('EUR', 'live', false), $jobs('GBP', 'sandbox', false)]);
-        $this->assertSame([], $this->stripeApi->requests);
+    /**
+     * GET returns the result of the check it just ran; PUT saves first, then
+     * checks the saved currency's account, then answers with the effective
+     * settings of both.
+     */
+    public function test_stripe_settings_answer_with_the_refreshed_eligibility(): void
+    {
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update(['base_url' => 'https://shop.example.test']);
+        $this->connect('GBP', 'acct_gb', status: $this->chargeable('GBP') + ['verifiedAt' => now()->toIso8601String()]);
+        $domain = fn (string $applePay, string $googlePay) => ['object' => 'list', 'has_more' => false, 'url' => '/v1/payment_method_domains', 'data' => [[
+            'id' => 'pmd_shop', 'object' => 'payment_method_domain', 'domain_name' => 'shop.example.test', 'enabled' => true,
+            'apple_pay' => ['status' => $applePay], 'google_pay' => ['status' => $googlePay], 'link' => ['status' => 'active'],
+            'livemode' => false, 'created' => 1,
+        ]]];
+        $this->stripeApi
+            ->on('GET', '/v1/accounts/acct_gb', $this->accountPayload('acct_gb', 'GB', true))
+            ->on('GET', '/v1/country_specs/GB', ['id' => 'GB', 'object' => 'country_spec', 'supported_payment_currencies' => ['gbp']])
+            ->on('GET', '/v1/payment_method_domains', $domain('inactive', 'active'));
+
+        // PUT: saved, checked, answered with the fresh result (never verified before).
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethods' => ['googlePay' => true, 'applePay' => true]]])
+            ->assertOk()
+            ->assertJsonPath('data.resolvedSettings.settings.paymentMethods.googlePay', true)
+            ->assertJsonPath('data.resolvedSettings.effective.googlePay', true)
+            ->assertJsonPath('data.resolvedSettings.effective.applePay', false)
+            ->assertJsonPath('data.resolvedSettings.effective.applePayUnavailableReason', 'payment_method_domain_inactive')
+            ->assertJsonPath('data.storefrontAvailability.paymentOptions.googlePay', true);
+
+        // Stripe now reports Apple Pay active: the next GET shows it at once.
+        $this->stripeApi->on('GET', '/v1/payment_method_domains', $domain('active', 'active'));
+        $this->saveSettings(['currency' => 'GBP'], 'show')
+            ->assertOk()
+            ->assertJsonPath('data.resolvedSettings.effective.applePay', true)
+            ->assertJsonPath('data.resolvedSettings.effective.applePayUnavailableReason', null)
+            ->assertJsonPath('data.storefrontAvailability.paymentOptions.applePay', true);
+        // The merchant's preferences are what was saved.
+        $saved = StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first()->configuration['payment_methods'];
+        $this->assertSame([true, true], [$saved['apple_pay'], $saved['google_pay']]);
+    }
+
+    /**
+     * Stripe cannot be read: GET and PUT still answer (from the last verified
+     * result), the saved settings are intact, and the failure is recorded so
+     * the next read retries it.
+     */
+    public function test_stripe_settings_survive_a_failed_check(): void
+    {
+        DB::connection('central')->table('stores')->where('store_hash', self::STORE_HASH)->update(['base_url' => 'https://shop.example.test']);
+        $this->connect('GBP', 'acct_gb', status: $this->chargeable('GBP') + ['verifiedAt' => now()->toIso8601String()]);
+        $this->stripeApi
+            ->on('GET', '/v1/accounts/acct_gb', ['error' => ['message' => 'Stripe is unavailable', 'type' => 'api_error']], 500)
+            ->on('GET', '/v1/payment_method_domains', ['error' => ['message' => 'Stripe is unavailable', 'type' => 'api_error']], 500);
+        $row = fn () => StoreStripeCurrencyConnection::forStore(self::STORE_ID)->forCurrency('GBP')->first();
+
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethods' => ['googlePay' => true], 'statementDescriptor' => 'ACME STORE']])
+            ->assertOk()
+            ->assertJsonPath('data.resolvedSettings.settings.paymentMethods.googlePay', true)
+            ->assertJsonPath('data.resolvedSettings.settings.statementDescriptor', 'ACME STORE')
+            ->assertJsonPath('data.resolvedSettings.effective.card', true)
+            ->assertJsonPath('data.resolvedSettings.effective.googlePay', false);
+        $saved = $row()->configuration;
+        $this->assertTrue($saved['payment_methods']['google_pay']);
+        $this->assertSame('ACME STORE', $saved['statement_descriptor']);
+        // The last verified account result is kept; the failed part is retried later.
+        $this->assertTrue($row()->account_status['chargesEnabled']);
+        $this->assertArrayHasKey('account', $row()->account_status['refreshFailures'] ?? []);
+
+        $this->saveSettings(['currency' => 'GBP'], 'show')->assertOk()
+            ->assertJsonPath('data.resolvedSettings.settings.statementDescriptor', 'ACME STORE');
+        $this->assertSame($saved, $row()->configuration);
     }
 
     /**
@@ -829,11 +912,10 @@ class StripeDynamicIntegrationTest extends TestCase
                 'livemode' => false, 'created' => 1,
             ]]]);
 
-        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk();
-        // The response is complete before Stripe is asked anything.
-        $this->assertSame([], $this->stripeApi->requests);
-
-        $this->app->terminate();
+        // Checked once the save is committed, before the response, which
+        // already shows the result.
+        $this->saveSettings(['currency' => 'GBP', 'configuration' => ['paymentMethods' => ['googlePay' => true]]])->assertOk()
+            ->assertJsonPath('data.resolvedSettings.effective.googlePay', true);
 
         $requests = $this->stripeApi->requests;
         $this->assertContains('/v1/payment_method_domains', array_column($requests, 'path'));

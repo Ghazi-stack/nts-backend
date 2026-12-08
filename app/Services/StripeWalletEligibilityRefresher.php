@@ -217,6 +217,22 @@ class StripeWalletEligibilityRefresher
         }
 
         try {
+            // Already checked with Stripe in this request, or checked
+            // before its response (refreshForDashboard()): no second check.
+            if (request()->attributes->get('stripeEligibilityCheckFollows')) {
+                return false;
+            }
+            $scope = self::scope(
+                $storeId,
+                strtoupper($currency),
+                (string) $connection->stripe_account_id,
+                $connection->livemode ? 'live' : 'sandbox',
+                StripeWalletEligibilityService::storefrontDomain($storeId)
+            );
+            if (isset(((array) request()->attributes->get('stripeEligibilityRefreshed', []))[$scope])) {
+                return false;
+            }
+
             return $this->schedule($storeId, $currency, [
                 'stripeAccountId' => $connection->stripe_account_id,
                 'environment' => $connection->livemode ? 'live' : 'sandbox',
@@ -250,6 +266,66 @@ class StripeWalletEligibilityRefresher
             return $this->schedule($storeId, $currency, $connection, true);
         } catch (Throwable $exception) {
             Log::warning('Stripe eligibility check could not be scheduled for the dashboard.', [
+                'store_id' => $storeId,
+                'currency' => $currency,
+                'exception_type' => get_class($exception),
+            ]);
+
+            return false;
+        }
+    }
+
+    /**
+     * The current request checks the saved connection itself before its
+     * response (PUT stripe/configuration): a save in it schedules no check
+     * after the response.
+     */
+    public static function checkFollowsInThisRequest(): void
+    {
+        request()->attributes->set('stripeEligibilityCheckFollows', true);
+    }
+
+    /**
+     * Dashboard actions that decide on the result (GET and PUT
+     * stripe/configuration, wallet provider listing, enable and disable): a full check of the currency's connection now,
+     * before the response, so they use the current account and domain
+     * status rather than the last scheduled one. Once per connection per
+     * request (several services may ask). Read-only against Stripe; a part
+     * Stripe could not read keeps its last verified result (refresh()).
+     * Merchant settings are never changed. Platform mode and legacy
+     * store-wide accounts have no currency connection to record. Never
+     * fails the caller.
+     *
+     * @return bool whether a check ran in this call
+     */
+    public function refreshForDashboard(int $storeId, ?string $currency, ?array $connection): bool
+    {
+        if ($currency === null || !is_array($connection) || !empty($connection['legacy'])
+            || empty($connection['isConnected'])) {
+            return false;
+        }
+        $accountId = (string) ($connection['stripeAccountId'] ?? '');
+        $environment = (string) ($connection['environment'] ?? '');
+        if ($accountId === '' || !in_array($environment, ['sandbox', 'live'], true)) {
+            return false;
+        }
+
+        try {
+            $currency = strtoupper($currency);
+            $scope = self::scope($storeId, $currency, $accountId, $environment, StripeWalletEligibilityService::storefrontDomain($storeId));
+            $attributes = request()->attributes;
+            $done = (array) $attributes->get('stripeEligibilityRefreshed', []);
+            if (isset($done[$scope])) {
+                return false;
+            }
+            $done[$scope] = true;
+            $attributes->set('stripeEligibilityRefreshed', $done);
+
+            $this->refresh($storeId, $currency, $accountId, $environment, false);
+
+            return true;
+        } catch (Throwable $exception) {
+            Log::warning('Stripe eligibility could not be refreshed for the dashboard.', [
                 'store_id' => $storeId,
                 'currency' => $currency,
                 'exception_type' => get_class($exception),

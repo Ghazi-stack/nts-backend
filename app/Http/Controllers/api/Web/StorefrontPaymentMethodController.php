@@ -408,21 +408,12 @@ class StorefrontPaymentMethodController extends Controller
             // StripePaymentSettingsResolver: switched on in the Stripe
             // settings AND verified usable on the charging account for the
             // storefront domain (StripeWalletEligibilityService).
+            // The merchant's preference is that currency's Stripe setting
+            // (paymentMethods.applePay / googlePay, saved by PUT
+            // stripe/configuration and the wallet provider endpoints); a
+            // store-wide provider record never overrides it.
             $available = (bool) ($effective[$optionName] ?? false);
             $reason = $available ? null : ($effective[$optionName . 'UnavailableReason'] ?? 'wallet_disabled_in_settings');
-
-            // A Stripe provider selection the merchant switched off for this
-            // wallet (Payment settings > wallet providers) still hides it.
-            if ($available) {
-                $stripeProvider = StorePaymentMethodProvider::forStore($storeId)
-                    ->where('method_code', $walletCode)
-                    ->where('provider_code', 'stripe')
-                    ->first();
-                if ($stripeProvider && !$stripeProvider->is_enabled) {
-                    $available = false;
-                    $reason = 'wallet_provider_disabled';
-                }
-            }
             $walletAvailable[$optionName] = $available;
             $optionReasons[$optionName] = $reason;
         }

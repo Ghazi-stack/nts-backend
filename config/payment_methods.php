@@ -32,6 +32,23 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Methods Temporarily Excluded From The Defaults
+    |--------------------------------------------------------------------------
+    |
+    | PaymentMethodsSeeder (store provisioning, tenants:seed-payment-methods)
+    | never creates these for a store. Their code, catalog entry and any
+    | merchant-configured records stay; tenants:prune-excluded-payment-methods
+    | removes only rows still exactly as the seeder created them. Remove a
+    | code from this list to offer it as a default again.
+    |
+    */
+
+    'excludedDefaults' => [
+        'paypal',
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Supported Payment Providers
     |--------------------------------------------------------------------------
     */

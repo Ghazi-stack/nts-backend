@@ -415,7 +415,7 @@ class PaymentSettingsController extends Controller
             return response()->json([
                 'status' => true,
                 'message' => 'Payment catalog retrieved successfully.',
-                'data' => $this->paymentSettings->getCatalog(),
+                'data' => $this->paymentSettings->getDashboardCatalog(),
             ]);
         } catch (Throwable $e) {
             report($e);
@@ -432,7 +432,9 @@ class PaymentSettingsController extends Controller
      */
     public function setup(string $methodCode)
     {
-        $definition = $this->paymentSettings->getCatalogMethod($methodCode);
+        $definition = $this->paymentSettings->isExcludedMethod($methodCode)
+            ? null
+            : $this->paymentSettings->getCatalogMethod($methodCode);
 
         if (!$definition) {
             return response()->json([
@@ -451,12 +453,24 @@ class PaymentSettingsController extends Controller
     /**
      * GET /payment-settings/{methodCode}/providers
      */
-    public function providers(string $methodCode)
+    /**
+     * GET /payment-settings/{methodCode}/providers?currency=PKR
+     *
+     * Wallet providers for one currency (default: the store's default
+     * currency), resolved as GET /payment-settings/stripe/configuration.
+     */
+    public function providers(Request $request, string $methodCode)
     {
+        $validator = $this->walletCurrencyValidator($request);
+        if ($validator->fails()) {
+            return $this->validationErrorResponse($validator);
+        }
+
         try {
             $providers = $this->paymentSettings->getWalletProviders(
                 $this->getStoreId(),
-                $methodCode
+                $methodCode,
+                $this->walletCurrency($request)
             );
 
             return response()->json([
@@ -496,7 +510,7 @@ class PaymentSettingsController extends Controller
         $currency = $currency !== null ? strtoupper(trim($currency)) : null;
 
         try {
-            $method = $this->paymentSettings->getMethod(
+            $method = $this->dashboardMethod(
                 $this->getStoreId(),
                 $methodCode
             );
@@ -598,7 +612,7 @@ class PaymentSettingsController extends Controller
     {
         $storeId = $this->getStoreId();
 
-        $method = $this->paymentSettings->getMethod(
+        $method = $this->dashboardMethod(
             $storeId,
             $methodCode
         );
@@ -737,6 +751,13 @@ class PaymentSettingsController extends Controller
         $currency = $request->input('currency');
         $currency = $currency !== null ? strtoupper(trim($currency)) : null;
 
+        if ($this->paymentSettings->isExcludedMethod($methodCode)) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Payment method not found.',
+            ], 404);
+        }
+
         try {
             $method = $currency !== null
                 ? $this->paymentSettings->enableCurrency(
@@ -817,7 +838,7 @@ class PaymentSettingsController extends Controller
         try {
             $storeId = $this->getStoreId();
 
-            $method = $this->paymentSettings->getMethod(
+            $method = $this->dashboardMethod(
                 $storeId,
                 $methodCode
             );
@@ -864,30 +885,65 @@ class PaymentSettingsController extends Controller
     }
 
     /**
-     * PATCH /payment-settings/{methodCode}/providers/{providerCode}/enable
+     * A method shown in the dashboard: methods excluded from the defaults
+     * (config payment_methods.excludedDefaults, e.g. PayPal) are not, even
+     * where a merchant-configured row was kept.
+     */
+    private function dashboardMethod(int $storeId, string $methodCode)
+    {
+        return $this->paymentSettings->isExcludedMethod($methodCode)
+            ? null
+            : $this->paymentSettings->getMethod($storeId, $methodCode);
+    }
+
+    /** The optional ?currency (query or body) of the wallet provider endpoints. */
+    private function walletCurrencyValidator(Request $request)
+    {
+        return Validator::make(
+            ['currency' => $request->query('currency', $request->input('currency'))],
+            ['currency' => ['nullable', 'string', 'size:3', 'alpha']]
+        );
+    }
+
+    private function walletCurrency(Request $request): ?string
+    {
+        $currency = $request->query('currency', $request->input('currency'));
+
+        return is_string($currency) && trim($currency) !== '' ? strtoupper(trim($currency)) : null;
+    }
+
+    /**
+     * PATCH /payment-settings/{methodCode}/providers/{providerCode}/enable?currency=PKR
+     *
+     * Checked for the given currency (default: the store's default
+     * currency) with the same resolution as the provider listing.
      */
     public function enableProvider(
+        Request $request,
         string $methodCode,
         string $providerCode
     ) {
+        $validator = $this->walletCurrencyValidator($request);
+        if ($validator->fails()) {
+            return $this->validationErrorResponse($validator);
+        }
+
         try {
             $provider = $this->paymentSettings->enableWalletProvider(
                 $this->getStoreId(),
                 $methodCode,
-                $providerCode
+                $providerCode,
+                $this->walletCurrency($request)
             );
 
             return response()->json([
                 'status' => true,
                 'message' => 'Wallet provider enabled successfully.',
-                'data' => [
-                    'methodCode' => $provider->method_code,
-                    'providerCode' => $provider->provider_code,
-                    'isEnabled' => (bool) $provider->is_enabled,
-                    'isAvailable' => (bool) $provider->is_available,
-                ],
+                // methodCode, then the provider's state for the currency
+                // (as GET /payment-settings/{methodCode}/providers).
+                'data' => $provider,
             ]);
-        } catch (RuntimeException $e) {
+        } catch (RuntimeException|\InvalidArgumentException $e) {
             return response()->json([
                 'status' => false,
                 'message' => $e->getMessage(),
@@ -903,29 +959,39 @@ class PaymentSettingsController extends Controller
     }
 
     /**
-     * PATCH /payment-settings/{methodCode}/providers/{providerCode}/disable
+     * PATCH /payment-settings/{methodCode}/providers/{providerCode}/disable?currency=PKR
+     *
+     * Turns the wallet off for that currency only (default: the store's
+     * default currency), in its Stripe settings.
      */
     public function disableProvider(
+        Request $request,
         string $methodCode,
         string $providerCode
     ) {
+        $validator = $this->walletCurrencyValidator($request);
+        if ($validator->fails()) {
+            return $this->validationErrorResponse($validator);
+        }
+
         try {
             $provider = $this->paymentSettings->disableWalletProvider(
                 $this->getStoreId(),
                 $methodCode,
-                $providerCode
+                $providerCode,
+                $this->walletCurrency($request)
             );
 
             return response()->json([
                 'status' => true,
                 'message' => 'Wallet provider disabled successfully.',
-                'data' => [
-                    'methodCode' => $provider->method_code,
-                    'providerCode' => $provider->provider_code,
-                    'isEnabled' => (bool) $provider->is_enabled,
-                    'isAvailable' => (bool) $provider->is_available,
-                ],
+                'data' => $provider,
             ]);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json([
+                'status' => false,
+                'message' => $e->getMessage(),
+            ], 422);
         } catch (RuntimeException $e) {
             return response()->json([
                 'status' => false,
