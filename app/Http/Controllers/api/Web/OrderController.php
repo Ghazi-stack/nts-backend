@@ -7287,11 +7287,14 @@ class OrderController extends Controller
     }
 
     /** Coupon lines (order-currency catalog unit prices) for this store's products. */
-    private function couponLinesFor(int $storeId, array $products, float $exchangeRate, int $decimals): array
+    private function couponLinesFor(int $storeId, array $products, float $exchangeRate, int $decimals, ?\Illuminate\Support\Collection $catalog = null): array
     {
         $lines = [];
         foreach ($products as $item) {
-            $product = Product::where('store_id', $storeId)->find((int) ($item['product_id'] ?? $item['productId'] ?? 0));
+            $productId = (int) ($item['product_id'] ?? $item['productId'] ?? 0);
+            $product = $catalog !== null
+                ? $catalog->get($productId)
+                : Product::where('store_id', $storeId)->find($productId);
             if ($product) {
                 $lines[] = [
                     'product_id' => $product->id,
@@ -7308,7 +7311,7 @@ class OrderController extends Controller
     * $merchandiseDiscount (base currency) is split across the destinations
     * in proportion to their merchandise subtotals.
     */
-   private function resolveMultiDestinationQuotes(int $storeId, string $currency, array $destinations, float $merchandiseDiscount = 0.0): array
+   private function resolveMultiDestinationQuotes(int $storeId, string $currency, array $destinations, float $merchandiseDiscount = 0.0, bool $onlySelectedMethods = false): array
    {
        $resolved = [];
        $rates = [];
@@ -7327,58 +7330,73 @@ class OrderController extends Controller
        }
        $allSubtotals = array_sum($subtotals);
 
-       foreach ($destinations as $destinationIndex => $destinationRow) {
-           $shippingData = $destinationRow['shippingData'] ?? [];
-           if (!is_array($shippingData)) $shippingData = [];
-           $to = $destinationRow['destination']
-               ?? data_get($shippingData, 'destination')
-               ?? [
-                   'country_code' => $destinationRow['countryCode'] ?? (strlen((string) ($destinationRow['country'] ?? '')) === 2 ? $destinationRow['country'] : null),
-                   'state' => $destinationRow['state'] ?? null,
-                   'city' => $destinationRow['city'] ?? null,
-                   'postal_code' => $destinationRow['zip'] ?? null,
-               ];
-           if (!is_array($to)) $to = [];
+       // One quote scope: store shipping settings are read once for all destinations.
+       $quoteService->withinQuote(function () use ($destinations, $quoteService, $storeId, $currency, $allSubtotals, $merchandiseDiscount, $subtotals, $onlySelectedMethods, &$resolved, &$rates) {
+           foreach ($destinations as $destinationIndex => $destinationRow) {
+               $shippingData = $destinationRow['shippingData'] ?? [];
+               if (!is_array($shippingData)) $shippingData = [];
+               $to = $destinationRow['destination']
+                   ?? data_get($shippingData, 'destination')
+                   ?? [
+                       'country_code' => $destinationRow['countryCode'] ?? (strlen((string) ($destinationRow['country'] ?? '')) === 2 ? $destinationRow['country'] : null),
+                       'state' => $destinationRow['state'] ?? null,
+                       'city' => $destinationRow['city'] ?? null,
+                       'postal_code' => $destinationRow['zip'] ?? null,
+                   ];
+               if (!is_array($to)) $to = [];
 
-           $methodId = $destinationRow['methodId']
-               ?? $destinationRow['method_id']
-               ?? data_get($shippingData, 'methodId')
-               ?? data_get($shippingData, 'method_id')
-               ?? (is_numeric($destinationRow['shippingMethod'] ?? null) ? $destinationRow['shippingMethod'] : null);
-           $serviceType = $destinationRow['serviceType']
-               ?? $destinationRow['service_type']
-               ?? data_get($shippingData, 'serviceType')
-               ?? data_get($shippingData, 'service_type');
+               $methodId = $destinationRow['methodId']
+                   ?? $destinationRow['method_id']
+                   ?? data_get($shippingData, 'methodId')
+                   ?? data_get($shippingData, 'method_id')
+                   ?? (is_numeric($destinationRow['shippingMethod'] ?? null) ? $destinationRow['shippingMethod'] : null);
+               $serviceType = $destinationRow['serviceType']
+                   ?? $destinationRow['service_type']
+                   ?? data_get($shippingData, 'serviceType')
+                   ?? data_get($shippingData, 'service_type');
 
-           try {
-               $rate = $quoteService->quote(
-                   $storeId,
-                   $currency,
-                   $destinationRow['products'] ?? [],
-                   $to,
-                   $methodId,
-                   is_string($serviceType) ? $serviceType : null,
-                   $allSubtotals > 0 ? round($merchandiseDiscount * ($subtotals[$destinationIndex] ?? 0) / $allSubtotals, app(\App\Services\CurrencyPrecision::class)->defaultDecimals($storeId)) : 0.0
-               );
-           } catch (\RuntimeException $e) {
-               throw new \RuntimeException('Destination ' . ($destinationIndex + 1) . ': ' . $e->getMessage());
+               try {
+                   $rate = $quoteService->quote(
+                       $storeId,
+                       $currency,
+                       $destinationRow['products'] ?? [],
+                       $to,
+                       $methodId,
+                       is_string($serviceType) ? $serviceType : null,
+                       $allSubtotals > 0 ? round($merchandiseDiscount * ($subtotals[$destinationIndex] ?? 0) / $allSubtotals, app(\App\Services\CurrencyPrecision::class)->defaultDecimals($storeId)) : 0.0,
+                       $onlySelectedMethods
+                   );
+               } catch (\RuntimeException $e) {
+                   throw new \RuntimeException('Destination ' . ($destinationIndex + 1) . ': ' . $e->getMessage());
+               }
+
+               $destinationRow['destination'] = $to;
+               $destinationRow['methodId'] = (int) $rate['method_id'];
+               $destinationRow['serviceType'] = $rate['service_type'] ?? null;
+               $destinationRow['shippingMethod'] = $rate['display_name'] ?? $rate['service_type'] ?? 'Shipping';
+               $destinationRow['shippingCost'] = (float) $rate['total_charge'];
+               $destinationRow['shippingData'] = $rate;
+               $resolved[] = $destinationRow;
+               $rates[] = $rate;
            }
-
-           $destinationRow['destination'] = $to;
-           $destinationRow['methodId'] = (int) $rate['method_id'];
-           $destinationRow['serviceType'] = $rate['service_type'] ?? null;
-           $destinationRow['shippingMethod'] = $rate['display_name'] ?? $rate['service_type'] ?? 'Shipping';
-           $destinationRow['shippingCost'] = (float) $rate['total_charge'];
-           $destinationRow['shippingData'] = $rate;
-           $resolved[] = $destinationRow;
-           $rates[] = $rate;
-       }
+       });
 
        return [$resolved, $rates];
    }
 
+   /**
+    * POST /api/web/orders/order-calculate: the authoritative total.
+    *
+    * A client manualDiscount is ignored (ECOMAPI-05). A manual discount comes
+    * only from a draft order saved on the server:
+    *  - storefront: the signed-in shopper's current draft (cart context);
+    *  - dashboard staff: the draft named by orderId, in this store, when the
+    *    Bearer token is a valid dashboard (central) token of the store owner
+    *    or of a member with add_order (DashboardStaffAuthorizer).
+    */
    public function calculate(Request $request)
     {
+        $timer = new \App\Support\StageTimer();
         try {
             $validated = $request->validate([
                 'shippingCost'     => 'nullable|numeric',
@@ -7453,6 +7471,18 @@ class OrderController extends Controller
             if (!$storeId) {
                 return response()->json(['status' => false, 'message' => 'Store not selected'], 400);
             }
+
+            $timer->mark('validate');
+
+            // Every requested product of this store, loaded once and reused
+            // for prices, coupon lines and items (was one query per line).
+            $requestedLines = $validated['isMultiAddress']
+                ? collect($validated['destinations'] ?? [])->flatMap(fn ($d) => $d['products'] ?? [])->all()
+                : ($validated['products'] ?? []);
+            $catalog = Product::where('store_id', $storeId)
+                ->whereIn('id', array_values(array_unique(array_map(fn ($line) => (int) $line['product_id'], $requestedLines))))
+                ->get()
+                ->keyBy('id');
 
             // ===== CURRENCY FETCH =====
             $currencyId = $request->input('selectedCurrency.id');
@@ -7532,16 +7562,53 @@ class OrderController extends Controller
             // Coupon discount is calculated by CouponDiscountCalculator once the
             // items and shipping are known (see $couponResult below).
             $coupon = $coupon ?? null;
-            $couponUser = auth('sanctum')->user();
+            $isMulti        = $validated['isMultiAddress'];
 
-            // ECOMAPI-05: same rule as store(): the client's manualDiscount
-            // is ignored; only the shopper's server-side draft supplies one.
-            // The draft stores it in its own currency: converted to the charge
+            // ECOMAPI-05: the client's manualDiscount is ignored; only a draft
+            // saved on the server supplies one. orderId names a draft for
+            // dashboard staff (a shopper's orderId only records the calculation).
+            $staffDraft = null;
+            $requestedOrderId = trim((string) ($validated['orderId'] ?? ''));
+            if ($requestedOrderId !== '') {
+                $staff = app(\App\Services\Auth\DashboardStaffAuthorizer::class)->authorize($request, 'add_order');
+                if ($staff['status'] === \App\Services\Auth\DashboardStaffAuthorizer::FORBIDDEN) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'You do not have permission to calculate this draft order.',
+                    ], 403);
+                }
+                if ($staff['status'] === \App\Services\Auth\DashboardStaffAuthorizer::AUTHORIZED) {
+                    // This store's draft only (stores.legacy_store_id), on the
+                    // tenant connection of the resolved X-Store-Hash.
+                    $staffDraft = Order::query()
+                        ->where('store_id', $storeId)
+                        ->where('is_draft', 1)
+                        ->where('id', (int) $requestedOrderId)
+                        ->first();
+                    if (!$staffDraft) {
+                        return response()->json(['status' => false, 'message' => 'Draft order not found.'], 404);
+                    }
+                }
+            }
+
+            if ($staffDraft) {
+                // The draft's customer is the coupon user, as when that
+                // customer places the draft (never the staff account).
+                $couponUser = $staffDraft->user_id
+                    ? \App\Models\User::query()->where('store_id', $storeId)->find($staffDraft->user_id)
+                    : null;
+                $discountDraft = $staffDraft;
+            } else {
+                $couponUser = auth('sanctum')->user();
+                $discountDraft = $this->trustedDraft((int) $storeId, $couponUser);
+            }
+
+            // Stored in the draft's own currency: converted to the charge
             // currency (and to base for shipping conditions) as place-order does.
-            $draftManualDiscount = $pricing->draftManualDiscount($this->trustedDraft((int) $storeId, $couponUser), $currency);
+            $draftManualDiscount = $pricing->draftManualDiscount($discountDraft, $currency);
             $manualDiscount     = $draftManualDiscount['charge'];
             $manualDiscountBase = $draftManualDiscount['base'];
-            $isMulti        = $validated['isMultiAddress'];
+            $timer->mark('currencyCouponDiscount');
 
             $calculatedTotal = 0;
             $items = [];
@@ -7556,11 +7623,12 @@ class OrderController extends Controller
                         $validated['destinations'],
                         $this->shippingMerchandiseDiscount(
                             $coupon ?? null,
-                            $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces),
+                            $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces, $catalog),
                             ['exchangeRate' => $exchangeRate, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email],
                             (float) $exchangeRate,
                             (float) $manualDiscountBase
-                        )
+                        ),
+                        true
                     );
                     $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
                     $matchedRate = $multiRates;
@@ -7591,7 +7659,7 @@ class OrderController extends Controller
                 // Product subtotal from this store's catalog prices only; it
                 // never depends on a shipping match.
                 foreach ($validated['products'] as $item) {
-                    $product = Product::where('store_id', $storeId)->find($item['product_id']);
+                    $product = $catalog->get((int) $item['product_id']);
                     if (!$product) {
                         return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
                     }
@@ -7626,13 +7694,17 @@ class OrderController extends Controller
 
                     $shippingRateService = app(\App\Services\FedEx\ShippingRateService::class);
 
+                    $timer->mark('productsPackage');
                     $ratesResponse = $shippingRateService->getCheckoutShippingRates(
                         $validated['destination'],
                         $packageInfo,
                         $storeId,
                         null,
-                        $currency->code
+                        $currency->code,
+                        (int) $validated['method_id'],
+                        !empty($validated['service_type']) ? (string) $validated['service_type'] : null
                     );
+                    $timer->mark('shippingRates');
 
                     $rates = $ratesResponse['rates'] ?? [];
 
@@ -7692,7 +7764,7 @@ class OrderController extends Controller
             } else {
                 foreach ($validated['destinations'] as $dest) {
                     foreach ($dest['products'] as $item) {
-                        $product = Product::where('store_id', $storeId)->find($item['product_id']);
+                        $product = $catalog->get((int) $item['product_id']);
                         if (!$product) {
                             return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
                         }
@@ -7733,6 +7805,7 @@ class OrderController extends Controller
                 $calculatedTotal -= $convertedCouponDiscount;
                 $calculatedTotal -= $manualDiscount;   // already in the charge currency
             }
+            $timer->mark('totals');
 
             if ($calculatedTotal < 0) {
                 $calculatedTotal = 0;
@@ -7758,7 +7831,7 @@ class OrderController extends Controller
             // Anyone else's orderId is ignored (no row written).
             $calculationRecorded = false;
             if ($calculationOrderId !== '' && !$placedOrderRecorded
-                && $this->callerOwnsCalculationOrder($request, (int) $storeId, $calculationOrderId)) {
+                && ($staffDraft !== null || $this->callerOwnsCalculationOrder($request, (int) $storeId, $calculationOrderId))) {
                 $calculationRecorded = true;
                 \App\Models\OrderCalculation::create([
                     'order_id'                    => $request->input('orderId'),
@@ -7783,6 +7856,7 @@ class OrderController extends Controller
                 ? (float) $displayCurrency->exchange_rate / $exchangeRate
                 : 1.0;
             $displayDecimals = app(\App\Services\CurrencyConverter::class)->decimals($displayCurrency);
+            $timer->mark('record');
 
             return response()->json([
                 'status' => true,
@@ -7804,7 +7878,7 @@ class OrderController extends Controller
                     // Whether orderId led to an order_calculations row.
                     'calculationRecorded'     => $calculationRecorded,
                 ],
-            ]);
+            ])->header('Server-Timing', $timer->header());
         } catch (\Illuminate\Validation\ValidationException $e) {
             // Invalid input (unknown product, bad quantity, missing currency)
             // is a 422 with its errors, not a server failure.
@@ -9912,7 +9986,10 @@ class OrderController extends Controller
                 $convertedDiscount = $couponResult['discount'];
             }
 
-            $totalAmount = $cartTotal + $shippingCost - $convertedDiscount - $manualDiscount;
+            // The manual discount never exceeds the merchandise left after the
+            // coupon's item discount (as the order-calculate preview caps it).
+            $appliedManualDiscount = round(min(max(0.0, (float) $manualDiscount), max(0.0, $cartTotal - (float) (isset($couponResult) ? ($couponResult['itemDiscount'] ?? 0) : 0))), $lineDecimals);
+            $totalAmount = $cartTotal + $shippingCost - $convertedDiscount - $appliedManualDiscount;
             if ($totalAmount < 0) $totalAmount = 0;
             // Order currency precision; a card charge is capped at the
             // provider's minor unit so the stored total equals the charge.
@@ -10132,7 +10209,7 @@ class OrderController extends Controller
                 'currency_symbol'              => $currencySymbol,
                 'exchange_rate'                => $exchangeRate,
                 'discountAmount'               => $convertedDiscount,
-                'manual_discount'              => $manualDiscount,
+                'manual_discount'              => $appliedManualDiscount,
                 'coupon_code'                  => $couponCode,
                 'is_multi_address'             => false,
                 'user_type'                    => $validated['userType'] ?? null,
@@ -13115,7 +13192,10 @@ class OrderController extends Controller
                     $convertedDiscount = $couponResult['valid'] ? $couponResult['discount'] : 0;
                 }
 
-                $totalAmount = $cartTotal + $shippingCost - $convertedDiscount - $manualDiscount;
+                // The manual discount never exceeds this order's merchandise left
+                // after the coupon's item discount (as the order-calculate preview caps it).
+                $appliedManualDiscount = round(min(max(0.0, (float) $manualDiscount), max(0.0, $cartTotal - (float) (isset($couponResult) ? ($couponResult['itemDiscount'] ?? 0) : 0))), $lineDecimals);
+                $totalAmount = $cartTotal + $shippingCost - $convertedDiscount - $appliedManualDiscount;
                 if ($totalAmount < 0) {
                     $totalAmount = 0;
                 }
@@ -13352,7 +13432,7 @@ class OrderController extends Controller
                     'currency_symbol'              => $currencySymbol,
                     'exchange_rate'                => $exchangeRate,
                     'discountAmount'               => $convertedDiscount,
-                    'manual_discount'              => $manualDiscount,
+                    'manual_discount'              => $appliedManualDiscount,
                     'coupon_code'                  => $couponCode,
                     'user_type'                    => $validated['userType'] ?? null,
                     'billing_address'              => $billingAddressJson,

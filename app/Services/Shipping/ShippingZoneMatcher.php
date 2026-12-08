@@ -31,6 +31,20 @@ class ShippingZoneMatcher
     /**
      * @param int|string|null $storeId tenant store id (current_store_id()); required
      */
+    /** @var array<string, \Illuminate\Support\Collection> */
+    private array $zones = [];
+
+    private bool $rememberZones = false;
+
+    /** Cache active zones (inside one quote scope); off forgets them. */
+    public function rememberZones(bool $remember): void
+    {
+        $this->rememberZones = $remember;
+        if (!$remember) {
+            $this->zones = [];
+        }
+    }
+
     public function match($storeId, ?string $countryCode, ?string $state = null, ?string $postalCode = null): ?ShippingZone
     {
         if ($storeId === null || $storeId === '') {
@@ -45,10 +59,14 @@ class ShippingZoneMatcher
         $state  = CouponDiscountCalculator::normalizeState($state);
         $postal = CouponDiscountCalculator::normalizePostalCode($postalCode);
 
-        $zones = ShippingZone::query()
+        // Active zones of the store: read once per quote scope, else every time.
+        $zones = $this->zones[(string) $storeId] ?? ShippingZone::query()
             ->where('store_id', $storeId)
             ->active()
             ->get();
+        if ($this->rememberZones) {
+            $this->zones[(string) $storeId] = $zones;
+        }
 
         $best    = null;
         $bestKey = null;

@@ -97,6 +97,10 @@ return [
         'client_secret' => env('FEDEX_CLIENT_SECRET'),
         'account_number' => env('FEDEX_ACCOUNT_NUMBER'),
         'api_base_url' => env('FEDEX_API_BASE_URL', 'https://apis-sandbox.fedex.com'),
+        // Seconds a rate or OAuth request may take / may wait to connect.
+        // Checkout waits for the quote, so a stalled FedEx call must end.
+        'rate_timeout' => (int) env('FEDEX_RATE_TIMEOUT', 15),
+        'connect_timeout' => (int) env('FEDEX_CONNECT_TIMEOUT', 5),
     ],
 
 ];

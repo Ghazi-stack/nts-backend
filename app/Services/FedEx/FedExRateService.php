@@ -28,8 +28,12 @@ class FedExRateService
      * STANDARD_OVERNIGHT
      * etc.
      */
-    public function getRates(FedexConfiguration $config, array $shipmentData, ?string $preferredCurrency = null): array
-    {
+    public function getRates(
+        FedexConfiguration $config,
+        array $shipmentData,
+        ?string $preferredCurrency = null,
+        ?array $onlyServices = null
+    ): array {
         $token = $this->authService->getAccessToken($config);
 
         if (!$token) {
@@ -75,6 +79,18 @@ class FedExRateService
             )
         );
 
+        if ($onlyServices !== null) {
+            $wanted = array_map(static fn ($service) => strtoupper(trim((string) $service)), $onlyServices);
+            $enabledServices = array_values(array_intersect($enabledServices, $wanted));
+            if ($enabledServices === []) {
+                return [
+                    'success' => false,
+                    'error'   => 'The requested FedEx service is not enabled.',
+                    'rates'   => [],
+                ];
+            }
+        }
+
         if (empty($enabledServices)) {
             Log::warning('No FedEx services are enabled', [
                 'config_id' => $config->id,
@@ -90,34 +106,33 @@ class FedExRateService
         $allRates = [];
         $errors = [];
 
+        // One request per enabled service (the request pattern proven with
+        // FedEx), sent concurrently: the slowest service, not the sum of
+        // all of them, decides how long a quote takes.
+        $payloads = [];
         foreach ($enabledServices as $serviceType) {
             try {
-                $payload = $this->buildRateRequestPayload(
+                $payloads[$serviceType] = $this->buildRateRequestPayload(
                     $config,
                     $shipmentData,
                     $serviceType,
                     $preferredCurrency
                 );
+            } catch (\Throwable $e) {
+                $this->recordServiceException($config, $shipmentData, $serviceType, $e, $errors);
+            }
+        }
 
-                $logPayload = $payload;
+        $url = rtrim(
+            (string) $config->api_base_url,
+            '/'
+        ) . '/rate/v1/rates/quotes';
 
-                if (isset($logPayload['accountNumber']['value'])) {
-                    $logPayload['accountNumber']['value'] = '***';
-                }
-
-                // Log::info('FedEx Rate API request', [
-                //     'config_id' => $config->id,
-                //     'service' => $serviceType,
-                //     'rate_type' => $rateType,
-                //     'payload' => $logPayload,
-                // ]);
-
-                $url = rtrim(
-                    (string) $config->api_base_url,
-                    '/'
-                ) . '/rate/v1/rates/quotes';
-
-                $response = Http::withToken($token)
+        $responses = $payloads === [] ? [] : Http::pool(function ($pool) use ($payloads, $token, $url) {
+            $requests = [];
+            foreach ($payloads as $serviceType => $payload) {
+                $requests[] = $pool->as((string) $serviceType)
+                    ->withToken($token)
                     ->acceptJson()
                     ->withHeaders([
                         'Content-Type' => 'application/json',
@@ -125,9 +140,23 @@ class FedExRateService
                         'x-customer-transaction-id' =>
                             'rate_' . uniqid('', true),
                     ])
-                    ->timeout(30)
-                    ->connectTimeout(15)
+                    ->timeout(self::timeoutSeconds())
+                    ->connectTimeout(self::connectTimeoutSeconds())
                     ->post($url, $payload);
+            }
+
+            return $requests;
+        });
+
+        foreach ($payloads as $serviceType => $payload) {
+            try {
+                $response = $responses[(string) $serviceType] ?? null;
+                if ($response instanceof \Throwable) {
+                    throw $response;
+                }
+                if (!$response instanceof \Illuminate\Http\Client\Response) {
+                    throw new \RuntimeException('FedEx returned no response.');
+                }
 
                 $responseData = $response->json();
 
@@ -199,25 +228,7 @@ class FedExRateService
                 }
 
             } catch (\Throwable $e) {
-                $errors[] = [
-                    'service' => $serviceType,
-                    'error' => $e->getMessage(),
-                ];
-
-                Log::error('FedEx Rate API exception', [
-                    'config_id' => $config->id,
-                    'service' => $serviceType,
-                    'error' => $e->getMessage(),
-                    'trace' => $e->getTraceAsString(),
-                ]);
-
-                $this->logQuote(
-                    $config,
-                    $shipmentData,
-                    null,
-                    false,
-                    $e->getMessage()
-                );
+                $this->recordServiceException($config, $shipmentData, (string) $serviceType, $e, $errors);
             }
         }
 
@@ -264,6 +275,42 @@ class FedExRateService
             'error' => $errorMessage,
             'rates' => [],
         ];
+    }
+
+    /** Seconds a FedEx rate request may take (FEDEX_RATE_TIMEOUT). */
+    public static function timeoutSeconds(): int
+    {
+        return max(1, (int) config('services.fedex.rate_timeout', 15));
+    }
+
+    /** Seconds to connect to FedEx (FEDEX_CONNECT_TIMEOUT). */
+    public static function connectTimeoutSeconds(): int
+    {
+        return max(1, (int) config('services.fedex.connect_timeout', 5));
+    }
+
+    /** One service failed: logged and recorded, the others are still returned. */
+    private function recordServiceException(FedexConfiguration $config, array $shipmentData, string $serviceType, \Throwable $e, array &$errors): void
+    {
+        $errors[] = [
+            'service' => $serviceType,
+            'error' => $e->getMessage(),
+        ];
+
+        Log::error('FedEx Rate API exception', [
+            'config_id' => $config->id,
+            'service' => $serviceType,
+            'error' => $e->getMessage(),
+            'trace' => $e->getTraceAsString(),
+        ]);
+
+        $this->logQuote(
+            $config,
+            $shipmentData,
+            null,
+            false,
+            $e->getMessage()
+        );
     }
 
     /**

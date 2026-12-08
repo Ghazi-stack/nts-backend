@@ -19,6 +19,19 @@ class ShippingRateService
 
     protected ?ShippingZoneMatcher $zoneMatcher = null;
 
+    /**
+     * Store settings read once per quote scope (one quote, or the
+     * destinations of one multi-address quote): origin address, currencies,
+     * active zones and each zone's active methods. Emptied when the scope
+     * ends, so a long-lived instance (a controller cached on its route, a
+     * queue worker, Octane) never serves settings changed since.
+     *
+     * @var array<string, mixed>
+     */
+    private array $memo = [];
+
+    private int $quoteDepth = 0;
+
     public function __construct(FedExRateService $fedexRateService, CurrencyConversionService $currencyConversionService, ?ShippingZoneMatcher $zoneMatcher = null)
     {
         $this->fedexRateService = $fedexRateService;
@@ -35,13 +48,48 @@ class ShippingRateService
      *
      * $storeId: har cheez isi store ke against — zones, methods, origin address
      */
-    public function getCheckoutShippingRates(array $destination, array $packageInfo, ?int $storeId = null, ?array $origin = null, ?string $currency = null): array
-    {
+    /**
+     * $onlyMethodId / $onlyServiceType: a caller that charges one selected
+     * method (order-calculate, multi-address quotes) quotes only that method
+     * and, for FedEx, only that service. A method's rate never depends on the
+     * other methods, so the matched rate is the same as in the full list;
+     * the other methods' carrier requests are simply not made.
+     */
+    public function getCheckoutShippingRates(
+        array $destination,
+        array $packageInfo,
+        ?int $storeId = null,
+        ?array $origin = null,
+        ?string $currency = null,
+        ?int $onlyMethodId = null,
+        ?string $onlyServiceType = null
+    ): array {
+        return $this->withinQuote(fn () => $this->quoteCheckoutShippingRates(
+            $destination,
+            $packageInfo,
+            $storeId,
+            $origin,
+            $currency,
+            $onlyMethodId,
+            $onlyServiceType
+        ));
+    }
+
+    /** The body of getCheckoutShippingRates(), inside its quote scope. */
+    private function quoteCheckoutShippingRates(
+        array $destination,
+        array $packageInfo,
+        ?int $storeId = null,
+        ?array $origin = null,
+        ?string $currency = null,
+        ?int $onlyMethodId = null,
+        ?string $onlyServiceType = null
+    ): array {
         $allRates = [];
 
         // Origin address: Database se lo (store ke against), nahi mila to .env fallback
         if (!$origin) {
-            $storeAddress = StoreShippingAddress::getActive($storeId);
+            $storeAddress = $this->remember('origin|' . $storeId, fn () => StoreShippingAddress::getActive($storeId));
 
             if ($storeAddress) {
                 $origin = $storeAddress->toOriginArray();
@@ -76,10 +124,13 @@ class ShippingRateService
 
         $zoneSummary = ['id' => $zone->id, 'name' => $zone->name, 'type' => $zone->matchType()];
 
-        $methods = $zone->activeShippingMethods()
+        $methods = $this->remember('methods|' . $storeId . '|' . $zone->id, fn () => $zone->activeShippingMethods()
             ->when($storeId, fn($q) => $q->where('store_id', $storeId))
             ->with('fedexConfiguration')
-            ->get();
+            ->get());
+        if ($onlyMethodId !== null) {
+            $methods = $methods->filter(fn ($method) => (int) $method->id === $onlyMethodId)->values();
+        }
 
         // A zone without active methods blocks shipping to its area.
         if ($methods->isEmpty()) {
@@ -219,7 +270,12 @@ class ShippingRateService
             ];
 
 
-            $fedexResult = $this->fedexRateService->getRates($fedexConfig, $shipmentData, $currency);
+            $fedexResult = $this->fedexRateService->getRates(
+                $fedexConfig,
+                $shipmentData,
+                $currency,
+                $onlyMethodId !== null && $onlyServiceType !== null && trim($onlyServiceType) !== '' ? [$onlyServiceType] : null
+            );
 
             if ($fedexResult['success']) {
                 // Fixed product charges are configured in the store base
@@ -283,6 +339,17 @@ class ShippingRateService
             if ($a['is_fedex'] && !$b['is_fedex']) return 1;
             return $a['total_charge'] <=> $b['total_charge'];
         });
+
+        if (empty($allRates) && $onlyMethodId !== null) {
+            // Only the selected method was quoted and it has no rate: the
+            // caller reports that method as unavailable.
+            return [
+                'success' => true,
+                'zone'    => $zoneSummary,
+                'origin'  => $origin,
+                'rates'   => [],
+            ];
+        }
 
         if (empty($allRates)) {
             return [
@@ -490,18 +557,49 @@ class ShippingRateService
     }
 
     /** @return array<string, Currency> the store's currencies keyed by upper-case code */
+    /**
+     * Runs $work as one quote scope: store settings are read once inside it
+     * and forgotten when the outermost scope ends (also on exceptions).
+     */
+    public function withinQuote(callable $work): mixed
+    {
+        if ($this->quoteDepth++ === 0) {
+            $this->zoneMatcher?->rememberZones(true);
+        }
+        try {
+            return $work();
+        } finally {
+            if (--$this->quoteDepth === 0) {
+                $this->memo = [];
+                $this->zoneMatcher?->rememberZones(false);
+            }
+        }
+    }
+
+    /** A value computed once per quote scope (every time outside one). */
+    private function remember(string $key, callable $resolve): mixed
+    {
+        if ($this->quoteDepth === 0) {
+            return $resolve();
+        }
+        if (!array_key_exists($key, $this->memo)) {
+            $this->memo[$key] = $resolve();
+        }
+
+        return $this->memo[$key];
+    }
+
     protected function storeCurrencies(?int $storeId): array
     {
         if (!$storeId) {
             return [];
         }
-
         try {
-            return Currency::query()
+            return $this->remember('currencies|' . $storeId, fn () => Currency::query()
                 ->where('store_id', $storeId)
                 ->get()
                 ->keyBy(fn (Currency $currency) => strtoupper((string) $currency->code))
-                ->all();
+                ->all());
         } catch (\Throwable $e) {
             Log::warning('Store currencies unavailable for shipping conversion', ['store_id' => $storeId, 'error' => $e->getMessage()]);
             return [];

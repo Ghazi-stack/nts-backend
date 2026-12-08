@@ -14,7 +14,21 @@ class CheckoutShippingQuoteService
      * @param float $discount merchandise discount (base currency) for methods
      *        that evaluate the discounted subtotal; 0 when there is none.
      */
-    public function quote(int $storeId, string $currency, array $items, array $destination, mixed $methodId, ?string $serviceType = null, float $discount = 0.0): array
+    private ?ShippingRateService $rateService = null;
+
+    /**
+     * Runs several quotes (the destinations of a multi-address order) as one
+     * scope: the store's shipping settings are read once and forgotten after.
+     */
+    public function withinQuote(callable $work): mixed
+    {
+        $this->rateService ??= app(ShippingRateService::class);
+
+        return $this->rateService->withinQuote($work);
+    }
+
+    /** $onlySelected: quote only the selected method/service (order-calculate). */
+    public function quote(int $storeId, string $currency, array $items, array $destination, mixed $methodId, ?string $serviceType = null, float $discount = 0.0, bool $onlySelected = false): array
     {
         $destination['country_code'] = $destination['country_code'] ?? $destination['countryCode'] ?? null;
         $destination['postal_code'] = $destination['postal_code'] ?? $destination['postalCode'] ?? null;
@@ -29,12 +43,17 @@ class CheckoutShippingQuoteService
         // Same package rules as every checkout path (store products only).
         $package = app(ShippingPackageBuilder::class)->build($storeId, $items, $discount);
 
-        $response = app(ShippingRateService::class)->getCheckoutShippingRates(
+        // One rate service per quote service: a multi-address quote reads the
+        // store's shipping settings once for all of its destinations.
+        $this->rateService ??= app(ShippingRateService::class);
+        $response = $this->rateService->getCheckoutShippingRates(
             $destination,
             $package,
             $storeId,
             null,
-            strtoupper($currency)
+            strtoupper($currency),
+            $onlySelected ? (int) $methodId : null,
+            $onlySelected ? $serviceType : null
         );
         if (($response['success'] ?? false) !== true) {
             throw new RuntimeException(($response['code'] ?? '') === 'SHIPPING_CURRENCY_CONVERSION_FAILED'
