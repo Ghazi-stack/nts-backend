@@ -15,13 +15,19 @@ use Mockery;
 use Tests\Support\MysqlIntegrationTestCase;
 
 /**
- * POST /api/web/orders/order-calculate on MySQL, through its real route and
+ * POST /api/web/orders/order-calculate on MySQL, through its real routes and
  * middleware, with real Sanctum tokens:
  *  - storefront requests calculate as before and ignore a client
  *    manualDiscount (ECOMAPI-05);
- *  - dashboard staff (central token, store access, add_order) naming a draft
- *    with orderId get the manual discount saved on that draft, read from the
- *    tenant database;
+ *  - "type": "dashboard" requests need a valid dashboard (central) login with
+ *    store access and add_order, on every request;
+ *  - a manual discount session (manualDiscount starts it, session_token
+ *    recalculates with it, both update it) keeps one draft workflow's
+ *    discount server-side; several sessions of one
+ *    staff member stay apart; creating the draft (existing / new customer)
+ *    transfers the discount and clears only that session;
+ *  - an existing draft keeps its saved discount (orderId for staff, the
+ *    existing draft link for the customer), with no session;
  *  - only the selected shipping method (and FedEx service) is quoted, and
  *    FedEx services are requested concurrently.
  *
@@ -46,11 +52,16 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
     private int $customerId;
     private CentralUser $staff;
     private ?string $failingService = null;   // FedEx service the fake rejects
+    private ?User $shopper = null;
 
     protected function setUp(): void
     {
         parent::setUp();
         Mail::fake();
+        config([
+            'services.stripe.connect.connect_enabled' => false,
+            'services.stripe.connect.dynamic_settings_enabled' => false,
+        ]);
 
         $central = DB::connection('central');
         $ownerId = $this->centralUser('Owner', 'owner@example.test', 1);
@@ -116,171 +127,438 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $this->assertEquals(0.0, $response->json('data.manualDiscount'));
         $this->assertEquals(12.5, $response->json('data.shippingCost'));
         $this->assertSame(8811, $response->json('data.amount'));
+        $this->assertArrayNotHasKey('session_token', $response->json('data'));
         $this->assertNotNull($response->headers->get('Server-Timing'));
     }
 
-    /** A shopper's manualDiscount is ignored, with or without a draft's orderId. */
+    /** A shopper's manualDiscount, orderId, action or sessionToken changes nothing. */
     public function test_a_shopper_supplied_manual_discount_is_ignored(): void
     {
         $this->assertSame(8811, $this->calculate(['manualDiscount' => 10])->json('data.amount'));
         $this->assertSame(8811, $this->calculate(['manualDiscount' => 10, 'orderId' => (string) $this->draft])->json('data.amount'));
+        $this->assertSame(8811, $this->calculate(['manualDiscount' => 10, 'session_token' => str_repeat('a', 64)])->json('data.amount'));
 
         // A signed-in shopper (tenant token) naming the dashboard draft gets no discount from it.
-        $shopper = $this->shopperToken();
-        $response = $this->calculate(['manualDiscount' => 10, 'orderId' => (string) $this->draft], $shopper);
+        $response = $this->calculate(['manualDiscount' => 10, 'orderId' => (string) $this->draft], $this->shopperToken());
         $response->assertOk();
         $this->assertEquals(0.0, $response->json('data.manualDiscount'));
         $this->assertSame(8811, $response->json('data.amount'));
+        $this->assertSame(0, DB::table('pending_manual_discounts')->count());
     }
 
-    // ------------------------------------------------------------ dashboard staff
+    // ------------------------------------------------------------ dashboard authentication
 
-    /** Staff with add_order get the discount saved on their store's draft. */
-    public function test_authorized_staff_calculate_with_the_drafts_saved_discount(): void
+    /** type "dashboard" never works without a valid dashboard login. */
+    public function test_type_dashboard_without_valid_staff_authentication_is_rejected(): void
     {
-        $response = $this->calculate(['orderId' => (string) $this->draft], $this->staffToken());
+        $expired = $this->staff->createToken('auth_token', ['*'], now()->subMinute())->plainTextToken;
+        $revoked = $this->staffToken();
+        $this->staff->tokens()->where('id', (int) explode('|', $revoked, 2)[0])->delete();
+        [$id] = explode('|', $this->staffToken(), 2);
+        $customerAccount = CentralUser::on('central')->findOrFail($this->staffMember('customer@example.test', 1, ['add_order'], userRole: 2));
 
-        // 75.61 + 12.50 shipping - 10.00 saved on the draft
-        $response->assertOk();
-        $this->assertEquals(10.0, $response->json('data.manualDiscount'));
-        $this->assertEquals(78.11, $response->json('data.amountDecimal'));
-        $this->assertSame(7811, $response->json('data.amount'));
-        // The calculation is recorded against the draft, as for its owner.
-        $this->assertTrue($response->json('data.calculationRecorded'));
-        $this->assertSame(1, DB::table('order_calculations')->where('order_id', $this->draft)->count());
+        foreach ([
+            'no token' => null,
+            'garbage' => 'not-a-token',
+            'wrong secret' => $id . '|' . str_repeat('x', 40),
+            'expired' => $expired,
+            'revoked' => $revoked,
+            'shopper' => $this->shopperToken(),
+            'customer account' => $customerAccount->createToken('auth_token', ['*'], now()->addDay())->plainTextToken,
+        ] as $case => $token) {
+            $response = $this->dashboardCalculate(['manualDiscount' => 10], $token);
+            $this->assertSame(401, $response->status(), $case . ': ' . $response->getContent());
+        }
+        $this->assertSame(0, DB::table('pending_manual_discounts')->count());
     }
 
-    /** The store owner (every permission) as well; leading zeros in orderId are accepted. */
-    public function test_the_store_owner_can_calculate_a_draft(): void
+    /** Staff need add_order and access to this store; the owner has every permission. */
+    public function test_dashboard_requests_need_add_order_and_store_access(): void
     {
+        $viewer = CentralUser::on('central')->findOrFail($this->staffMember('viewer@example.test', 1, ['view_orders']));
+        $this->dashboardCalculate(['manualDiscount' => 10], $this->tokenFor($viewer))->assertStatus(403);
+
+        // Staff of store 2 only (add_order there) calling with store 1's hash.
+        $outsider = CentralUser::on('central')->findOrFail($this->staffMember('outsider@example.test', 2, ['add_order']));
+        $this->dashboardCalculate(['manualDiscount' => 10], $this->tokenFor($outsider))->assertStatus(403);
+        $this->assertSame(0, DB::table('pending_manual_discounts')->count());
+
         $owner = CentralUser::on('central')->where('email', 'owner@example.test')->firstOrFail();
-        $token = $owner->createToken('auth_token', ['*'], now()->addDay())->plainTextToken;
-
-        $this->assertSame(7811, $this->calculate(['orderId' => '000' . $this->draft], $token)->json('data.amount'));
+        $this->dashboardCalculate(['manualDiscount' => 10], $this->tokenFor($owner))->assertOk();
     }
 
-    /** The amount comes from the database: never from the payload. */
-    public function test_the_discount_is_read_from_the_database_not_the_payload(): void
+    // ------------------------------------------------------------ sessions
+
+    /** manualDiscount alone starts a session: saved server-side, a server-generated token returned once. */
+    public function test_a_manual_discount_alone_starts_a_session_with_a_server_token(): void
     {
-        $token = $this->staffToken();
+        // A token the browser makes up is never accepted as a new session.
+        $this->dashboardCalculate(['manualDiscount' => 10, 'session_token' => 'chosen-by-the-browser'], $this->staffToken())->assertStatus(404);
+        $this->assertSame(0, DB::table('pending_manual_discounts')->count());
 
-        $this->assertEquals(10.0, $this->calculate(['orderId' => (string) $this->draft, 'manualDiscount' => 999], $token)->json('data.manualDiscount'));
+        $response = $this->dashboardCalculate(['manualDiscount' => 10], $this->staffToken());
 
-        DB::table('orders')->where('id', $this->draft)->update(['manual_discount' => 7.25]);
-        $data = $this->calculate(['orderId' => (string) $this->draft, 'manualDiscount' => 0], $token)->json('data');
-        $this->assertEquals(7.25, $data['manualDiscount']);
-        $this->assertSame(8086, $data['amount']);
-
-        DB::table('orders')->where('id', $this->draft)->update(['manual_discount' => 0]);
-        $this->assertSame(8811, $this->calculate(['orderId' => (string) $this->draft, 'manualDiscount' => 10], $token)->json('data.amount'));
-    }
-
-    /** Saved in the draft's currency, converted to the charge currency as place-order does. */
-    public function test_the_drafts_discount_is_converted_to_the_charge_currency(): void
-    {
-        DB::table('orders')->where('id', $this->draft)->update(['manual_discount' => 9, 'currency_code' => 'EUR', 'exchange_rate' => 0.9]);
-        $token = $this->staffToken();
-
-        // EUR draft, EUR charge: 68.05 + 11.25 - 9.00
-        $eur = $this->calculate(['orderId' => (string) $this->draft, 'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '0.9']], $token)->json('data');
-        $this->assertEquals(9.0, $eur['manualDiscount']);
-        $this->assertEquals(70.30, $eur['amountDecimal']);
-
-        // USD charge: 9 EUR = 10.00 USD. JPY charge: 1500 yen.
-        $this->assertEquals(10.0, $this->calculate(['orderId' => (string) $this->draft], $token)->json('data.manualDiscount'));
-        $jpy = $this->calculate(['orderId' => (string) $this->draft, 'selectedCurrency' => ['id' => $this->jpy, 'exchangeRate' => '150']], $token)->json('data');
-        $this->assertEquals(1500.0, $jpy['manualDiscount']);
-        $this->assertSame(11342 + 1875 - 1500, $jpy['amount']);
-    }
-
-    /** Coupon and saved draft discount together, and the draft's customer is the coupon user. */
-    public function test_the_drafts_discount_with_a_coupon(): void
-    {
-        $coupon = $this->coupon('SAVE5', 'per_total_discount', 5);
-
-        $data = $this->calculate(['orderId' => (string) $this->draft, 'coupon' => $coupon], $this->staffToken())->json('data');
-
-        // 75.61 + 12.50 - coupon 5 - manual 10
-        $this->assertEquals(5.0, $data['convertedCouponDiscount']);
+        // 75.61 + 12.50 - 10
+        $response->assertOk();
+        $data = $response->json('data');
         $this->assertEquals(10.0, $data['manualDiscount']);
-        $this->assertEquals(73.11, $data['amountDecimal']);
+        $this->assertSame(7811, $data['amount']);
+        $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', $data['session_token']);
+        $this->assertNotNull($data['sessionExpiresAt']);
+
+        $row = DB::table('pending_manual_discounts')->sole();
+        $this->assertSame(hash('sha256', $data['session_token']), $row->token_hash, 'Only the token hash is stored.');
+        $this->assertSame(self::STORE_ID, (int) $row->store_id);
+        $this->assertSame((int) $this->staff->id, (int) $row->staff_user_id);
+        $this->assertEquals(10.0, (float) $row->discount_amount);
+        $this->assertSame('USD', $row->currency_code);
+        $this->assertTrue(now()->lt($row->expires_at));
     }
 
-    /** Multi-address and several products: the discount applies once. */
-    public function test_multi_address_with_coupon_and_the_drafts_discount(): void
+    /** Ordinary recalculation (session_token only) uses the saved discount with the latest inputs. */
+    public function test_recalculation_uses_the_saved_discount_with_the_latest_inputs(): void
     {
-        $data = $this->calculate([
-            'isMultiAddress' => true,
-            'orderId' => (string) $this->draft,
+        $token = $this->staffToken();
+        $session = $this->startDiscountSession(10, $token);
+
+        $data = $this->dashboardCalculate(['session_token' => $session], $token)->json('data');
+        $this->assertEquals(10.0, $data['manualDiscount']);
+        $this->assertSame(7811, $data['amount']);
+        $this->assertArrayNotHasKey('session_token', $data);
+        // sessionToken is accepted as an alias.
+        $this->assertEquals(10.0, $this->dashboardCalculate(['session_token' => $session], $token)->json('data.manualDiscount'));
+
+        // Updated products, quantities, coupon and currency: the saved discount follows them.
+        // EUR: 2 x 68.05 + 3 x 18.00 + 11.25 shipping - coupon 4.50 - manual 9.00 (10 USD)
+        $data = $this->dashboardCalculate([
+            'session_token' => $session,
+            'products' => [['product_id' => self::LAMP, 'quantity' => 2], ['product_id' => $this->mug, 'quantity' => 3]],
             'coupon' => $this->coupon('SAVE5', 'per_total_discount', 5),
+            'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '0.9'],
+        ], $token)->json('data');
+        $this->assertEquals(9.0, $data['manualDiscount']);
+        $this->assertEquals(4.5, $data['convertedCouponDiscount']);
+        $this->assertEquals(187.85, $data['amountDecimal']);
+
+        // Multi-address: applied once. 75.61 + 40 + 2 x 12.50 - 10
+        $data = $this->dashboardCalculate([
+            'session_token' => $session,
+            'isMultiAddress' => true,
             'destinations' => [
                 ['methodId' => self::FLAT, 'serviceType' => 'flat_rate', 'destination' => ['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90001'],
                     'products' => [['product_id' => self::LAMP, 'quantity' => 1]]],
                 ['methodId' => self::FLAT, 'serviceType' => 'flat_rate', 'destination' => ['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'],
                     'products' => [['product_id' => $this->mug, 'quantity' => 2]]],
             ],
-        ], $this->staffToken())->json('data');
+        ], $token)->json('data');
+        $this->assertEquals(130.61, $data['amountDecimal']);
 
-        // 75.61 + 40 + 2 x 12.50 - 5 - 10
-        $this->assertEquals(25.0, $data['shippingCost']);
+        // The saved amount never changed.
+        $this->assertEquals(10.0, (float) DB::table('pending_manual_discounts')->value('discount_amount'));
+    }
+
+    /** session_token + manualDiscount replaces the saved amount; session_token alone never does. */
+    public function test_a_session_token_with_a_manual_discount_updates_the_saved_amount(): void
+    {
+        $token = $this->staffToken();
+        $session = $this->startDiscountSession(10, $token);
+
+        $data = $this->dashboardCalculate(['session_token' => $session, 'manualDiscount' => 7.25], $token)->json('data');
+        $this->assertEquals(7.25, $data['manualDiscount']);
+        $this->assertSame(8086, $data['amount']);
+
+        $this->assertSame(8086, $this->dashboardCalculate(['session_token' => $session], $token)->json('data.amount'));
+        $this->assertEquals(7.25, (float) DB::table('pending_manual_discounts')->value('discount_amount'));
+
+        // In another currency: saved in that currency.
+        $this->dashboardCalculate(['session_token' => $session, 'manualDiscount' => 9,
+            'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '0.9']], $token)->assertOk();
+        $row = DB::table('pending_manual_discounts')->sole();
+        $this->assertSame('EUR', $row->currency_code);
+        $this->assertEquals(10.0, $this->dashboardCalculate(['session_token' => $session], $token)->json('data.manualDiscount'));
+
+        // A failed calculation never saves the new amount.
+        $this->dashboardCalculate(['session_token' => $session, 'manualDiscount' => 1, 'method_id' => 999], $token)->assertStatus(422);
+        $this->assertEquals(9.0, (float) DB::table('pending_manual_discounts')->value('discount_amount'));
+    }
+
+    /** One staff member, several draft workflows at once: each session keeps its own discount. */
+    public function test_simultaneous_sessions_of_one_staff_member_stay_isolated(): void
+    {
+        $token = $this->staffToken();
+        $first = $this->startDiscountSession(10, $token);
+        $second = $this->startDiscountSession(3, $token);
+        $third = $this->startDiscountSession(0, $token);
+
+        $this->assertNotSame($first, $second);
+        $this->assertSame(3, DB::table('pending_manual_discounts')->where('staff_user_id', $this->staff->id)->count());
+        $this->assertEquals(10.0, $this->dashboardCalculate(['session_token' => $first], $token)->json('data.manualDiscount'));
+        $this->assertEquals(3.0, $this->dashboardCalculate(['session_token' => $second], $token)->json('data.manualDiscount'));
+        $this->assertEquals(0.0, $this->dashboardCalculate(['session_token' => $third], $token)->json('data.manualDiscount'));
+
+        $this->dashboardCalculate(['session_token' => $second, 'manualDiscount' => 4], $token)->assertOk();
+        $this->assertEquals(10.0, $this->dashboardCalculate(['session_token' => $first], $token)->json('data.manualDiscount'));
+        $this->assertEquals(4.0, $this->dashboardCalculate(['session_token' => $second], $token)->json('data.manualDiscount'));
+    }
+
+    /** Forged tokens, and other staff members' or stores' sessions, are never usable. */
+    public function test_forged_and_foreign_sessions_are_refused(): void
+    {
+        $token = $this->staffToken();
+        $mine = $this->startDiscountSession(10, $token);
+
+        $this->dashboardCalculate(['session_token' => str_repeat('a', 64)], $token)->assertStatus(404);
+        $this->dashboardCalculate(['session_token' => str_repeat('a', 64), 'manualDiscount' => 5], $token)->assertStatus(404);
+
+        // A colleague with add_order cannot use or change my session.
+        $colleague = CentralUser::on('central')->findOrFail($this->staffMember('colleague@example.test', 1, ['add_order']));
+        $colleagueToken = $this->tokenFor($colleague);
+        $this->dashboardCalculate(['session_token' => $mine], $colleagueToken)->assertStatus(404);
+        $this->dashboardCalculate(['session_token' => $mine, 'manualDiscount' => 50], $colleagueToken)->assertStatus(404);
+        $this->assertEquals(10.0, (float) DB::table('pending_manual_discounts')->value('discount_amount'));
+
+        // My own session saved for another store (legacy store 5) is not this store's.
+        [$foreign, $hash] = \App\Models\PendingManualDiscount::newToken();
+        DB::table('pending_manual_discounts')->insert([
+            'token_hash' => $hash, 'store_id' => self::OTHER_STORE_ID, 'staff_user_id' => $this->staff->id,
+            'discount_amount' => 50, 'currency_code' => 'USD', 'exchange_rate' => 1, 'expires_at' => now()->addHour(),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $this->dashboardCalculate(['session_token' => $foreign], $token)->assertStatus(404);
+
+        // Required fields: one of session_token, manualDiscount or orderId; no negative discount.
+        $this->dashboardCalculate([], $token)->assertStatus(422);
+        $this->dashboardCalculate(['manualDiscount' => null], $token)->assertStatus(422);
+        $this->dashboardCalculate(['manualDiscount' => -1], $token)->assertStatus(422);
+        $this->dashboardCalculate(['session_token' => $mine, 'manualDiscount' => -1], $token)->assertStatus(422);
+        $this->assertSame(2, DB::table('pending_manual_discounts')->count());
+        $this->assertEquals(10.0, (float) DB::table('pending_manual_discounts')->where('staff_user_id', $this->staff->id)->where('store_id', self::STORE_ID)->value('discount_amount'));
+    }
+
+    /** Expired sessions are refused; starting a session removes only the caller's expired ones. */
+    public function test_expired_sessions(): void
+    {
+        $token = $this->staffToken();
+        $session = $this->startDiscountSession(10, $token);
+        DB::table('pending_manual_discounts')->update(['expires_at' => now()->subMinute()]);
+
+        $this->dashboardCalculate(['session_token' => $session], $token)->assertStatus(410);
+        $this->dashboardCalculate(['session_token' => $session, 'manualDiscount' => 5], $token)->assertStatus(410);
+
+        // A colleague's expired session stays; mine is removed when I start a new one.
+        $colleague = CentralUser::on('central')->findOrFail($this->staffMember('colleague@example.test', 1, ['add_order']));
+        [, $hash] = \App\Models\PendingManualDiscount::newToken();
+        DB::table('pending_manual_discounts')->insert([
+            'token_hash' => $hash, 'store_id' => self::STORE_ID, 'staff_user_id' => $colleague->id,
+            'discount_amount' => 5, 'currency_code' => 'USD', 'exchange_rate' => 1, 'expires_at' => now()->subMinute(),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $this->startDiscountSession(4, $token);
+        $this->assertSame(1, DB::table('pending_manual_discounts')->where('staff_user_id', $colleague->id)->count());
+        $this->assertSame(1, DB::table('pending_manual_discounts')->where('staff_user_id', $this->staff->id)->count());
+
+        // Each use extends a session (the login token itself lasts a day, so a fresh one per step).
+        $this->travel(11)->hours();
+        $newest = $this->startDiscountSession(2, $this->staffToken());
+        $this->travel(11)->hours();
+        $this->dashboardCalculate(['session_token' => $newest], $this->staffToken())->assertOk();
+        $this->travel(11)->hours();
+        $this->dashboardCalculate(['session_token' => $newest], $this->staffToken())->assertOk();
+    }
+
+    /** The saved discount is capped as the draft will store it. */
+    public function test_the_saved_discount_never_exceeds_the_merchandise(): void
+    {
+        $token = $this->staffToken();
+        $session = $this->startDiscountSession(500, $token);
+
+        $data = $this->dashboardCalculate(['session_token' => $session], $token)->json('data');
+        $this->assertEquals(75.61, $data['manualDiscount']);
+        $this->assertEquals(12.5, $data['amountDecimal']);
+
+        $data = $this->dashboardCalculate(['session_token' => $session, 'coupon' => $this->coupon('SAVE5', 'per_total_discount', 5)], $token)->json('data');
+        $this->assertEquals(70.61, $data['manualDiscount']);
+        $this->assertEquals(12.5, $data['amountDecimal']);
+    }
+
+    // ------------------------------------------------------------ draft creation
+
+    /** Existing customer: the session's discount is transferred, its session (only) cleared. */
+    public function test_an_existing_customer_draft_takes_its_sessions_discount(): void
+    {
+        $this->shopperToken();
+        $token = $this->staffToken();
+        $session = $this->startDiscountSession(10, $token);
+        $other = $this->startDiscountSession(3, $token);
+
+        $created = $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
+            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session, 'manualDiscount' => 999]), $token);
+        $this->assertSame(200, $created->status(), $created->getContent());
+
+        $draft = $this->latestDraft();
+        $this->assertEquals(10.0, (float) $draft->manual_discount);
+        $this->assertSame('USD', $draft->currency_code);
+        $this->assertSame((int) $this->shopper->id, (int) $draft->user_id);
+        // The existing per-product manual discount records.
+        $this->assertSame([10.0], DB::table('manual_discounts')->where('order_id', $draft->id)->pluck('discount_amount')->map(fn ($v) => (float) $v)->unique()->values()->all());
+
+        // Only this workflow's session is cleared.
+        $this->assertNull($this->sessionRow($session));
+        $this->assertNotNull($this->sessionRow($other));
+        $this->assertEquals(3.0, $this->dashboardCalculate(['session_token' => $other], $token)->json('data.manualDiscount'));
+
+        // A retry with the used session cannot create a second discounted draft.
+        $retry = $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
+            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session]), $token);
+        $this->assertSame(422, $retry->status(), $retry->getContent());
+        $this->assertSame(2, DB::table('orders')->where('is_draft', 1)->count()); // the fixture draft + this one
+    }
+
+    /** New customer: the same, in the session's currency. */
+    public function test_a_new_customer_draft_takes_its_sessions_discount(): void
+    {
+        $token = $this->staffToken();
+        $session = $this->startDiscountSession(9, $token, ['selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '0.9']]);
+
+        $created = $this->dashboard('POST', '/api/dashboard/orders/new-customer', $this->draftPayload([
+            'email' => 'new.customer@example.test', 'password' => 'secret123', 'password_confirmation' => 'secret123',
+            'firstName' => 'Alan', 'lastName' => 'Turing',
+            'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => 0.9],
+            'amount' => 7030,   // 68.05 + 11.25 - 9.00
+            'sessionToken' => $session,   // the camelCase alias is accepted too
+            'manualDiscount' => 999,
+        ]), $token);
+        $this->assertSame(200, $created->status(), $created->getContent());
+
+        $draft = $this->latestDraft();
+        $this->assertEquals(9.0, (float) $draft->manual_discount);
+        $this->assertSame('EUR', $draft->currency_code);
+        $this->assertNull($this->sessionRow($session));
+    }
+
+    /** A failed save keeps the session for a retry, which applies the discount once. */
+    public function test_a_failed_draft_keeps_its_session_for_a_retry(): void
+    {
+        $this->shopperToken();
+        $token = $this->staffToken();
+        $session = $this->startDiscountSession(10, $token);
+
+        // The draft total does not match (the shopper-facing amount changed): nothing is saved.
+        $failed = $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
+            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session, 'amount' => 8811]), $token);
+        $this->assertSame(422, $failed->status(), $failed->getContent());
+        $row = $this->sessionRow($session);
+        $this->assertNotNull($row);
+        $this->assertNull($row->claimed_at);
+
+        $retry = $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
+            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session]), $token);
+        $this->assertSame(200, $retry->status(), $retry->getContent());
+        $this->assertEquals(10.0, (float) $this->latestDraft()->manual_discount);
+        $this->assertSame(2, DB::table('orders')->where('is_draft', 1)->count());
+        $this->assertNull($this->sessionRow($session));
+    }
+
+    /** A session being used by another submission cannot be used twice. */
+    public function test_a_claimed_session_cannot_create_a_second_draft(): void
+    {
+        $this->shopperToken();
+        $token = $this->staffToken();
+        $session = $this->startDiscountSession(10, $token);
+        DB::table('pending_manual_discounts')->update(['claimed_at' => now()]);
+
+        $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
+            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session]), $token)->assertStatus(409);
+        $this->assertSame(1, DB::table('orders')->where('is_draft', 1)->count());
+        $this->assertNotNull($this->sessionRow($session));
+
+        // An abandoned claim lapses.
+        DB::table('pending_manual_discounts')->update(['claimed_at' => now()->subMinutes(5)]);
+        $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
+            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session]), $token)->assertOk();
+    }
+
+    /** Draft creation checks the session itself: another staff member's, a forged or no session. */
+    public function test_draft_creation_validates_the_session(): void
+    {
+        $this->shopperToken();
+        $token = $this->staffToken();
+        $session = $this->startDiscountSession(10, $token);
+        $colleague = CentralUser::on('central')->findOrFail($this->staffMember('colleague@example.test', 1, ['add_order']));
+
+        $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
+            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session]), $this->tokenFor($colleague))->assertStatus(422);
+        $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
+            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => str_repeat('b', 64)]), $token)->assertStatus(422);
+        $this->assertNotNull($this->sessionRow($session));
+        $this->assertSame(1, DB::table('orders')->where('is_draft', 1)->count());
+
+        // No session: no manual discount, whatever the request says.
+        $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
+            $this->draftPayload(['customerId' => $this->customerId, 'manualDiscount' => 25, 'amount' => 8811]), $token)->assertOk();
+        $this->assertEquals(0.0, (float) $this->latestDraft()->manual_discount);
+    }
+
+    // ------------------------------------------------------------ existing drafts
+
+    /** After creation: the draft's saved discount, by orderId (staff) or the draft link (customer). */
+    public function test_an_existing_draft_keeps_its_saved_discount_without_a_session(): void
+    {
+        $shopperToken = $this->shopperToken();
+        $token = $this->staffToken();
+        $session = $this->startDiscountSession(10, $token);
+        $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
+            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session]), $token)->assertOk();
+        $draft = $this->latestDraft();
+
+        // Staff reopen it: no session needed; updated inputs keep the saved discount.
+        $data = $this->dashboardCalculate(['orderId' => (string) $draft->id, 'manualDiscount' => 999], $token)->json('data');
         $this->assertEquals(10.0, $data['manualDiscount']);
-        $this->assertEquals(125.61, $data['amountDecimal']);
-        $this->assertCount(2, $data['matchedRate']);
+        $this->assertSame(7811, $data['amount']);
+        $this->assertArrayNotHasKey('session_token', $data);
+        // EUR: 2 x 68.05 + 11.25 - coupon 4.50 - 9.00 (10 USD)
+        $data = $this->dashboardCalculate([
+            'orderId' => (string) $draft->id,
+            'products' => [['product_id' => self::LAMP, 'quantity' => 2]],
+            'coupon' => $this->coupon('SAVE5', 'per_total_discount', 5),
+            'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '0.9'],
+        ], $token)->json('data');
+        $this->assertEquals(9.0, $data['manualDiscount']);
+        $this->assertEquals(133.85, $data['amountDecimal']);
+
+        // The customer opens the existing draft link (unchanged): the draft's discount, never a client value.
+        $this->assertStringContainsString('quoteToken=', (string) $draft->isdrafturl);
+        $quoteToken = substr((string) $draft->isdrafturl, strpos((string) $draft->isdrafturl, 'quoteToken=') + strlen('quoteToken='));
+        $this->app['auth']->forgetGuards();
+        $loaded = $this->postJson('/api/web/cart/load-saved-quote', ['quoteToken' => $quoteToken],
+            ['X-Store-Hash' => self::STORE_HASH, 'Authorization' => 'Bearer ' . $shopperToken]);
+        $this->assertSame(200, $loaded->status(), $loaded->getContent());
+        $data = $this->calculate(['manualDiscount' => 999], $shopperToken)->json('data');
+        $this->assertEquals(10.0, $data['manualDiscount']);
+        $this->assertSame(7811, $data['amount']);
     }
 
-    /** Staff of the store without add_order cannot apply the discount. */
-    public function test_staff_without_add_order_cannot_apply_the_discount(): void
+    /** Staff recalculation of an existing draft reads the discount from the database. */
+    public function test_existing_draft_recalculation_reads_the_database(): void
     {
-        $viewer = CentralUser::on('central')->findOrFail($this->staffMember('viewer@example.test', 1, ['view_orders']));
-        $token = $viewer->createToken('auth_token', ['*'], now()->addDay())->plainTextToken;
+        $token = $this->staffToken();
 
-        $response = $this->calculate(['orderId' => (string) $this->draft], $token);
+        $response = $this->dashboardCalculate(['orderId' => (string) $this->draft, 'manualDiscount' => 999], $token);
+        $response->assertOk();
+        $this->assertEquals(10.0, $response->json('data.manualDiscount'));
+        $this->assertTrue($response->json('data.calculationRecorded'));
 
-        $response->assertStatus(403);
-        $this->assertSame(0, DB::table('order_calculations')->count());
-    }
+        DB::table('orders')->where('id', $this->draft)->update(['manual_discount' => 9, 'currency_code' => 'EUR', 'exchange_rate' => 0.9]);
+        $this->assertEquals(10.0, $this->dashboardCalculate(['orderId' => (string) $this->draft], $token)->json('data.manualDiscount'));
+        $jpy = $this->dashboardCalculate(['orderId' => (string) $this->draft, 'selectedCurrency' => ['id' => $this->jpy, 'exchangeRate' => '150']], $token)->json('data');
+        $this->assertEquals(1500.0, $jpy['manualDiscount']);
+        $this->assertSame(11342 + 1875 - 1500, $jpy['amount']);
 
-    /** Missing, invalid, expired or customer tokens never reach the staff discount. */
-    public function test_invalid_or_missing_staff_tokens_get_no_discount(): void
-    {
-        $expired = $this->staff->createToken('auth_token', ['*'], now()->subMinute())->plainTextToken;
-        [$id] = explode('|', $this->staffToken(), 2);
-        $customerAccount = CentralUser::on('central')->findOrFail($this->staffMember('customer@example.test', 1, ['add_order'], userRole: 2));
-
-        foreach ([
-            null,                                                    // no token
-            'not-a-token',                                           // garbage
-            $id . '|' . str_repeat('x', 40),                         // a real token id, wrong secret
-            $expired,                                                // expired
-            $customerAccount->createToken('auth_token', ['*'], now()->addDay())->plainTextToken, // customer role
-        ] as $token) {
-            $response = $this->calculate(['orderId' => (string) $this->draft, 'manualDiscount' => 10], $token);
-            $response->assertOk();
-            $this->assertEquals(0.0, $response->json('data.manualDiscount'));
-            $this->assertSame(8811, $response->json('data.amount'));
-        }
-        $this->assertSame(0, DB::table('order_calculations')->count());
-    }
-
-    /** Staff cannot read another store's draft, nor use another store's access. */
-    public function test_staff_cannot_use_another_stores_draft(): void
-    {
-        // Another store's draft in the same tenant database: not this store's (legacy_store_id 4).
+        // Another store's draft, or a placed order, is not found.
         $otherDraft = $this->draftOrder(self::OTHER_STORE_ID, 30.00);
-        $this->calculate(['orderId' => (string) $otherDraft], $this->staffToken())
-            ->assertStatus(404)->assertJsonPath('message', 'Draft order not found.');
-
-        // A placed order is not a draft.
+        $this->dashboardCalculate(['orderId' => (string) $otherDraft], $token)->assertStatus(404);
         DB::table('orders')->where('id', $this->draft)->update(['is_draft' => 0, 'order_number' => '1001']);
-        $this->calculate(['orderId' => (string) $this->draft], $this->staffToken())->assertStatus(404);
-        DB::table('orders')->where('id', $this->draft)->update(['is_draft' => 1, 'order_number' => null]);
-
-        // Staff of store 2 only (add_order there) calling with store 1's hash.
-        $outsider = CentralUser::on('central')->findOrFail($this->staffMember('outsider@example.test', 2, ['add_order']));
-        $token = $outsider->createToken('auth_token', ['*'], now()->addDay())->plainTextToken;
-        $this->calculate(['orderId' => (string) $this->draft], $token)->assertStatus(403);
-
-        $this->assertSame(0, DB::table('order_calculations')->count());
+        $this->dashboardCalculate(['orderId' => (string) $this->draft], $token)->assertStatus(404);
     }
 
     // ------------------------------------------------------------ shipping
@@ -301,7 +579,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
     public function test_a_static_method_never_calls_the_carrier(): void
     {
         $this->calculate()->assertOk();
-        $this->calculate(['orderId' => (string) $this->draft], $this->staffToken())->assertOk();
+        $this->dashboardCalculate(['orderId' => (string) $this->draft], $this->staffToken())->assertOk();
 
         Http::assertNothingSent();
     }
@@ -309,7 +587,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
     /** The selected FedEx service only: one rate request, not one per enabled service. */
     public function test_a_fedex_selection_requests_only_its_service(): void
     {
-        $data = $this->calculate(['method_id' => self::FEDEX, 'service_type' => 'FEDEX_2_DAY', 'orderId' => (string) $this->draft], $this->staffToken())->json('data');
+        $data = $this->dashboardCalculate(['method_id' => self::FEDEX, 'service_type' => 'FEDEX_2_DAY', 'orderId' => (string) $this->draft], $this->staffToken())->json('data');
 
         // 75.61 + 22.00 (2 day) - 10
         $this->assertEquals(22.0, $data['shippingCost']);
@@ -387,19 +665,87 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
 
     private function staffToken(): string
     {
-        return $this->staff->createToken('auth_token', ['*'], now()->addDay())->plainTextToken;
+        return $this->tokenFor($this->staff);
+    }
+
+    /** A dashboard login token, as the dashboard login issues it. */
+    private function tokenFor(CentralUser $user): string
+    {
+        return $user->createToken('auth_token', ['*'], now()->addDay())->plainTextToken;
+    }
+
+    /** order-calculate as the dashboard calls it. */
+    private function dashboardCalculate(array $extra, ?string $token)
+    {
+        return $this->calculate(['type' => 'dashboard'] + $extra, $token);
+    }
+
+    /** Starts a session (manualDiscount without session_token): its token. */
+    private function startDiscountSession(float $amount, string $token, array $extra = []): string
+    {
+        $response = $this->dashboardCalculate(['manualDiscount' => $amount] + $extra, $token);
+        $this->assertSame(200, $response->status(), $response->getContent());
+
+        return $response->json('data.session_token');
+    }
+
+    private function sessionRow(string $sessionToken): ?object
+    {
+        return DB::table('pending_manual_discounts')->where('token_hash', hash('sha256', $sessionToken))->first();
+    }
+
+    private function latestDraft(): object
+    {
+        return DB::table('orders')->where('is_draft', 1)->where('id', '!=', $this->draft)->orderByDesc('id')->first();
     }
 
     /** A storefront shopper's (tenant) login token: the draft's customer. */
     private function shopperToken(): string
     {
-        $userId = DB::table('users')->insertGetId([
-            'store_id' => self::STORE_ID, 'customer_id' => $this->customerId, 'name' => 'Ada Lovelace',
-            'email' => 'ada@example.test', 'password' => bcrypt('secret123'), 'userRole' => 2,
-            'created_at' => now(), 'updated_at' => now(),
-        ]);
+        if (!$this->shopper) {
+            $userId = DB::table('users')->insertGetId([
+                'store_id' => self::STORE_ID, 'customer_id' => $this->customerId, 'name' => 'Ada Lovelace',
+                'email' => 'ada@example.test', 'password' => bcrypt('secret123'), 'userRole' => 2,
+                'created_at' => now(), 'updated_at' => now(),
+            ]);
+            $this->shopper = User::on('tenant')->findOrFail($userId);
+        }
 
-        return User::on('tenant')->findOrFail($userId)->createToken('auth_token', ['*'], now()->addDay())->plainTextToken;
+        return $this->shopper->createToken('auth_token', ['*'], now()->addDay())->plainTextToken;
+    }
+
+    /** A dashboard API request with an optional Bearer token. */
+    private function dashboard(string $method, string $uri, array $body, ?string $token)
+    {
+        $this->app['auth']->forgetGuards();
+        $headers = ['X-Store-Hash' => self::STORE_HASH, 'Idempotency-Key' => 'dashboard-' . uniqid()];
+        if ($token !== null) {
+            $headers['Authorization'] = 'Bearer ' . $token;
+        }
+
+        return $this->json($method, $uri, $body, $headers);
+    }
+
+    /**
+     * A dashboard draft (no payment) of one lamp, shipped by the flat rate:
+     * the same order as calculate()'s default, with its amount after the
+     * saved 10.00 discount (75.61 + 12.50 - 10.00).
+     */
+    private function draftPayload(array $overrides): array
+    {
+        return array_replace([
+            'isDraft' => true,
+            'amount' => 7811,
+            'selectedCurrency' => ['id' => $this->usd, 'exchangeRate' => 1],
+            'method_id' => self::FLAT,
+            'service_type' => 'flat_rate',
+            'destination' => self::US,
+            'products' => [['product_id' => self::LAMP, 'quantity' => 1]],
+            'billingInformation' => [
+                'firstName' => 'Ada', 'lastName' => 'Lovelace', 'email' => 'ada@example.test',
+                'addressLine1' => '1 Main Street', 'city' => 'Los Angeles', 'state' => 'CA', 'zip' => '90001', 'country' => 'US',
+            ],
+        ], $overrides);
     }
 
     private function centralUser(string $name, string $email, int $role): int

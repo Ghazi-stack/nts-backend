@@ -78,14 +78,32 @@ class CheckoutPricing
      */
     public function draftManualDiscount(?Order $draft, Currency $currency): array
     {
-        $amount = $draft ? max(0.0, (float) ($draft->manual_discount ?? 0)) : 0.0;
+        return $this->savedManualDiscount(
+            $draft ? (float) ($draft->manual_discount ?? 0) : 0.0,
+            $draft?->currency_code,
+            $draft ? (float) ($draft->exchange_rate ?? 0) : null,
+            $draft?->store_id,
+            $currency
+        );
+    }
+
+    /**
+     * A manual discount saved on the server (a draft order, or a staff
+     * member's pending discount) in the currency it was saved in, as an
+     * amount in the charge currency and in the base currency.
+     *
+     * @return array{charge: float, base: float}
+     */
+    public function savedManualDiscount(float $amount, ?string $savedCurrencyCode, ?float $savedExchangeRate, ?int $storeId, Currency $currency): array
+    {
+        $amount = max(0.0, $amount);
         if ($amount <= 0) {
             return ['charge' => 0.0, 'base' => 0.0];
         }
 
         $chargeRate = BigDecimal::of($this->converter->rate($currency));
-        $draftCode = strtoupper((string) ($draft->currency_code ?? ''));
-        $draftRate = (float) ($draft->exchange_rate ?? 0);
+        $draftCode = strtoupper((string) ($savedCurrencyCode ?? ''));
+        $draftRate = (float) ($savedExchangeRate ?? 0);
 
         if ($draftCode === '' || $draftCode === strtoupper((string) $currency->code) || $draftRate <= 0) {
             $charge = BigDecimal::of($this->converter->round($amount, $currency));
@@ -100,7 +118,7 @@ class CheckoutPricing
             // Base (store default) currency amount at that currency's precision.
             'base'   => round(
                 (float) (string) $charge->dividedBy($chargeRate, 6, RoundingMode::HALF_UP),
-                app(\App\Services\CurrencyPrecision::class)->defaultDecimals($draft?->store_id ?? $currency->store_id)
+                app(\App\Services\CurrencyPrecision::class)->defaultDecimals($storeId ?? $currency->store_id)
             ),
         ];
     }

@@ -92,6 +92,12 @@ return [
     // Default FedEx account used only by ShippingSeeder (tenants:seed-shipping)
     // when creating a store's default FedEx method. Leave empty to create the
     // method disabled so each store connects its own account.
+    // Dashboard order creation: minutes a manual discount session
+    // (order-calculate type "dashboard") stays valid after its last use.
+    'dashboard_orders' => [
+        'manual_discount_session_minutes' => (int) env('DASHBOARD_MANUAL_DISCOUNT_SESSION_MINUTES', 720),
+    ],
+
     'fedex' => [
         'client_id' => env('FEDEX_CLIENT_ID'),
         'client_secret' => env('FEDEX_CLIENT_SECRET'),

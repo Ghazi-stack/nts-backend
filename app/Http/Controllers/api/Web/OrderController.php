@@ -7387,12 +7387,25 @@ class OrderController extends Controller
    /**
     * POST /api/web/orders/order-calculate: the authoritative total.
     *
-    * A client manualDiscount is ignored (ECOMAPI-05). A manual discount comes
-    * only from a draft order saved on the server:
-    *  - storefront: the signed-in shopper's current draft (cart context);
-    *  - dashboard staff: the draft named by orderId, in this store, when the
-    *    Bearer token is a valid dashboard (central) token of the store owner
-    *    or of a member with add_order (DashboardStaffAuthorizer).
+    * Storefront (no "type"): a client manualDiscount is ignored (ECOMAPI-05);
+    * only the signed-in shopper's current draft (cart context) supplies one.
+    *
+    * Dashboard order creation ("type": "dashboard"): the Bearer token must be
+    * a valid dashboard (central) login of the store owner or of a member with
+    * add_order (DashboardStaffAuthorizer), checked on every request; anything
+    * else is 401/403. The manual discount then comes from the server:
+    *  - "orderId": an existing draft of this store (its saved discount; a
+    *    manualDiscount or session_token in the request is ignored);
+    *  - "manualDiscount" without "session_token": starts a session
+    *    (pending_manual_discounts) with that discount; the server-generated
+    *    session_token is returned once;
+    *  - "session_token" without "manualDiscount": that session's saved
+    *    discount (ordinary recalculation);
+    *  - "session_token" with "manualDiscount": replaces the session's saved
+    *    discount (explicit update), only once the session is verified.
+    * No other field selects the mode; sessionToken is accepted as an alias.
+    * Products, quantities, shipping, coupon and currency always come from the
+    * request, as for the storefront.
     */
    public function calculate(Request $request)
     {
@@ -7454,6 +7467,11 @@ class OrderController extends Controller
                 // Optional orderId: a draft's ID or a placed order's number,
                 // which may have leading zeros ("0004").
                 'orderId'          => ['nullable', 'regex:/\A\d{1,20}\z/'],
+
+                // Dashboard order creation (see the docblock).
+                'type'             => 'nullable|string|max:20',
+                'session_token'    => 'nullable|string|max:128',
+                'sessionToken'     => 'nullable|string|max:128',
             ]);
 
             $validated['method_id'] = $validated['method_id'] ?? $validated['methodId'] ?? null;
@@ -7470,6 +7488,52 @@ class OrderController extends Controller
             $storeId = current_store_id();
             if (!$storeId) {
                 return response()->json(['status' => false, 'message' => 'Store not selected'], 400);
+            }
+
+            // Dashboard requests: authenticated and authorized on every call
+            // (a "type" alone grants nothing). Storefront requests are unchanged.
+            $staffUser = null;
+            $sessionMode = null;
+            $sessionToken = '';
+            if (($validated['type'] ?? null) === 'dashboard') {
+                $staff = app(\App\Services\Auth\DashboardStaffAuthorizer::class)->authorize($request, 'add_order');
+                if ($staff['status'] === \App\Services\Auth\DashboardStaffAuthorizer::NOT_STAFF) {
+                    return response()->json(['status' => false, 'message' => 'Dashboard authentication is required.'], 401);
+                }
+                if ($staff['status'] !== \App\Services\Auth\DashboardStaffAuthorizer::AUTHORIZED) {
+                    return response()->json(['status' => false, 'message' => 'You do not have permission to create orders in this store.'], 403);
+                }
+                $staffUser = $staff['user'];
+                $sessionToken = trim((string) ($validated['session_token'] ?? $validated['sessionToken'] ?? ''));
+                $hasOrderId = trim((string) ($validated['orderId'] ?? '')) !== '';
+                $hasManualDiscount = isset($validated['manualDiscount']);
+
+                // The mode follows from the fields sent (an existing draft's
+                // orderId takes precedence and needs no session):
+                //   manualDiscount only           -> start a session
+                //   session_token only            -> recalculate with it
+                //   session_token + manualDiscount -> update its discount
+                if ($hasOrderId) {
+                    $sessionMode = 'calculate';
+                } elseif ($sessionToken === '') {
+                    if (!$hasManualDiscount) {
+                        return response()->json([
+                            'status' => false,
+                            'message' => 'session_token, manualDiscount or orderId is required.',
+                            'errors' => ['session_token' => ['session_token, manualDiscount or orderId is required.']],
+                        ], 422);
+                    }
+                    $sessionMode = 'start_session';
+                } else {
+                    $sessionMode = $hasManualDiscount ? 'update_discount' : 'calculate';
+                }
+                if (!$hasOrderId && $hasManualDiscount && (float) $validated['manualDiscount'] < 0) {
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'The manualDiscount must be 0 or more.',
+                        'errors' => ['manualDiscount' => ['The manualDiscount must be 0 or more.']],
+                    ], 422);
+                }
             }
 
             $timer->mark('validate');
@@ -7564,48 +7628,73 @@ class OrderController extends Controller
             $coupon = $coupon ?? null;
             $isMulti        = $validated['isMultiAddress'];
 
-            // ECOMAPI-05: the client's manualDiscount is ignored; only a draft
-            // saved on the server supplies one. orderId names a draft for
-            // dashboard staff (a shopper's orderId only records the calculation).
+            // ECOMAPI-05: a client manualDiscount is never trusted. The discount
+            // comes from a record saved on the server (see the docblock).
             $staffDraft = null;
+            $discountSession = null;
+            $capManualDiscount = false;
             $requestedOrderId = trim((string) ($validated['orderId'] ?? ''));
-            if ($requestedOrderId !== '') {
-                $staff = app(\App\Services\Auth\DashboardStaffAuthorizer::class)->authorize($request, 'add_order');
-                if ($staff['status'] === \App\Services\Auth\DashboardStaffAuthorizer::FORBIDDEN) {
-                    return response()->json([
-                        'status' => false,
-                        'message' => 'You do not have permission to calculate this draft order.',
-                    ], 403);
+            if ($staffUser && $requestedOrderId !== '') {
+                // An existing draft of this store (stores.legacy_store_id),
+                // on the tenant connection of the resolved X-Store-Hash.
+                $staffDraft = Order::query()
+                    ->where('store_id', $storeId)
+                    ->where('is_draft', 1)
+                    ->where('id', (int) $requestedOrderId)
+                    ->first();
+                if (!$staffDraft) {
+                    return response()->json(['status' => false, 'message' => 'Draft order not found.'], 404);
                 }
-                if ($staff['status'] === \App\Services\Auth\DashboardStaffAuthorizer::AUTHORIZED) {
-                    // This store's draft only (stores.legacy_store_id), on the
-                    // tenant connection of the resolved X-Store-Hash.
-                    $staffDraft = Order::query()
-                        ->where('store_id', $storeId)
-                        ->where('is_draft', 1)
-                        ->where('id', (int) $requestedOrderId)
-                        ->first();
-                    if (!$staffDraft) {
-                        return response()->json(['status' => false, 'message' => 'Draft order not found.'], 404);
-                    }
-                }
-            }
-
-            if ($staffDraft) {
                 // The draft's customer is the coupon user, as when that
                 // customer places the draft (never the staff account).
                 $couponUser = $staffDraft->user_id
                     ? \App\Models\User::query()->where('store_id', $storeId)->find($staffDraft->user_id)
                     : null;
-                $discountDraft = $staffDraft;
+                $draftManualDiscount = $pricing->draftManualDiscount($staffDraft, $currency);
+            } elseif ($staffUser) {
+                // Before the draft exists: a manual discount session.
+                $couponUser = null;
+                $capManualDiscount = true;
+                if ($sessionMode !== 'start_session') {
+                    $discountSession = \App\Models\PendingManualDiscount::findForStaff($sessionToken, (int) $storeId, (int) $staffUser->id);
+                    if (!$discountSession) {
+                        return response()->json(['status' => false, 'message' => 'Manual discount session not found.'], 404);
+                    }
+                    if ($discountSession->isExpired()) {
+                        return response()->json(['status' => false, 'message' => 'The manual discount session has expired. Start a new one.'], 410);
+                    }
+                }
+                if (in_array($sessionMode, ['start_session', 'update_discount'], true)) {
+                    // The amount sent now, in this request's charge currency.
+                    $draftManualDiscount = $pricing->savedManualDiscount(
+                        (float) $validated['manualDiscount'],
+                        (string) $currency->code,
+                        (float) app(\App\Services\CurrencyConverter::class)->rate($currency),
+                        (int) $storeId,
+                        $currency
+                    );
+                    $sessionDiscount = [
+                        'discount_amount' => $draftManualDiscount['charge'],
+                        'currency_code'   => strtoupper((string) $currency->code),
+                        'exchange_rate'   => (float) app(\App\Services\CurrencyConverter::class)->rate($currency),
+                    ];
+                } else {
+                    // Ordinary recalculation: the saved discount only.
+                    $draftManualDiscount = $pricing->savedManualDiscount(
+                        (float) $discountSession->discount_amount,
+                        $discountSession->currency_code,
+                        (float) $discountSession->exchange_rate,
+                        (int) $storeId,
+                        $currency
+                    );
+                }
             } else {
                 $couponUser = auth('sanctum')->user();
-                $discountDraft = $this->trustedDraft((int) $storeId, $couponUser);
+                $draftManualDiscount = $pricing->draftManualDiscount($this->trustedDraft((int) $storeId, $couponUser), $currency);
             }
 
-            // Stored in the draft's own currency: converted to the charge
-            // currency (and to base for shipping conditions) as place-order does.
-            $draftManualDiscount = $pricing->draftManualDiscount($discountDraft, $currency);
+            // Saved in its own currency: converted to the charge currency (and
+            // to base for shipping conditions) as place-order does.
             $manualDiscount     = $draftManualDiscount['charge'];
             $manualDiscountBase = $draftManualDiscount['base'];
             $timer->mark('currencyCouponDiscount');
@@ -7758,6 +7847,9 @@ class OrderController extends Controller
                     }
                     $convertedCouponDiscount = $couponResult['discount'];
                 }
+                if ($capManualDiscount) {
+                    $manualDiscount = $this->capDashboardManualDiscount($manualDiscount, $items, $coupon ? $couponResult : null, (int) $decimalPlaces);
+                }
                 $calculatedTotal -= $convertedCouponDiscount;
                 $calculatedTotal -= $manualDiscount;   // already in the charge currency
 
@@ -7801,6 +7893,9 @@ class OrderController extends Controller
                         return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
                     }
                     $convertedCouponDiscount = $couponResult['discount'];
+                }
+                if ($capManualDiscount) {
+                    $manualDiscount = $this->capDashboardManualDiscount($manualDiscount, $items, $coupon ? $couponResult : null, (int) $decimalPlaces);
                 }
                 $calculatedTotal -= $convertedCouponDiscount;
                 $calculatedTotal -= $manualDiscount;   // already in the charge currency
@@ -7851,6 +7946,29 @@ class OrderController extends Controller
             }
             // ==============================================================
 
+            // Dashboard session: created or updated only once the calculation
+            // succeeded; every use extends it.
+            $dashboardSession = [];
+            if ($staffUser && $staffDraft === null) {
+                $expiresAt = now()->addMinutes(\App\Models\PendingManualDiscount::ttlMinutes());
+                if ($sessionMode === 'start_session') {
+                    \App\Models\PendingManualDiscount::pruneExpiredFor((int) $storeId, (int) $staffUser->id);
+                    [$newSessionToken, $newTokenHash] = \App\Models\PendingManualDiscount::newToken();
+                    \App\Models\PendingManualDiscount::query()->create($sessionDiscount + [
+                        'token_hash'    => $newTokenHash,
+                        'store_id'      => (int) $storeId,
+                        'staff_user_id' => (int) $staffUser->id,
+                        'expires_at'    => $expiresAt,
+                    ]);
+                    $dashboardSession['session_token'] = $newSessionToken;
+                } else {
+                    $discountSession->forceFill(
+                        ($sessionMode === 'update_discount' ? $sessionDiscount : []) + ['expires_at' => $expiresAt]
+                    )->save();
+                }
+                $dashboardSession['sessionExpiresAt'] = $expiresAt->toIso8601String();
+            }
+
             // Same conversion as order-detail: charged amount × (display rate ÷ charge rate).
             $displayRatio = ($isDisplayOnlyCurrency && $exchangeRate > 0)
                 ? (float) $displayCurrency->exchange_rate / $exchangeRate
@@ -7877,7 +7995,7 @@ class OrderController extends Controller
                     'items'                   => $items,
                     // Whether orderId led to an order_calculations row.
                     'calculationRecorded'     => $calculationRecorded,
-                ],
+                ] + $dashboardSession,
             ])->header('Server-Timing', $timer->header());
         } catch (\Illuminate\Validation\ValidationException $e) {
             // Invalid input (unknown product, bad quantity, missing currency)
@@ -7908,6 +8026,103 @@ class OrderController extends Controller
      * orderId on order-calculate names an order of the signed-in caller in
      * this store: a draft by internal ID, or a placed order by number.
      */
+    /**
+     * A dashboard manual discount as the dashboard order endpoints store it:
+     * at most the merchandise left after the coupon's item discount, at the
+     * order's line precision.
+     */
+    private function capDashboardManualDiscount(float $manualDiscount, array $items, ?array $couponResult, int $decimals): float
+    {
+        $merchandise = array_sum(array_map(fn ($item) => (float) $item['lineTotal'], $items));
+        $eligible = max(0.0, $merchandise - (float) ($couponResult['itemDiscount'] ?? 0));
+
+        return round(min(max(0.0, $manualDiscount), $eligible), $decimals);
+    }
+
+    /**
+     * A claimed manual discount session's amount in this order's currency.
+     */
+    private function sessionManualDiscount(?\App\Models\PendingManualDiscount $session, int $storeId, ?\App\Models\Currency $currency, string $currencyCode, float $exchangeRate): float
+    {
+        if (!$session || (float) $session->discount_amount <= 0) {
+            return 0.0;
+        }
+        if ($currency) {
+            return app(\App\Services\CheckoutPricing::class)->savedManualDiscount(
+                (float) $session->discount_amount,
+                $session->currency_code,
+                (float) $session->exchange_rate,
+                $storeId,
+                $currency
+            )['charge'];
+        }
+        // Legacy request without selectedCurrency.id.
+        if (strtoupper((string) $session->currency_code) === strtoupper($currencyCode) || (float) $session->exchange_rate <= 0) {
+            return (float) $session->discount_amount;
+        }
+
+        return round((float) $session->discount_amount * $exchangeRate / (float) $session->exchange_rate, 6);
+    }
+
+    /**
+     * Runs a dashboard order save with its manual discount session
+     * (session_token, alias sessionToken), checked for this store and the
+     * signed-in staff member:
+     *  - without a session_token, the order has no manual discount (a
+     *    manualDiscount in the request is never used);
+     *  - the session is claimed first, so a concurrent submission with the
+     *    same session gets 409 instead of a second discounted draft;
+     *  - only after a successful save is the session deleted; on any failure
+     *    the claim is released and the session kept for a retry.
+     */
+    private function withManualDiscountSession(Request $request, callable $save)
+    {
+        $token = trim((string) ($request->input('session_token') ?? $request->input('sessionToken') ?? ''));
+        if ($token === '') {
+            return $save(null);
+        }
+
+        $storeId = (int) current_store_id();
+        $staff = auth('sanctum')->user();
+        $session = $staff instanceof \App\Models\CentralUser
+            ? \App\Models\PendingManualDiscount::findForStaff($token, $storeId, (int) $staff->id)
+            : null;
+        if (!$session) {
+            return response()->json(['status' => false, 'message' => 'Manual discount session not found.'], 422);
+        }
+        if ($session->isExpired()) {
+            return response()->json(['status' => false, 'message' => 'The manual discount session has expired. Start a new one.'], 410);
+        }
+
+        $claimed = \App\Models\PendingManualDiscount::query()
+            ->whereKey($session->id)
+            ->where(function ($query) {
+                $query->whereNull('claimed_at')
+                    ->orWhere('claimed_at', '<', now()->subSeconds(\App\Models\PendingManualDiscount::CLAIM_SECONDS));
+            })
+            ->update(['claimed_at' => now()]);
+        if ($claimed !== 1) {
+            return response()->json(['status' => false, 'message' => 'This manual discount session is already being used to create an order.'], 409);
+        }
+
+        $saved = false;
+        try {
+            $response = $save($session->fresh());
+            $saved = $response instanceof \Illuminate\Http\JsonResponse
+                && $response->getStatusCode() < 300
+                && (($response->getData(true)['status'] ?? false) === true);
+
+            return $response;
+        } finally {
+            try {
+                $remaining = \App\Models\PendingManualDiscount::query()->whereKey($session->id);
+                $saved ? $remaining->delete() : $remaining->update(['claimed_at' => null]);
+            } catch (\Throwable $e) {
+                Log::warning('Manual discount session was not finalized', ['id' => $session->id, 'saved' => $saved, 'error' => $e->getMessage()]);
+            }
+        }
+    }
+
     private function callerOwnsCalculationOrder(Request $request, int $storeId, string $orderId): bool
     {
         $caller = $request->user('sanctum');
@@ -9641,6 +9856,11 @@ class OrderController extends Controller
 
     public function storeFromDashboard(Request $request)
     {
+        return $this->withManualDiscountSession($request, fn (?\App\Models\PendingManualDiscount $discountSession) => $this->storeFromDashboardOrder($request, $discountSession));
+    }
+
+    private function storeFromDashboardOrder(Request $request, ?\App\Models\PendingManualDiscount $discountSession)
+    {
         $storeId = current_store_id();
         if (!$storeId) {
             return response()->json(['status' => false, 'message' => 'Store not selected'], 400);
@@ -9834,7 +10054,10 @@ class OrderController extends Controller
             }
 
             $convertedDiscount = round($discount * $exchangeRate, 6);
-            $manualDiscount = (float) ($validated['manualDiscount'] ?? $request->input('manualDiscount', 0));
+            // The manual discount of the claimed session (order-calculate
+            // type "dashboard"), in this order's currency. A manualDiscount
+            // in the request is not used.
+            $manualDiscount = $this->sessionManualDiscount($discountSession, (int) $storeId, $currency ?? null, (string) $currencyCode, (float) $exchangeRate);
             $convertedManualDiscount = $manualDiscount;
 
             $customer = Customer::where('store_id', $storeId)->findOrFail($validated['customerId']);
@@ -12757,6 +12980,11 @@ class OrderController extends Controller
 
     public function storeNewCustomerOrder(Request $request)
     {
+        return $this->withManualDiscountSession($request, fn (?\App\Models\PendingManualDiscount $discountSession) => $this->storeNewCustomerDashboardOrder($request, $discountSession));
+    }
+
+    private function storeNewCustomerDashboardOrder(Request $request, ?\App\Models\PendingManualDiscount $discountSession)
+    {
         $storeId = current_store_id();
 
         if (!$storeId) {
@@ -12972,7 +13200,10 @@ class OrderController extends Controller
             }
 
             $convertedDiscount = round($discount * $exchangeRate, 6);
-            $manualDiscount = (float) ($validated['manualDiscount'] ?? $request->input('manualDiscount', 0));
+            // The manual discount of the claimed session (order-calculate
+            // type "dashboard"), in this order's currency. A manualDiscount
+            // in the request is not used.
+            $manualDiscount = $this->sessionManualDiscount($discountSession, (int) $storeId, $currency ?? null, (string) $currencyCode, (float) $exchangeRate);
 
             // ===== CREATE CUSTOMER =====
             $customer = Customer::create([

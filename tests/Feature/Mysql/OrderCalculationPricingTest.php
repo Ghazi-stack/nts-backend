@@ -400,13 +400,14 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
     public function test_draft_manual_discount_is_converted_once_in_calculate_and_place_order(): void
     {
         $this->enableOfflinePayment();
-        // A merchant draft in USD with a 10.00 manual discount.
-        $this->actingAs($this->admin(), 'sanctum');
+        // A merchant draft in USD with a 10.00 manual discount (the staff member's session).
+        [$staff, $sessionToken] = $this->staffWithDiscountSession(10);
+        $this->actingAs($staff, 'sanctum');
         $draftResponse = app(OrderController::class)->storeFromDashboard($this->request('/api/dashboard/orders/existing-customer', [
             'customerId' => $this->shopper->customer_id,
+            'session_token' => $sessionToken,
             'isDraft' => true,
             'products' => [['product_id' => self::PRODUCT_ID, 'quantity' => 1]],
-            'manualDiscount' => 10,
             'selectedCurrency' => ['id' => $this->usd, 'exchangeRate' => 1],
             'billingInformation' => [
                 'firstName' => 'Ada', 'lastName' => 'Lovelace', 'email' => 'ada@example.test',
@@ -622,6 +623,30 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
             ]),
             'created_at' => now(), 'updated_at' => now(),
         ]);
+    }
+
+    /**
+     * A dashboard staff member (central user) with a manual discount session
+     * (as order-calculate type "dashboard" start_session creates it): the
+     * draft takes its discount from that session, named by session_token, not
+     * from the request. Returns the staff member and the session token.
+     *
+     * @return array{0: \App\Models\CentralUser, 1: string}
+     */
+    private function staffWithDiscountSession(float $amount): array
+    {
+        $staffId = DB::connection('central')->table('users')->insertGetId([
+            'name' => 'Staff', 'email' => 'staff' . uniqid() . '@example.test', 'password' => bcrypt('secret123'),
+            'userRole' => 3, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        [$token, $hash] = \App\Models\PendingManualDiscount::newToken();
+        DB::table('pending_manual_discounts')->insert([
+            'token_hash' => $hash, 'store_id' => self::STORE_ID, 'staff_user_id' => $staffId, 'discount_amount' => $amount,
+            'currency_code' => 'USD', 'exchange_rate' => 1, 'expires_at' => now()->addHour(),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        return [\App\Models\CentralUser::on('central')->findOrFail($staffId), $token];
     }
 
     private function admin(): User

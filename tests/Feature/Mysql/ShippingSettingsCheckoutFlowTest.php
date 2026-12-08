@@ -267,11 +267,12 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
         $this->assertEquals(14.5, $this->rateFor($rates, self::FLAT_ID)['total_charge'], 'Draft rows were mixed into the normal cart estimate.');
         $this->assertNull($this->rateFor($rates, self::FREE_ID, false), '25 < 30: free shipping must not be offered.');
 
-        // A merchant draft (35, manual discount 10) becomes the current cart.
-        $this->actingAs($this->admin(), 'sanctum');
+        // A merchant draft (35, manual discount 10 from the staff member's session) becomes the current cart.
+        [$staff, $sessionToken] = $this->staffWithDiscountSession(10);
+        $this->actingAs($staff, 'sanctum');
         $this->assertSame(200, $this->dashboardDraft([
             'products' => [['product_id' => $this->widgetId, 'quantity' => 1], ['product_id' => $this->fixedId, 'quantity' => 1]],
-            'manualDiscount' => 10,
+            'session_token' => $sessionToken,
         ])->status());
         $draft = DB::table('orders')->where('is_draft', 1)->first();
         $this->assertEquals(10, (float) $draft->manual_discount);
@@ -315,6 +316,30 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
         $this->assertSame(200, $response->status(), $response->getContent());
 
         return $response->getData(true)['data']['rates']['rates'];
+    }
+
+    /**
+     * A dashboard staff member (central user) with a manual discount session
+     * (as order-calculate type "dashboard" start_session creates it): the
+     * draft takes its discount from that session, named by session_token, not
+     * from the request. Returns the staff member and the session token.
+     *
+     * @return array{0: \App\Models\CentralUser, 1: string}
+     */
+    private function staffWithDiscountSession(float $amount): array
+    {
+        $staffId = DB::connection('central')->table('users')->insertGetId([
+            'name' => 'Staff', 'email' => 'staff' . uniqid() . '@example.test', 'password' => bcrypt('secret123'),
+            'userRole' => 3, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        [$token, $hash] = \App\Models\PendingManualDiscount::newToken();
+        DB::table('pending_manual_discounts')->insert([
+            'token_hash' => $hash, 'store_id' => self::STORE_ID, 'staff_user_id' => $staffId, 'discount_amount' => $amount,
+            'currency_code' => 'USD', 'exchange_rate' => 1, 'expires_at' => now()->addHour(),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        return [\App\Models\CentralUser::on('central')->findOrFail($staffId), $token];
     }
 
     private function admin(): User
