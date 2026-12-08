@@ -1,0 +1,166 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\StorePaymentMethod;
+
+/** Resolve the currently configured, customer-facing payment details for an order. */
+class OrderPaymentMethodDetails
+{
+    public function __construct(private PaymentSettingsService $settings) {}
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function forOrder(
+        int $storeId,
+        ?string $selectedMethod,
+        ?string $currencyCode,
+        ?string $destinationCountry
+    ): ?array {
+        $method = $this->findMethod($storeId, $selectedMethod);
+        if (!$method) {
+            return null;
+        }
+
+        $currency = strtoupper(trim((string) $currencyCode));
+        $entry = $currency !== ''
+            ? (($method->configuration ?? [])['currencySettings'][$currency] ?? null)
+            : null;
+        $hasCurrencyEntry = is_array($entry);
+        $effective = $hasCurrencyEntry
+            ? $this->settings->getEffectiveSettings($method, $currency)
+            : [
+                'isEnabled' => false,
+                'isConfigured' => false,
+                'configuration' => [],
+                'availableCountries' => null,
+            ];
+
+        $isEnabled = $hasCurrencyEntry && (bool) ($effective['isEnabled'] ?? false);
+        $isConfigured = $hasCurrencyEntry && (bool) ($effective['isConfigured'] ?? false);
+        $countryEligible = $hasCurrencyEntry
+            && $this->countryEligible($effective['availableCountries'] ?? null, $destinationCountry);
+        $isAvailable = $isEnabled
+            && $isConfigured
+            && $countryEligible
+            && ($currency !== '' && $this->settings->acceptsCurrency($method, $currency));
+
+        $configuration = is_array($effective['configuration'] ?? null)
+            ? $effective['configuration']
+            : [];
+        $customerConfiguration = $this->customerConfiguration($method->method_code, $configuration);
+        if (!$isAvailable) {
+            $customerConfiguration = array_fill_keys(array_keys($customerConfiguration), null);
+        }
+
+        return array_merge([
+            'code' => $method->method_code,
+            'name' => $method->display_name,
+            'currencyCode' => $currency !== '' ? $currency : null,
+            'isEnabled' => $isEnabled,
+            'isConfigured' => $isConfigured,
+            'isAvailable' => $isAvailable,
+        ], $customerConfiguration);
+    }
+
+    private function findMethod(int $storeId, ?string $selectedMethod): ?StorePaymentMethod
+    {
+        $selected = $this->normalize($selectedMethod);
+        if ($selected === '') {
+            return null;
+        }
+
+        foreach ($this->settings->getMethods($storeId) as $method) {
+            $catalogMethod = $this->settings->getCatalogMethod($method->method_code) ?? [];
+            $labels = [
+                $method->method_code,
+                $method->display_name,
+                $catalogMethod['displayName'] ?? null,
+            ];
+
+            foreach ($labels as $label) {
+                if ($this->normalize($label) === $selected) {
+                    return $method;
+                }
+            }
+
+            // Orders store the selected display label, while Stripe's
+            // checkout path has historically stored "Credit Card (Via Stripe)".
+            if ($method->method_code === 'stripe' && str_contains($selected, 'stripe')) {
+                return $method;
+            }
+        }
+
+        return null;
+    }
+
+    private function countryEligible(?array $availability, ?string $country): bool
+    {
+        if ($availability === null) {
+            return true;
+        }
+
+        $allCountries = (bool) ($availability['all_countries'] ?? $availability['allCountries'] ?? false);
+        if ($allCountries) {
+            return true;
+        }
+
+        $country = strtoupper(trim((string) $country));
+        if (!preg_match('/^[A-Z]{2}$/', $country)) {
+            return false;
+        }
+
+        $countries = $availability['countries'] ?? [];
+        if (!is_array($countries)) {
+            return false;
+        }
+
+        return in_array($country, array_map(
+            fn ($code) => strtoupper(trim((string) $code)),
+            $countries
+        ), true);
+    }
+
+    /** Expose only configuration fields intended for customer instructions. */
+    private function customerConfiguration(string $methodCode, array $configuration): array
+    {
+        $fields = match ($methodCode) {
+            'bank_deposit' => ['accountInformation' => ['account_information', 'accountInformation']],
+            'cash_on_delivery' => ['deliveryInformation' => ['delivery_information', 'deliveryInformation']],
+            'check', 'money_order', 'pay_in_store' => ['paymentInformation' => ['payment_information', 'paymentInformation']],
+            'stripe' => ['statementDescriptor' => ['statement_descriptor', 'statementDescriptor']],
+            default => [],
+        };
+
+        $result = [];
+        foreach ($fields as $responseKey => $configurationKeys) {
+            $result[$responseKey] = null;
+            foreach ($configurationKeys as $key) {
+                if (array_key_exists($key, $configuration)) {
+                    $result[$responseKey] = $configuration[$key];
+                    break;
+                }
+            }
+        }
+
+        if ($methodCode === 'stripe') {
+            $paymentMethods = $configuration['payment_methods']
+                ?? $configuration['paymentMethods']
+                ?? null;
+            $result['paymentOptions'] = is_array($paymentMethods) ? [
+                'card' => (bool) ($paymentMethods['card'] ?? true),
+                'applePay' => (bool) ($paymentMethods['apple_pay'] ?? $paymentMethods['applePay'] ?? false),
+                'googlePay' => (bool) ($paymentMethods['google_pay'] ?? $paymentMethods['googlePay'] ?? false),
+                'link' => (bool) ($paymentMethods['link'] ?? false),
+            ] : null;
+        }
+
+        return $result;
+    }
+
+    private function normalize(?string $value): string
+    {
+        return strtolower(trim((string) $value));
+    }
+}

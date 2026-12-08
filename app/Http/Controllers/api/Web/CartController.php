@@ -318,6 +318,7 @@ class CartController extends Controller
         |--------------------------------------------------------------------------
         */
         $cartSubtotal = 0;
+        $couponItems = [];
 
         foreach ($cartItems as $cartItem) {
 
@@ -380,6 +381,12 @@ class CartController extends Controller
             }
 
             $cartSubtotal += $price * $quantity;
+
+            $couponItems[] = [
+                'product_id' => (int) $cartItem->product_id,
+                'quantity'   => $quantity,
+                'price'      => $price,
+            ];
         }
 
         /*
@@ -394,12 +401,24 @@ class CartController extends Controller
 
         /*
         |--------------------------------------------------------------------------
-        | Preserve existing discounts
+        | Discounts
+        |
+        | The manual discount is kept. The coupon discount is recalculated for
+        | the new cart by the coupon's type and rules: a product removed from
+        | the cart no longer gets its discount, and a coupon that no longer
+        | applies (its product gone, minimum not met) gives 0.
         |--------------------------------------------------------------------------
         */
-        $discount = (float) ($order->discountAmount ?? 0);
-
         $manualDiscount = (float) ($order->manual_discount ?? 0);
+
+        $discount = app(\App\Services\DraftCouponDiscount::class)->calculate(
+            $storeId,
+            $order->coupon_code,
+            $couponItems,
+            $shippingCost,
+            $manualDiscount,
+            $user
+        ) ?? (float) ($order->discountAmount ?? 0);
 
         /*
         |--------------------------------------------------------------------------
@@ -422,8 +441,9 @@ class CartController extends Controller
         |--------------------------------------------------------------------------
         */
         $order->update([
-            'shipping_cost' => $shippingCost,
-            'total_amount'  => $totalAmount,
+            'shipping_cost'  => $shippingCost,
+            'discountAmount' => $discount,
+            'total_amount'   => $totalAmount,
         ]);
     }
 
@@ -494,6 +514,7 @@ class CartController extends Controller
         |--------------------------------------------------------------------------
         */
         $cartSubtotal = 0;
+        $couponItems = [];
 
         foreach ($cartItems as $cartItem) {
 
@@ -520,14 +541,13 @@ class CartController extends Controller
             $quantity = (int) $cartItem->quantity;
 
             $cartSubtotal += $price * $quantity;
-        }
 
-        /*
-        |--------------------------------------------------------------------------
-        | Preserve existing coupon discount
-        |--------------------------------------------------------------------------
-        */
-        $discount = (float) ($order->discountAmount ?? 0);
+            $couponItems[] = [
+                'product_id' => (int) $cartItem->product_id,
+                'quantity'   => $quantity,
+                'price'      => $price,
+            ];
+        }
 
         /*
         |--------------------------------------------------------------------------
@@ -542,6 +562,22 @@ class CartController extends Controller
         |--------------------------------------------------------------------------
         */
         $shippingCost = max(0, $shippingCost);
+
+        /*
+        |--------------------------------------------------------------------------
+        | Coupon discount for the selected shipping: recalculated by the
+        | coupon's type and rules, so a shipping discount / free shipping
+        | coupon applies to this shipping cost only.
+        |--------------------------------------------------------------------------
+        */
+        $discount = app(\App\Services\DraftCouponDiscount::class)->calculate(
+            $storeId,
+            $order->coupon_code,
+            $couponItems,
+            (float) $shippingCost,
+            $manualDiscount,
+            $user
+        ) ?? (float) ($order->discountAmount ?? 0);
 
         $totalAmount =
             $cartSubtotal
@@ -559,8 +595,9 @@ class CartController extends Controller
         |--------------------------------------------------------------------------
         */
         $order->update([
-            'shipping_cost' => $shippingCost,
-            'total_amount'  => $totalAmount,
+            'shipping_cost'  => $shippingCost,
+            'discountAmount' => $discount,
+            'total_amount'   => $totalAmount,
         ]);
     }
 

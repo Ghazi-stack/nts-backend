@@ -1938,6 +1938,7 @@ A coupon is **applied** by sending `coupon.couponCode` to order-calculate and pl
 | cart | array of `{productId \| product_id, quantity}` | no | Used for product ids when `productIds` is absent. **The minimum-purchase check runs only when `cart` is sent**, using catalog `price` × quantity in the default currency. |
 | countryCode, state, postalCode | string | no | Checked against the coupon's location limits when sent. |
 | shippingMethodId | integer | no | Checked against the coupon's shipping-method limits when sent. |
+| shippingCost | number | no | Shipping cost in the default currency. Used only for `calculatedDiscount` / `shippingDiscount` of `shipping_discount` and `free_shipping` coupons; defaults to 0. |
 
 - **Request body:** None.
 - **Success response:** `200`. `data` is the raw `coupon_code` row. Its columns are camelCase in the database, apart from `store_id`, `created_at` and `updated_at`.
@@ -1958,13 +1959,17 @@ A coupon is **applied** by sending `coupon.couponCode` to order-calculate and pl
     "maxTotalUses": null, "maxUsesPerCustomer": 1,
     "allowedLocations": null, "allowedShippingMethodIds": null,
     "created_at": "...", "updated_at": "...",
-    "applicableProductIds": [145]
+    "applicableProductIds": [145],
+    "calculatedDiscount": 10.0, "itemDiscount": 10.0, "shippingDiscount": 0.0,
+    "freeShipping": false
   }
 }
 ```
   - `discountType` is one of `per_total_discount`, `per_item_discount`, `percentage_discount`, `shipping_discount`, `free_shipping`.
   - `applicableCategoryIds` is present only for category coupons. `applicableProductIds` is present only for product coupons.
   - Amounts are in the store default currency.
+  - **New fields (added, existing fields unchanged):** `calculatedDiscount`, `itemDiscount` and `shippingDiscount` are the discount for the products sent, by the coupon's type (same `CouponDiscountCalculator` as checkout; catalog prices; quantities from `cart`, else 1 each; shipping from `shippingCost`). They are `null` when no products were sent. `freeShipping` is `true` for a `free_shipping` coupon. For display only: the charged discount is the `convertedCouponDiscount` that order-calculate returns.
+  - Discount types: `per_total_discount` = amount off the items subtotal (once per order, at most the subtotal); `per_item_discount` = amount off each eligible unit (at most its price); `percentage_discount` = percent off the eligible items; `shipping_discount` = amount off shipping only (at most the shipping cost); `free_shipping` = the whole shipping cost. The minimum purchase (items subtotal) applies to every type.
 - **Errors:**
 
 | status | message / body | when |
@@ -2260,7 +2265,7 @@ X-Store-Hash: store-abcdefghijkl
   "products": [ { "product_id": 94612, "quantity": 1 } ] }
 ```
 ```json
-{ "status": true, "message": "Order calculation successful",
+{ "status": true,
   "data": { "amount": 7811, "amountDecimal": 78.11, "manualDiscount": 10, "…": "…",
             "calculationRecorded": false,
             "session_token": "9f0c…64 hex…e1", "sessionExpiresAt": "2026-12-08T22:15:03+00:00" } }

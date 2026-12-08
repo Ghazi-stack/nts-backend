@@ -819,6 +819,13 @@ class OrderController extends Controller
                     'billingAddress' => $order->billing_address
                         ?: $this->billingAddressSnapshot($order->billingInformation),
 
+                    'paymentMethod' => app(\App\Services\OrderPaymentMethodDetails::class)->forOrder(
+                        (int) $storeId,
+                        $order->billingInformation?->payment_method,
+                        $order->currency_code,
+                        $order->billingInformation?->country
+                    ),
+
                     'customer' => $order->customer ? [
                         'id' => $order->customer->id,
                         'storeId' => $order->customer->store_id,

@@ -421,6 +421,8 @@ class CouponCodeController extends Controller
 
         return app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $items, $context + [
             'checkMinimum'     => !empty($quantities),
+            // Optional: lets the response show a shipping / free shipping discount.
+            'shippingCost'     => is_numeric($request->input('shippingCost')) ? max(0.0, (float) $request->input('shippingCost')) : 0.0,
             'countryCode'      => $request->input('countryCode'),
             'state'            => $request->input('state'),
             'postalCode'       => $request->input('postalCode'),
@@ -797,15 +799,6 @@ class CouponCodeController extends Controller
             ->orderBy('id', 'desc')
             ->first();
 
-        /*
-        |--------------------------------------------------------------------------
-        | Coupon values
-        |--------------------------------------------------------------------------
-        */
-        $discount = $usage
-            ? (float) ($usage->discount_amount ?? 0)
-            : 0;
-
         $couponCode = $usage
             ? $usage->coupon_code
             : null;
@@ -818,6 +811,7 @@ class CouponCodeController extends Controller
         |--------------------------------------------------------------------------
         */
         $subtotal = 0;
+        $couponItems = [];
 
         $orderItems = $order->items()->get();
 
@@ -825,6 +819,12 @@ class CouponCodeController extends Controller
             $subtotal +=
                 ((float) ($item->price ?? 0))
                 * ((int) ($item->quantity ?? 0));
+
+            $couponItems[] = [
+                'product_id' => (int) $item->product_id,
+                'quantity'   => (int) ($item->quantity ?? 0),
+                'price'      => (float) ($item->price ?? 0),
+            ];
         }
 
         /*
@@ -841,6 +841,22 @@ class CouponCodeController extends Controller
         |--------------------------------------------------------------------------
         */
         $manualDiscount = (float) ($order->manual_discount ?? 0);
+
+        /*
+        |--------------------------------------------------------------------------
+        | Coupon discount by its type and rules (not the flat coupon amount):
+        | per item, percentage, order total, shipping or free shipping, only
+        | on the coupon's products/categories, with its minimum purchase.
+        |--------------------------------------------------------------------------
+        */
+        $discount = app(\App\Services\DraftCouponDiscount::class)->calculate(
+            $storeId,
+            $couponCode,
+            $couponItems,
+            $shippingCost,
+            $manualDiscount,
+            $user
+        ) ?? ($usage ? (float) ($usage->discount_amount ?? 0) : 0.0);
 
         /*
         |--------------------------------------------------------------------------
@@ -1120,6 +1136,24 @@ class CouponCodeController extends Controller
                     'message' => $rules['message'],
                 ], 400);
             }
+
+            /*
+            |--------------------------------------------------------------------------
+            | CALCULATED DISCOUNT (new fields; existing fields unchanged)
+            |--------------------------------------------------------------------------
+            |
+            | The discount by the coupon's type for the cart sent (store default
+            | currency, catalog prices; quantities from `cart`, else 1 each;
+            | shipping from the optional `shippingCost`). For display only: the
+            | charged discount is always the one order-calculate / place-order
+            | returns. Null when no products were sent.
+            |
+            */
+            $hasCart = !empty($productIds);
+            $coupon->calculatedDiscount = $hasCart ? (float) $rules['discount'] : null;
+            $coupon->itemDiscount       = $hasCart ? (float) $rules['itemDiscount'] : null;
+            $coupon->shippingDiscount   = $hasCart ? (float) $rules['shippingDiscount'] : null;
+            $coupon->freeShipping       = $coupon->discountType === 'free_shipping';
 
             if (!$user && !$sessionId) {
                 return response()->json([
