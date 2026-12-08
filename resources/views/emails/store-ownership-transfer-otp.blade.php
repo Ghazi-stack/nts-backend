@@ -198,13 +198,12 @@
 
     .otp-code {
       background: #f3f4f6;
-      border: 1px dashed #c7cbd6;
-      color: #313440;
+      border: 1px solid #e1e3e8;
+      color: #333;
       font-family: Montserrat, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
-      font-size: 32px;
-      letter-spacing: 6px;
-      line-height: 1.4;
-      padding: 12px 0;
+      font-size: 28px;
+      line-height: 36px;
+      padding: 44px 0;
       text-align: center !important;
     }
 
@@ -349,17 +348,13 @@
                     <table>
                       <tr>
                         <th style="text-align:left;font-weight:400;">
-                          <h1 style="margin:0 0 24px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:28px;font-weight:500;line-height:34px;color:#333;text-align:left;">{{ $otp }} is your verification code</h1>
+                          <h1 style="margin:0 0 28px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:32px;font-weight:400;line-height:40px;color:#333;text-align:left;">{{ $otp }} is your verification code.</h1>
 
-                          <p style="margin:0 0 16px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;">Hello {{ $ownerEmail }},</p>
+                          <p style="margin:0 0 14px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:13px;line-height:22px;color:#333;text-align:left;font-weight:400;">Hello {{ $ownerEmail }}</p>
 
-                          <p style="margin:0 0 16px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;">
-                            Someone is attempting to transfer ownership of your
-                            <a href="{{ $storePath }}" target="_blank" style="color:#2199e8;text-decoration:none;">{{ $store?->name ?? 'store' }}</a>
-                            store to <strong style="font-weight:600;">{{ $newOwnerEmail }}</strong>.
-                          </p>
+                          <p style="margin:0 0 14px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:13px;line-height:22px;color:#333;text-align:left;font-weight:400;margin-bottom:32px;">Someone is attempting to perform a secure action with your user account.</p>
 
-                          <p style="margin:0 0 16px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;margin-bottom:12px;font-weight:600;">If this is you, use the code below to verify the action:</p>
+                          <p style="margin:0 0 20px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:18px;line-height:26px;font-weight:700;color:#333;text-align:left;">If this is you, use the code below to verify the action:</p>
                         </th>
                         <th class="expander"></th>
                       </tr>
@@ -368,43 +363,13 @@
                 </tr>
               </table>
 
-              <!-- Code -->
-              <table class="row">
-                <tr>
-                  <th class="column">
-                    <table width="100%" style="width:100%;">
-                      <tr>
-                        <th class="otp-code" style="background:#f3f4f6;border:1px dashed #c7cbd6;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:32px;font-weight:600;letter-spacing:6px;line-height:44px;color:#313440;padding:12px 0;text-align:center;">{{ $otp }}</th>
-                        <th class="expander"></th>
-                      </tr>
-                    </table>
-                  </th>
-                </tr>
-              </table>
-
-              <table class="spacer spacer--24">
-                <tr>
-                  <td style="font-size:24px;height:24px;line-height:24px;">&nbsp;</td>
-                </tr>
-              </table>
-
+              <!-- Code box -->
               <table class="row">
                 <tr>
                   <th class="column" style="text-align:left;">
-                    <table>
+                    <table width="300" style="width:300px;max-width:100%;" align="left">
                       <tr>
-                        <th style="text-align:left;font-weight:400;">
-                          <p style="margin:0 0 16px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;">This code is valid for 10 minutes. The ownership transfer cannot be undone.</p>
-
-                          <p style="margin:0 0 16px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;">If you did not request this, do not share this code with anyone and change your password immediately.</p>
-
-                          <p style="margin:0 0 16px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;margin-bottom:0;">
-                            Thanks,
-                            <br />
-                            The {{ $store?->name ?? 'Store' }} Security Team
-                          </p>
-                        </th>
-                        <th class="expander"></th>
+                        <td class="otp-code" style="background:#f3f4f6;border:1px solid #e1e3e8;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:28px;font-weight:400;line-height:36px;color:#333;padding:44px 0;text-align:center;">{{ $otp }}</td>
                       </tr>
                     </table>
                   </th>

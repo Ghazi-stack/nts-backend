@@ -333,8 +333,10 @@ class StoreOwnershipAndUserStatusTest extends TestCase
     {
         $html = (new StoreOwnershipTransferOtpMail('123456', 'owner@example.com', 'admin@example.com', null))->render();
 
-        $this->assertStringContainsString('123456 is your verification code', $html);
-        $this->assertStringContainsString('admin@example.com', $html);
+        $this->assertStringContainsString('123456 is your verification code.', $html);
+        $this->assertStringContainsString('Hello owner@example.com', $html);
+        $this->assertStringContainsString('Someone is attempting to perform a secure action with your user account.', $html);
+        $this->assertStringContainsString('If this is you, use the code below to verify the action:', $html);
 
         // Store header / footer: name, URL and "Go shopping".
         DB::connection('central')->table('stores')->where('id', self::STORE_ID)->update(['base_url' => 'https://shop.example.com/']);
