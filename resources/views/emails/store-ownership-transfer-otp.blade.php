@@ -339,26 +339,27 @@
         </table>
 
         <!-- Main Content -->
+        <!-- Inline styles: email clients drop the <style> margins, so spacing is set on each element. -->
         <table class="container">
           <tr>
             <td>
               <table class="row">
                 <tr>
-                  <th class="column">
+                  <th class="column" style="text-align:left;">
                     <table>
                       <tr>
-                        <th>
-                          <h1>{{ $otp }} is your verification code</h1>
+                        <th style="text-align:left;font-weight:400;">
+                          <h1 style="margin:0 0 24px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:28px;font-weight:500;line-height:34px;color:#333;text-align:left;">{{ $otp }} is your verification code</h1>
 
-                          <p>
-                            Hello {{ $ownerEmail }},
-                            <br />
+                          <p style="margin:0 0 16px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;">Hello {{ $ownerEmail }},</p>
+
+                          <p style="margin:0 0 16px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;">
                             Someone is attempting to transfer ownership of your
-                            <a href="{{ $storePath }}" target="_blank">{{ $store?->name ?? 'store' }}</a>
-                            store to <strong>{{ $newOwnerEmail }}</strong>.
+                            <a href="{{ $storePath }}" target="_blank" style="color:#2199e8;text-decoration:none;">{{ $store?->name ?? 'store' }}</a>
+                            store to <strong style="font-weight:600;">{{ $newOwnerEmail }}</strong>.
                           </p>
 
-                          <p><strong>If this is you, use the code below to verify the action:</strong></p>
+                          <p style="margin:0 0 16px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;margin-bottom:12px;font-weight:600;">If this is you, use the code below to verify the action:</p>
                         </th>
                         <th class="expander"></th>
                       </tr>
@@ -371,9 +372,9 @@
               <table class="row">
                 <tr>
                   <th class="column">
-                    <table>
+                    <table width="100%" style="width:100%;">
                       <tr>
-                        <th class="otp-code">{{ $otp }}</th>
+                        <th class="otp-code" style="background:#f3f4f6;border:1px dashed #c7cbd6;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:32px;font-weight:600;letter-spacing:6px;line-height:44px;color:#313440;padding:12px 0;text-align:center;">{{ $otp }}</th>
                         <th class="expander"></th>
                       </tr>
                     </table>
@@ -381,27 +382,23 @@
                 </tr>
               </table>
 
-              <table class="spacer spacer--32">
+              <table class="spacer spacer--24">
                 <tr>
-                  <td>&nbsp;</td>
+                  <td style="font-size:24px;height:24px;line-height:24px;">&nbsp;</td>
                 </tr>
               </table>
 
               <table class="row">
                 <tr>
-                  <th class="column">
+                  <th class="column" style="text-align:left;">
                     <table>
                       <tr>
-                        <th>
-                          <p>
-                            This code is valid for 10 minutes. The ownership transfer cannot be undone.
-                          </p>
+                        <th style="text-align:left;font-weight:400;">
+                          <p style="margin:0 0 16px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;">This code is valid for 10 minutes. The ownership transfer cannot be undone.</p>
 
-                          <p>
-                            If you did not request this, do not share this code with anyone and change your password immediately.
-                          </p>
+                          <p style="margin:0 0 16px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;">If you did not request this, do not share this code with anyone and change your password immediately.</p>
 
-                          <p>
+                          <p style="margin:0 0 16px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;margin-bottom:0;">
                             Thanks,
                             <br />
                             The {{ $store?->name ?? 'Store' }} Security Team
