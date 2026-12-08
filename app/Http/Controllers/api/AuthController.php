@@ -1403,7 +1403,7 @@ class AuthController extends Controller
 
             $validator = Validator::make($request->all(), [
                 'role'          => ['nullable', 'string', Rule::in(Permission::ROLES)],
-                'firstName'     => 'required|string|max:100',
+                'firstName'     => 'nullable|string|max:100',
                 'lastName'      => 'nullable|string|max:100',
                 'email'         => $emailRules,
                 'phoneNumber'   => $phoneRules,
