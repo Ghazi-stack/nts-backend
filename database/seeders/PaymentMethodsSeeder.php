@@ -61,11 +61,11 @@ class PaymentMethodsSeeder extends Seeder
                 'category' => 'online',
                 'display_name' => 'Stripe',
             ],
-            [
-                'method_code' => 'paypal',
-                'category' => 'online',
-                'display_name' => 'PayPal',
-            ],
+            // [
+            //     'method_code' => 'paypal',
+            //     'category' => 'online',
+            //     'display_name' => 'PayPal',
+            // ],
         ];
 
         $now = now();
