@@ -6960,6 +6960,69 @@ class OrderController extends Controller
      *
      * @param iterable<Order> $orders
      */
+    /** Timeline events of a new customer's welcome email held by a draft. */
+    private const WELCOME_EMAIL_HELD = 'welcome_email_held';
+    private const WELCOME_EMAIL_SENT = 'welcome_email_sent';
+
+    /**
+     * The welcome email of an account created from the dashboard: a link
+     * to set a password (follows the store's "account_created" template
+     * toggle). A mail failure is logged and never fails the order.
+     */
+    private function sendWelcomeLoginEmail(int $storeId, User $storeUser, string $email): bool
+    {
+        if (!app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'account_created')) {
+            return false;
+        }
+        try {
+            $frontendUrl = store_frontend_url($storeId);
+            $resetToken = \Illuminate\Support\Facades\Password::broker()->createToken($storeUser);
+            $resetLink = $frontendUrl . '/auth/reset-password?token=' . $resetToken . '&email=' . urlencode($email);
+
+            Mail::to($email)->send(new \App\Mail\WelcomeLoginMail($storeUser->name, $email, $resetLink, $storeId));
+
+            return true;
+        } catch (\Exception $mailEx) {
+            \Log::error('NEW CUSTOMER WELCOME LOGIN EMAIL FAILED', [
+                'error' => $mailEx->getMessage(),
+                'email' => $email,
+            ]);
+
+            return false;
+        }
+    }
+
+    /**
+     * A draft created together with a new customer held their welcome
+     * email; placing it sends that email, once per customer (a new-customer
+     * request with several destinations creates several drafts).
+     */
+    private function sendHeldWelcomeEmail(Order $order, Customer $customer, int $storeId): void
+    {
+        try {
+            $held = OrderTimeline::where('order_id', $order->id)->where('store_id', $storeId)
+                ->where('event_type', self::WELCOME_EMAIL_HELD)->exists();
+            if (!$held) {
+                return;
+            }
+            $customerOrderIds = Order::where('store_id', $storeId)->where('customer_id', $customer->id)->pluck('id');
+            if (OrderTimeline::where('store_id', $storeId)->whereIn('order_id', $customerOrderIds)
+                ->where('event_type', self::WELCOME_EMAIL_SENT)->exists()) {
+                return;
+            }
+            $storeUser = User::on('tenant')->where('store_id', $storeId)->where('customer_id', $customer->id)->first();
+            $email = $storeUser->email ?? $customer->email;
+            if (!$storeUser || !$email) {
+                return;
+            }
+            if ($this->sendWelcomeLoginEmail($storeId, $storeUser, $email)) {
+                OrderTimeline::addEvent($order->id, $storeId, self::WELCOME_EMAIL_SENT, 'Welcome email sent', [], 'dot');
+            }
+        } catch (\Throwable $e) {
+            Log::warning('Held welcome email could not be sent.', ['order_id' => $order->id, 'error' => $e->getMessage()]);
+        }
+    }
+
     private function tagDashboardIntents(iterable $orders, array $stripeOptions): void
     {
         foreach ($orders as $order) {
@@ -10321,28 +10384,16 @@ class OrderController extends Controller
 
             $order->load('items.product.images', 'items.product.brand', 'billingInformation', 'customer');
             $emailInvoice = (bool) ($validated['emailInvoice'] ?? true);
-            if ($emailInvoice) {
-                $customerEmailState = null; // null = not attempted, 'attempt' = sending, 'sent' = delivered to mailer
-                try {
-                    $email = $billingAddressJson['email'] ?? $customer->email;
-                    // Customer copy follows the store's "order_email" template toggle; admin copy always sent.
-                    if ($email && app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'order_email')) {
-                        $customerEmailState = 'attempt';
-                        Mail::to($email)->send(new OrderPlacedMail($order, $customer, $storeId));
-                        $customerEmailState = 'sent';
-                        \App\Services\StoreLogService::orderEmailSent($order, $email, $logContext);
-                    }
-                    // Admin copy goes to the configured address (MAIL_FROM_SB_ADMIN); skipped when unset.
-                    $adminEmail = config('mail.admin_notification_address');
-                    if ($adminEmail) {
-                        Mail::to($adminEmail)->send(new OrderPlacedMail($order, $customer, $storeId));
-                    }
-                } catch (\Exception $mailError) {
-                    \Log::error('DASHBOARD ORDER EMAIL FAILED', ['error' => $mailError->getMessage()]);
-                    if ($customerEmailState === 'attempt') {
-                        \App\Services\StoreLogService::orderEmailFailed($order, $email ?? null, $mailError->getMessage(), $logContext);
-                    }
-                }
+            // A draft is not a placed order: no confirmation until it is placed.
+            if ($emailInvoice && !$isDraft) {
+                app(\App\Services\DashboardOrderEmail::class)->sendOrderPlaced(
+                    $order,
+                    $customer,
+                    (int) $storeId,
+                    $billingAddressJson['email'] ?? $customer->email,
+                    $logContext,
+                    'DASHBOARD ORDER EMAIL FAILED'
+                );
             }
 
             DB::commit();
@@ -11775,6 +11826,26 @@ class OrderController extends Controller
                 Log::warning('Order edit staff log failed', ['error' => $logEx->getMessage()]);
             }
 
+            // A draft placed from the dashboard is now a placed order: send
+            // its confirmation, as an order placed from the dashboard gets,
+            // unless "email invoice" is off. Saving a draft sends nothing.
+            if ($wasDraft && !$isDraft) {
+                $emailInvoice = $request->exists('emailInvoice')
+                    ? (bool) ($validated['emailInvoice'] ?? true)
+                    : ($order->email_invoice ?? true);
+                if ($emailInvoice) {
+                    app(\App\Services\DashboardOrderEmail::class)->sendOrderPlaced(
+                        $order,
+                        $order->customer ?? $customer,
+                        (int) $storeId,
+                        data_get($order->billing_address, 'email') ?? $customer->email,
+                        ['user_id' => $user?->id, 'customer_type' => 'registered', 'email' => data_get($order->billing_address, 'email') ?? $customer->email],
+                        'DASHBOARD DRAFT PLACED EMAIL FAILED'
+                    );
+                }
+                $this->sendHeldWelcomeEmail($order, $customer, (int) $storeId);
+            }
+
             return response()->json([
                 'status'  => true,
                 'message' => 'Order updated successfully.',
@@ -12872,27 +12943,7 @@ class OrderController extends Controller
             // after the orders and payments are committed: a declined card or
             // a 3D Secure step rolls the new customer back.
             $sendWelcomeEmail = function () use ($storeId, $storeUser, $validated) {
-            if (app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'account_created')) {
-                try {
-                    $frontendUrl = store_frontend_url($storeId);
-                    $resetToken = \Illuminate\Support\Facades\Password::broker()->createToken($storeUser);
-                    $resetLink = $frontendUrl . '/auth/reset-password?token=' . $resetToken . '&email=' . urlencode($validated['email']);
-
-                    Mail::to($validated['email'])->send(
-                        new \App\Mail\WelcomeLoginMail(
-                            $storeUser->name,
-                            $validated['email'],
-                            $resetLink,
-                            $storeId
-                        )
-                    );
-                } catch (\Exception $mailEx) {
-                    \Log::error('NEW CUSTOMER WELCOME LOGIN EMAIL FAILED', [
-                        'error' => $mailEx->getMessage(),
-                        'email' => $validated['email'],
-                    ]);
-                }
-            }
+                $this->sendWelcomeLoginEmail((int) $storeId, $storeUser, $validated['email']);
             };
 
             $formAddress  = $validated['billingAddress'] ?? [];
@@ -13653,6 +13704,11 @@ class OrderController extends Controller
                 $order->load('billingInformation');
 
                 OrderTimeline::addEvent($order->id, $storeId, 'order_created', 'Order created', ['status' => $order->status], 'dot');
+                if ($isDraft) {
+                    // The new customer's welcome email is sent when this
+                    // draft is placed (updateFromDashboard), not now.
+                    OrderTimeline::addEvent($order->id, $storeId, self::WELCOME_EMAIL_HELD, 'Welcome email held until the order is placed', [], 'dot');
+                }
                 OrderTimeline::addEvent($order->id, $storeId, 'status_changed', 'Order status changed', [
                     'previous_status' => 'Incomplete',
                     'new_status'      => $order->status,
@@ -13718,30 +13774,16 @@ class OrderController extends Controller
                 // ===== EMAIL =====
                 $emailInvoice = (bool) ($validated['emailInvoice'] ?? true);
 
-                if ($emailInvoice) {
-                    $customerEmailState = null; // null = not attempted, 'attempt' = sending, 'sent' = delivered to mailer
-                    try {
-                        $email = $billingAddressJson['email'] ?? $customer->email;
-                        // Customer copy follows the store's "order_email" template toggle; admin copy always sent.
-                        if ($email && app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'order_email')) {
-                            $customerEmailState = 'attempt';
-                            Mail::to($email)->send(new OrderPlacedMail($order, $customer, $storeId));
-                            $customerEmailState = 'sent';
-                            \App\Services\StoreLogService::orderEmailSent($order, $email, $logContext);
-                        }
-                        // Admin copy goes to the configured address (MAIL_FROM_SB_ADMIN); skipped when unset.
-                        $adminEmail = config('mail.admin_notification_address');
-                        if ($adminEmail) {
-                            Mail::to($adminEmail)->send(new OrderPlacedMail($order, $customer, $storeId));
-                        }
-                    } catch (\Exception $mailError) {
-                        \Log::error('NEW CUSTOMER ORDER EMAIL FAILED', [
-                            'error' => $mailError->getMessage(),
-                        ]);
-                        if ($customerEmailState === 'attempt') {
-                            \App\Services\StoreLogService::orderEmailFailed($order, $email ?? null, $mailError->getMessage(), $logContext);
-                        }
-                    }
+                // A draft is not a placed order: no confirmation until it is placed.
+                if ($emailInvoice && !$isDraft) {
+                    app(\App\Services\DashboardOrderEmail::class)->sendOrderPlaced(
+                        $order,
+                        $customer,
+                        (int) $storeId,
+                        $billingAddressJson['email'] ?? $customer->email,
+                        $logContext,
+                        'NEW CUSTOMER ORDER EMAIL FAILED'
+                    );
                 }
 
                 $orders[] = $order;
@@ -13757,7 +13799,11 @@ class OrderController extends Controller
                 $this->tagDashboardIntents($orders, $stripeOptions);
             }
 
-            $sendWelcomeEmail();
+            // Creating a draft sends the customer nothing: no welcome email
+            // for an account made only to hold a draft.
+            if (!$isDraft) {
+                $sendWelcomeEmail();
+            }
 
             if ($requiresAction) {
                 return response()->json([

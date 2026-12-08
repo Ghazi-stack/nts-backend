@@ -18,6 +18,10 @@ class EventServiceProvider extends ServiceProvider
         ShipmentCreated::class => [
             SendShipmentReadyEmail::class,
         ],
+        // Order confirmation/status emails are never sent for draft orders.
+        \Illuminate\Mail\Events\MessageSending::class => [
+            \App\Listeners\PreventDraftOrderEmails::class,
+        ],
     ];
 
     public function shouldDiscoverEvents(): bool

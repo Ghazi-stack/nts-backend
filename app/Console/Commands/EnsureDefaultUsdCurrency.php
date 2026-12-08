@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Services\TenantDatabaseManager;
 use Database\Seeders\DefaultCurrencySeeder;
+use Database\Seeders\DefaultMiscellaneousSettingsSeeder;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
@@ -25,7 +26,11 @@ class EnsureDefaultUsdCurrency extends Command
 
     protected $description = 'Create the default USD currency for stores whose tenant currencies table has none (existing currencies are never changed)';
 
-    public function handle(TenantDatabaseManager $tenantDatabaseManager, DefaultCurrencySeeder $seeder): int
+    public function handle(
+        TenantDatabaseManager $tenantDatabaseManager,
+        DefaultCurrencySeeder $seeder,
+        DefaultMiscellaneousSettingsSeeder $miscellaneousSeeder
+    ): int
     {
         $query = DB::connection('central')->table('stores')->orderBy('id');
         if ($this->option('tenant')) {
@@ -35,7 +40,7 @@ class EnsureDefaultUsdCurrency extends Command
         $centralDatabase = DB::connection('central')->getDatabaseName();
         $counts = ['processed' => 0, 'created' => 0, 'existing' => 0, 'skipped' => 0, 'failed' => 0];
 
-        $query->chunkById(100, function ($stores) use ($tenantDatabaseManager, $seeder, $centralDatabase, &$counts) {
+        $query->chunkById(100, function ($stores) use ($tenantDatabaseManager, $seeder, $miscellaneousSeeder, $centralDatabase, &$counts) {
             foreach ($stores as $store) {
                 $counts['processed']++;
                 $label = "store {$store->id}" . (!empty($store->store_hash) ? " ({$store->store_hash})" : '');
@@ -64,6 +69,10 @@ class EnsureDefaultUsdCurrency extends Command
                     }
 
                     $result = $seeder->run($legacyStoreId);
+                    $miscellaneousResult = $miscellaneousSeeder->run($legacyStoreId);
+                    if ($miscellaneousResult === DefaultMiscellaneousSettingsSeeder::NO_TABLE) {
+                        throw new RuntimeException('Tenant store_settings table is missing (run app:migrate-all-tenants first).');
+                    }
 
                     if ($result === DefaultCurrencySeeder::CREATED) {
                         $counts['created']++;

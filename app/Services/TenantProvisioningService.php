@@ -12,6 +12,7 @@ use Database\Seeders\PaymentMethodsCurrencyBackfillSeeder;
 use Database\Seeders\ShippingSeeder;
 use Database\Seeders\DefaultCurrencySeeder;
 use Database\Seeders\DefaultUrlSettingsSeeder;
+use Database\Seeders\DefaultMiscellaneousSettingsSeeder;
 
 class TenantProvisioningService
 {
@@ -24,7 +25,8 @@ class TenantProvisioningService
         private PaymentMethodsCurrencyBackfillSeeder $paymentMethodsCurrencyBackfillSeeder,
         private ShippingSeeder $shippingSeeder,
         private DefaultCurrencySeeder $defaultCurrencySeeder,
-        private DefaultUrlSettingsSeeder $defaultUrlSettingsSeeder
+        private DefaultUrlSettingsSeeder $defaultUrlSettingsSeeder,
+        private DefaultMiscellaneousSettingsSeeder $defaultMiscellaneousSettingsSeeder
     ) {}
 
     public function provisionDatabase(int $registryStoreId): object
@@ -199,6 +201,13 @@ class TenantProvisioningService
                 'tables' => $result['tables'],
                 'rows' => $result['rows'],
             ]);
+
+            // Add only absent miscellaneous settings after legacy import so
+            // customized tenant values are preserved.
+            $miscellaneousResult = $this->defaultMiscellaneousSettingsSeeder->run($tenantStoreId);
+            if ($miscellaneousResult === DefaultMiscellaneousSettingsSeeder::NO_TABLE) {
+                throw new RuntimeException('Tenant schema has no store_settings table; miscellaneous defaults were not created.');
+            }
 
             // Seed after imported tenant data so any customized legacy URL
             // records remain intact; only missing entity types are inserted.

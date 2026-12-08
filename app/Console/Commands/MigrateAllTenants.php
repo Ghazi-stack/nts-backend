@@ -95,6 +95,7 @@ class MigrateAllTenants extends Command
 
                 $this->ensureDefaultCurrency($store);
                 $this->ensureDefaultUrlSettings($store);
+                $this->ensureDefaultMiscellaneousSettings($store);
 
                 Log::info('Tenant migrations completed', [
                     'store_id' => $store->id,
@@ -183,6 +184,29 @@ class MigrateAllTenants extends Command
         } catch (Throwable $e) {
             report($e);
             $this->warn("Default URL settings check failed for store ID {$store->id}: {$e->getMessage()}");
+        }
+    }
+
+    /** Add only absent miscellaneous defaults; preserve all tenant values. */
+    private function ensureDefaultMiscellaneousSettings(object $store): void
+    {
+        $legacyStoreId = (int) ($store->legacy_store_id ?? 0);
+        if ($legacyStoreId < 1) {
+            return;
+        }
+
+        try {
+            $result = app(\Database\Seeders\DefaultMiscellaneousSettingsSeeder::class)->run($legacyStoreId);
+            if ($result === \Database\Seeders\DefaultMiscellaneousSettingsSeeder::NO_TABLE) {
+                $this->warn("Store settings table missing for store ID {$store->id}; run tenant migrations first.");
+            } elseif ($result === \Database\Seeders\DefaultMiscellaneousSettingsSeeder::CREATED) {
+                $this->info("Default miscellaneous settings created for store ID {$store->id}.");
+            } elseif ($result === \Database\Seeders\DefaultMiscellaneousSettingsSeeder::UPDATED) {
+                $this->info("Missing miscellaneous defaults added for store ID {$store->id}.");
+            }
+        } catch (Throwable $e) {
+            report($e);
+            $this->warn("Miscellaneous settings check failed for store ID {$store->id}: {$e->getMessage()}");
         }
     }
 }
