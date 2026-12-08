@@ -51,10 +51,29 @@ class PasswordResetSuccessMail extends StoreMailable
             }
         }
 
+        $this->storePath = $this->storePathFor($this->store);
+    }
+
+    /**
+     * Confirmation for an admin (dashboard) password reset, branded for the
+     * store the reset went through. Null sends it unbranded: the store is
+     * never guessed from the user's memberships. The Store is kept on the
+     * mailable, so a queued copy keeps this store's context.
+     */
+    public static function forDashboardStore(CentralUser $user, ?Store $store): self
+    {
+        $mail = new self($user);
+        $mail->store = $store;
+        $mail->logoUrl = null;
+        $mail->storePath = $mail->storePathFor($store);
+
+        return $mail;
+    }
+
+    private function storePathFor(?Store $store): string
+    {
         // The confirmation is still sent without a storefront URL.
-        $this->storePath = !empty($this->store?->base_url)
-            ? rtrim($this->store->base_url, '/')
-            : '#';
+        return !empty($store?->base_url) ? rtrim($store->base_url, '/') : '#';
     }
 
     public function build()
