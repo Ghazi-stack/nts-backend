@@ -4088,20 +4088,53 @@ class AuthController extends Controller
                         // ...ya store ka owner (role filter ke baghair).
                         ->orWhere('id', $ownerId);
                 })
-                // Current user exclude, lekin owner kabhi exclude nahi hoga.
-                ->where(function ($q) use ($currentUser, $ownerId) {
-                    $q->where('id', '!=', $currentUser->id)
-                        ->orWhere('id', $ownerId);
-                })
+                // BigCommerce lists every store user, the logged-in user too.
+                // After an ownership transfer the previous owner (now admin)
+                // stays visible in this list. Self-delete and self-deactivate
+                // are still blocked by their own endpoints.
                 // Owner sabse upar, baaki latest first.
                 ->orderByRaw('CASE WHEN id = ? THEN 0 ELSE 1 END', [$ownerId])
                 ->latest()
                 ->get();
 
+            // Role per user in this store, from assigned permission IDs
+            // (one query). userRole cannot be used: a user can own another
+            // store (userRole 1) and be an admin here.
+            $permissionIdsByUser = $central->table('user_permissions')
+                ->where('store_id', $storeId)
+                ->whereIn('user_id', $users->pluck('id'))
+                ->get(['user_id', 'permission_id'])
+                ->groupBy('user_id');
+
+            $data = $users->map(function ($user) use ($request, $ownerId, $currentUser, $permissionIdsByUser) {
+                $row = (new UserResource($user))->resolve($request);
+                $row['role'] = (int) $user->id === $ownerId
+                    ? 'store_owner'
+                    : Permission::roleForIds(
+                        collect($permissionIdsByUser->get($user->id, []))
+                            ->map(fn ($p) => (int) $p->permission_id)
+                            ->all()
+                    );
+                // userRole in this list = the user's role in THIS store (same
+                // numbers as the roles table), so the frontend keeps reading
+                // userRole as before. users.userRole in the DB is not changed.
+                $roleNumbers = [
+                    'store_owner'         => 1,
+                    'sales_staff'         => 3,
+                    'sales_manager'       => 4,
+                    'store_administrator' => 5,
+                    'custom'              => 6,
+                ];
+                $row['userRole'] = $roleNumbers[$row['role']] ?? $row['userRole'];
+                $row['isCurrentUser'] = (int) $user->id === (int) $currentUser->id;
+
+                return $row;
+            })->values();
+
             return response()->json([
                 'status'  => true,
                 'message' => 'Admin users fetched successfully.',
-                'data'    => UserResource::collection($users),
+                'data'    => $data,
             ]);
         } catch (\Throwable $e) {
             Log::error('Failed to fetch admin users', [

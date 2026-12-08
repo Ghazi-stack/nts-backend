@@ -186,6 +186,28 @@ class StoreOwnershipAndUserStatusTest extends TestCase
         $this->assertContains('owner@example.com', $emails);
     }
 
+    public function test_previous_owner_sees_self_as_administrator_in_the_user_list(): void
+    {
+        $this->transfer($this->admin);
+
+        Sanctum::actingAs($this->owner->fresh(), ['*'], 'sanctum');
+
+        $rows = collect($this->dashboard()->getJson('/api/dashboard/admin-users', $this->headers())
+            ->assertOk()->json('data'))->keyBy('email');
+
+        $this->assertTrue($rows->has('owner@example.com'));
+        $this->assertSame('store_administrator', $rows['owner@example.com']['role']);
+        $this->assertSame(5, $rows['owner@example.com']['userRole']);
+        $this->assertSame(1, $rows[$this->admin->email]['userRole']);
+        $this->assertTrue($rows['owner@example.com']['isCurrentUser']);
+        $this->assertFalse($rows['owner@example.com']['is_owner']);
+
+        $newOwner = $rows[$this->admin->email];
+        $this->assertSame('store_owner', $newOwner['role']);
+        $this->assertTrue($newOwner['is_owner']);
+        $this->assertFalse($newOwner['isCurrentUser']);
+    }
+
     public function test_owner_who_owns_another_store_keeps_the_owner_role(): void
     {
         $this->store(2, 'store-second000001', $this->owner);
