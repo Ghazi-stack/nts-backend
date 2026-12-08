@@ -115,7 +115,7 @@ class ShippingMethodController extends Controller
             return response()->json(['success' => false, 'message' => 'Shipping zone not found.'], 404);
         }
 
-        $validated = validator(ApiCase::camelInput($request->all()), [
+        $validated = validator($this->methodInput($request), [
             'methodType' => 'required|string|in:free_shipping,flat_rate,flat_rate_weight,fedex_realtime,custom_label,pickup_in_store',
             'displayName' => 'required|string|max:255',
         ] + $this->sharedRules())->validate();
@@ -145,7 +145,7 @@ class ShippingMethodController extends Controller
             return response()->json(['success' => false, 'message' => 'Shipping method not found.'], 404);
         }
 
-        $validated = validator(ApiCase::camelInput($request->all()), [
+        $validated = validator($this->methodInput($request), [
             'displayName' => 'sometimes|string|max:255',
         ] + $this->sharedRules())->validate();
 
@@ -230,6 +230,23 @@ class ShippingMethodController extends Controller
     }
 
     /** Rules shared by create and update (camelCase keys). */
+    /**
+     * Request input in camelCase. "excludeFixedShippingProductsFromFreeShipping"
+     * is accepted as another name for "excludeFixedShippingProducts" (the
+     * stored setting and the response key are unchanged).
+     */
+    private function methodInput(Request $request): array
+    {
+        $input = ApiCase::camelInput($request->all());
+        if (!array_key_exists('excludeFixedShippingProducts', $input)
+            && array_key_exists('excludeFixedShippingProductsFromFreeShipping', $input)) {
+            $input['excludeFixedShippingProducts'] = $input['excludeFixedShippingProductsFromFreeShipping'];
+        }
+        unset($input['excludeFixedShippingProductsFromFreeShipping']);
+
+        return $input;
+    }
+
     private function sharedRules(): array
     {
         return [

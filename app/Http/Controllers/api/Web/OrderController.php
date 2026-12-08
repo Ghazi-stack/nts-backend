@@ -7402,15 +7402,16 @@ class OrderController extends Controller
     * add_order (DashboardStaffAuthorizer), checked on every request; anything
     * else is 401/403. The manual discount then comes from the server:
     *  - "orderId": an existing draft of this store (its saved discount; a
-    *    manualDiscount or session_token in the request is ignored);
-    *  - "manualDiscount" without "session_token": starts a session
+    *    manualDiscount or sessionToken in the request is ignored);
+    *  - "manualDiscount" without "sessionToken": starts a session
     *    (pending_manual_discounts) with that discount; the server-generated
-    *    session_token is returned once;
-    *  - "session_token" without "manualDiscount": that session's saved
+    *    sessionToken is returned once;
+    *  - "sessionToken" without "manualDiscount": that session's saved
     *    discount (ordinary recalculation);
-    *  - "session_token" with "manualDiscount": replaces the session's saved
+    *  - "sessionToken" with "manualDiscount": replaces the session's saved
     *    discount (explicit update), only once the session is verified.
-    * No other field selects the mode; sessionToken is accepted as an alias.
+    * No other field selects the mode. Only "sessionToken" is read
+    * ("session_token" is not part of the API).
     * Products, quantities, shipping, coupon and currency always come from the
     * request, as for the storefront.
     */
@@ -7477,7 +7478,6 @@ class OrderController extends Controller
 
                 // Dashboard order creation (see the docblock).
                 'type'             => 'nullable|string|max:20',
-                'session_token'    => 'nullable|string|max:128',
                 'sessionToken'     => 'nullable|string|max:128',
             ]);
 
@@ -7511,23 +7511,23 @@ class OrderController extends Controller
                     return response()->json(['status' => false, 'message' => 'You do not have permission to create orders in this store.'], 403);
                 }
                 $staffUser = $staff['user'];
-                $sessionToken = trim((string) ($validated['session_token'] ?? $validated['sessionToken'] ?? ''));
+                $sessionToken = trim((string) ($validated['sessionToken'] ?? ''));
                 $hasOrderId = trim((string) ($validated['orderId'] ?? '')) !== '';
                 $hasManualDiscount = isset($validated['manualDiscount']);
 
                 // The mode follows from the fields sent (an existing draft's
                 // orderId takes precedence and needs no session):
                 //   manualDiscount only           -> start a session
-                //   session_token only            -> recalculate with it
-                //   session_token + manualDiscount -> update its discount
+                //   sessionToken only             -> recalculate with it
+                //   sessionToken + manualDiscount -> update its discount
                 if ($hasOrderId) {
                     $sessionMode = 'calculate';
                 } elseif ($sessionToken === '') {
                     if (!$hasManualDiscount) {
                         return response()->json([
                             'status' => false,
-                            'message' => 'session_token, manualDiscount or orderId is required.',
-                            'errors' => ['session_token' => ['session_token, manualDiscount or orderId is required.']],
+                            'message' => 'sessionToken, manualDiscount or orderId is required.',
+                            'errors' => ['sessionToken' => ['sessionToken, manualDiscount or orderId is required.']],
                         ], 422);
                     }
                     $sessionMode = 'start_session';
@@ -7967,7 +7967,7 @@ class OrderController extends Controller
                         'staff_user_id' => (int) $staffUser->id,
                         'expires_at'    => $expiresAt,
                     ]);
-                    $dashboardSession['session_token'] = $newSessionToken;
+                    $dashboardSession['sessionToken'] = $newSessionToken;
                 } else {
                     $discountSession->forceFill(
                         ($sessionMode === 'update_discount' ? $sessionDiscount : []) + ['expires_at' => $expiresAt]
@@ -8073,9 +8073,9 @@ class OrderController extends Controller
 
     /**
      * Runs a dashboard order save with its manual discount session
-     * (session_token, alias sessionToken), checked for this store and the
+     * (sessionToken), checked for this store and the
      * signed-in staff member:
-     *  - without a session_token, the order has no manual discount (a
+     *  - without a sessionToken, the order has no manual discount (a
      *    manualDiscount in the request is never used);
      *  - the session is claimed first, so a concurrent submission with the
      *    same session gets 409 instead of a second discounted draft;
@@ -8084,7 +8084,8 @@ class OrderController extends Controller
      */
     private function withManualDiscountSession(Request $request, callable $save)
     {
-        $token = trim((string) ($request->input('session_token') ?? $request->input('sessionToken') ?? ''));
+        $token = $request->input('sessionToken');
+        $token = is_scalar($token) ? trim((string) $token) : '';
         if ($token === '') {
             return $save(null);
         }

@@ -405,7 +405,7 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
         $this->actingAs($staff, 'sanctum');
         $draftResponse = app(OrderController::class)->storeFromDashboard($this->request('/api/dashboard/orders/existing-customer', [
             'customerId' => $this->shopper->customer_id,
-            'session_token' => $sessionToken,
+            'sessionToken' => $sessionToken,
             'isDraft' => true,
             'products' => [['product_id' => self::PRODUCT_ID, 'quantity' => 1]],
             'selectedCurrency' => ['id' => $this->usd, 'exchangeRate' => 1],
@@ -628,7 +628,7 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
     /**
      * A dashboard staff member (central user) with a manual discount session
      * (as order-calculate type "dashboard" start_session creates it): the
-     * draft takes its discount from that session, named by session_token, not
+     * draft takes its discount from that session, named by sessionToken, not
      * from the request. Returns the staff member and the session token.
      *
      * @return array{0: \App\Models\CentralUser, 1: string}

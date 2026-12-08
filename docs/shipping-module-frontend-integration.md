@@ -531,7 +531,16 @@ Product settings (Products API `freeShipping`, `fixedShippingCost`):
 | `fixedShippingCost > 0` | Charged `fixedShippingCost x quantity` (the `fixedProductCharge`) on every charging method, except a free-shipping method without `excludeFixedShippingProducts` (the whole cart ships free) and the no-charge methods (`custom_label`, `pickup_in_store`). The method itself does not charge for it (no weight or item count). Its price always counts in the order subtotal. |
 | Other products | Charged by the method. |
 
-If every product is free-shipping or fixed-cost, methods add no charge of their own (`methodCharge: 0`); a free-shipping minimum still applies. FedEx is then not called, and each connected FedEx method returns one rate with `serviceType: "fedex_realtime"`.
+Precedence per product: `freeShipping: true` first (any fixed cost is ignored), then `fixedShippingCost > 0`, then the method.
+
+If every product is free-shipping or fixed-cost, no method calculates anything and FedEx is not called. The zone then returns **one** rate, in the usual rate shape:
+- if the zone has a Free Shipping method whose minimum the order meets: that method's rate, under its own `display_name`. `total_charge` is `0`, or the sum of `fixedShippingCost x quantity` when the method has `excludeFixedShippingProducts`;
+- otherwise `display_name: "Fixed Shipping"`, with `total_charge` = the sum of `fixedShippingCost x quantity`, when any product has a fixed cost;
+- otherwise `display_name: "Free Shipping"`, `total_charge: 0`, when every product ships free.
+
+That rate carries no method charge or handling fee. Its `method_id`, `method_type` and `service_type` are those of the method chosen above: the qualifying Free Shipping method, else the zone's first offering method (for a FedEx method, `serviceType: "fedex_realtime"`). Select it like any other rate. Pickup in Store and Ship on my own are still listed as separate choices.
+
+In a mixed cart, fixed-cost and free-shipping products are left out of the FedEx request (weight, and declared value when enabled). The fixed total is added to every FedEx service and every charging static method. No separate "Fixed Shipping" rate is returned.
 
 Method settings:
 
@@ -542,7 +551,7 @@ Method settings:
 | `chargeShippingBy` + `ranges` | Range matched on the method-charged weight (`by_weight`) or the order subtotal (`by_order_total`). A range matches `from <= value < upTo` ("up to, but not including"). Ranges without a numeric `upTo`/`cost`, or with `upTo <= from`, are ignored. |
 | `defaultShippingCost` + `rateDisplayType` | Used when no range matches: a fixed amount, or with `rateDisplayType: "percentage"` that percentage of the order subtotal. Without it the method is not offered when no range matches. |
 | `useDiscountedSubtotal` | The order subtotal used above is after the merchandise discount (coupon item discount and manual discount; never a shipping discount). |
-| `excludeFixedShippingProducts` | Free-shipping methods only: fixed-shipping-cost products are excluded from free shipping and still pay their fixed cost. Their prices still count toward `freeShippingMinOrder`. Without it, the free method ships the whole cart free. |
+| `excludeFixedShippingProducts` | Free-shipping methods only: fixed-shipping-cost products are excluded from free shipping and still pay their fixed cost. Their prices still count toward `freeShippingMinOrder`. Without it, the free method ships the whole cart free. Requests may also send it as `excludeFixedShippingProductsFromFreeShipping`; responses keep `excludeFixedShippingProducts`. |
 
 `custom_label` ("ship on my own") is always `0`, with no fixed product charge or handling fee. `pickup_in_store` is offered only when active; its base shipping and fixed-product charges are zero, and its own `handlingFeeAmount` (fixed only) is the pickup charge when the zone handling mode is not `none`. The order subtotal is never added to any rate.
 

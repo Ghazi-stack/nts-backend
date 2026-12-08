@@ -76,6 +76,8 @@ class ShippingZonesModuleTest extends TestCase
             $table->string('rate_display_type')->nullable()->default('fixed');
             $table->json('ranges')->nullable();
             $table->decimal('free_shipping_min_order', 10, 2)->nullable();
+            $table->boolean('use_discounted_subtotal')->default(false);
+            $table->boolean('exclude_fixed_shipping_products')->default(false);
             $table->decimal('handling_fee_amount', 10, 2)->nullable();
             $table->string('handling_fee_amount_type')->nullable();
             $table->text('custom_description')->nullable();
@@ -264,6 +266,30 @@ class ShippingZonesModuleTest extends TestCase
         ], $this->headers())->assertOk();
         $this->assertNull(DB::connection('tenant')->table('shipping_zones')->where('id', $zone)->value('handling_fee_amount'));
         $this->assertSame(12.0, (float) $flat->fresh()->handling_fee_amount, 'Independent method fee stays configured.');
+    }
+
+    public function test_free_shipping_settings_save_and_accept_the_exclusion_alias(): void
+    {
+        $zone = $this->newZone();
+        $free = $this->methodOf($zone, 'free_shipping');
+        $endpoint = "/api/dashboard/shipping-methods/update-method/{$free->id}";
+
+        $this->dashboard()->putJson($endpoint, [
+            'freeShippingMinOrder' => 100,
+            'useDiscountedSubtotal' => true,
+            'excludeFixedShippingProductsFromFreeShipping' => true,
+        ], $this->headers())->assertOk()
+            ->assertJsonPath('data.useDiscountedSubtotal', true)
+            ->assertJsonPath('data.excludeFixedShippingProducts', true)
+            ->assertJsonMissingPath('data.excludeFixedShippingProductsFromFreeShipping');
+        $this->assertSame(100.0, (float) $free->fresh()->free_shipping_min_order);
+
+        // The existing key still works and wins over the alias.
+        $this->dashboard()->putJson($endpoint, [
+            'excludeFixedShippingProducts' => false,
+            'excludeFixedShippingProductsFromFreeShipping' => true,
+        ], $this->headers())->assertOk()
+            ->assertJsonPath('data.excludeFixedShippingProducts', false);
     }
 
     public function test_fedex_method_handling_fee_settings_save_update_and_retrieve(): void
