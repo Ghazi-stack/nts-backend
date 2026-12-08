@@ -346,6 +346,11 @@ Route::prefix('dashboard')->middleware([
         ->whereNumber('id')
         ->middleware(['throttle:10,1', 'store.hash', 'tenant.dashboard']);
 
+    // 3) after the code is confirmed, { "isOwner": true } completes the transfer.
+    Route::post('/admin-users/{id}/transfer-ownership/complete', [\App\Http\Controllers\api\Admin\StoreOwnershipController::class, 'complete'])
+        ->whereNumber('id')
+        ->middleware(['throttle:10,1', 'store.hash', 'tenant.dashboard']);
+
     // Route::post('/login-as-customer', [AuthController::class, 'loginAsCustomer']);
 
     // // Main Search (no permission needed)

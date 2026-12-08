@@ -154,8 +154,22 @@ class StoreOwnershipAndUserStatusTest extends TestCase
             ->assertStatus(422);
         $this->assertSame($this->owner->id, $this->storeOwnerId());
 
+        // Correct code: only verified, nothing transferred yet.
         $this->dashboard()->postJson($this->transferUrl($this->admin) . '/confirm', ['code' => $code], $this->headers())
             ->assertOk()
+            ->assertJsonPath('data.isOwner', true)
+            ->assertJsonPath('data.userId', $this->admin->id);
+        $this->assertSame($this->owner->id, $this->storeOwnerId());
+
+        // Complete needs isOwner: true.
+        $this->dashboard()->postJson($this->transferUrl($this->admin) . '/complete', [], $this->headers())
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('isOwner');
+        $this->assertSame($this->owner->id, $this->storeOwnerId());
+
+        $this->dashboard()->postJson($this->transferUrl($this->admin) . '/complete', ['isOwner' => true], $this->headers())
+            ->assertOk()
+            ->assertJsonPath('data.isOwner', true)
             ->assertJsonPath('data.newOwner.role', 'store_owner')
             ->assertJsonPath('data.previousOwner.role', 'store_administrator');
 
@@ -169,9 +183,42 @@ class StoreOwnershipAndUserStatusTest extends TestCase
         $this->assertCount(124, $this->permissionIds($this->owner));
         $this->assertCount(124, $this->permissionIds($this->admin));
 
-        // The code cannot be used twice.
+        // The code and the completion cannot be used twice.
         $this->dashboard()->postJson($this->transferUrl($this->admin) . '/confirm', ['code' => $code], $this->headers())
             ->assertStatus(403);
+        $this->dashboard()->postJson($this->transferUrl($this->admin) . '/complete', ['isOwner' => true], $this->headers())
+            ->assertStatus(403);
+    }
+
+    public function test_complete_without_a_confirmed_code_transfers_nothing(): void
+    {
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+
+        // No code at all.
+        $this->dashboard()->postJson($this->transferUrl($this->admin) . '/complete', ['isOwner' => true], $this->headers())
+            ->assertStatus(422);
+
+        // Code sent but not confirmed.
+        $this->dashboard()->postJson($this->transferUrl($this->admin), [], $this->headers())->assertOk();
+        $this->dashboard()->postJson($this->transferUrl($this->admin) . '/complete', ['isOwner' => true], $this->headers())
+            ->assertStatus(422);
+
+        // Confirmed for admin, but completing for another user is refused.
+        $this->dashboard()->postJson($this->transferUrl($this->admin) . '/confirm', ['code' => $this->sentCode('owner@example.com')], $this->headers())
+            ->assertOk();
+        $this->dashboard()->postJson($this->transferUrl($this->sales) . '/complete', ['isOwner' => true], $this->headers())
+            ->assertStatus(422);
+
+        // isOwner false is refused.
+        $this->dashboard()->postJson($this->transferUrl($this->admin) . '/complete', ['isOwner' => false], $this->headers())
+            ->assertStatus(422);
+
+        $this->assertSame($this->owner->id, $this->storeOwnerId());
+
+        // The legacy key is_owner is accepted too.
+        $this->dashboard()->postJson($this->transferUrl($this->admin) . '/complete', ['is_owner' => true], $this->headers())
+            ->assertOk();
+        $this->assertSame($this->admin->id, $this->storeOwnerId());
     }
 
     public function test_previous_owner_appears_in_the_new_owners_user_list(): void
@@ -468,6 +515,8 @@ class StoreOwnershipAndUserStatusTest extends TestCase
         Sanctum::actingAs($this->owner, ['*'], 'sanctum');
         $this->dashboard()->postJson($this->transferUrl($target), [], $this->headers())->assertOk();
         $this->dashboard()->postJson($this->transferUrl($target) . '/confirm', ['code' => $this->sentCode('owner@example.com')], $this->headers())
+            ->assertOk();
+        $this->dashboard()->postJson($this->transferUrl($target) . '/complete', ['isOwner' => true], $this->headers())
             ->assertOk();
     }
 

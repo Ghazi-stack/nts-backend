@@ -22,8 +22,11 @@ use Illuminate\Support\Facades\Mail;
  *    POST /admin-users/{id}/transfer-ownership sends a verification code to
  *    the current owner's email (calling it again resends a new code).
  * 2. POST /admin-users/{id}/transfer-ownership/confirm with that code:
- *    the user becomes the store owner, and the previous owner stays in the
- *    store as a Store Administrator.
+ *    only verifies the code and returns isOwner: true. Nothing changes yet.
+ * 3. POST /admin-users/{id}/transfer-ownership/complete with
+ *    { "isOwner": true } (within 10 minutes): the user becomes the store
+ *    owner, and the previous owner stays in the store as a Store
+ *    Administrator.
  *
  * Only the store owner can do this. Everything is in the central database,
  * keyed by the central registry store ID (stores.id).
@@ -136,7 +139,65 @@ class StoreOwnershipController extends Controller
             ], 422);
         }
 
-        // A code can be used once.
+        // Code is correct: mark the transfer as verified. Nothing is
+        // transferred yet; the /complete call does that. The code cannot be
+        // used again (code_hash removed).
+        Cache::put($key, [
+            'owner_id'  => (int) $owner->id,
+            'target_id' => (int) $target->id,
+            'verified'  => true,
+        ], now()->addMinutes(self::CODE_TTL_MINUTES));
+
+        return response()->json([
+            'status'  => true,
+            'message' => 'Verification code confirmed. Complete the transfer to make ' . $target->email . ' the store owner.',
+            'data'    => [
+                'isOwner'       => true,
+                'userId'        => (int) $target->id,
+                'newOwnerEmail' => $target->email,
+                'expiresIn'     => self::CODE_TTL_MINUTES * 60,
+            ],
+        ]);
+    }
+
+    /**
+     * Step 3: after the code was confirmed, the frontend sends
+     * { "isOwner": true } and the ownership is transferred.
+     * The legacy key "is_owner" is also accepted.
+     */
+    public function complete(Request $request, $id)
+    {
+        $input = \App\Support\ApiCase::camelInput($request->all());
+        validator($input, [
+            'isOwner' => ['required', 'boolean', 'accepted'],
+        ])->validate();
+
+        [$storeId, $owner, $error] = $this->ownerContext();
+        if ($error) {
+            return $error;
+        }
+
+        [$target, $error] = $this->transferTarget((int) $id, $storeId, $owner);
+        if ($error) {
+            return $error;
+        }
+
+        $key = $this->cacheKey($storeId);
+        $pending = Cache::get($key);
+
+        if (
+            !is_array($pending)
+            || empty($pending['verified'])
+            || (int) $pending['owner_id'] !== (int) $owner->id
+            || (int) $pending['target_id'] !== (int) $target->id
+        ) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Please confirm the verification code first.',
+            ], 422);
+        }
+
+        // A verified transfer can be completed once.
         Cache::forget($key);
 
         $central = DB::connection('central');
@@ -210,6 +271,7 @@ class StoreOwnershipController extends Controller
             'status'  => true,
             'message' => 'Store ownership transferred to ' . $target->email . '.',
             'data'    => [
+                'isOwner'  => true,
                 'newOwner' => [
                     'id'    => $target->id,
                     'email' => $target->email,
