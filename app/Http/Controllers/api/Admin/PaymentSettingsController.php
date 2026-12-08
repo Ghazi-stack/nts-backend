@@ -255,6 +255,15 @@ class PaymentSettingsController extends Controller
             $result['storefrontAvailability'] = app(\App\Http\Controllers\api\Web\StorefrontPaymentMethodController::class)
                 ->stripeStorefrontStatus(request(), (int) $method->store_id, $currency !== null ? strtoupper($currency) : null);
         }
+        if (in_array($method->method_code, ['apple_pay', 'google_pay'], true)) {
+            // Wallets run on the currency's Stripe account: their state is
+            // Stripe's for this currency (as the wallet providers listing
+            // and GET stripe/configuration), not the wallet row's own flags.
+            $result = array_replace(
+                $result,
+                $this->paymentSettings->walletDashboardStatus((int) $method->store_id, $method->method_code, $currency)
+            );
+        }
         return $result;
     }
 

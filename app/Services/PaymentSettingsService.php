@@ -1316,7 +1316,7 @@ class PaymentSettingsService
      * that currency's connection with Stripe; never computed here a second
      * time.
      *
-     * @return array{connected: bool, enabled: bool, eligible: bool, eligibilityReason: ?string, available: bool, reason: ?string}
+     * @return array{connected: bool, configured: bool, enabled: bool, eligible: bool, eligibilityReason: ?string, available: bool, reason: ?string}
      */
     private function stripeWalletStatus(int $storeId, string $methodCode, ?string $currency): array
     {
@@ -1325,7 +1325,7 @@ class PaymentSettingsService
         if ($currency === null) {
             // Several default currencies, or none: nothing to resolve.
             return [
-                'connected' => false, 'enabled' => false, 'eligible' => false,
+                'connected' => false, 'configured' => false, 'enabled' => false, 'eligible' => false,
                 'eligibilityReason' => 'currency_not_resolved', 'available' => false, 'reason' => 'currency_not_resolved',
             ];
         }
@@ -1339,7 +1339,8 @@ class PaymentSettingsService
             } catch (RuntimeException) {
                 // Tenant and central records disagree.
                 return [
-                    'connected' => false, 'enabled' => $this->storedWalletPreference($storeId, $currency, $walletKey),
+                    'connected' => false, 'configured' => false,
+                    'enabled' => $this->storedWalletPreference($storeId, $currency, $walletKey),
                     'eligible' => false, 'eligibilityReason' => 'stripe_currency_connection_inconsistent',
                     'available' => false, 'reason' => 'stripe_currency_connection_inconsistent',
                 ];
@@ -1359,6 +1360,9 @@ class PaymentSettingsService
 
             return [
                 'connected' => $connected,
+                // Stripe is not active for this currency (not connected,
+                // not enabled or configured, or dynamic settings off).
+                'configured' => false,
                 'enabled' => $this->storedWalletPreference($storeId, $currency, $walletKey),
                 'eligible' => false,
                 'eligibilityReason' => $reason,
@@ -1372,6 +1376,7 @@ class PaymentSettingsService
 
         return [
             'connected' => $connected,
+            'configured' => $connected,
             'enabled' => (bool) ($resolved['settings']['paymentMethods'][$walletKey] ?? false),
             'eligible' => (bool) ($eligibility['available'] ?? false),
             'eligibilityReason' => $eligibility['reason'] ?? null,
@@ -1379,6 +1384,37 @@ class PaymentSettingsService
             'reason' => $available
                 ? null
                 : ($resolved['effective'][$walletKey . 'UnavailableReason'] ?? 'wallet_eligibility_unverified'),
+        ];
+    }
+
+    /**
+     * An Apple Pay / Google Pay entry of GET /payment-settings, for one
+     * currency (default: the store's default currency). Wallets have no
+     * credentials or configuration of their own: they run on the currency's
+     * Stripe account, so this is the Stripe resolution of the providers
+     * listing (getWalletProviders()), never the wallet's own row.
+     *
+     * - isEnabled: the currency's Stripe preference (paymentMethods.applePay / googlePay).
+     * - isConnected / hasCredentials: the currency's Stripe account is connected.
+     * - isConfigured: Stripe is connected and active (enabled and
+     *   configured) for the currency.
+     * - isEligible: the account and domain would serve the wallet.
+     * - isAvailable / unavailableReason: what checkout applies.
+     */
+    public function walletDashboardStatus(int $storeId, string $methodCode, ?string $currency): array
+    {
+        $currency = $this->walletCurrency($storeId, $currency);
+        $stripe = $this->stripeWalletStatus($storeId, $methodCode, $currency);
+
+        return [
+            'currency' => $currency,
+            'isEnabled' => $stripe['enabled'],
+            'isConfigured' => $stripe['connected'] && $stripe['configured'],
+            'hasCredentials' => $stripe['connected'],
+            'isConnected' => $stripe['connected'],
+            'isEligible' => $stripe['eligible'],
+            'isAvailable' => $stripe['available'],
+            'unavailableReason' => $stripe['available'] ? null : $stripe['reason'],
         ];
     }
 

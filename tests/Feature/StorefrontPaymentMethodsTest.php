@@ -2923,6 +2923,121 @@ class StorefrontPaymentMethodsTest extends TestCase
         $this->assertSame($settingsBefore[0], $connection()->configuration);
     }
 
+    /** The wallet entries of GET /payment-settings?currency=..., keyed by method code. */
+    private function settingsWallets(string $currency): array
+    {
+        $data = $this->dashboard()
+            ->getJson('/api/dashboard/payment-settings?currency=' . $currency, ['X-Store-Hash' => self::STORE_HASH])
+            ->assertOk()
+            ->json('data');
+
+        return collect($data['wallet'] ?? [])->keyBy('methodCode')->all();
+    }
+
+    private function settingsWalletState(string $currency, string $wallet): array
+    {
+        $entry = $this->settingsWallets($currency)[$wallet];
+
+        return array_intersect_key($entry, array_flip([
+            'isEnabled', 'isConfigured', 'hasCredentials', 'isConnected', 'isAvailable', 'unavailableReason',
+        ]));
+    }
+
+    /**
+     * GET /payment-settings: Apple Pay and Google Pay are reported from the
+     * requested currency's Stripe account and settings (no wallet
+     * credentials or configuration of their own), and agree with the
+     * providers listing and GET stripe/configuration.
+     */
+    public function test_payment_settings_wallets_come_from_the_currencys_stripe_resolution(): void
+    {
+        $this->pkrStripeStore();
+        // Wallet rows as seeded: never enabled, configured or given credentials.
+        DB::connection('tenant')->table('store_payment_methods')->insert(array_map(fn ($code) => [
+            'store_id' => self::STORE_ID, 'method_code' => $code, 'category' => 'wallet',
+            'display_name' => $code === 'apple_pay' ? 'Apple Pay' : 'Google Pay',
+            'is_enabled' => false, 'is_configured' => false, 'available_currencies' => json_encode(['*']),
+            'created_at' => now(), 'updated_at' => now(),
+        ], ['apple_pay', 'google_pay']));
+        $ready = ['isEnabled' => true, 'isConfigured' => true, 'hasCredentials' => true, 'isConnected' => true, 'isAvailable' => true, 'unavailableReason' => null];
+
+        // Connected + enabled + eligible, both wallets.
+        foreach (['google_pay', 'apple_pay'] as $wallet) {
+            $this->assertSame($ready, $this->settingsWalletState('PKR', $wallet), $wallet);
+        }
+        $entry = $this->settingsWallets('PKR')['google_pay'];
+        $this->assertSame(['google_pay', 'wallet', 'Google Pay', 'PKR'], [$entry['methodCode'], $entry['category'], $entry['displayName'], $entry['currency']]);
+
+        // Disabled (Google Pay through Stripe configuration, Apple Pay through
+        // its provider endpoint): configured and eligible, but not available.
+        $this->putStripeWallets('PKR', ['googlePay' => false]);
+        $this->switchWalletProvider('disable', 'apple_pay', 'stripe', 'PKR')->assertOk();
+        foreach (['google_pay', 'apple_pay'] as $wallet) {
+            $this->assertEquals(['isAvailable' => false, 'unavailableReason' => 'wallet_disabled_in_settings', 'isEnabled' => false] + $ready,
+                $this->settingsWalletState('PKR', $wallet), $wallet);
+            $this->assertTrue($this->settingsWallets('PKR')[$wallet]['isEligible']);
+            // USD keeps its own settings.
+            $this->assertSame($ready, $this->settingsWalletState('USD', $wallet), $wallet);
+        }
+
+        // Enabled but ineligible: configured and connected, unavailable with Stripe's reason.
+        $this->putStripeWallets('PKR', ['googlePay' => true, 'applePay' => true]);
+        $this->verifiedWallets('PKR', 'inactive', 'inactive');
+        foreach (['google_pay', 'apple_pay'] as $wallet) {
+            $this->assertEquals(['isAvailable' => false, 'unavailableReason' => 'payment_method_domain_inactive'] + $ready,
+                $this->settingsWalletState('PKR', $wallet), $wallet);
+        }
+        $this->verifiedWallets('PKR');
+
+        // Disconnected for the requested currency (EUR).
+        foreach (['google_pay', 'apple_pay'] as $wallet) {
+            $this->assertSame([false, false, false, false, 'stripe_currency_connection_missing'], array_values(array_intersect_key(
+                $this->settingsWalletState('EUR', $wallet),
+                array_flip(['isConfigured', 'hasCredentials', 'isConnected', 'isAvailable', 'unavailableReason'])
+            )), $wallet);
+        }
+
+        // Agrees with the providers listing and GET stripe/configuration, per currency.
+        foreach (['PKR', 'USD', 'EUR'] as $currency) {
+            $resolved = $this->stripeResolved($currency);
+            foreach (['google_pay' => 'googlePay', 'apple_pay' => 'applePay'] as $wallet => $key) {
+                $entry = $this->settingsWallets($currency)[$wallet];
+                $provider = $this->walletProviders($wallet, $currency)['stripe'];
+                foreach (['isEnabled', 'isAvailable', 'isConnected', 'unavailableReason'] as $field) {
+                    $this->assertSame($provider[$field], $entry[$field], "$wallet $currency $field");
+                }
+                $this->assertSame((bool) ($resolved['effective'][$key] ?? false), $entry['isAvailable'], "$wallet $currency");
+            }
+        }
+    }
+
+    /** Other methods' entries are unchanged, and PayPal stays absent. */
+    public function test_payment_settings_other_methods_are_unchanged_and_paypal_absent(): void
+    {
+        $this->pkrStripeStore();
+        DB::connection('tenant')->table('store_payment_methods')->insert([
+            'store_id' => self::STORE_ID, 'method_code' => 'paypal', 'category' => 'online', 'display_name' => 'PayPal',
+            'is_enabled' => true, 'is_configured' => true, 'available_currencies' => json_encode(['*']),
+            'configuration' => json_encode(['client_id' => 'merchant-id']), 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $data = $this->dashboard()->getJson('/api/dashboard/payment-settings?currency=USD', ['X-Store-Hash' => self::STORE_HASH])
+            ->assertOk()->json('data');
+        $entries = collect($data)->flatten(1)->keyBy('methodCode');
+
+        $this->assertFalse($entries->has('paypal'));
+        // Stripe and the offline methods keep exactly their own fields.
+        foreach (['stripe', 'cash_on_delivery'] as $code) {
+            $this->assertArrayNotHasKey('isEligible', $entries[$code], $code);
+            $this->assertArrayNotHasKey('unavailableReason', $entries[$code], $code);
+        }
+        $cod = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', 'cash_on_delivery')->firstOrFail();
+        $effective = app(\App\Services\PaymentSettingsService::class)->getEffectiveSettings($cod, 'USD');
+        $this->assertSame([$effective['isEnabled'], $effective['isConfigured'], !empty($cod->credentials)],
+            [$entries['cash_on_delivery']['isEnabled'], $entries['cash_on_delivery']['isConfigured'], $entries['cash_on_delivery']['hasCredentials']]);
+        $this->assertTrue($entries['stripe']['isEnabled']);
+        $this->assertTrue($entries['stripe']['hasCredentials']);
+    }
+
     /** PayPal is excluded: not a wallet provider, and it cannot be enabled. */
     public function test_paypal_is_not_offered_as_a_wallet_provider_or_dashboard_method(): void
     {
