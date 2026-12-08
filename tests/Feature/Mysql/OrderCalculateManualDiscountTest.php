@@ -21,7 +21,7 @@ use Tests\Support\MysqlIntegrationTestCase;
  *    manualDiscount (ECOMAPI-05);
  *  - "type": "dashboard" requests need a valid dashboard (central) login with
  *    store access and add_order, on every request;
- *  - a manual discount session (manualDiscount starts it, session_token
+ *  - a manual discount session (manualDiscount starts it, sessionToken
  *    recalculates with it, both update it) keeps one draft workflow's
  *    discount server-side; several sessions of one
  *    staff member stay apart; creating the draft (existing / new customer)
@@ -127,6 +127,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $this->assertEquals(0.0, $response->json('data.manualDiscount'));
         $this->assertEquals(12.5, $response->json('data.shippingCost'));
         $this->assertSame(8811, $response->json('data.amount'));
+        $this->assertArrayNotHasKey('sessionToken', $response->json('data'));
         $this->assertArrayNotHasKey('session_token', $response->json('data'));
         $this->assertNotNull($response->headers->get('Server-Timing'));
     }
@@ -136,7 +137,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
     {
         $this->assertSame(8811, $this->calculate(['manualDiscount' => 10])->json('data.amount'));
         $this->assertSame(8811, $this->calculate(['manualDiscount' => 10, 'orderId' => (string) $this->draft])->json('data.amount'));
-        $this->assertSame(8811, $this->calculate(['manualDiscount' => 10, 'session_token' => str_repeat('a', 64)])->json('data.amount'));
+        $this->assertSame(8811, $this->calculate(['manualDiscount' => 10, 'sessionToken' => str_repeat('a', 64)])->json('data.amount'));
 
         // A signed-in shopper (tenant token) naming the dashboard draft gets no discount from it.
         $response = $this->calculate(['manualDiscount' => 10, 'orderId' => (string) $this->draft], $this->shopperToken());
@@ -193,7 +194,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
     public function test_a_manual_discount_alone_starts_a_session_with_a_server_token(): void
     {
         // A token the browser makes up is never accepted as a new session.
-        $this->dashboardCalculate(['manualDiscount' => 10, 'session_token' => 'chosen-by-the-browser'], $this->staffToken())->assertStatus(404);
+        $this->dashboardCalculate(['manualDiscount' => 10, 'sessionToken' => 'chosen-by-the-browser'], $this->staffToken())->assertStatus(404);
         $this->assertSame(0, DB::table('pending_manual_discounts')->count());
 
         $response = $this->dashboardCalculate(['manualDiscount' => 10], $this->staffToken());
@@ -203,11 +204,12 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $data = $response->json('data');
         $this->assertEquals(10.0, $data['manualDiscount']);
         $this->assertSame(7811, $data['amount']);
-        $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', $data['session_token']);
+        $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', $data['sessionToken']);
+        $this->assertArrayNotHasKey('session_token', $data, 'Only the camelCase key is returned.');
         $this->assertNotNull($data['sessionExpiresAt']);
 
         $row = DB::table('pending_manual_discounts')->sole();
-        $this->assertSame(hash('sha256', $data['session_token']), $row->token_hash, 'Only the token hash is stored.');
+        $this->assertSame(hash('sha256', $data['sessionToken']), $row->token_hash, 'Only the token hash is stored.');
         $this->assertSame(self::STORE_ID, (int) $row->store_id);
         $this->assertSame((int) $this->staff->id, (int) $row->staff_user_id);
         $this->assertEquals(10.0, (float) $row->discount_amount);
@@ -215,23 +217,22 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $this->assertTrue(now()->lt($row->expires_at));
     }
 
-    /** Ordinary recalculation (session_token only) uses the saved discount with the latest inputs. */
+    /** Ordinary recalculation (sessionToken only) uses the saved discount with the latest inputs. */
     public function test_recalculation_uses_the_saved_discount_with_the_latest_inputs(): void
     {
         $token = $this->staffToken();
         $session = $this->startDiscountSession(10, $token);
 
-        $data = $this->dashboardCalculate(['session_token' => $session], $token)->json('data');
+        $data = $this->dashboardCalculate(['sessionToken' => $session], $token)->json('data');
         $this->assertEquals(10.0, $data['manualDiscount']);
         $this->assertSame(7811, $data['amount']);
+        $this->assertArrayNotHasKey('sessionToken', $data, 'No new session on recalculation.');
         $this->assertArrayNotHasKey('session_token', $data);
-        // sessionToken is accepted as an alias.
-        $this->assertEquals(10.0, $this->dashboardCalculate(['session_token' => $session], $token)->json('data.manualDiscount'));
 
         // Updated products, quantities, coupon and currency: the saved discount follows them.
         // EUR: 2 x 68.05 + 3 x 18.00 + 11.25 shipping - coupon 4.50 - manual 9.00 (10 USD)
         $data = $this->dashboardCalculate([
-            'session_token' => $session,
+            'sessionToken' => $session,
             'products' => [['product_id' => self::LAMP, 'quantity' => 2], ['product_id' => $this->mug, 'quantity' => 3]],
             'coupon' => $this->coupon('SAVE5', 'per_total_discount', 5),
             'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '0.9'],
@@ -242,7 +243,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
 
         // Multi-address: applied once. 75.61 + 40 + 2 x 12.50 - 10
         $data = $this->dashboardCalculate([
-            'session_token' => $session,
+            'sessionToken' => $session,
             'isMultiAddress' => true,
             'destinations' => [
                 ['methodId' => self::FLAT, 'serviceType' => 'flat_rate', 'destination' => ['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90001'],
@@ -257,28 +258,28 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $this->assertEquals(10.0, (float) DB::table('pending_manual_discounts')->value('discount_amount'));
     }
 
-    /** session_token + manualDiscount replaces the saved amount; session_token alone never does. */
+    /** sessionToken + manualDiscount replaces the saved amount; sessionToken alone never does. */
     public function test_a_session_token_with_a_manual_discount_updates_the_saved_amount(): void
     {
         $token = $this->staffToken();
         $session = $this->startDiscountSession(10, $token);
 
-        $data = $this->dashboardCalculate(['session_token' => $session, 'manualDiscount' => 7.25], $token)->json('data');
+        $data = $this->dashboardCalculate(['sessionToken' => $session, 'manualDiscount' => 7.25], $token)->json('data');
         $this->assertEquals(7.25, $data['manualDiscount']);
         $this->assertSame(8086, $data['amount']);
 
-        $this->assertSame(8086, $this->dashboardCalculate(['session_token' => $session], $token)->json('data.amount'));
+        $this->assertSame(8086, $this->dashboardCalculate(['sessionToken' => $session], $token)->json('data.amount'));
         $this->assertEquals(7.25, (float) DB::table('pending_manual_discounts')->value('discount_amount'));
 
         // In another currency: saved in that currency.
-        $this->dashboardCalculate(['session_token' => $session, 'manualDiscount' => 9,
+        $this->dashboardCalculate(['sessionToken' => $session, 'manualDiscount' => 9,
             'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '0.9']], $token)->assertOk();
         $row = DB::table('pending_manual_discounts')->sole();
         $this->assertSame('EUR', $row->currency_code);
-        $this->assertEquals(10.0, $this->dashboardCalculate(['session_token' => $session], $token)->json('data.manualDiscount'));
+        $this->assertEquals(10.0, $this->dashboardCalculate(['sessionToken' => $session], $token)->json('data.manualDiscount'));
 
         // A failed calculation never saves the new amount.
-        $this->dashboardCalculate(['session_token' => $session, 'manualDiscount' => 1, 'method_id' => 999], $token)->assertStatus(422);
+        $this->dashboardCalculate(['sessionToken' => $session, 'manualDiscount' => 1, 'method_id' => 999], $token)->assertStatus(422);
         $this->assertEquals(9.0, (float) DB::table('pending_manual_discounts')->value('discount_amount'));
     }
 
@@ -292,13 +293,13 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
 
         $this->assertNotSame($first, $second);
         $this->assertSame(3, DB::table('pending_manual_discounts')->where('staff_user_id', $this->staff->id)->count());
-        $this->assertEquals(10.0, $this->dashboardCalculate(['session_token' => $first], $token)->json('data.manualDiscount'));
-        $this->assertEquals(3.0, $this->dashboardCalculate(['session_token' => $second], $token)->json('data.manualDiscount'));
-        $this->assertEquals(0.0, $this->dashboardCalculate(['session_token' => $third], $token)->json('data.manualDiscount'));
+        $this->assertEquals(10.0, $this->dashboardCalculate(['sessionToken' => $first], $token)->json('data.manualDiscount'));
+        $this->assertEquals(3.0, $this->dashboardCalculate(['sessionToken' => $second], $token)->json('data.manualDiscount'));
+        $this->assertEquals(0.0, $this->dashboardCalculate(['sessionToken' => $third], $token)->json('data.manualDiscount'));
 
-        $this->dashboardCalculate(['session_token' => $second, 'manualDiscount' => 4], $token)->assertOk();
-        $this->assertEquals(10.0, $this->dashboardCalculate(['session_token' => $first], $token)->json('data.manualDiscount'));
-        $this->assertEquals(4.0, $this->dashboardCalculate(['session_token' => $second], $token)->json('data.manualDiscount'));
+        $this->dashboardCalculate(['sessionToken' => $second, 'manualDiscount' => 4], $token)->assertOk();
+        $this->assertEquals(10.0, $this->dashboardCalculate(['sessionToken' => $first], $token)->json('data.manualDiscount'));
+        $this->assertEquals(4.0, $this->dashboardCalculate(['sessionToken' => $second], $token)->json('data.manualDiscount'));
     }
 
     /** Forged tokens, and other staff members' or stores' sessions, are never usable. */
@@ -307,14 +308,14 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $token = $this->staffToken();
         $mine = $this->startDiscountSession(10, $token);
 
-        $this->dashboardCalculate(['session_token' => str_repeat('a', 64)], $token)->assertStatus(404);
-        $this->dashboardCalculate(['session_token' => str_repeat('a', 64), 'manualDiscount' => 5], $token)->assertStatus(404);
+        $this->dashboardCalculate(['sessionToken' => str_repeat('a', 64)], $token)->assertStatus(404);
+        $this->dashboardCalculate(['sessionToken' => str_repeat('a', 64), 'manualDiscount' => 5], $token)->assertStatus(404);
 
         // A colleague with add_order cannot use or change my session.
         $colleague = CentralUser::on('central')->findOrFail($this->staffMember('colleague@example.test', 1, ['add_order']));
         $colleagueToken = $this->tokenFor($colleague);
-        $this->dashboardCalculate(['session_token' => $mine], $colleagueToken)->assertStatus(404);
-        $this->dashboardCalculate(['session_token' => $mine, 'manualDiscount' => 50], $colleagueToken)->assertStatus(404);
+        $this->dashboardCalculate(['sessionToken' => $mine], $colleagueToken)->assertStatus(404);
+        $this->dashboardCalculate(['sessionToken' => $mine, 'manualDiscount' => 50], $colleagueToken)->assertStatus(404);
         $this->assertEquals(10.0, (float) DB::table('pending_manual_discounts')->value('discount_amount'));
 
         // My own session saved for another store (legacy store 5) is not this store's.
@@ -324,13 +325,13 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
             'discount_amount' => 50, 'currency_code' => 'USD', 'exchange_rate' => 1, 'expires_at' => now()->addHour(),
             'created_at' => now(), 'updated_at' => now(),
         ]);
-        $this->dashboardCalculate(['session_token' => $foreign], $token)->assertStatus(404);
+        $this->dashboardCalculate(['sessionToken' => $foreign], $token)->assertStatus(404);
 
-        // Required fields: one of session_token, manualDiscount or orderId; no negative discount.
+        // Required fields: one of sessionToken, manualDiscount or orderId; no negative discount.
         $this->dashboardCalculate([], $token)->assertStatus(422);
         $this->dashboardCalculate(['manualDiscount' => null], $token)->assertStatus(422);
         $this->dashboardCalculate(['manualDiscount' => -1], $token)->assertStatus(422);
-        $this->dashboardCalculate(['session_token' => $mine, 'manualDiscount' => -1], $token)->assertStatus(422);
+        $this->dashboardCalculate(['sessionToken' => $mine, 'manualDiscount' => -1], $token)->assertStatus(422);
         $this->assertSame(2, DB::table('pending_manual_discounts')->count());
         $this->assertEquals(10.0, (float) DB::table('pending_manual_discounts')->where('staff_user_id', $this->staff->id)->where('store_id', self::STORE_ID)->value('discount_amount'));
     }
@@ -342,8 +343,8 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $session = $this->startDiscountSession(10, $token);
         DB::table('pending_manual_discounts')->update(['expires_at' => now()->subMinute()]);
 
-        $this->dashboardCalculate(['session_token' => $session], $token)->assertStatus(410);
-        $this->dashboardCalculate(['session_token' => $session, 'manualDiscount' => 5], $token)->assertStatus(410);
+        $this->dashboardCalculate(['sessionToken' => $session], $token)->assertStatus(410);
+        $this->dashboardCalculate(['sessionToken' => $session, 'manualDiscount' => 5], $token)->assertStatus(410);
 
         // A colleague's expired session stays; mine is removed when I start a new one.
         $colleague = CentralUser::on('central')->findOrFail($this->staffMember('colleague@example.test', 1, ['add_order']));
@@ -361,9 +362,9 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $this->travel(11)->hours();
         $newest = $this->startDiscountSession(2, $this->staffToken());
         $this->travel(11)->hours();
-        $this->dashboardCalculate(['session_token' => $newest], $this->staffToken())->assertOk();
+        $this->dashboardCalculate(['sessionToken' => $newest], $this->staffToken())->assertOk();
         $this->travel(11)->hours();
-        $this->dashboardCalculate(['session_token' => $newest], $this->staffToken())->assertOk();
+        $this->dashboardCalculate(['sessionToken' => $newest], $this->staffToken())->assertOk();
     }
 
     /** The saved discount is capped as the draft will store it. */
@@ -372,11 +373,11 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $token = $this->staffToken();
         $session = $this->startDiscountSession(500, $token);
 
-        $data = $this->dashboardCalculate(['session_token' => $session], $token)->json('data');
+        $data = $this->dashboardCalculate(['sessionToken' => $session], $token)->json('data');
         $this->assertEquals(75.61, $data['manualDiscount']);
         $this->assertEquals(12.5, $data['amountDecimal']);
 
-        $data = $this->dashboardCalculate(['session_token' => $session, 'coupon' => $this->coupon('SAVE5', 'per_total_discount', 5)], $token)->json('data');
+        $data = $this->dashboardCalculate(['sessionToken' => $session, 'coupon' => $this->coupon('SAVE5', 'per_total_discount', 5)], $token)->json('data');
         $this->assertEquals(70.61, $data['manualDiscount']);
         $this->assertEquals(12.5, $data['amountDecimal']);
     }
@@ -392,7 +393,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $other = $this->startDiscountSession(3, $token);
 
         $created = $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
-            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session, 'manualDiscount' => 999]), $token);
+            $this->draftPayload(['customerId' => $this->customerId, 'sessionToken' => $session, 'manualDiscount' => 999]), $token);
         $this->assertSame(200, $created->status(), $created->getContent());
 
         $draft = $this->latestDraft();
@@ -405,11 +406,11 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         // Only this workflow's session is cleared.
         $this->assertNull($this->sessionRow($session));
         $this->assertNotNull($this->sessionRow($other));
-        $this->assertEquals(3.0, $this->dashboardCalculate(['session_token' => $other], $token)->json('data.manualDiscount'));
+        $this->assertEquals(3.0, $this->dashboardCalculate(['sessionToken' => $other], $token)->json('data.manualDiscount'));
 
         // A retry with the used session cannot create a second discounted draft.
         $retry = $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
-            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session]), $token);
+            $this->draftPayload(['customerId' => $this->customerId, 'sessionToken' => $session]), $token);
         $this->assertSame(422, $retry->status(), $retry->getContent());
         $this->assertSame(2, DB::table('orders')->where('is_draft', 1)->count()); // the fixture draft + this one
     }
@@ -425,7 +426,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
             'firstName' => 'Alan', 'lastName' => 'Turing',
             'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => 0.9],
             'amount' => 7030,   // 68.05 + 11.25 - 9.00
-            'sessionToken' => $session,   // the camelCase alias is accepted too
+            'sessionToken' => $session,
             'manualDiscount' => 999,
         ]), $token);
         $this->assertSame(200, $created->status(), $created->getContent());
@@ -434,6 +435,34 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $this->assertEquals(9.0, (float) $draft->manual_discount);
         $this->assertSame('EUR', $draft->currency_code);
         $this->assertNull($this->sessionRow($session));
+    }
+
+    /** Only sessionToken is part of the API: a snake_case session_token is ignored everywhere. */
+    public function test_a_snake_case_session_token_is_not_read(): void
+    {
+        $this->shopperToken();
+        $token = $this->staffToken();
+        $session = $this->startDiscountSession(10, $token);
+
+        // Alone it selects no mode: the error names sessionToken.
+        $missing = $this->dashboardCalculate(['session_token' => $session], $token);
+        $missing->assertStatus(422)
+            ->assertJsonPath('message', 'sessionToken, manualDiscount or orderId is required.')
+            ->assertJsonValidationErrors(['sessionToken']);
+        $this->assertArrayNotHasKey('session_token', $missing->json('errors'));
+
+        // With manualDiscount it starts a new session; the first one is unchanged.
+        $data = $this->dashboardCalculate(['session_token' => $session, 'manualDiscount' => 4], $token)->json('data');
+        $this->assertNotSame($session, $data['sessionToken']);
+        $this->assertArrayNotHasKey('session_token', $data);
+        $this->assertEquals(10.0, (float) $this->sessionRow($session)->discount_amount);
+
+        // A draft save with session_token only has no manual discount, and the session stays.
+        $saved = $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
+            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session, 'amount' => 8811]), $token);
+        $this->assertSame(200, $saved->status(), $saved->getContent());
+        $this->assertEquals(0.0, (float) $this->latestDraft()->manual_discount);
+        $this->assertNotNull($this->sessionRow($session));
     }
 
     /** A failed save keeps the session for a retry, which applies the discount once. */
@@ -445,14 +474,14 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
 
         // The draft total does not match (the shopper-facing amount changed): nothing is saved.
         $failed = $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
-            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session, 'amount' => 8811]), $token);
+            $this->draftPayload(['customerId' => $this->customerId, 'sessionToken' => $session, 'amount' => 8811]), $token);
         $this->assertSame(422, $failed->status(), $failed->getContent());
         $row = $this->sessionRow($session);
         $this->assertNotNull($row);
         $this->assertNull($row->claimed_at);
 
         $retry = $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
-            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session]), $token);
+            $this->draftPayload(['customerId' => $this->customerId, 'sessionToken' => $session]), $token);
         $this->assertSame(200, $retry->status(), $retry->getContent());
         $this->assertEquals(10.0, (float) $this->latestDraft()->manual_discount);
         $this->assertSame(2, DB::table('orders')->where('is_draft', 1)->count());
@@ -468,14 +497,14 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         DB::table('pending_manual_discounts')->update(['claimed_at' => now()]);
 
         $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
-            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session]), $token)->assertStatus(409);
+            $this->draftPayload(['customerId' => $this->customerId, 'sessionToken' => $session]), $token)->assertStatus(409);
         $this->assertSame(1, DB::table('orders')->where('is_draft', 1)->count());
         $this->assertNotNull($this->sessionRow($session));
 
         // An abandoned claim lapses.
         DB::table('pending_manual_discounts')->update(['claimed_at' => now()->subMinutes(5)]);
         $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
-            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session]), $token)->assertOk();
+            $this->draftPayload(['customerId' => $this->customerId, 'sessionToken' => $session]), $token)->assertOk();
     }
 
     /** Draft creation checks the session itself: another staff member's, a forged or no session. */
@@ -487,9 +516,9 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $colleague = CentralUser::on('central')->findOrFail($this->staffMember('colleague@example.test', 1, ['add_order']));
 
         $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
-            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session]), $this->tokenFor($colleague))->assertStatus(422);
+            $this->draftPayload(['customerId' => $this->customerId, 'sessionToken' => $session]), $this->tokenFor($colleague))->assertStatus(422);
         $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
-            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => str_repeat('b', 64)]), $token)->assertStatus(422);
+            $this->draftPayload(['customerId' => $this->customerId, 'sessionToken' => str_repeat('b', 64)]), $token)->assertStatus(422);
         $this->assertNotNull($this->sessionRow($session));
         $this->assertSame(1, DB::table('orders')->where('is_draft', 1)->count());
 
@@ -508,13 +537,14 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $token = $this->staffToken();
         $session = $this->startDiscountSession(10, $token);
         $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
-            $this->draftPayload(['customerId' => $this->customerId, 'session_token' => $session]), $token)->assertOk();
+            $this->draftPayload(['customerId' => $this->customerId, 'sessionToken' => $session]), $token)->assertOk();
         $draft = $this->latestDraft();
 
         // Staff reopen it: no session needed; updated inputs keep the saved discount.
         $data = $this->dashboardCalculate(['orderId' => (string) $draft->id, 'manualDiscount' => 999], $token)->json('data');
         $this->assertEquals(10.0, $data['manualDiscount']);
         $this->assertSame(7811, $data['amount']);
+        $this->assertArrayNotHasKey('sessionToken', $data);
         $this->assertArrayNotHasKey('session_token', $data);
         // EUR: 2 x 68.05 + 11.25 - coupon 4.50 - 9.00 (10 USD)
         $data = $this->dashboardCalculate([
@@ -680,13 +710,13 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         return $this->calculate(['type' => 'dashboard'] + $extra, $token);
     }
 
-    /** Starts a session (manualDiscount without session_token): its token. */
+    /** Starts a session (manualDiscount without sessionToken): its token. */
     private function startDiscountSession(float $amount, string $token, array $extra = []): string
     {
         $response = $this->dashboardCalculate(['manualDiscount' => $amount] + $extra, $token);
         $this->assertSame(200, $response->status(), $response->getContent());
 
-        return $response->json('data.session_token');
+        return $response->json('data.sessionToken');
     }
 
     private function sessionRow(string $sessionToken): ?object

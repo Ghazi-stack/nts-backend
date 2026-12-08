@@ -272,7 +272,7 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
         $this->actingAs($staff, 'sanctum');
         $this->assertSame(200, $this->dashboardDraft([
             'products' => [['product_id' => $this->widgetId, 'quantity' => 1], ['product_id' => $this->fixedId, 'quantity' => 1]],
-            'session_token' => $sessionToken,
+            'sessionToken' => $sessionToken,
         ])->status());
         $draft = DB::table('orders')->where('is_draft', 1)->first();
         $this->assertEquals(10, (float) $draft->manual_discount);
@@ -321,7 +321,7 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
     /**
      * A dashboard staff member (central user) with a manual discount session
      * (as order-calculate type "dashboard" start_session creates it): the
-     * draft takes its discount from that session, named by session_token, not
+     * draft takes its discount from that session, named by sessionToken, not
      * from the request. Returns the staff member and the session token.
      *
      * @return array{0: \App\Models\CentralUser, 1: string}

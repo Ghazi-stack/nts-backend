@@ -161,6 +161,7 @@ class ShippingRateService
         }
         $rules['fixed_charge'] = round($rules['fixed_charge'], $baseDecimals);
         $rules['fixed_value'] = round($rules['fixed_value'], $baseDecimals);
+        $rules['carrier_value'] = round($rules['carrier_value'], $baseDecimals);
         $subtotal = (float) ($packageInfo['order_total'] ?? 0);
         $discountedSubtotal = (float) ($packageInfo['discounted_order_total'] ?? $subtotal);
         $separateHandling = $zone->getAttribute('handling_fee_type') !== 'none'
@@ -174,7 +175,36 @@ class ShippingRateService
             'rates' => [],
         ];
 
+        // Every product ships free or at its own fixed cost: those charges
+        // apply regardless of the zone's other settings and no method
+        // calculates anything. One option carries them (see productRuleRate);
+        // Pickup in Store and Ship on my own stay separate delivery choices.
+        $productRulesOnly = $this->hasItemDetails($packageInfo) && !$rules['has_chargeable'];
+        $productRuleMethod = $productRulesOnly
+            ? $this->productRuleMethod($methods, $subtotal, $discountedSubtotal)
+            : null;
+        $productRuleRateAdded = false;
+
         foreach ($methods as $method) {
+            if ($productRulesOnly && !$this->isDeliveryAlternative($method)) {
+                if ($productRuleRateAdded || $productRuleMethod === null || $method->id !== $productRuleMethod->id) {
+                    continue;
+                }
+                try {
+                    $productRate = $this->productRuleRate($method, $rules['fixed_charge'], $targetCurrency, $baseCurrency, $storeCurrencies, $separateHandling, $targetDecimals);
+                } catch (\Throwable $e) {
+                    Log::error('Fixed product shipping currency conversion failed', [
+                        'method_id' => $method->id,
+                        'currency' => $targetCurrency,
+                        'error' => $e->getMessage(),
+                    ]);
+                    return $conversionFailed();
+                }
+                $allRates[] = $productRate;
+                $productRuleRateAdded = true;
+                continue;
+            }
+
             // Inputs only: the subtotal decides eligibility and ranges; it is
             // never part of the charge.
             $conditionSubtotal = $method->conditionSubtotal($subtotal, $discountedSubtotal);
@@ -266,7 +296,10 @@ class ShippingRateService
                 'package_width'            => $packageInfo['package_width'] ?? null,
                 'package_height'           => $packageInfo['package_height'] ?? null,
                 'dimension_unit'           => $packageInfo['dimension_unit'] ?? 'IN',
-                'package_value'            => $packageInfo['package_value'] ?? $packageInfo['order_total'] ?? null,
+                // Declared value of the carrier-shipped products only.
+                'package_value'            => $this->hasItemDetails($packageInfo)
+                    ? $rules['carrier_value']
+                    : ($packageInfo['package_value'] ?? $packageInfo['order_total'] ?? null),
             ];
 
 
@@ -386,22 +419,27 @@ class ShippingRateService
      * Without item details (a dashboard-supplied package), the aggregate
      * values are used as before.
      *
-     * @return array{weight: float, count: int, fixed_charge: float, fixed_value: float, has_chargeable: bool}
+     * Precedence per product: free_shipping, then fixed_shipping_cost > 0,
+     * then the method. carrier_value is the value of the method-charged
+     * products (a carrier's declared value).
+     *
+     * @return array{weight: float, count: int, fixed_charge: float, fixed_value: float, carrier_value: float, has_chargeable: bool}
      */
     protected function packageRules(array $packageInfo): array
     {
-        $items = $packageInfo['items'] ?? null;
-        if (!is_array($items) || $items === []) {
+        if (!$this->hasItemDetails($packageInfo)) {
             return [
                 'weight'         => (float) ($packageInfo['total_weight'] ?? 0),
                 'count'          => (int) ($packageInfo['item_count'] ?? 1),
                 'fixed_charge'   => 0.0,
                 'fixed_value'    => 0.0,
+                'carrier_value'  => (float) ($packageInfo['package_value'] ?? $packageInfo['order_total'] ?? 0),
                 'has_chargeable' => true,
             ];
         }
 
-        $rules = ['weight' => 0.0, 'count' => 0, 'fixed_charge' => 0.0, 'fixed_value' => 0.0, 'has_chargeable' => false];
+        $items = $packageInfo['items'];
+        $rules = ['weight' => 0.0, 'count' => 0, 'fixed_charge' => 0.0, 'fixed_value' => 0.0, 'carrier_value' => 0.0, 'has_chargeable' => false];
         foreach ($items as $item) {
             $quantity = max(0, (int) ($item['quantity'] ?? 0));
             if ($quantity === 0 || !empty($item['free_shipping'])) {
@@ -415,6 +453,7 @@ class ShippingRateService
             }
             $rules['weight'] += (float) ($item['weight'] ?? 0);
             $rules['count'] += $quantity;
+            $rules['carrier_value'] += (float) ($item['line_total'] ?? 0);
             $rules['has_chargeable'] = true;
         }
         // Weight only; money parts are rounded to the store default
@@ -447,6 +486,81 @@ class ShippingRateService
         $charge = $method->calculateStaticRate($conditionSubtotal, $rules['weight'], max(1, $rules['count']));
 
         return $charge === null ? null : max(0.0, (float) $charge);
+    }
+
+    /** Whether the package lists its products (built by ShippingPackageBuilder). */
+    protected function hasItemDetails(array $packageInfo): bool
+    {
+        $items = $packageInfo['items'] ?? null;
+
+        return is_array($items) && $items !== [];
+    }
+
+    /** Pickup in Store and Ship on my own: delivery choices, not shipping quotes. */
+    protected function isDeliveryAlternative(ShippingMethod $method): bool
+    {
+        return in_array($method->method_type, ['pickup_in_store', 'custom_label'], true);
+    }
+
+    /**
+     * The method that carries the one option of a cart whose products all
+     * ship free or at their own fixed cost: the zone's first Free Shipping
+     * method whose minimum the order meets (an order-level free-shipping
+     * benefit applies), else the zone's first offering method. Pickup in
+     * Store and Ship on my own are never chosen; a FedEx method must be
+     * connected. Null when the zone has no such method.
+     */
+    protected function productRuleMethod(iterable $methods, float $subtotal, float $discountedSubtotal): ?ShippingMethod
+    {
+        $first = null;
+        foreach ($methods as $method) {
+            if ($this->isDeliveryAlternative($method)
+                || ($method->isFedexRealtime() && !($method->fedexConfiguration?->is_connected))) {
+                continue;
+            }
+            if ($method->method_type === 'free_shipping') {
+                $conditionSubtotal = $method->conditionSubtotal($subtotal, $discountedSubtotal);
+                if ($method->calculateStaticRate($conditionSubtotal, 0.0, 0) !== null) {
+                    return $method;
+                }
+                continue;
+            }
+            $first ??= $method;
+        }
+
+        return $first;
+    }
+
+    /**
+     * The one option of a cart whose products all ship free or at their own
+     * fixed cost. No method charge, handling fee or carrier request:
+     *  - a qualifying Free Shipping method: its own name, 0, or the fixed
+     *    total when it makes fixed-cost products ineligible;
+     *  - otherwise "Fixed Shipping" (the sum of fixed cost x quantity), or
+     *    "Free Shipping" (0) when every product ships free.
+     * It keeps the method's method_id, method_type and service_type, so a
+     * checkout that quotes only that method gets this same rate.
+     */
+    protected function productRuleRate(ShippingMethod $method, float $fixedChargeBase, string $targetCurrency, string $baseCurrency, array $storeCurrencies, bool $separateHandling, int $targetDecimals): array
+    {
+        $isFreeMethod = $method->method_type === 'free_shipping';
+        if ($isFreeMethod && !$method->chargesFixedProductShipping()) {
+            $fixedChargeBase = 0.0;
+        }
+        $fixed = $this->convertExtra($fixedChargeBase, $targetCurrency, $baseCurrency, $storeCurrencies);
+
+        return $this->withCharges([
+            'method_id'     => $method->id,
+            'method_type'   => $method->method_type,
+            'display_name'  => $isFreeMethod
+                ? $method->display_name
+                : ($fixedChargeBase > 0 ? 'Fixed Shipping' : 'Free Shipping'),
+            'currency'      => $targetCurrency,
+            'transit_days'  => null,
+            'delivery_date' => null,
+            'service_type'  => $method->method_type,
+            'is_fedex'      => false,
+        ], $fixed, $fixed, 0.0, $separateHandling, $targetDecimals);
     }
 
     /** The active UI mode selects one shared zone fee or independent method fees. */

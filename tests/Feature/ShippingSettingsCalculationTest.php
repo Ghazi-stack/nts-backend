@@ -476,16 +476,17 @@ class ShippingSettingsCalculationTest extends TestCase
     {
         $zone = $this->zone(['handling_fee_type' => 'single', 'handling_fee_amount' => 2.5, 'show_handling_fee_separately' => true]);
         $flat = $this->flat($zone, 7.5);
+        $normal = $this->product([]);
         $fixed = $this->product(['fixed_shipping_cost' => 5]);
 
         $this->convertCalls = 0;
-        $rate = $this->rateFor($this->rates([[$fixed, 1]], 0.0, 'GBP'), $flat->id);
+        $rate = $this->rateFor($this->rates([[$normal, 1], [$fixed, 1]], 0.0, 'GBP'), $flat->id);
 
-        // USD: method 0 (only a fixed product) + fixed 5 + fee 2.5 = 7.5 => GBP 6.0
-        $this->assertSame(6.0, $rate['total_charge']);
+        // USD: method 7.5 + fixed 5 + fee 2.5 = 15 => GBP 12.0
+        $this->assertSame(12.0, $rate['total_charge']);
         $this->assertSame('GBP', $rate['currency']);
         $this->assertSame(2.0, $rate['handling_fee']);
-        $this->assertSame(4.0, $rate['shipping_charge']);
+        $this->assertSame(10.0, $rate['shipping_charge']);
         $this->assertEqualsWithDelta($rate['total_charge'], array_sum($rate['breakdown']), 0.001);
         $this->assertSame(1, $this->convertCalls);
     }

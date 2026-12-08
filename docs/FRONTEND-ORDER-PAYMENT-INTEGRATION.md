@@ -317,7 +317,7 @@ sequenceDiagram
 ```
 - The draft is chosen **only** by the server-side cart context. No draft id, quote token or discount goes in `order-calculate`/`place-order`.
 - The draft's manual discount is applied by the server. The browser's `manualDiscount` is ignored.
-- **Dashboard order creation (staff):** the dashboard uses the same `POST /api/web/orders/order-calculate` with `"type": "dashboard"` and its dashboard Bearer token. Before the draft exists, the manual discount lives in a server-side **manual discount session** (`manualDiscount` starts it, `session_token` recalculates with it, both together update it); an existing draft is recalculated with `orderId`. See "Dashboard mode" under `POST /orders/order-calculate`.
+- **Dashboard order creation (staff):** the dashboard uses the same `POST /api/web/orders/order-calculate` with `"type": "dashboard"` and its dashboard Bearer token. Before the draft exists, the manual discount lives in a server-side **manual discount session** (`manualDiscount` starts it, `sessionToken` recalculates with it, both together update it); an existing draft is recalculated with `orderId`. See "Dashboard mode" under `POST /orders/order-calculate`.
 - `order-calculate` quotes only the selected shipping method and FedEx service, and returns a `Server-Timing` header with per-stage durations (shown in the browser's network panel).
 - `DELETE /api/web/orders/draft-orders/{id}` lets the shopper discard a draft (§8.3).
 - Errors: 401 `Current draft context is invalid or expired.`, 403 `Draft context does not belong to the authenticated user.`, 404 `Draft order not found.` / `Draft cart is empty.` (the context is reset to the normal cart; reload it).
@@ -2133,9 +2133,9 @@ Shared pricing rules (from `App\Services\CheckoutPricing`, `App\Services\Currenc
 | `coupon.couponCode` | string | required with `coupon` | |
 | `shippingCost` | numeric | no | Not used as the fee. If it is non-zero and no method/destination is sent, the request fails with 422. |
 | `discountAmount` | numeric | no | Validated, **ignored**. |
-| `manualDiscount` | numeric | no | Validated, **ignored** on the storefront. Dashboard mode: starts a session (without `session_token`) or updates it (with `session_token`); ≥ 0, in the selected currency. Ignored with `orderId`. |
+| `manualDiscount` | numeric | no | Validated, **ignored** on the storefront. Dashboard mode: starts a session (without `sessionToken`) or updates it (with `sessionToken`); ≥ 0, in the selected currency. Ignored with `orderId`. |
 | `type` | string | no | `"dashboard"` selects dashboard mode (staff Bearer token required). Absent or anything else: storefront mode, unchanged. |
-| `session_token` | string ≤ 128 | no | Dashboard mode only: the manual discount session token returned when the session started. `sessionToken` is accepted as an alias. |
+| `sessionToken` | string ≤ 128 | no | Dashboard mode only: the manual discount session token returned when the session started. |
 | `orderId` | string of 1–20 digits | no | Regex `^\d{1,20}$`. A draft's internal id or a placed order's number (leading zeros kept, e.g. "0004"). A calculation row is written only when the order belongs to the **signed-in caller** in this store; otherwise it is ignored (`data.calculationRecorded: false`). |
 
 **Shipping rules (single address):**
@@ -2242,13 +2242,13 @@ Used by dashboard order creation (existing-customer and new-customer drafts). Th
 
 | Sent | Mode | Discount used |
 |---|---|---|
-| `manualDiscount`, no `session_token` | **Start a session** | The `manualDiscount` sent. The response adds `session_token` and `sessionExpiresAt`. |
-| `session_token`, no `manualDiscount` | **Recalculate** | The session's saved discount. |
-| `session_token` **and** `manualDiscount` | **Update the discount** | The `manualDiscount` sent, saved to the session once the token is verified. |
-| `orderId` (an existing draft) | **Existing draft** | The draft's saved `manual_discount`. `manualDiscount` and `session_token` are ignored. |
+| `manualDiscount`, no `sessionToken` | **Start a session** | The `manualDiscount` sent. The response adds `sessionToken` and `sessionExpiresAt`. |
+| `sessionToken`, no `manualDiscount` | **Recalculate** | The session's saved discount. |
+| `sessionToken` **and** `manualDiscount` | **Update the discount** | The `manualDiscount` sent, saved to the session once the token is verified. |
+| `orderId` (an existing draft) | **Existing draft** | The draft's saved `manual_discount`. `manualDiscount` and `sessionToken` are ignored. |
 | none of these | | **422** |
 
-- **Send `manualDiscount` only when the staff member enters or changes the discount.** Omit it (do not send `0` or the current value) on every other recalculation (products, quantities, coupon, shipping, currency): with a `session_token`, any `manualDiscount` sent is saved as the new discount.
+- **Send `manualDiscount` only when the staff member enters or changes the discount.** Omit it (do not send `0` or the current value) on every other recalculation (products, quantities, coupon, shipping, currency): with a `sessionToken`, any `manualDiscount` sent is saved as the new discount.
 - Recalculation always uses the latest products, quantities, coupon, shipping and currency from the request, and converts the saved discount to the selected currency. The applied amount is capped at the merchandise total after the coupon.
 - A session is created or changed only when the calculation succeeds (200). Each successful use extends it; the response then carries `sessionExpiresAt`.
 
@@ -2268,10 +2268,10 @@ X-Store-Hash: store-abcdefghijkl
 { "status": true,
   "data": { "amount": 7811, "amountDecimal": 78.11, "manualDiscount": 10, "…": "…",
             "calculationRecorded": false,
-            "session_token": "9f0c…64 hex…e1", "sessionExpiresAt": "2026-12-08T22:15:03+00:00" } }
+            "sessionToken": "9f0c…64 hex…e1", "sessionExpiresAt": "2026-12-08T22:15:03+00:00" } }
 ```
-- Recalculate (cart, coupon, currency or shipping changed): `{ "type": "dashboard", "session_token": "9f0c…e1", …cart fields… }` → `data.manualDiscount` = the saved discount in the selected currency.
-- Change the discount: `{ "type": "dashboard", "session_token": "9f0c…e1", "manualDiscount": 7.25, …cart fields… }`.
+- Recalculate (cart, coupon, currency or shipping changed): `{ "type": "dashboard", "sessionToken": "9f0c…e1", …cart fields… }` → `data.manualDiscount` = the saved discount in the selected currency.
+- Change the discount: `{ "type": "dashboard", "sessionToken": "9f0c…e1", "manualDiscount": 7.25, …cart fields… }`.
 - Existing draft: `{ "type": "dashboard", "orderId": "3021", …cart fields… }` (the draft's `id`). No session is needed; the draft's saved discount is used.
 
 Dashboard-mode errors (in addition to the table above):
@@ -2280,20 +2280,20 @@ Dashboard-mode errors (in addition to the table above):
 |---|---|---|
 | 401 | `Dashboard authentication is required.` | No, invalid, expired, revoked or customer token |
 | 403 | `You do not have permission to create orders in this store.` | No store access or no `add_order` |
-| 422 | `session_token, manualDiscount or orderId is required.` | None of the three was sent |
+| 422 | `sessionToken, manualDiscount or orderId is required.` | None of the three was sent |
 | 422 | `The manualDiscount must be 0 or more.` | Negative `manualDiscount` |
 | 404 | `Manual discount session not found.` | Unknown or made-up token, or another staff member's or store's session (nothing is saved) |
-| 410 | `The manual discount session has expired. Start a new one.` | Expired: start a new session (send `manualDiscount` without `session_token`) |
+| 410 | `The manual discount session has expired. Start a new one.` | Expired: start a new session (send `manualDiscount` without `sessionToken`) |
 | 404 | `Draft order not found.` | `orderId` is not a draft of this store |
 
-**Creating the draft.** Send the session to the existing save endpoints, `POST /api/dashboard/orders/existing-customer` and `POST /api/dashboard/orders/new-customer`, as `session_token` (`sessionToken` is also accepted). Nothing else about them changes; `amount` must still match the calculated total.
+**Creating the draft.** Send the session to the existing save endpoints, `POST /api/dashboard/orders/existing-customer` and `POST /api/dashboard/orders/new-customer`, as `sessionToken`. Nothing else about them changes; `amount` must still match the calculated total.
 - The server reads the discount from the session (it must be this staff member's and this store's, and not expired) and writes it to the draft exactly as before (`orders.manual_discount` and the per-product manual discount records). A `manualDiscount` in the body is ignored.
-- On success the session is deleted (only that one; the staff member's other sessions stay). Discard the `session_token`.
-- On failure (validation, amount mismatch, any error) the session is kept unchanged: fix the request and retry with the same `session_token`.
+- On success the session is deleted (only that one; the staff member's other sessions stay). Discard the `sessionToken`.
+- On failure (validation, amount mismatch, any error) the session is kept unchanged: fix the request and retry with the same `sessionToken`.
 - The session is locked while a save is running: a second simultaneous save with it returns **409** `This manual discount session is already being used to create an order.` A lock left by a crashed request lapses after 2 minutes.
 - After a successful save the token is gone, so a retried save returns **422** `Manual discount session not found.` and never creates a second discounted draft. Check the drafts list before creating another.
 - Expired session: **410** `The manual discount session has expired. Start a new one.`
-- No `session_token`: the draft has no manual discount.
+- No `sessionToken`: the draft has no manual discount.
 
 **After the draft exists nothing changes.** Draft fetching, the draft link (`quoteToken`), `POST /api/web/cart/load-saved-quote` and the draft responses are as before. Staff recalculate a draft with `orderId`; a customer opening the draft link gets the draft's saved discount through the existing cart context.
 
