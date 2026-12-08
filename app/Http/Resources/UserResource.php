@@ -26,6 +26,11 @@ class UserResource extends JsonResource
             'is_owner' => (int) $this->id === (int) optional(current_store_registry())->user_id,
             'region' => $this->region,
             'created_at' => $this->created_at,
+            // BigCommerce user Status in the selected store: "active" / "inactive".
+            'status' => $this->when(
+                current_registry_store_id() !== null,
+                fn () => \App\Services\StoreUserStatus::statusFor((int) $this->id, (int) current_registry_store_id())
+            ),
         ];
     }
 }

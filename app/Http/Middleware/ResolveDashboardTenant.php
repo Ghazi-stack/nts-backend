@@ -95,6 +95,14 @@ class ResolveDashboardTenant
                 ], 403);
             }
 
+            // BigCommerce: an inactive user cannot use this store.
+            if (!$isOwner && !\App\Services\StoreUserStatus::isActive((int) $user->id, (int) $store->id)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Your account is inactive for this store.',
+                ], 403);
+            }
+
             // Connect using credentials stored in the central registry.
             $connectedStore = $this->resolver->connectByStoreHash(
                 $store->store_hash

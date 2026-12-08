@@ -2644,11 +2644,31 @@ class AuthController extends Controller
                 ->map(fn($id) => (int) $id)
                 ->all();
 
+            $ownedStoreIds = $ownedStores->pluck('id')->map(fn($id) => (int) $id)->all();
+
             $accessibleStoreIds = array_values(array_unique(array_merge(
-                $ownedStores->pluck('id')->map(fn($id) => (int) $id)->all(),
+                $ownedStoreIds,
                 $membershipStoreIds,
                 $permissionStoreIds
             )));
+
+            // BigCommerce: stores where this user is inactive are not listed
+            // (an owner is always active in the stores they own).
+            $inactiveStoreIds = array_diff(
+                \App\Services\StoreUserStatus::inactiveStoreIds((int) $admin->id),
+                $ownedStoreIds
+            );
+
+            if ($inactiveStoreIds) {
+                $accessibleStoreIds = array_values(array_diff($accessibleStoreIds, $inactiveStoreIds));
+
+                if (!$accessibleStoreIds) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'Your account is inactive.',
+                    ], 403);
+                }
+            }
 
             $stores = !empty($accessibleStoreIds)
                 ? $central->table('stores')
@@ -4059,8 +4079,11 @@ class AuthController extends Controller
                 ->where(function ($q) use ($userIds, $ownerId) {
                     // Store staff with allowed roles...
                     $q->where(function ($q) use ($userIds) {
+                        // userRole 1 included: after an ownership transfer the
+                        // previous owner can still own other stores (userRole 1)
+                        // and is a staff member of this one.
                         $q->whereIn('id', $userIds)
-                            ->whereIn('userRole', [3, 4, 5, 6]);
+                            ->whereIn('userRole', [1, 3, 4, 5, 6]);
                     })
                         // ...ya store ka owner (role filter ke baghair).
                         ->orWhere('id', $ownerId);
@@ -4488,6 +4511,11 @@ class AuthController extends Controller
 
             $request->validate([
                 'role'      => ['nullable', 'string', Rule::in(Permission::ROLES)],
+                // BigCommerce user Status in this store.
+                'status'    => ['sometimes', 'string', Rule::in([
+                    \App\Services\StoreUserStatus::ACTIVE,
+                    \App\Services\StoreUserStatus::INACTIVE,
+                ])],
                 'firstName' => 'nullable|string|max:100',
                 'lastName'  => 'nullable|string|max:100',
                 'email'     => [
@@ -4542,7 +4570,36 @@ class AuthController extends Controller
                 ], 403);
             }
 
+            // BigCommerce user Status. The owner is always active, and a user
+            // cannot make their own account inactive.
+            $newIsActive = null;
+            if ($request->has('status')) {
+                $newIsActive = $request->input('status') === \App\Services\StoreUserStatus::ACTIVE;
+
+                if (!$newIsActive && $user->ownsStore((int) $storeId)) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'The store owner cannot be made inactive.',
+                    ], 422);
+                }
+
+                if (!$newIsActive && (int) $user->id === (int) $currentUser->id) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'You cannot make your own account inactive.',
+                    ], 422);
+                }
+
+                if (!\App\Services\StoreUserStatus::supported()) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'User status is not available yet. Please run the central migrations.',
+                    ], 422);
+                }
+            }
+
             // Snapshot for the staff action log (taken before any change).
+            $logStatusBefore = \App\Services\StoreUserStatus::statusFor((int) $user->id, (int) $storeId);
             $logUserBefore = ['name' => $user->name, 'email' => $user->email];
             $logPermissionIdsBefore = [];
             try {
@@ -4588,6 +4645,11 @@ class AuthController extends Controller
 
                 // Save central.users.
                 $user->save();
+
+                // Status of this store's membership only.
+                if ($newIsActive !== null) {
+                    \App\Services\StoreUserStatus::set((int) $user->id, (int) $storeId, $newIsActive);
+                }
 
                 // Update permissions for this store only.
                 if ($request->has('permissions')) {
@@ -4668,6 +4730,18 @@ class AuthController extends Controller
                     $logChanges ? array_map(fn($c) => $c['new'], $logChanges) : null
                 );
 
+                // BigCommerce: "Store user 123 status changed to inactive".
+                $logStatusAfter = \App\Services\StoreUserStatus::statusFor((int) $user->id, (int) $storeId);
+                if ($logStatusAfter !== $logStatusBefore) {
+                    \App\Services\StoreLogService::staffStoreUser(
+                        (int) $user->id,
+                        'Store user ' . $user->id . ' status changed to ' . $logStatusAfter,
+                        'store_user_status',
+                        ['status' => $logStatusBefore],
+                        ['status' => $logStatusAfter]
+                    );
+                }
+
                 if ($request->has('permissions')) {
                     $permissionIdsAfter = array_map('intval', $request->input('permissions', []));
                     $added   = array_values(array_diff($permissionIdsAfter, $logPermissionIdsBefore));
@@ -4711,6 +4785,9 @@ class AuthController extends Controller
                 'data'        => new UserResource($user),
                 'permissions' => $userPermissions,
             ]);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            // Invalid input is a 422 validation error, not a server error.
+            throw $e;
         } catch (ModelNotFoundException $e) {
             return response()->json([
                 'status'  => false,

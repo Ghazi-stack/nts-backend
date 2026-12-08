@@ -282,6 +282,16 @@ class PermissionController extends Controller
             ]);
         }
 
+        // BigCommerce: an inactive user has no access to this store.
+        if (!\App\Services\StoreUserStatus::isActive((int) $user->id, $storeId)) {
+            return response()->json([
+                'status'   => true,
+                'data'     => [],
+                'role'     => Permission::roleForIds([]),
+                'isActive' => false,
+            ]);
+        }
+
         // Permissions are stored in the central database.
         $assigned = $user->permissions()
             ->wherePivot('store_id', $storeId)

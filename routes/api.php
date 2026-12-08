@@ -335,6 +335,17 @@ Route::prefix('dashboard')->middleware([
     Route::delete('/admin-users/{id}', [AuthController::class, 'deleteAdminUser'])
         ->middleware(['store.hash', 'tenant.dashboard', 'permission:delete_users']);
 
+    // BigCommerce "Store Owner" role: transfer the store's ownership (owner only,
+    // checked in the controller). 1) send / resend the code to the owner's
+    // email, 2) confirm with the code.
+    Route::post('/admin-users/{id}/transfer-ownership', [\App\Http\Controllers\api\Admin\StoreOwnershipController::class, 'sendCode'])
+        ->whereNumber('id')
+        ->middleware(['throttle:5,1', 'store.hash', 'tenant.dashboard']);
+
+    Route::post('/admin-users/{id}/transfer-ownership/confirm', [\App\Http\Controllers\api\Admin\StoreOwnershipController::class, 'confirm'])
+        ->whereNumber('id')
+        ->middleware(['throttle:10,1', 'store.hash', 'tenant.dashboard']);
+
     // Route::post('/login-as-customer', [AuthController::class, 'loginAsCustomer']);
 
     // // Main Search (no permission needed)

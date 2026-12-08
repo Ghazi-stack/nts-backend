@@ -44,6 +44,14 @@ class CheckPermission
             return $next($request);
         }
 
+        // BigCommerce: an inactive user cannot use this store.
+        if (!\App\Services\StoreUserStatus::isActive((int) $user->id, (int) $store->id)) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Your account is inactive for this store.',
+            ], 403);
+        }
+
         // Several names (permission:a,b) mean "any of them". Stacked
         // middleware (permission:a then permission:b) means "all of them".
         $hasPermission = $user->permissions()
