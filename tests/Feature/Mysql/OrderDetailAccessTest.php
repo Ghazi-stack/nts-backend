@@ -202,6 +202,81 @@ class OrderDetailAccessTest extends MysqlIntegrationTestCase
         $this->assertEquals(10.0, $data['products'][0]['displayPrice']);
     }
 
+    public function test_order_detail_returns_payment_instructions_for_the_order_currency(): void
+    {
+        DB::table('currencies')->insert([
+            $this->currency('EUR', '€', 0.92, 2, default: false),
+            $this->currency('PKR', 'Rs', 280, 2, default: false),
+        ]);
+
+        DB::table('store_payment_methods')->insert([
+            'store_id' => self::STORE_ID,
+            'method_code' => 'cash_on_delivery',
+            'category' => 'offline',
+            'display_name' => 'Cash on delivery',
+            'is_enabled' => true,
+            'is_configured' => true,
+            'available_countries' => json_encode(['countries' => [], 'all_countries' => true]),
+            'available_currencies' => json_encode(['*']),
+            'configuration' => json_encode(['currencySettings' => [
+                'PKR' => [
+                    'isEnabled' => true, 'isConfigured' => true,
+                    'available_countries' => ['countries' => [], 'all_countries' => true],
+                    'delivery_information' => 'PKR payment instructions',
+                ],
+                'USD' => [
+                    'isEnabled' => true, 'isConfigured' => true,
+                    'available_countries' => ['countries' => [], 'all_countries' => true],
+                    'delivery_information' => 'USD payment instructions',
+                ],
+                'EUR' => [
+                    'isEnabled' => true, 'isConfigured' => true,
+                    'available_countries' => ['countries' => ['AF'], 'all_countries' => false],
+                    'delivery_information' => 'EUR payment instructions',
+                ],
+            ]]),
+            'credentials' => null,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        foreach ([
+            ['order' => '600081', 'currency' => 'PKR', 'instructions' => 'PKR payment instructions'],
+            ['order' => '600082', 'currency' => 'USD', 'instructions' => 'USD payment instructions'],
+            ['order' => '600083', 'currency' => 'EUR', 'instructions' => 'EUR payment instructions'],
+        ] as $case) {
+            $this->order($case['order'], sessionId: self::SESSION, attributes: [
+                'currency_code' => $case['currency'],
+            ]);
+            $order = DB::table('orders')->where('order_number', $case['order'])->first();
+            DB::table('billing_informations')->where('id', $order->billing_information_id)->update([
+                'payment_method' => 'Cash on delivery',
+                'country' => $case['currency'] === 'EUR' ? 'AF' : 'US',
+            ]);
+
+            $data = $this->detail($case['order'], session: self::SESSION)->assertOk()
+                ->assertJsonPath('data.orderNumber', $case['order'])
+                ->json('data');
+
+            $this->assertSame('cash_on_delivery', $data['paymentMethod']['code']);
+            $this->assertSame($case['currency'], $data['paymentMethod']['currencyCode']);
+            $this->assertTrue($data['paymentMethod']['isAvailable']);
+            $this->assertSame($case['instructions'], $data['paymentMethod']['deliveryInformation']);
+        }
+
+        // Restrictions use the saved shipping/destination country; billing data
+        // is the persisted per-order checkout destination in this schema.
+        $orderId = $this->order('600084', sessionId: self::SESSION, attributes: ['currency_code' => 'EUR']);
+        $order = DB::table('orders')->where('id', $orderId)->first();
+        DB::table('billing_informations')->where('id', $order->billing_information_id)->update([
+            'payment_method' => 'Cash on delivery', 'country' => 'US',
+        ]);
+        $blocked = $this->detail('600084', session: self::SESSION)->assertOk()->json('data.paymentMethod');
+        $this->assertTrue($blocked['isConfigured']);
+        $this->assertFalse($blocked['isAvailable']);
+        $this->assertNull($blocked['deliveryInformation']);
+    }
+
     // ------------------------------------------------------------ helpers
 
     private function detail(string $orderId, ?string $session = null, ?string $email = null)

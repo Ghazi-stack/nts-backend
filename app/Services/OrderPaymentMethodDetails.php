@@ -71,28 +71,37 @@ class OrderPaymentMethodDetails
             return null;
         }
 
-        foreach ($this->settings->getMethods($storeId) as $method) {
+        $methods = $this->settings->getMethods($storeId);
+        $byCode = $methods->filter(fn (StorePaymentMethod $method) =>
+            $this->normalize($method->method_code) === $selected
+        );
+        if ($byCode->count() === 1) {
+            return $byCode->first();
+        }
+
+        $matches = [];
+        foreach ($methods as $method) {
             $catalogMethod = $this->settings->getCatalogMethod($method->method_code) ?? [];
             $labels = [
-                $method->method_code,
                 $method->display_name,
                 $catalogMethod['displayName'] ?? null,
             ];
 
             foreach ($labels as $label) {
                 if ($this->normalize($label) === $selected) {
-                    return $method;
+                    $matches[(int) $method->id] = $method;
+                    break;
                 }
             }
 
             // Orders store the selected display label, while Stripe's
             // checkout path has historically stored "Credit Card (Via Stripe)".
             if ($method->method_code === 'stripe' && str_contains($selected, 'stripe')) {
-                return $method;
+                $matches[(int) $method->id] = $method;
             }
         }
 
-        return null;
+        return count($matches) === 1 ? array_values($matches)[0] : null;
     }
 
     private function countryEligible(?array $availability, ?string $country): bool
