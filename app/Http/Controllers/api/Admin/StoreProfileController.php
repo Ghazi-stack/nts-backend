@@ -10,6 +10,110 @@ use Illuminate\Validation\Rule;
 
 class StoreProfileController extends Controller
 {
+    /** Update storefront profile fields from the authenticated dashboard context. */
+    public function updateStorefrontProfile(Request $request)
+    {
+        $resolvedStore = app(\App\Services\StoreIdentity::class)->storeForRequest($request);
+        $store = $resolvedStore
+            ? Store::on('central')->where('store_hash', $resolvedStore->store_hash)->first()
+            : null;
+
+        if (!$store) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Store not found.',
+            ], 404);
+        }
+
+        $user = $request->user();
+        $isOwner = $user && (int) $store->user_id === (int) $user->id;
+        $isMember = $user && DB::connection('central')->table('store_user')
+            ->where('store_id', $store->id)
+            ->where('user_id', $user->id)
+            ->exists();
+
+        if (!$user || (int) $user->userRole === 2 || (!$isOwner && !$isMember) || !$this->canManageStore($request, $store)) {
+            return response()->json([
+                'status' => false,
+                'message' => 'You do not have permission to manage this store.',
+            ], 403);
+        }
+
+        $validated = $request->validate([
+            'name' => ['sometimes', 'nullable', 'string', 'max:255'],
+            'storeAddress' => ['sometimes', 'nullable', 'string'],
+            'storeAddressFull' => ['sometimes', 'nullable', 'string', 'max:1000'],
+            'addressType' => ['sometimes', 'nullable', 'string', 'max:255'],
+            'email' => ['sometimes', 'nullable', 'email', 'max:255'],
+            'phone' => ['sometimes', 'nullable', 'string', 'max:50'],
+        ]);
+
+        $columnMap = [
+            'name' => 'name',
+            'storeAddress' => 'store_address',
+            'storeAddressFull' => 'store_address_full',
+            'addressType' => 'address_type',
+            'email' => 'email',
+            'phone' => 'phone',
+        ];
+        $updates = [];
+        foreach ($columnMap as $requestKey => $column) {
+            if (array_key_exists($requestKey, $validated)) {
+                $value = $validated[$requestKey];
+                $updates[$column] = $requestKey === 'storeAddress' && $value !== null
+                    ? json_encode($value, JSON_THROW_ON_ERROR)
+                    : $value;
+            }
+        }
+
+        if ($updates !== []) {
+            DB::connection('central')->table('stores')
+                ->where('store_hash', $store->store_hash)
+                ->where('provisioning_status', 'active')
+                ->update($updates);
+        }
+
+        $profile = DB::connection('central')->table('stores')
+            ->where('store_hash', $store->store_hash)
+            ->where('provisioning_status', 'active')
+            ->first([
+                'name',
+                'store_address',
+                'store_address_full',
+                'address_type',
+                'email',
+                'phone',
+            ]);
+
+        if (!$profile) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Store not found.',
+            ], 404);
+        }
+
+        $storeAddress = $profile->store_address;
+        if (is_string($storeAddress)) {
+            $decodedAddress = json_decode($storeAddress, true);
+            if (json_last_error() === JSON_ERROR_NONE) {
+                $storeAddress = $decodedAddress;
+            }
+        }
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Store profile updated successfully.',
+            'data' => [
+                'name' => $profile->name,
+                'storeAddress' => $storeAddress,
+                'storeAddressFull' => $profile->store_address_full,
+                'addressType' => $profile->address_type,
+                'email' => $profile->email,
+                'phone' => $profile->phone,
+            ],
+        ]);
+    }
+
     /**
      * Get the selected store's profile.
      */

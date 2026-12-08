@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use App\Models\CentralUser;
 use Tests\TestCase;
 
 class StorefrontStoreProfileTest extends TestCase
@@ -19,9 +20,17 @@ class StorefrontStoreProfileTest extends TestCase
         DB::purge('central');
         DB::purge('tenant');
 
+        Schema::connection('central')->create('users', function (Blueprint $table) {
+            $table->id();
+            $table->string('name')->nullable();
+            $table->string('email')->nullable();
+            $table->string('password')->nullable();
+            $table->unsignedBigInteger('userRole')->nullable();
+        });
         Schema::connection('central')->create('stores', function (Blueprint $table) {
             $table->id();
             $table->unsignedBigInteger('legacy_store_id')->nullable();
+            $table->unsignedBigInteger('user_id')->nullable();
             $table->string('store_hash')->nullable()->unique();
             $table->string('provisioning_status')->default('active');
             $table->string('name')->nullable();
@@ -32,6 +41,21 @@ class StorefrontStoreProfileTest extends TestCase
             $table->string('phone')->nullable();
             $table->text('db_password_encrypted')->nullable();
             $table->string('tenant_database')->nullable();
+        });
+        Schema::connection('central')->create('store_user', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('store_id');
+            $table->unsignedBigInteger('user_id');
+        });
+        Schema::connection('central')->create('permissions', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+        });
+        Schema::connection('central')->create('user_permissions', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('user_id');
+            $table->unsignedBigInteger('permission_id');
+            $table->unsignedBigInteger('store_id');
         });
     }
 
@@ -110,17 +134,19 @@ class StorefrontStoreProfileTest extends TestCase
 
     public function test_post_updates_central_profile_with_camel_case_mapping_and_get_returns_it(): void
     {
-        $this->insertStore('store-aaaaaaaaaaaa', 81, 'Old Name');
+        $this->insertUser(1);
+        $this->insertStore('store-aaaaaaaaaaaa', 81, 'Old Name', ['user_id' => 1]);
+        $this->authenticateAs(1);
         $payload = [
             'name' => 'Updated Store',
-            'storeAddress' => ['line1' => '123 Main Street'],
+            'storeAddress' => '123 Main Street',
             'storeAddressFull' => '123 Main Street, Anytown',
             'addressType' => 'business',
             'email' => 'updated@example.test',
             'phone' => '+12025550100',
         ];
 
-        $response = $this->postJson('/api/web/store/profile', $payload, [
+        $response = $this->postJson('/api/dashboard/store/profile', $payload, [
             'X-Store-Hash' => 'store-aaaaaaaaaaaa',
         ]);
 
@@ -128,7 +154,7 @@ class StorefrontStoreProfileTest extends TestCase
             ->assertJsonPath('status', true)
             ->assertJsonPath('message', 'Store profile updated successfully.')
             ->assertJsonPath('data.name', 'Updated Store')
-            ->assertJsonPath('data.storeAddress.line1', '123 Main Street')
+            ->assertJsonPath('data.storeAddress', '123 Main Street')
             ->assertJsonPath('data.storeAddressFull', '123 Main Street, Anytown')
             ->assertJsonPath('data.addressType', 'business')
             ->assertJsonPath('data.email', 'updated@example.test')
@@ -137,7 +163,7 @@ class StorefrontStoreProfileTest extends TestCase
         $stored = DB::connection('central')->table('stores')
             ->where('store_hash', 'store-aaaaaaaaaaaa')->first();
         $this->assertSame('Updated Store', $stored->name);
-        $this->assertSame(['line1' => '123 Main Street'], json_decode($stored->store_address, true));
+        $this->assertSame('123 Main Street', json_decode($stored->store_address, true));
         $this->assertSame('123 Main Street, Anytown', $stored->store_address_full);
         $this->assertSame('business', $stored->address_type);
         $this->assertSame('updated@example.test', $stored->email);
@@ -151,12 +177,14 @@ class StorefrontStoreProfileTest extends TestCase
 
     public function test_multiline_address_round_trips_exactly_with_lf_and_crlf_line_endings(): void
     {
-        $this->insertStore('store-aaaaaaaaaaaa', 81, 'Address Store');
+        $this->insertUser(1);
+        $this->insertStore('store-aaaaaaaaaaaa', 81, 'Address Store', ['user_id' => 1]);
+        $this->authenticateAs(1);
         $lfAddress = "MAILING ADDRESS: 1032 E BRANDON BLVD\nSuite 1124 BRANDON, FL 33511\n\nCALIFORNIA ADDRESS: 440 N Barranca Ave\nCovina, CA 91723";
         $addresses = [$lfAddress, str_replace("\n", "\r\n", $lfAddress)];
 
         foreach ($addresses as $address) {
-            $response = $this->postJson('/api/web/store/profile', [
+            $response = $this->postJson('/api/dashboard/store/profile', [
                 'storeAddressFull' => $address,
             ], ['X-Store-Hash' => 'store-aaaaaaaaaaaa'])->assertOk();
 
@@ -176,10 +204,13 @@ class StorefrontStoreProfileTest extends TestCase
 
     public function test_post_can_only_update_the_store_resolved_by_header(): void
     {
-        $this->insertStore('store-aaaaaaaaaaaa', 81, 'First Store');
-        $this->insertStore('store-bbbbbbbbbbbb', 82, 'Second Store');
+        $this->insertUser(1);
+        $this->insertUser(2);
+        $this->insertStore('store-aaaaaaaaaaaa', 81, 'First Store', ['user_id' => 1]);
+        $this->insertStore('store-bbbbbbbbbbbb', 82, 'Second Store', ['user_id' => 2]);
+        $this->authenticateAs(1);
 
-        $this->postJson('/api/web/store/profile', [
+        $this->postJson('/api/dashboard/store/profile', [
             'name' => 'Updated First Store',
             'storeId' => 2,
             'legacyStoreId' => 82,
@@ -188,13 +219,40 @@ class StorefrontStoreProfileTest extends TestCase
 
         $this->assertSame('Updated First Store', DB::connection('central')->table('stores')->where('store_hash', 'store-aaaaaaaaaaaa')->value('name'));
         $this->assertSame('Second Store', DB::connection('central')->table('stores')->where('store_hash', 'store-bbbbbbbbbbbb')->value('name'));
+
+        $this->postJson('/api/dashboard/store/profile', ['name' => 'Attempted Cross-Store Update'], [
+            'X-Store-Hash' => 'store-bbbbbbbbbbbb',
+        ])->assertForbidden();
+        $this->assertSame('Second Store', DB::connection('central')->table('stores')->where('store_hash', 'store-bbbbbbbbbbbb')->value('name'));
+    }
+
+    public function test_authorized_store_member_can_update_profile_without_tenant_database(): void
+    {
+        $this->insertUser(1);
+        $this->insertUser(3);
+        $this->insertStore('store-aaaaaaaaaaaa', 81, 'Member Store', ['user_id' => 1]);
+        $registryStoreId = DB::connection('central')->table('stores')->where('store_hash', 'store-aaaaaaaaaaaa')->value('id');
+        DB::connection('central')->table('store_user')->insert(['store_id' => $registryStoreId, 'user_id' => 3]);
+        DB::connection('central')->table('permissions')->insert(['id' => 9, 'name' => 'settings']);
+        DB::connection('central')->table('user_permissions')->insert([
+            'user_id' => 3,
+            'permission_id' => 9,
+            'store_id' => $registryStoreId,
+        ]);
+        $this->authenticateAs(3);
+
+        $this->postJson('/api/dashboard/store/profile', ['name' => 'Member Updated Store'], [
+            'X-Store-Hash' => 'store-aaaaaaaaaaaa',
+        ])->assertOk()->assertJsonPath('data.name', 'Member Updated Store');
     }
 
     public function test_post_supports_nullable_fields_and_rejects_invalid_values(): void
     {
-        $this->insertStore('store-aaaaaaaaaaaa', 81, 'Nullable Store');
+        $this->insertUser(1);
+        $this->insertStore('store-aaaaaaaaaaaa', 81, 'Nullable Store', ['user_id' => 1]);
+        $this->authenticateAs(1);
 
-        $this->postJson('/api/web/store/profile', [
+        $this->postJson('/api/dashboard/store/profile', [
             'storeAddress' => null,
             'storeAddressFull' => null,
             'addressType' => null,
@@ -207,9 +265,9 @@ class StorefrontStoreProfileTest extends TestCase
             ->assertJsonPath('data.email', null)
             ->assertJsonPath('data.phone', null);
 
-        $this->postJson('/api/web/store/profile', [
+        $this->postJson('/api/dashboard/store/profile', [
             'email' => 'not-an-email',
-            'storeAddress' => 'not-an-object',
+            'storeAddress' => ['line1' => 'not-a-string'],
             'phone' => str_repeat('1', 51),
         ], ['X-Store-Hash' => 'store-aaaaaaaaaaaa'])->assertUnprocessable()
             ->assertJsonValidationErrors(['email', 'storeAddress', 'phone']);
@@ -217,16 +275,18 @@ class StorefrontStoreProfileTest extends TestCase
 
     public function test_post_requires_a_valid_store_hash_and_preserves_unrelated_columns(): void
     {
-        $this->postJson('/api/web/store/profile', ['name' => 'No Header'])
+        $this->insertUser(1);
+        $this->authenticateAs(1);
+        $this->postJson('/api/dashboard/store/profile', ['name' => 'No Header'])
             ->assertStatus(400)
             ->assertJsonPath('message', 'The store-hash header is required.');
-        $this->postJson('/api/web/store/profile', ['name' => 'Bad Header'], [
+        $this->postJson('/api/dashboard/store/profile', ['name' => 'Bad Header'], [
             'X-Store-Hash' => 'invalid',
         ])->assertStatus(400)->assertJsonPath('message', 'The store-hash format is invalid.');
 
-        $this->insertStore('store-aaaaaaaaaaaa', 81, 'Before');
+        $this->insertStore('store-aaaaaaaaaaaa', 81, 'Before', ['user_id' => 1]);
         $before = DB::connection('central')->table('stores')->where('store_hash', 'store-aaaaaaaaaaaa')->first();
-        $this->postJson('/api/web/store/profile', ['name' => 'After'], [
+        $this->postJson('/api/dashboard/store/profile', ['name' => 'After'], [
             'X-Store-Hash' => 'store-aaaaaaaaaaaa',
         ])->assertOk();
         $after = DB::connection('central')->table('stores')->where('store_hash', 'store-aaaaaaaaaaaa')->first();
@@ -236,6 +296,16 @@ class StorefrontStoreProfileTest extends TestCase
         $this->assertSame($before->provisioning_status, $after->provisioning_status);
         $this->assertSame($before->tenant_database, $after->tenant_database);
         $this->assertSame($before->db_password_encrypted, $after->db_password_encrypted);
+    }
+
+    public function test_dashboard_post_rejects_unauthenticated_requests(): void
+    {
+        $this->insertStore('store-aaaaaaaaaaaa', 81, 'Private Store');
+
+        $this->postJson('/api/dashboard/store/profile', [
+            'name' => 'Unauthorized Update',
+        ], ['X-Store-Hash' => 'store-aaaaaaaaaaaa'])->assertUnauthorized();
+        $this->assertSame('Private Store', DB::connection('central')->table('stores')->where('store_hash', 'store-aaaaaaaaaaaa')->value('name'));
     }
 
     public function test_missing_invalid_and_unknown_store_hashes_use_resolution_errors(): void
@@ -258,6 +328,7 @@ class StorefrontStoreProfileTest extends TestCase
     {
         DB::connection('central')->table('stores')->insert(array_merge([
             'legacy_store_id' => $legacyStoreId,
+            'user_id' => null,
             'store_hash' => $hash,
             'provisioning_status' => 'active',
             'name' => $name,
@@ -269,5 +340,21 @@ class StorefrontStoreProfileTest extends TestCase
             'db_password_encrypted' => 'must-not-be-exposed',
             'tenant_database' => 'must-not-be-exposed',
         ], $overrides));
+    }
+
+    private function insertUser(int $id, int $role = 1): void
+    {
+        DB::connection('central')->table('users')->insert([
+            'id' => $id,
+            'name' => "Dashboard User {$id}",
+            'email' => "user{$id}@example.test",
+            'password' => 'test-password',
+            'userRole' => $role,
+        ]);
+    }
+
+    private function authenticateAs(int $id): void
+    {
+        $this->actingAs(CentralUser::on('central')->findOrFail($id), 'sanctum');
     }
 }

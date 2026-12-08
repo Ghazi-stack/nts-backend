@@ -138,6 +138,12 @@ Route::prefix('dashboard')->middleware(['auth:sanctum'])->group(function () {
     Route::post('/admin/logout', [AuthController::class, 'adminLogout']);
 });
 
+// Store profile updates use the central dashboard identity and do not connect
+// to the tenant database. The controller enforces owner/settings permission.
+Route::prefix('dashboard')->middleware(['auth:sanctum', 'store.hash'])->group(function () {
+    Route::post('/store/profile', [StoreProfileController::class, 'updateStorefrontProfile']);
+});
+
 // Customer logout — tenant database
 Route::prefix('web')->middleware([
     'store.hash',
@@ -1050,10 +1056,6 @@ Route::prefix('web')->middleware(\App\Http\Middleware\ResolveStoreByHash::class)
     Route::get('/store/profile', [
         \App\Http\Controllers\api\Web\StorefrontStoreProfileController::class,
         'show',
-    ]);
-    Route::post('/store/profile', [
-        \App\Http\Controllers\api\Web\StorefrontStoreProfileController::class,
-        'update',
     ]);
 });
 
