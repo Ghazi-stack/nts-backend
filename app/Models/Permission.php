@@ -45,6 +45,21 @@ class Permission extends Model
             ->all();
     }
 
+    /** Role slug => userRole number (roles table, user_role_id). */
+    public const ROLE_NUMBERS = [
+        'store_owner'         => 1,
+        'sales_staff'         => 3,
+        'sales_manager'       => 4,
+        'store_administrator' => 5,
+        'custom'              => 6,
+    ];
+
+    /** userRole number of a role slug, or null when unknown. */
+    public static function roleNumber(?string $role): ?int
+    {
+        return self::ROLE_NUMBERS[$role] ?? null;
+    }
+
     /** The preset role that exactly matches these permission IDs, else "custom". */
     public static function roleForIds(array $ids): string
     {

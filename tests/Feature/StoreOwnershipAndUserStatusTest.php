@@ -255,6 +255,50 @@ class StoreOwnershipAndUserStatusTest extends TestCase
         $this->assertFalse($newOwner['isCurrentUser']);
     }
 
+    public function test_new_owner_changes_the_previous_owners_role_and_get_returns_it(): void
+    {
+        // Previous owner also owns another store (userRole 1 in the DB).
+        $this->store(2, 'store-second000002', $this->owner);
+        $this->transfer($this->admin);
+
+        Sanctum::actingAs($this->admin->fresh(), ['*'], 'sanctum');
+        $url = '/api/dashboard/admin-users/' . $this->owner->id;
+
+        // After the transfer: Store Administrator.
+        $this->dashboard()->getJson($url, $this->headers())
+            ->assertOk()
+            ->assertJsonPath('role', 'store_administrator')
+            ->assertJsonPath('data.userRole', 5);
+
+        // New owner changes the role to Sales Staff.
+        $this->dashboard()->putJson($url, ['role' => 'sales_staff'], $this->headers())
+            ->assertOk()
+            ->assertJsonPath('role', 'sales_staff')
+            ->assertJsonPath('data.userRole', 3);
+
+        // GET (single and list) returns the new role.
+        $this->dashboard()->getJson($url, $this->headers())
+            ->assertOk()
+            ->assertJsonPath('role', 'sales_staff')
+            ->assertJsonPath('data.role', 'sales_staff')
+            ->assertJsonPath('data.userRole', 3);
+
+        $row = collect($this->dashboard()->getJson('/api/dashboard/admin-users', $this->headers())
+            ->assertOk()->json('data'))->firstWhere('id', $this->owner->id);
+        $this->assertSame('sales_staff', $row['role']);
+        $this->assertSame(3, $row['userRole']);
+
+        // Back to Store Administrator.
+        $this->dashboard()->putJson($url, ['role' => 'store_administrator'], $this->headers())
+            ->assertOk()
+            ->assertJsonPath('role', 'store_administrator')
+            ->assertJsonPath('data.userRole', 5);
+
+        // The account itself is untouched: still owner of the other store.
+        $this->assertSame(1, (int) DB::connection('central')->table('users')->where('id', $this->owner->id)->value('userRole'));
+        $this->assertSame($this->admin->id, $this->storeOwnerId());
+    }
+
     public function test_owner_who_owns_another_store_keeps_the_owner_role(): void
     {
         $this->store(2, 'store-second000001', $this->owner);

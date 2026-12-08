@@ -4111,14 +4111,7 @@ class AuthController extends Controller
                 // userRole in this list = the user's role in THIS store (same
                 // numbers as the roles table), so the frontend keeps reading
                 // userRole as before. users.userRole in the DB is not changed.
-                $roleNumbers = [
-                    'store_owner'         => 1,
-                    'sales_staff'         => 3,
-                    'sales_manager'       => 4,
-                    'store_administrator' => 5,
-                    'custom'              => 6,
-                ];
-                $row['userRole'] = $roleNumbers[$row['role']] ?? $row['userRole'];
+                $row['userRole'] = Permission::roleNumber($row['role']) ?? $row['userRole'];
                 $row['isCurrentUser'] = (int) $user->id === (int) $currentUser->id;
 
                 return $row;
@@ -4336,10 +4329,15 @@ class AuthController extends Controller
                 );
             }
 
+            // userRole = the role in THIS store, same as the user list.
+            $data = (new UserResource($user))->resolve(request());
+            $data['userRole'] = Permission::roleNumber($role) ?? $data['userRole'];
+            $data['role'] = $role;
+
             return response()->json([
                 'status'      => true,
                 'message'     => 'Admin user fetched successfully.',
-                'data'        => new UserResource($user),
+                'data'        => $data,
                 'permissions' => $userPermissions,
                 'role'        => $role,
             ]);
@@ -4805,11 +4803,27 @@ class AuthController extends Controller
             }
             // ===================== STAFF ACTION LOG END =====================
 
+            // Role in THIS store after the update (from its permissions), so
+            // the response matches what GET returns next.
+            $role = $user->ownsStore((int) $storeId)
+                ? 'store_owner'
+                : Permission::roleForIds(
+                    $central->table('user_permissions')
+                        ->where('user_id', $user->id)
+                        ->where('store_id', $storeId)
+                        ->pluck('permission_id')
+                        ->all()
+                );
+            $data = (new UserResource($user))->resolve($request);
+            $data['userRole'] = Permission::roleNumber($role) ?? $data['userRole'];
+            $data['role'] = $role;
+
             return response()->json([
                 'status'      => true,
                 'message'     => 'Admin user updated successfully.',
-                'data'        => new UserResource($user),
+                'data'        => $data,
                 'permissions' => $userPermissions,
+                'role'        => $role,
             ]);
         } catch (\Illuminate\Validation\ValidationException $e) {
             // Invalid input is a 422 validation error, not a server error.
