@@ -1264,8 +1264,9 @@ class PaymentSettingsService
             'isAvailable' => $stripe['available'],
             'unavailableReason' => $stripe['available'] ? null : $stripe['reason'],
             'isConnected' => $stripe['connected'],
-            // Kept for existing clients: the same as isAvailable.
-            'storefrontAvailable' => $stripe['available'],
+            // Kept for existing clients: whether checkout offers the wallet
+            // (enabled by the merchant and available at Stripe).
+            'storefrontAvailable' => $stripe['enabled'] && $stripe['available'],
             'configuration' => $record?->configuration ?? [],
         ];
     }
@@ -1371,19 +1372,21 @@ class PaymentSettingsService
             ];
         }
 
-        $available = (bool) ($resolved['effective'][$walletKey] ?? false);
+        // Availability is Stripe's: the account and domain would serve the
+        // wallet (walletEligibility, the switch taken as on). It never
+        // depends on the merchant's preference (enabled); checkout offers a
+        // wallet only when both are true (resolved effective).
         $eligibility = $resolved['walletEligibility'][$walletKey] ?? ['available' => false, 'reason' => 'wallet_eligibility_unverified'];
+        $eligible = (bool) ($eligibility['available'] ?? false);
 
         return [
             'connected' => $connected,
             'configured' => $connected,
             'enabled' => (bool) ($resolved['settings']['paymentMethods'][$walletKey] ?? false),
-            'eligible' => (bool) ($eligibility['available'] ?? false),
+            'eligible' => $eligible,
             'eligibilityReason' => $eligibility['reason'] ?? null,
-            'available' => $available,
-            'reason' => $available
-                ? null
-                : ($resolved['effective'][$walletKey . 'UnavailableReason'] ?? 'wallet_eligibility_unverified'),
+            'available' => $eligible,
+            'reason' => $eligible ? null : ($eligibility['reason'] ?? 'wallet_eligibility_unverified'),
         ];
     }
 
@@ -1399,7 +1402,10 @@ class PaymentSettingsService
      * - isConfigured: Stripe is connected and active (enabled and
      *   configured) for the currency.
      * - isEligible: the account and domain would serve the wallet.
-     * - isAvailable / unavailableReason: what checkout applies.
+     * - isAvailable / unavailableReason: Stripe's availability (connection,
+     *   account and domain eligibility), independent of isEnabled; the
+     *   reason is null whenever Stripe can serve the wallet. Checkout offers
+     *   the wallet only when isEnabled and isAvailable are both true.
      */
     public function walletDashboardStatus(int $storeId, string $methodCode, ?string $currency): array
     {

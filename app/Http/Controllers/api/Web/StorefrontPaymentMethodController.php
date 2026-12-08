@@ -224,6 +224,22 @@ class StorefrontPaymentMethodController extends Controller
             return null;
         }
 
+        // Apple Pay / Google Pay run on the currency's Stripe account: a
+        // wallet's own row is listed only while that currency's Stripe
+        // settings make the wallet available (the merchant's preference and
+        // Stripe's eligibility), never on a stale store-wide row alone.
+        if (in_array($methodCode, ['apple_pay', 'google_pay'], true)) {
+            $stripeCurrency = $currency ?? app(\App\Services\StripeCurrencyConnectionResolver::class)->defaultCurrency($storeId);
+            if (!$stripeCurrency) {
+                return null;
+            }
+            $stripeResolved ??= $this->stripeSettings->resolve($storeId, $stripeCurrency);
+            $option = $methodCode === 'apple_pay' ? 'applePay' : 'googlePay';
+            if (!($stripeResolved['active'] ?? false) || !($stripeResolved['effective'][$option] ?? false)) {
+                return null;
+            }
+        }
+
         $paymentOptions = null;
         $stripePublicContext = null;
         if ($methodCode === 'stripe') {

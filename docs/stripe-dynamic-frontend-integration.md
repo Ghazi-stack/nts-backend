@@ -453,7 +453,7 @@ All under `/api/dashboard/payment-settings`. Pass `?currency=XXX` (GET) or `"cur
 | `GET /payment-settings/catalog` | Static method catalog |
 | `GET /payment-settings/{methodCode}?currency=GBP` | One method |
 | `POST /payment-settings/{methodCode}` | Save method configuration |
-| `PATCH /payment-settings/{methodCode}/enable` / `/disable` (body `{"currency":"GBP"}`) | Enable/disable for a currency |
+| `PATCH /payment-settings/{methodCode}/enable` / `/disable` (body `{"currency":"GBP"}`) | Enable/disable for a currency. For `apple_pay` / `google_pay` this saves that currency's Stripe setting `currencySettings.{CUR}.payment_methods.apple_pay` / `google_pay` (the same one as `PUT stripe/configuration` and the provider endpoints; default: the store's default currency). Enabling needs a connected, eligible Stripe account (422 otherwise); disabling never disconnects Stripe. `data` is the wallet's entry of `GET /payment-settings` for that currency, after the save. Wallet fields (here, in `GET /payment-settings` and in `/providers`): `isEnabled` is the merchant's preference for the currency; `isAvailable` / `unavailableReason` are Stripe's connection and eligibility only (a disabled but eligible wallet is `isEnabled: false`, `isAvailable: true`, `unavailableReason: null`). Checkout offers the wallet only when both are true (`storefrontAvailable` in `/providers`, `paymentOptions` on the storefront). |
 | `GET /payment-settings/stripe/configuration?currency=GBP` | Stripe settings for that currency (camelCase) |
 | `PUT /payment-settings/stripe/configuration` | Update Stripe settings for that currency |
 | `GET /payment-settings/stripe/webhook`, `PUT /payment-settings/stripe/webhook/{test\|live}` | Per-store webhook endpoint secret |

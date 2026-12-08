@@ -767,6 +767,10 @@ class PaymentSettingsController extends Controller
             ], 404);
         }
 
+        if ($this->isWallet($methodCode)) {
+            return $this->switchWallet($methodCode, $currency, true);
+        }
+
         try {
             $method = $currency !== null
                 ? $this->paymentSettings->enableCurrency(
@@ -844,6 +848,10 @@ class PaymentSettingsController extends Controller
         $currency = $request->input('currency');
         $currency = $currency !== null ? strtoupper(trim($currency)) : null;
 
+        if ($this->isWallet($methodCode)) {
+            return $this->switchWallet($methodCode, $currency, false);
+        }
+
         try {
             $storeId = $this->getStoreId();
 
@@ -889,6 +897,63 @@ class PaymentSettingsController extends Controller
             return response()->json([
                 'status' => false,
                 'message' => 'Unable to disable payment method.',
+            ], 500);
+        }
+    }
+
+    private function isWallet(string $methodCode): bool
+    {
+        return in_array($methodCode, ['apple_pay', 'google_pay'], true);
+    }
+
+    /**
+     * PATCH /payment-settings/{apple_pay|google_pay}/enable|disable.
+     *
+     * A wallet's on/off preference is its currency's Stripe setting
+     * (currencySettings.{CUR}.payment_methods.apple_pay / google_pay), the
+     * one PUT stripe/configuration and the wallet provider endpoints save
+     * and the storefront reads. These endpoints save that same setting
+     * through the Stripe provider (enableWalletProvider() /
+     * disableWalletProvider(): this currency only, default the store's
+     * default currency; enabling needs a connected, eligible account).
+     * The wallet's own row is not changed, and Stripe is never
+     * disconnected. The response is the wallet's entry of
+     * GET /payment-settings for that currency, read after the save.
+     */
+    private function switchWallet(string $methodCode, ?string $currency, bool $enable)
+    {
+        $action = $enable ? 'enable' : 'disable';
+
+        try {
+            $storeId = $this->getStoreId();
+            $method = $this->dashboardMethod($storeId, $methodCode);
+            if (!$method) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Payment method not found.',
+                ], 404);
+            }
+
+            $provider = $enable
+                ? $this->paymentSettings->enableWalletProvider($storeId, $methodCode, 'stripe', $currency)
+                : $this->paymentSettings->disableWalletProvider($storeId, $methodCode, 'stripe', $currency);
+
+            return response()->json([
+                'status' => true,
+                'message' => 'Payment method ' . $action . 'd successfully.',
+                'data' => $this->formatMethod($method->fresh(), $provider['currency'] ?? $currency),
+            ]);
+        } catch (RuntimeException|\InvalidArgumentException $e) {
+            return response()->json([
+                'status' => false,
+                'message' => $e->getMessage(),
+            ], 422);
+        } catch (Throwable $e) {
+            report($e);
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Unable to ' . $action . ' payment method.',
             ], 500);
         }
     }
