@@ -5146,7 +5146,9 @@ class AuthController extends Controller
         try {
 
             $validator = Validator::make($request->all(), [
-                'email' => 'required|email'
+                'email' => 'required|email',
+                // The requesting store, when not sent as X-Store-Hash.
+                'storeHash' => 'nullable|string|max:100',
             ]);
 
             if ($validator->fails()) {
@@ -5156,15 +5158,23 @@ class AuthController extends Controller
                 ], 422);
             }
 
-            $user = CentralUser::where('email', $request->email)->first();
+            $user = CentralUser::on('central')->where('email', $request->email)->first();
+
+            // The requesting store (X-Store-Hash, or storeHash in the body)
+            // decides the context. A user who is not a member of
+            // that store gets the same response as an unknown email, and no
+            // token or email (ECOMAPI-18).
+            $resetContext = $user ? $this->adminResetContext($request, $user) : null;
 
             // ECOMAPI-18: identical response whether or not the account exists.
-            if (!$user) {
+            if (!$user || $resetContext === null) {
                 return response()->json([
                     'status' => true,
                     'message' => 'If an account exists for this email, a password reset link has been sent.'
                 ]);
             }
+
+            $resetStore = $resetContext['store'];
 
             $central = DB::connection('central');
             $central->table('password_reset_tokens')
@@ -5173,9 +5183,11 @@ class AuthController extends Controller
 
             $plainToken = Str::random(64);
 
+            // Tokens stay central, but the stored hash binds the token to
+            // the requesting store: it verifies only through that store.
             $central->table('password_reset_tokens')->insert([
                 'email' => $user->email,
-                'token' => Hash::make($plainToken),
+                'token' => Hash::make($this->adminResetTokenSubject($resetContext['scope'], $plainToken)),
                 'created_at' => Carbon::now(),
             ]);
 
@@ -5183,22 +5195,20 @@ class AuthController extends Controller
             '/forgot-password?token=' . urlencode($plainToken) .
             '&email=' . urlencode($user->email);
 
-            // Public route: there is usually no store context, so fall back
-            // to a store the user belongs to (used only for email branding).
-            $storeId = current_store_id();
-
-            if (!$storeId) {
-                $userStore = $user->stores()->orderBy('stores.id')->first();
-                // Legacy store ID only; never the registry ID (other ID space).
-                $storeId = $userStore?->legacy_store_id;
+            // The reset page reads storeHash from the link and sends it back
+            // with the reset submission, so the token verifies for this store.
+            if ($resetStore) {
+                $resetLink .= '&storeHash=' . urlencode((string) $resetStore->store_hash);
             }
 
+            // The mail gets the resolved store itself, never request or
+            // global state, so a queued copy keeps this store's context.
             Mail::to($user->email)->send(
                 new AdminForgotPasswordMail(
                     $user->name,
                     $user->email,
                     $resetLink,
-                    $storeId
+                    $resetStore
                 )
             );
 
@@ -5301,6 +5311,8 @@ class AuthController extends Controller
                 'email'                 => 'required|email',
                 'token'                 => 'required|string',
                 'password'              => 'required|min:8|confirmed',
+                // storeHash from the reset link, when not sent as X-Store-Hash.
+                'storeHash'             => 'nullable|string|max:100',
             ]);
 
             $central = DB::connection('central');
@@ -5316,8 +5328,37 @@ class AuthController extends Controller
                 ], 400);
             }
 
-            // Verify the token.
-            if (!Hash::check($request->token, $reset->token)) {
+            // Users are stored in the central database.
+            $user = CentralUser::on('central')
+                ->where('email', $request->email)
+                ->first();
+
+            if (!$user) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'User not found.',
+                ], 404);
+            }
+
+            // The token verifies only through the store it was issued for:
+            // the same X-Store-Hash context, and the user still a member.
+            $resetContext = $this->adminResetContext($request, $user);
+
+            $tokenValid = $resetContext !== null && Hash::check(
+                $this->adminResetTokenSubject($resetContext['scope'], (string) $request->token),
+                $reset->token
+            );
+
+            // Backward compatibility: links issued before tokens were bound
+            // to a store carry no storeHash, and their token was hashed on
+            // its own. Accept such a token only when the request names no
+            // store, so it never verifies through a store's flow. These
+            // tokens expire within 60 minutes like every other token.
+            if (!$tokenValid && $resetContext !== null && $resetContext['store'] === null) {
+                $tokenValid = Hash::check((string) $request->token, $reset->token);
+            }
+
+            if (!$tokenValid) {
                 return response()->json([
                     'status'  => false,
                     'message' => 'Invalid or expired token.',
@@ -5336,18 +5377,6 @@ class AuthController extends Controller
                 ], 400);
             }
 
-            // Users are stored in the central database.
-            $user = CentralUser::on('central')
-                ->where('email', $request->email)
-                ->first();
-
-            if (!$user) {
-                return response()->json([
-                    'status'  => false,
-                    'message' => 'User not found.',
-                ], 404);
-            }
-
             $user->password = Hash::make($request->password);
             $user->save();
 
@@ -5360,7 +5389,7 @@ class AuthController extends Controller
 
             try {
                 Mail::to($user->email)->send(
-                    new PasswordResetSuccessMail($user)
+                    PasswordResetSuccessMail::forDashboardStore($user, $resetContext['store'])
                 );
             } catch (\Throwable $mailError) {
                 Log::error('Password reset success email failed', [
@@ -5383,6 +5412,106 @@ class AuthController extends Controller
                 'message' => $e->getMessage(),
             ], 500);
         }
+    }
+
+    /**
+     * Store context of an admin (dashboard) password reset.
+     *
+     * The requesting store is named by the request itself: the X-Store-Hash
+     * header, or storeHash in the body (the reset page reads storeHash from
+     * the reset link). It is never inferred from the email:
+     *
+     * - Store named: that active store, and only when the user owns it or has
+     *   an active central store_user membership in it.
+     * - No store named: no store ("platform" scope). The email is not
+     *   branded for any store and the token verifies only without a store.
+     *
+     * Returns null when the request names a store the user cannot reset
+     * through (unknown, inactive, not a member, or header and body disagree).
+     *
+     * @return array{store: ?Store, scope: string}|null
+     */
+    private function adminResetContext(Request $request, CentralUser $user): ?array
+    {
+        $storeHash = $this->requestStoreHash($request);
+
+        if ($storeHash === false) {
+            return null;
+        }
+
+        if ($storeHash === null) {
+            return ['store' => null, 'scope' => 'platform'];
+        }
+
+        $store = $this->adminResetStores($user)->first(
+            fn (Store $store) => hash_equals((string) $store->store_hash, $storeHash)
+        );
+
+        return $store ? ['store' => $store, 'scope' => 'store:' . $store->store_hash] : null;
+    }
+
+    /**
+     * Active stores the user may reset a password through: stores they own
+     * (stores.user_id) or belong to through central store_user. A membership
+     * marked inactive for a store does not count for that store.
+     */
+    private function adminResetStores(CentralUser $user)
+    {
+        $memberships = DB::connection('central')->table('store_user')
+            ->where('user_id', $user->id);
+
+        if (\App\Services\StoreUserStatus::supported()) {
+            $memberships->where(function ($query) {
+                $query->where('is_active', true)->orWhereNull('is_active');
+            });
+        }
+
+        $memberStoreIds = $memberships->pluck('store_id');
+
+        return Store::on('central')
+            ->where('provisioning_status', 'active')
+            ->where(function ($query) use ($user, $memberStoreIds) {
+                $query->where('user_id', $user->id)
+                    ->orWhereIn('id', $memberStoreIds);
+            })
+            ->orderBy('id')
+            ->get();
+    }
+
+    /**
+     * The store hash the request names: the X-Store-Hash header (or a
+     * storeHash header), else storeHash in the body. Null when none is
+     * given; false when the header and the body name different stores.
+     */
+    private function requestStoreHash(Request $request): string|false|null
+    {
+        $normalize = function ($value): ?string {
+            $value = is_string($value) ? trim($value) : '';
+
+            return $value !== '' ? $value : null;
+        };
+
+        $headerHash = $normalize(
+            $request->header('x-store-hash')
+                ?: $request->header('storeHash')
+        );
+
+        $bodyHash = $normalize($request->input('storeHash'));
+
+        if ($headerHash !== null && $bodyHash !== null && !hash_equals($headerHash, $bodyHash)) {
+            return false;
+        }
+
+        return $headerHash ?? $bodyHash;
+    }
+
+    /**
+     * What a reset token's hash is made from: the store scope and the token.
+     * Digested first so the whole value stays inside bcrypt's 72-byte input.
+     */
+    private function adminResetTokenSubject(string $scope, string $plainToken): string
+    {
+        return hash('sha256', $scope . '|' . $plainToken);
     }
 
     public function resetPassword(Request $request)

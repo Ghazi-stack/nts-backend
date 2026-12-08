@@ -367,12 +367,16 @@ class TenantRuntimeLifecycleTest extends MysqlIntegrationTestCase
 
     public function test_admin_password_reset_sends_the_confirmation_for_a_central_user(): void
     {
+        // A token issued through store Alpha: bound to its store hash, and
+        // the reset page sends storeHash back from the reset link.
         DB::connection('central')->table('password_reset_tokens')->insert([
-            'email' => 'owner@example.test', 'token' => Hash::make('reset-token'), 'created_at' => now(),
+            'email' => 'owner@example.test',
+            'token' => Hash::make(hash('sha256', 'store:' . self::HASH_A . '|reset-token')),
+            'created_at' => now(),
         ]);
 
         $this->postJson('/api/admin/reset-password', [
-            'email' => 'owner@example.test', 'token' => 'reset-token',
+            'email' => 'owner@example.test', 'token' => 'reset-token', 'storeHash' => self::HASH_A,
             'password' => 'new-secret-123', 'password_confirmation' => 'new-secret-123',
         ])->assertOk();
 

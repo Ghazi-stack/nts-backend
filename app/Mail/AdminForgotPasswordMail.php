@@ -3,10 +3,8 @@
 namespace App\Mail;
 
 use Illuminate\Bus\Queueable;
-use Illuminate\Mail\Mailable;
 use Illuminate\Queue\SerializesModels;
 use App\Models\Store;
-use App\Models\Logo;
 use App\Mail\StoreMailable;
 
 class AdminForgotPasswordMail extends StoreMailable
@@ -21,19 +19,32 @@ class AdminForgotPasswordMail extends StoreMailable
     public $store;
     public $storeName;
 
-    public function __construct($userName, $userEmail, $resetLink, $storeId)
+    /**
+     * @param Store|int|string|null $store the store the reset was requested
+     *        through: the central Store itself, or its operational ID
+     *        (stores.legacy_store_id). Null sends an unbranded email.
+     *
+     * Every branding value is resolved here and kept on the mailable
+     * (the Store is serialized by its own key), so a queued copy renders
+     * for this store whatever store a later request is for.
+     */
+    public function __construct($userName, $userEmail, $resetLink, Store|int|string|null $store)
     {
         $this->userName = $userName;
         $this->userEmail = $userEmail;
         $this->resetLink = $resetLink;
 
-        // This email is sent from a public route without store/tenant
-        // context, so the store ID may be missing. Resolve it without failing.
-        $this->store = $storeId
-            ? (Store::on('central')->where('legacy_store_id', $storeId)->first()
-                ?? Store::on('central')->find($storeId))
-            : null;
-        $this->storeName = $this->store?->name ?? config('app.name', 'Store');
+        if ($store instanceof Store) {
+            $this->store = $store;
+        } else {
+            // Operational store ID only: never a lookup by central stores.id.
+            $legacyStoreId = (int) $store;
+            $this->store = $legacyStoreId > 0
+                ? Store::on('central')->where('legacy_store_id', $legacyStoreId)->first()
+                : null;
+        }
+
+        $this->storeName = $this->store?->name ?: config('app.name', 'Store');
 
         // Do not query tenant logos: no tenant database connection is
         // configured on this route (same as StoreAccessMail).
