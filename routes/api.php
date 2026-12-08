@@ -1045,6 +1045,18 @@ Route::post('/stripe/connect/webhook', [
 
 // ðŸ”“ Public Routes (accessible without login)
 
+// Store profile lives in the central registry, so tenant DB connection is not needed.
+Route::prefix('web')->middleware(\App\Http\Middleware\ResolveStoreByHash::class)->group(function () {
+    Route::get('/store/profile', [
+        \App\Http\Controllers\api\Web\StorefrontStoreProfileController::class,
+        'show',
+    ]);
+    Route::post('/store/profile', [
+        \App\Http\Controllers\api\Web\StorefrontStoreProfileController::class,
+        'update',
+    ]);
+});
+
 Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class, \App\Http\Middleware\ConnectTenantDatabase::class])->group(function () {
 
     Route::get('/payment-methods', [

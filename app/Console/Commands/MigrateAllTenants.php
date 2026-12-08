@@ -175,6 +175,9 @@ class MigrateAllTenants extends Command
             foreach ($result['inserted'] as $entity) {
                 $this->info("Default {$entity} URL setting created for store ID {$store->id}.");
             }
+            foreach ($result['updated'] as $entity) {
+                $this->info("Missing {$entity} URL defaults initialized for store ID {$store->id}.");
+            }
             foreach ($result['existing'] as $entity) {
                 $this->line("Existing {$entity} URL setting preserved for store ID {$store->id}.");
             }

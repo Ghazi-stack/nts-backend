@@ -209,8 +209,8 @@ class TenantProvisioningService
                 throw new RuntimeException('Tenant schema has no store_settings table; miscellaneous defaults were not created.');
             }
 
-            // Seed after imported tenant data so any customized legacy URL
-            // records remain intact; only missing entity types are inserted.
+            // Seed after imported tenant data so customized legacy URL values
+            // remain intact; missing rows and fields receive existing defaults.
             $urlSettingsResult = $this->defaultUrlSettingsSeeder->run($tenantStoreId);
             if ($urlSettingsResult['status'] === DefaultUrlSettingsSeeder::NO_TABLE) {
                 throw new RuntimeException('Tenant schema has no url_settings table; URL defaults were not created.');
@@ -219,6 +219,7 @@ class TenantProvisioningService
                 'registry_store_id' => $registryStoreId,
                 'legacy_store_id' => $tenantStoreId,
                 'inserted_entities' => $urlSettingsResult['inserted'],
+                'updated_entities' => $urlSettingsResult['updated'],
                 'preserved_entities' => $urlSettingsResult['existing'],
             ]);
 

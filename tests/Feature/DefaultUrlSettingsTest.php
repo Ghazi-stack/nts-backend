@@ -79,7 +79,7 @@ class DefaultUrlSettingsTest extends TestCase
                 $table->id();
                 $table->unsignedBigInteger('store_id');
                 $table->string('entity_type');
-                $table->string('format_type');
+                $table->string('format_type')->nullable();
                 $table->text('custom_format')->nullable();
                 $table->timestamps();
                 $table->unique(['store_id', 'entity_type']);
@@ -164,6 +164,49 @@ class DefaultUrlSettingsTest extends TestCase
         $this->assertCount(3, $rows);
         $category = array_values(array_filter($rows, fn ($row) => $row['entity_type'] === 'category'))[0];
         $this->assertSame(['custom', '/existing/%categoryname%/'], [$category['format_type'], $category['custom_format']]);
+    }
+
+    public function test_existing_entity_rows_receive_defaults_only_for_null_url_columns(): void
+    {
+        $database = $this->tenantDatabase();
+        $this->store(1, 675, $database);
+        $pdo = new \PDO('sqlite:' . $database);
+        $insert = $pdo->prepare('INSERT INTO url_settings (store_id, entity_type, format_type, custom_format) VALUES (675, ?, ?, ?)');
+        $insert->execute(['product', null, null]);
+        $insert->execute(['category', 'custom', null]);
+        $insert->execute(['webpage', '', '/merchant/%pagename%']);
+
+        config(['database.connections.tenant.database' => $database]);
+        DB::purge('tenant');
+        $result = app(DefaultUrlSettingsSeeder::class)->run(675);
+        $rows = $this->rows($database);
+        $byEntity = collect($rows)->keyBy('entity_type');
+
+        $this->assertSame(['product', 'category'], $result['updated']);
+        $this->assertSame(['webpage'], $result['existing']);
+        $this->assertSame('seo_optimized_short', $byEntity['product']['format_type']);
+        $this->assertSame('/%sku%/', $byEntity['product']['custom_format']);
+        $this->assertSame('custom', $byEntity['category']['format_type']);
+        $this->assertSame('/%categoryname%/', $byEntity['category']['custom_format']);
+        $this->assertSame('', $byEntity['webpage']['format_type']);
+        $this->assertSame('/merchant/%pagename%', $byEntity['webpage']['custom_format']);
+    }
+
+    public function test_empty_url_values_are_preserved_while_null_columns_are_initialized(): void
+    {
+        $database = $this->tenantDatabase();
+        $this->store(1, 676, $database);
+        (new \PDO('sqlite:' . $database))->exec("INSERT INTO url_settings (store_id, entity_type, format_type, custom_format) VALUES (676, 'product', 'custom', '')");
+
+        config(['database.connections.tenant.database' => $database]);
+        DB::purge('tenant');
+        $result = app(DefaultUrlSettingsSeeder::class)->run(676);
+        $rows = collect($this->rows($database))->keyBy('entity_type');
+
+        $this->assertSame(['category', 'webpage'], $result['inserted']);
+        $this->assertSame(['product'], $result['existing']);
+        $this->assertSame('custom', $rows['product']['format_type']);
+        $this->assertSame('', $rows['product']['custom_format']);
     }
 
     public function test_repeated_runs_do_not_duplicate_and_do_not_modify_any_existing_entity(): void

@@ -289,7 +289,7 @@
 </head>
 
 <body>
-    @php($moneyFmt = \App\Services\TransactionalEmailContext::currencyFormat($order))
+    @php $moneyFmt = \App\Services\TransactionalEmailContext::currencyFormat($order); @endphp
     <table class="body">
         <tr>
             <td>

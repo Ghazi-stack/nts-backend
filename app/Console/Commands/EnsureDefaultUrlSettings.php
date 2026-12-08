@@ -25,7 +25,7 @@ class EnsureDefaultUrlSettings extends Command
         }
 
         $centralDatabase = DB::connection('central')->getDatabaseName();
-        $counts = ['processed' => 0, 'inserted' => 0, 'existing' => 0, 'skipped' => 0, 'failed' => 0];
+        $counts = ['processed' => 0, 'inserted' => 0, 'updated' => 0, 'existing' => 0, 'skipped' => 0, 'failed' => 0];
 
         $query->chunkById(100, function ($stores) use ($tenantDatabaseManager, $seeder, $centralDatabase, &$counts) {
             foreach ($stores as $store) {
@@ -67,6 +67,11 @@ class EnsureDefaultUrlSettings extends Command
                         $this->info("INSERTED: {$label} - {$entity} URL setting.");
                         Log::info('Default tenant URL setting inserted.', ['registry_store_id' => $store->id, 'legacy_store_id' => $legacyStoreId, 'entity_type' => $entity]);
                     }
+                    foreach ($result['updated'] as $entity) {
+                        $counts['updated']++;
+                        $this->info("UPDATED: {$label} - missing {$entity} URL defaults initialized.");
+                        Log::info('Missing tenant URL defaults initialized.', ['registry_store_id' => $store->id, 'legacy_store_id' => $legacyStoreId, 'entity_type' => $entity]);
+                    }
                     foreach ($result['existing'] as $entity) {
                         $counts['existing']++;
                         $this->line("PRESERVED: {$label} - existing {$entity} URL setting unchanged.");
@@ -97,6 +102,7 @@ class EnsureDefaultUrlSettings extends Command
         $this->table(['Result', 'Count'], [
             ['Stores processed', $counts['processed']],
             ['URL defaults inserted', $counts['inserted']],
+            ['Incomplete URL defaults initialized', $counts['updated']],
             ['Existing entity settings preserved', $counts['existing']],
             ['Stores skipped', $counts['skipped']],
             ['Stores failed', $counts['failed']],

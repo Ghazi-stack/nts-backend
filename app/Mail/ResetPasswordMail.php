@@ -2,6 +2,7 @@
 
 namespace App\Mail;
 
+use App\Models\Logo;
 use App\Models\Store;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -18,6 +19,9 @@ class ResetPasswordMail extends StoreMailable
     public $token;
     public Store $store;
     public int $storeId;
+    // The view's header and footer (logo, store link), as every store email has.
+    public ?string $logoUrl = null;
+    public string $storePath;
 
     public function __construct($token, int $storeId)
     {
@@ -25,6 +29,10 @@ class ResetPasswordMail extends StoreMailable
         $this->storeId = $storeId;
 
         $this->store = $this->findStoreByLegacyId($storeId);
+
+        $logo = Logo::where('store_id', $storeId)->first();
+        $this->logoUrl = $logo ? $logo->logo_url : null;
+        $this->storePath = rtrim($this->store->base_url ?? '#', '/');
     }
 
     public function build()

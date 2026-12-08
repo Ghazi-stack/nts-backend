@@ -33,7 +33,7 @@ class DefaultMiscellaneousSettingsSeeder extends Seeder
             ->where('s.legacy_store_id', $storeId)
             ->value('u.email');
         if (!is_string($ownerEmail) || filter_var($ownerEmail, FILTER_VALIDATE_EMAIL) === false) {
-            $ownerEmail = null;
+            $ownerEmail = '';
         }
 
         $defaults = [

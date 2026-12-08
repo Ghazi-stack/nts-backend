@@ -305,7 +305,7 @@
 </head>
 
 <body>
-    @php($moneyFmt = \App\Services\TransactionalEmailContext::currencyFormat($order))
+    @php $moneyFmt = \App\Services\TransactionalEmailContext::currencyFormat($order); @endphp
     <table class="body">
         <tr>
             <td>
@@ -470,6 +470,7 @@
                                                                         </th>
                                                                     </tr>
 
+                                                                    @if($order->billingInformation)
                                                                     <tr>
                                                                         <th style="width: 140px; padding-right: 30px;">
                                                                             <p>Customer:</p>
@@ -512,6 +513,7 @@
                                                                             </strong></p>
                                                                         </th>
                                                                     </tr>
+                                                                    @endif
                                                                 </table>
                                                             </th>
                                                         </tr>

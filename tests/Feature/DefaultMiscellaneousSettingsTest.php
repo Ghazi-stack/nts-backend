@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use Database\Seeders\DefaultMiscellaneousSettingsSeeder;
+use Database\Seeders\DefaultUrlSettingsSeeder;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -35,6 +36,15 @@ class DefaultMiscellaneousSettingsTest extends TestCase
             $table->json('miscellaneous')->nullable();
             $table->timestamps();
         });
+        Schema::connection('tenant')->create('url_settings', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('store_id');
+            $table->string('entity_type');
+            $table->string('format_type')->nullable();
+            $table->text('custom_format')->nullable();
+            $table->timestamps();
+            $table->unique(['store_id', 'entity_type']);
+        });
     }
 
     protected function tearDown(): void
@@ -60,10 +70,28 @@ class DefaultMiscellaneousSettingsTest extends TestCase
         $this->assertCount(19, $settings);
     }
 
+    public function test_miscellaneous_and_url_defaults_initialize_for_the_same_tenant(): void
+    {
+        $this->owner(100, 8, 'owner-a@example.test');
+
+        app(DefaultMiscellaneousSettingsSeeder::class)->run(100);
+        $urlResult = app(DefaultUrlSettingsSeeder::class)->run(100);
+
+        $this->assertSame('100', $this->miscellaneous(100)['startingOrderNumber']);
+        $this->assertSame(['product', 'category', 'webpage'], $urlResult['inserted']);
+        $this->assertSame(3, DB::connection('tenant')->table('url_settings')->where('store_id', 100)->count());
+    }
+
     public function test_missing_starting_order_number_is_added_without_losing_existing_keys(): void
     {
         $this->owner(100, 8, 'owner-a@example.test');
-        $this->existing(100, ['customKey' => ['nested' => 'kept'], 'administratorEmail' => 'manual@example.test']);
+        $this->existing(100, [
+            'customKey' => ['nested' => 'kept'],
+            'administratorEmail' => 'manual@example.test',
+            'explicitFalse' => false,
+            'explicitZero' => 0,
+            'explicitEmpty' => '',
+        ]);
 
         $result = app(DefaultMiscellaneousSettingsSeeder::class)->run(100);
 
@@ -73,6 +101,9 @@ class DefaultMiscellaneousSettingsTest extends TestCase
         $this->assertSame(['nested' => 'kept'], $settings['customKey']);
         $this->assertSame('manual@example.test', $settings['administratorEmail']);
         $this->assertSame('owner-a@example.test', $settings['invoiceEmailRecipient']);
+        $this->assertFalse($settings['explicitFalse']);
+        $this->assertSame(0, $settings['explicitZero']);
+        $this->assertSame('', $settings['explicitEmpty']);
     }
 
     public function test_custom_starting_order_number_and_existing_email_values_are_preserved(): void
@@ -109,16 +140,16 @@ class DefaultMiscellaneousSettingsTest extends TestCase
         $this->assertSame('owner-b@example.test', $this->miscellaneous(200)['administratorEmail']);
     }
 
-    public function test_missing_or_invalid_owner_email_initializes_email_defaults_as_null(): void
+    public function test_missing_or_invalid_owner_email_initializes_email_defaults_as_empty_strings(): void
     {
         $this->owner(100, 8, '');
 
         app(DefaultMiscellaneousSettingsSeeder::class)->run(100);
         $settings = $this->miscellaneous(100);
 
-        $this->assertNull($settings['administratorEmail']);
-        $this->assertNull($settings['invoiceEmailRecipient']);
-        $this->assertNull($settings['convertedCartRecipient']);
+        $this->assertSame('', $settings['administratorEmail']);
+        $this->assertSame('', $settings['invoiceEmailRecipient']);
+        $this->assertSame('', $settings['convertedCartRecipient']);
     }
 
     public function test_repeated_initialization_does_not_change_values_or_create_duplicate_rows(): void
