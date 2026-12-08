@@ -128,6 +128,45 @@ class CouponDiscountCalculatorTest extends TestCase
         $this->assertTrue($free['freeShipping']);
     }
 
+    public function test_per_item_discount_on_every_item_of_an_unrestricted_coupon(): void
+    {
+        // $10 off each unit: product 1 x2 + product 2 x1 = 3 units.
+        $result = $this->calculator()->calculate($this->coupon(['discountType' => 'per_item_discount']), $this->cart(), ['shippingCost' => 12]);
+
+        $this->assertSame(30.0, $result['discount']);
+        $this->assertSame(0.0, $result['shippingDiscount']);
+    }
+
+    public function test_percentage_discount_on_every_item_of_an_unrestricted_coupon(): void
+    {
+        $result = $this->calculator()->calculate($this->coupon(['discountType' => 'percentage_discount', 'discountAmount' => '10']), $this->cart(), ['shippingCost' => 12]);
+
+        $this->assertSame(9.0, $result['discount']); // 10% of $90, shipping untouched
+        $this->assertSame(0.0, $result['shippingDiscount']);
+    }
+
+    public function test_free_shipping_needs_the_minimum_purchase(): void
+    {
+        $coupon = $this->coupon(['discountType' => 'free_shipping', 'discountAmount' => '0', 'minimumPurchase' => '50']);
+        $met    = $this->calculator()->calculate($coupon, $this->cart(), ['shippingCost' => 12]);
+        $notMet = $this->calculator()->calculate($coupon, [['product_id' => 2, 'quantity' => 1, 'price' => 40]], ['shippingCost' => 12]);
+
+        $this->assertTrue($met['valid']);
+        $this->assertSame(12.0, $met['shippingDiscount']);
+        $this->assertSame(0.0, $met['itemDiscount']);
+        $this->assertFalse($notMet['valid']);
+        $this->assertSame(0.0, $notMet['discount']);
+    }
+
+    public function test_product_coupon_fails_when_its_product_is_removed(): void
+    {
+        $coupon = $this->coupon(['appliesToProducts' => true, 'productIds' => '[1]']);
+        $result = $this->calculator()->calculate($coupon, [['product_id' => 2, 'quantity' => 1, 'price' => 50]]);
+
+        $this->assertFalse($result['valid']);
+        $this->assertSame(CouponDiscountCalculator::MSG_NOT_APPLICABLE, $result['message']);
+    }
+
     public function test_amounts_are_converted_but_percentages_are_not(): void
     {
         $fixed   = $this->calculator()->calculate($this->coupon(['discountAmount' => '10']), $this->cart(), ['exchangeRate' => 0.8]);
