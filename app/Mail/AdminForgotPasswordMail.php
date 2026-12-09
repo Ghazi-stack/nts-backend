@@ -4,6 +4,7 @@ namespace App\Mail;
 
 use Illuminate\Bus\Queueable;
 use Illuminate\Queue\SerializesModels;
+use App\Models\Logo;
 use App\Models\Store;
 use App\Mail\StoreMailable;
 
@@ -46,12 +47,30 @@ class AdminForgotPasswordMail extends StoreMailable
 
         $this->storeName = $this->store?->name ?: config('app.name', 'Store');
 
-        // Do not query tenant logos: no tenant database connection is
-        // configured on this route (same as StoreAccessMail).
-        $this->logoUrl = null;
+        $this->logoUrl = $this->resolveLogoUrl($this->store);
 
         // Store link in the email; '#' (no link) when the store has no URL.
         $this->storePath = $this->storeUrl($this->store) ?? '#';
+    }
+
+    /**
+     * The store's logo (tenant logos table, store_id = legacy store ID),
+     * same as StoreOwnershipTransferOtpMail: read only when a tenant
+     * database is already connected. Otherwise the store name is shown.
+     */
+    private function resolveLogoUrl(?Store $store): ?string
+    {
+        $legacyStoreId = (int) ($store?->legacy_store_id ?? 0);
+
+        if ($legacyStoreId > 0 && config('database.connections.tenant.database')) {
+            try {
+                return Logo::where('store_id', $legacyStoreId)->value('logo_url');
+            } catch (\Throwable $e) {
+                report($e);
+            }
+        }
+
+        return null;
     }
 
     public function build()
