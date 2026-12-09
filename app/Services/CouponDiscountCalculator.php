@@ -496,7 +496,13 @@ class CouponDiscountCalculator
                     $q->orWhere('user_id', $userId);
                 }
                 if ($email) {
-                    $q->orWhereRaw('LOWER(email) = ?', [$email]);
+                    // Orders have no email column: the checkout email is on
+                    // the order's billing_informations row.
+                    $q->orWhereIn('billing_information_id', function ($billing) use ($email) {
+                        $billing->select('id')
+                            ->from('billing_informations')
+                            ->whereRaw('LOWER(email) = ?', [$email]);
+                    });
                 }
             })
             ->when($this->lockingReads, fn ($query) => $query->sharedLock())
