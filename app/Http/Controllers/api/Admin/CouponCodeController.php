@@ -2943,6 +2943,14 @@ class CouponCodeController extends Controller
 
             unset($data['store_id']);
 
+            // Saved from the edit form: the coupon takes the store default
+            // currency of today (its amounts are entered in it), e.g. USD -> GBP
+            // after the default changed. Unchanged while the default is the same.
+            $defaultCurrencyCode = app(\App\Services\CurrencyPrecision::class)->defaultCurrency($storeId)?->code;
+            if ($defaultCurrencyCode) {
+                $data['currencyCode'] = strtoupper((string) $defaultCurrencyCode);
+            }
+
             if (!empty($data)) {
                 $coupon->update($data);
             }
