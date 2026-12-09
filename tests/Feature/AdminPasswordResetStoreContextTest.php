@@ -219,13 +219,12 @@ class AdminPasswordResetStoreContextTest extends TestCase
         Mail::fake();
 
         // Only storeHash names the store: store_hash is ignored, so this
-        // request names no store and the email is not branded.
+        // request names no store and the token and link are not store-bound.
         $this->postJson('/api/admin/forgot-password', ['email' => $this->shared->email, 'store_hash' => self::NEWTOWN_HASH])
             ->assertOk()->assertJsonPath('message', self::GENERIC_MESSAGE);
 
         $mail = $this->onlyForgotMail();
-        $this->assertNull($mail->store);
-        $this->assertStringNotContainsString('Newtown Spares', $mail->render());
+        $this->assertStringNotContainsString('storeHash=', $mail->resetLink);
 
         // A store-bound token cannot be confirmed through store_hash either.
         $this->forgot($this->shared, self::NEWTOWN_HASH)->assertOk();
@@ -265,12 +264,13 @@ class AdminPasswordResetStoreContextTest extends TestCase
         $this->forgot($this->shared, self::SERVERBLINK_HASH)->assertOk();
         $this->assertBrandedFor($this->onlyForgotMail(), 'Serverblink', self::SERVERBLINK_HASH, 'https://blink.advertsedge.com');
 
-        // Without a store in the request there is no store, so no store link
-        // and no storeHash: the unbranded fallback.
+        // Without a store in the request the email is branded with the
+        // user's own store (first membership here), but the link carries no
+        // storeHash: the token is not store-bound.
         $this->forgot($this->shared, null)->assertOk();
         $fallback = $this->forgotMails()[1];
-        $this->assertNull($fallback->store);
-        $this->assertSame('#', $fallback->storePath);
+        $this->assertSame('Newtown Spares', $fallback->storeName);
+        $this->assertSame('https://newtownspares.example.test', $fallback->storePath);
         $this->assertStringNotContainsString('storeHash=', $fallback->resetLink);
     }
 
@@ -463,18 +463,19 @@ class AdminPasswordResetStoreContextTest extends TestCase
 
     // ------------------------------------------------------- single store
 
-    public function test_a_single_store_user_without_a_store_is_not_branded_from_the_email(): void
+    public function test_a_single_store_user_without_a_store_gets_its_branding_but_an_unscoped_token(): void
     {
         Mail::fake();
 
-        // No store named: the user's only store is still not inferred.
+        // No store named: the user's only store brands the email, but the
+        // token and link stay unscoped.
         $this->forgot($this->newtownOnly, null)->assertOk()->assertJsonPath('message', self::GENERIC_MESSAGE);
 
         $mail = $this->onlyForgotMail();
-        $this->assertNull($mail->store);
+        $this->assertSame('Newtown Spares', $mail->store?->name);
+        $this->assertSame('https://newtownspares.example.test', $mail->storePath);
         $this->assertStringNotContainsString('storeHash=', $mail->resetLink);
         $this->assertStringNotContainsString('store_hash=', $mail->resetLink);
-        $this->assertStringNotContainsString('Newtown Spares', $mail->render());
 
         $token = $this->tokenFrom($mail);
         $this->reset($this->newtownOnly, $token, self::NEWTOWN_HASH)->assertStatus(400);
@@ -494,18 +495,19 @@ class AdminPasswordResetStoreContextTest extends TestCase
         $this->assertTrue(Hash::check('new-password-1', $this->newtownOnly->fresh()->password));
     }
 
-    public function test_a_multi_store_user_without_the_header_gets_an_unbranded_email(): void
+    public function test_a_multi_store_user_without_the_header_gets_their_first_stores_branding(): void
     {
         Mail::fake();
 
         $this->forgot($this->shared, null)->assertOk();
 
+        // Member of both stores, owner of none: the first store brands it.
         $mail = $this->onlyForgotMail();
-        $this->assertNull($mail->store);
+        $this->assertSame('Newtown Spares', $mail->store?->name);
         $this->assertStringNotContainsString('storeHash=', $mail->resetLink);
         $this->assertStringNotContainsString('store_hash=', $mail->resetLink);
         $html = $mail->render();
-        $this->assertStringNotContainsString('Newtown Spares', $html);
+        $this->assertStringContainsString('Newtown Spares', $html);
         $this->assertStringNotContainsString('Serverblink', $html);
 
         // That token belongs to no store, so a store's flow rejects it.
@@ -516,11 +518,29 @@ class AdminPasswordResetStoreContextTest extends TestCase
         $this->assertNull(Mail::sent(PasswordResetSuccessMail::class)->first()->store);
     }
 
+    public function test_without_the_header_a_store_the_user_owns_is_preferred_for_branding(): void
+    {
+        Mail::fake();
+
+        // The shared admin now owns Serverblink and is still a member of both.
+        DB::connection('central')->table('stores')->where('store_hash', self::SERVERBLINK_HASH)
+            ->update(['user_id' => $this->shared->id]);
+
+        $this->forgot($this->shared, null)->assertOk();
+
+        $mail = $this->onlyForgotMail();
+        $this->assertSame('Serverblink', $mail->storeName);
+        $this->assertSame('https://serverblink.example.test', $mail->storePath);
+        $this->assertStringNotContainsString('storeHash=', $mail->resetLink);
+    }
+
     public function test_a_user_without_stores_still_resets_without_the_header(): void
     {
         Mail::fake();
 
         $this->forgot($this->noStore, null)->assertOk();
+        $this->assertNull($this->onlyForgotMail()->store);
+        $this->assertSame('Our Store', $this->onlyForgotMail()->storeName);
         $this->reset($this->noStore, $this->tokenFrom($this->onlyForgotMail()), null)->assertOk();
 
         $this->assertTrue(Hash::check('new-password-1', $this->noStore->fresh()->password));

@@ -33,8 +33,11 @@ Response (unchanged, always the same, to prevent user enumeration):
   store (sender name, store name, store URL), token bound to that store.
 - Store named but unknown, inactive, or the user is not a member (or is an
   inactive member): the same generic response, **no email, no token change**.
-- No store named: an **unbranded** email (no store name), and a token bound to
-  no store. It works only through a reset that also names no store.
+- No store named: the email is branded with the user's own store, **for
+  branding only**: the first active store they own, else the first active
+  store they belong to ("Our Store" when they have none). The token is bound
+  to no store and the link carries no `storeHash`, so it works only through a
+  reset that also names no store.
 
 ### Frontend dependency
 
@@ -44,8 +47,9 @@ reset emails, the forgot-password page must get the store from somewhere the
 user came from, for example a store-specific link to the dashboard such as
 `https://dashboard.example.com/forgot-password?storeHash=store-abc123def456`
 (from the store's storefront, an earlier reset email, or a store-specific
-login URL). Without it, the backend sends the unbranded email above; it never
-guesses a store.
+login URL). Without it, the email is branded with the user's own store (see
+above), but the token is not store-scoped: the backend never guesses a store
+for the token.
 
 The store is read only from `X-Store-Hash` or `storeHash`. A snake_case
 `store_hash` field is not read: such a request names no store.

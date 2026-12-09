@@ -5203,6 +5203,11 @@ class AuthController extends Controller
             // Store-bound central token, and a link carrying storeHash.
             $resetLink = $this->adminResetLink($user, $resetStore);
 
+            // Email branding (name, logo, URL). Without a store in the
+            // request, the user's own store is used for branding only: the
+            // token and link above stay unscoped.
+            $brandingStore = $resetStore ?? $this->adminBrandingStore($user);
+
             // The mail gets the resolved store itself, never request or
             // global state, so a queued copy keeps this store's context.
             Mail::to($user->email)->send(
@@ -5210,7 +5215,7 @@ class AuthController extends Controller
                     $user->name,
                     $user->email,
                     $resetLink,
-                    $resetStore
+                    $brandingStore
                 )
             );
 
@@ -5450,6 +5455,20 @@ class AuthController extends Controller
         );
 
         return $store ? ['store' => $store, 'scope' => $this->adminResetScope($store)] : null;
+    }
+
+    /**
+     * Store used only to brand the forgot-password email when the request
+     * names no store: the first active store the user owns, else the first
+     * active store they belong to; null when they have none. It never
+     * scopes the reset token.
+     */
+    private function adminBrandingStore(CentralUser $user): ?Store
+    {
+        $stores = $this->adminResetStores($user);
+
+        return $stores->first(fn (Store $store) => (int) $store->user_id === (int) $user->id)
+            ?? $stores->first();
     }
 
     /**
