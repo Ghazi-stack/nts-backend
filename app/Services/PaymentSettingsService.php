@@ -1062,12 +1062,13 @@ class PaymentSettingsService
             $currencySettings = $stored['currencySettings'] ?? [];
             $currencySettings = is_array($currencySettings) ? $currencySettings : [];
             if ($method->category === 'offline') {
-                // Offline methods: only this currency's isEnabled changes; its
-                // saved settings are kept for re-enabling.
+                // Offline methods: only this currency's isEnabled (and
+                // isConfigured, which follows it) changes; its saved settings
+                // are kept for re-enabling.
                 $entry = is_array($currencySettings[$currency] ?? null)
                     ? $currencySettings[$currency]
                     : array_diff_key($stored, ['currencySettings' => true, 'stripeLifecycle' => true]);
-                $currencySettings[$currency] = array_merge($entry, ['isEnabled' => false]);
+                $currencySettings[$currency] = array_merge($entry, ['isEnabled' => false, 'isConfigured' => false]);
             } else {
                 $currencySettings[$currency] = [
                     'isEnabled' => false,
@@ -1113,6 +1114,16 @@ class PaymentSettingsService
                 throw new RuntimeException('Payment method not found.');
             }
 
+            $offline = $method->category === 'offline';
+            if ($offline) {
+                // isConfigured follows isEnabled for offline methods, so a
+                // disabled one reads as not configured: whether it can be
+                // enabled is decided by its saved configuration (store-wide,
+                // or any currency's).
+                $method->configuration = $this->offlineCurrencySwitch($method->method_code, $method->configuration, true);
+                $method->is_configured = $this->offlineConfigurationComplete($method);
+            }
+
             if (!$method->is_configured) {
                 throw new RuntimeException(
                     'Please complete the required configuration before enabling this payment method.'
@@ -1120,10 +1131,6 @@ class PaymentSettingsService
             }
 
             $method->is_enabled = true;
-            if ($method->category === 'offline') {
-                // Restores the currencies a store-wide disable switched off.
-                $method->configuration = $this->offlineCurrencySwitch($method->configuration, true);
-            }
             $method->save();
 
             return $method->fresh();
@@ -1131,11 +1138,12 @@ class PaymentSettingsService
     }
 
     /**
-     * An offline method's per-currency entries with isEnabled switched: off
-     * for every entry, or back on for every configured entry. Nothing else
+     * An offline method's per-currency entries with isEnabled and
+     * isConfigured (which follows it) switched: off for every entry, or back
+     * on for every entry whose saved configuration is complete. Nothing else
      * in the configuration changes.
      */
-    private function offlineCurrencySwitch(?array $configuration, bool $enabled): ?array
+    private function offlineCurrencySwitch(string $methodCode, ?array $configuration, bool $enabled): ?array
     {
         if (!is_array($configuration['currencySettings'] ?? null)) {
             return $configuration;
@@ -1145,12 +1153,33 @@ class PaymentSettingsService
             if (!is_array($entry)) {
                 continue;
             }
-            $configuration['currencySettings'][$currency]['isEnabled'] = $enabled
-                ? (bool) ($entry['isConfigured'] ?? false)
-                : false;
+            $on = $enabled && $this->isConfigurationComplete($methodCode, $entry, []);
+            $configuration['currencySettings'][$currency]['isEnabled'] = $on;
+            $configuration['currencySettings'][$currency]['isConfigured'] = $on;
         }
 
         return $configuration;
+    }
+
+    /**
+     * An offline method's saved configuration is complete: store-wide, or
+     * for at least one currency.
+     */
+    private function offlineConfigurationComplete(StorePaymentMethod $method): bool
+    {
+        $configuration = $method->configuration ?? [];
+        $storeWide = array_diff_key($configuration, ['currencySettings' => true, 'stripeLifecycle' => true]);
+        if ($this->isConfigurationComplete($method->method_code, $storeWide, [])) {
+            return true;
+        }
+
+        foreach ((array) ($configuration['currencySettings'] ?? []) as $entry) {
+            if (is_array($entry) && $this->isConfigurationComplete($method->method_code, $entry, [])) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // public function disableMethod(
@@ -1200,9 +1229,11 @@ class PaymentSettingsService
             // so re-enabling restores them.
             if ($method->category === 'offline') {
                 $method->is_enabled = false;
+                // isConfigured follows isEnabled for offline methods.
+                $method->is_configured = false;
                 // Per-currency entries are read at checkout on their own, so
                 // they are switched off too; everything else in them is kept.
-                $method->configuration = $this->offlineCurrencySwitch($method->configuration, false);
+                $method->configuration = $this->offlineCurrencySwitch($method->method_code, $method->configuration, false);
                 $method->save();
 
                 return $method->fresh();

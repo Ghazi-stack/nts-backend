@@ -1339,16 +1339,22 @@ class StorefrontPaymentMethodsTest extends TestCase
         app(\App\Services\PaymentSettingsService::class)
             ->disableMethod(self::STORE_ID, 'cash_on_delivery');
 
-        // Only isEnabled changes (the method's and its currencies').
+        // Only isEnabled and isConfigured (which follows it) change, for
+        // the method and its currencies.
         $after = $method->fresh()->toArray();
         $this->assertFalse($after['is_enabled']);
+        $this->assertFalse($after['is_configured']);
         $before['configuration']['currencySettings']['USD']['isEnabled'] = false;
-        unset($before['is_enabled'], $before['updated_at'], $after['is_enabled'], $after['updated_at']);
-        $this->assertEquals($before, $after);
+        $before['configuration']['currencySettings']['USD']['isConfigured'] = false;
+        $flags = ['is_enabled' => 1, 'is_configured' => 1, 'updated_at' => 1];
+        $this->assertEquals(array_diff_key($before, $flags), array_diff_key($after, $flags));
 
-        app(\App\Services\PaymentSettingsService::class)
+        $enabled = app(\App\Services\PaymentSettingsService::class)
             ->enableMethod(self::STORE_ID, 'cash_on_delivery');
-        $this->assertTrue($method->fresh()->configuration['currencySettings']['USD']['isEnabled']);
+        $this->assertTrue($enabled->is_enabled);
+        $this->assertTrue($enabled->is_configured);
+        $this->assertTrue($enabled->configuration['currencySettings']['USD']['isEnabled']);
+        $this->assertTrue($enabled->configuration['currencySettings']['USD']['isConfigured']);
     }
 
     public function test_offline_method_disable_keeps_configuration_hides_it_at_checkout_and_re_enable_restores_it(): void
@@ -1375,12 +1381,12 @@ class StorefrontPaymentMethodsTest extends TestCase
             'currency' => 'USD',
         ], $headers)->assertOk()
             ->assertJsonPath('data.isEnabled', false)
-            ->assertJsonPath('data.isConfigured', true)
+            ->assertJsonPath('data.isConfigured', false)
             ->assertJsonPath('data.configuration.deliveryInformation', 'Old USD instructions');
 
-        // Only this currency's isEnabled changed.
+        // Only this currency's isEnabled and isConfigured changed.
         $this->assertSame(
-            array_merge($usdBefore, ['isEnabled' => false]),
+            array_merge($usdBefore, ['isEnabled' => false, 'isConfigured' => false]),
             $method->fresh()->configuration['currencySettings']['USD']
         );
         $this->dashboard()->getJson('/api/dashboard/payment-settings/cash_on_delivery?currency=USD', $headers)
@@ -1394,9 +1400,9 @@ class StorefrontPaymentMethodsTest extends TestCase
         // Re-enabling restores the saved configuration.
         $this->dashboard()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/enable', [
             'currency' => 'USD',
-        ], $headers)->assertOk()->assertJsonPath('data.isEnabled', true);
+        ], $headers)->assertOk()->assertJsonPath('data.isEnabled', true)->assertJsonPath('data.isConfigured', true);
         $this->assertSame(
-            array_merge($usdBefore, ['isEnabled' => true]),
+            array_merge($usdBefore, ['isEnabled' => true, 'isConfigured' => true]),
             $method->fresh()->configuration['currencySettings']['USD']
         );
         $storefront('?currency=USD&country=US')->assertOk()->assertSee('Old USD instructions');
@@ -1422,21 +1428,21 @@ class StorefrontPaymentMethodsTest extends TestCase
         ], $headers)->assertOk()->assertJsonPath('data.isEnabled', true);
         $before = $method->fresh()->toArray();
         $this->dashboard()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/disable', [], $headers)
-            ->assertOk()->assertJsonPath('data.isEnabled', false);
+            ->assertOk()->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isConfigured', false);
         $after = $method->fresh()->toArray();
         $this->assertFalse($after['is_enabled']);
+        $this->assertFalse($after['is_configured']);
         $expected = $before;
         $expected['configuration']['currencySettings']['USD']['isEnabled'] = false;
-        $this->assertEquals(
-            array_diff_key($expected, ['is_enabled' => 1, 'updated_at' => 1]),
-            array_diff_key($after, ['is_enabled' => 1, 'updated_at' => 1])
-        );
+        $expected['configuration']['currencySettings']['USD']['isConfigured'] = false;
+        $flags = ['is_enabled' => 1, 'is_configured' => 1, 'updated_at' => 1];
+        $this->assertEquals(array_diff_key($expected, $flags), array_diff_key($after, $flags));
         $storefront('')->assertOk()->assertJsonMissing(['methodCode' => 'cash_on_delivery']);
         $storefront('?currency=USD')->assertOk()->assertJsonMissing(['methodCode' => 'cash_on_delivery']);
 
         // Global re-enable restores the saved configuration.
         $this->dashboard()->patchJson('/api/dashboard/payment-settings/cash_on_delivery/enable', [], $headers)
-            ->assertOk()->assertJsonPath('data.isEnabled', true)
+            ->assertOk()->assertJsonPath('data.isEnabled', true)->assertJsonPath('data.isConfigured', true)
             ->assertJsonPath('data.configuration.deliveryInformation', 'Store-wide instructions');
         $this->assertEquals(
             array_diff_key($before, ['updated_at' => 1]),
@@ -4972,13 +4978,13 @@ class StorefrontPaymentMethodsTest extends TestCase
         $saved = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', $code)->first();
 
         $this->dashboard()->patchJson("{$url}/disable", [], $headers)->assertOk()
-            ->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isConfigured', $offline)
+            ->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isConfigured', false)
             ->assertJsonPath('data.hasCredentials', false)
             ->assertDontSee('pp-secret');
         $stored = StorePaymentMethod::forStore(self::STORE_ID)->where('method_code', $code)->first();
         if ($offline) {
             $this->dashboard()->getJson($url, $headers)->assertOk()
-                ->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isConfigured', true)
+                ->assertJsonPath('data.isEnabled', false)->assertJsonPath('data.isConfigured', false)
                 ->assertJsonPath('data.configuration', $payload['configuration']);
             $this->assertSame($saved->configuration, $stored->configuration);
             $this->assertSame($saved->display_name, $stored->display_name);
@@ -5011,12 +5017,13 @@ class StorefrontPaymentMethodsTest extends TestCase
     }
 
     /**
-     * Disabling an offline method (store-wide or per currency) changes only
-     * isEnabled; re-enabling restores the method exactly as it was.
+     * Toggling an offline method (store-wide or per currency) changes only
+     * isEnabled and isConfigured, which always equal each other; every other
+     * saved setting is kept, and re-enabling restores the method as it was.
      *
      * @dataProvider offlineMethods
      */
-    public function test_disabling_an_offline_method_changes_only_is_enabled_and_re_enabling_restores_it(string $code, string $name, array $configuration): void
+    public function test_offline_is_configured_follows_is_enabled_and_other_settings_are_kept(string $code, string $name, array $configuration): void
     {
         $headers = ['X-Store-Hash' => self::STORE_HASH];
         $url = "/api/dashboard/payment-settings/{$code}";
@@ -5030,13 +5037,16 @@ class StorefrontPaymentMethodsTest extends TestCase
         // Store-wide.
         $this->dashboard()->patchJson("{$url}/disable", [], $headers)->assertOk()
             ->assertJsonPath('data.isEnabled', false)
+            ->assertJsonPath('data.isConfigured', false)
             ->assertJsonPath('data.displayName', "Custom {$name}")
             ->assertJsonPath('data.availableCurrencies', ['USD', 'GBP']);
         $disabled = $method->fresh()->toArray();
-        $this->assertFalse($disabled['is_enabled']);
+        $this->assertSame([false, false], [$disabled['is_enabled'], $disabled['is_configured']]);
         $expected = $original;
         $expected['configuration']['currencySettings']['USD']['isEnabled'] = false;
-        $this->assertEquals($without($expected, ['is_enabled']), $without($disabled, ['is_enabled']));
+        $expected['configuration']['currencySettings']['USD']['isConfigured'] = false;
+        $flags = ['is_enabled', 'is_configured'];
+        $this->assertEquals($without($expected, $flags), $without($disabled, $flags));
         // Hidden at checkout, with or without a currency.
         foreach (['', '?currency=USD'] as $query) {
             $this->withMiddleware()->getJson('/api/web/payment-methods' . $query, $headers)->assertOk()
@@ -5044,20 +5054,23 @@ class StorefrontPaymentMethodsTest extends TestCase
         }
 
         $this->dashboard()->patchJson("{$url}/enable", [], $headers)->assertOk()
-            ->assertJsonPath('data.isEnabled', true);
+            ->assertJsonPath('data.isEnabled', true)
+            ->assertJsonPath('data.isConfigured', true);
         $this->assertEquals($without($original, []), $without($method->fresh()->toArray(), []));
 
         // One currency.
         $this->dashboard()->patchJson("{$url}/disable", ['currency' => 'USD'], $headers)->assertOk()
             ->assertJsonPath('data.isEnabled', false)
-            ->assertJsonPath('data.isConfigured', true);
+            ->assertJsonPath('data.isConfigured', false);
         $stored = $method->fresh()->toArray();
         $expected = $original;
         $expected['configuration']['currencySettings']['USD']['isEnabled'] = false;
+        $expected['configuration']['currencySettings']['USD']['isConfigured'] = false;
         $this->assertEquals($without($expected, []), $without($stored, []));
 
         $this->dashboard()->patchJson("{$url}/enable", ['currency' => 'USD'], $headers)->assertOk()
-            ->assertJsonPath('data.isEnabled', true);
+            ->assertJsonPath('data.isEnabled', true)
+            ->assertJsonPath('data.isConfigured', true);
         $this->assertEquals($without($original, []), $without($method->fresh()->toArray(), []));
     }
 
