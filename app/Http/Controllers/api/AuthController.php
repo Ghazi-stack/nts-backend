@@ -2843,6 +2843,10 @@ class AuthController extends Controller
                 'permissions' => $adminPermissions,
                 'isOwner'     => $isOwner,
             ]);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            // Empty or invalid email/password is a 422 validation error,
+            // not a server error.
+            throw $e;
         } catch (\Exception $e) {
             Log::error('Login failed: ' . $e->getMessage(), [
                 'exception' => $e,

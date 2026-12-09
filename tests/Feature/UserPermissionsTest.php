@@ -267,6 +267,13 @@ class UserPermissionsTest extends TestCase
         $this->assertCount(59, $this->storeUserPermissionIds($this->owner));
     }
 
+    public function test_login_with_empty_email_and_password_is_a_validation_error_not_a_500(): void
+    {
+        $this->postJson('/api/user/login', ['email' => '', 'password' => ''])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['email', 'password']);
+    }
+
     public function test_owner_login_returns_every_permission(): void
     {
         $groups = $this->postJson('/api/user/login', [
