@@ -630,16 +630,19 @@ class PaymentSettingsService
 
             if (array_key_exists('configuration', $data)) {
                 $existingCurrencySettings = $method->configuration['currencySettings'] ?? null;
-                $method->configuration = array_replace_recursive(
+                $configuration = array_replace_recursive(
                     $method->configuration ?? [],
                     array_diff_key($data['configuration'] ?? [], [
                         'currencySettings' => true,
                     ])
                 );
 
+                // Assigned whole: an indirect write to the cast attribute
+                // would throw, failing the save (display name included).
                 if (is_array($existingCurrencySettings)) {
-                    $method->configuration['currencySettings'] = $existingCurrencySettings;
+                    $configuration['currencySettings'] = $existingCurrencySettings;
                 }
+                $method->configuration = $configuration;
             }
 
             if (array_key_exists('credentials', $data)) {
@@ -735,7 +738,8 @@ class PaymentSettingsService
         string $methodCode,
         string $currency,
         array $configuration,
-        ?array $availableCountries = null
+        ?array $availableCountries = null,
+        ?string $displayName = null
     ): StorePaymentMethod {
         $currency = strtoupper(trim($currency));
         // Set inside the transaction; the eligibility check is scheduled
@@ -748,6 +752,7 @@ class PaymentSettingsService
             $currency,
             $configuration,
             $availableCountries,
+            $displayName,
             &$eligibilityCheck
         ) {
             $method = StorePaymentMethod::forStore($storeId)
@@ -757,6 +762,11 @@ class PaymentSettingsService
 
             if (!$method) {
                 throw new RuntimeException('Payment method not found for this store.');
+            }
+
+            // The display name is method-level; omitted keeps the saved one.
+            if ($displayName !== null) {
+                $method->display_name = $displayName;
             }
 
             $stored = $method->configuration ?? [];
@@ -1051,10 +1061,19 @@ class PaymentSettingsService
             $stored = $method->configuration ?? [];
             $currencySettings = $stored['currencySettings'] ?? [];
             $currencySettings = is_array($currencySettings) ? $currencySettings : [];
-            $currencySettings[$currency] = [
-                'isEnabled' => false,
-                'isConfigured' => false,
-            ];
+            if ($method->category === 'offline') {
+                // Offline methods: only this currency's isEnabled changes; its
+                // saved settings are kept for re-enabling.
+                $entry = is_array($currencySettings[$currency] ?? null)
+                    ? $currencySettings[$currency]
+                    : array_diff_key($stored, ['currencySettings' => true, 'stripeLifecycle' => true]);
+                $currencySettings[$currency] = array_merge($entry, ['isEnabled' => false]);
+            } else {
+                $currencySettings[$currency] = [
+                    'isEnabled' => false,
+                    'isConfigured' => false,
+                ];
+            }
             if ($methodCode === 'stripe') {
                 $connection = \App\Models\StoreStripeCurrencyConnection::forStore($storeId)->forCurrency($currency)->first();
                 if ($connection) {
@@ -1101,10 +1120,37 @@ class PaymentSettingsService
             }
 
             $method->is_enabled = true;
+            if ($method->category === 'offline') {
+                // Restores the currencies a store-wide disable switched off.
+                $method->configuration = $this->offlineCurrencySwitch($method->configuration, true);
+            }
             $method->save();
 
             return $method->fresh();
         });
+    }
+
+    /**
+     * An offline method's per-currency entries with isEnabled switched: off
+     * for every entry, or back on for every configured entry. Nothing else
+     * in the configuration changes.
+     */
+    private function offlineCurrencySwitch(?array $configuration, bool $enabled): ?array
+    {
+        if (!is_array($configuration['currencySettings'] ?? null)) {
+            return $configuration;
+        }
+
+        foreach ($configuration['currencySettings'] as $currency => $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $configuration['currencySettings'][$currency]['isEnabled'] = $enabled
+                ? (bool) ($entry['isConfigured'] ?? false)
+                : false;
+        }
+
+        return $configuration;
     }
 
     // public function disableMethod(
@@ -1149,7 +1195,20 @@ class PaymentSettingsService
                 );
             }
 
-            // Clear configuration for every non-Stripe payment method.
+            // Offline methods: disabling only switches them off. Their
+            // configuration, display name, countries and currencies are kept,
+            // so re-enabling restores them.
+            if ($method->category === 'offline') {
+                $method->is_enabled = false;
+                // Per-currency entries are read at checkout on their own, so
+                // they are switched off too; everything else in them is kept.
+                $method->configuration = $this->offlineCurrencySwitch($method->configuration, false);
+                $method->save();
+
+                return $method->fresh();
+            }
+
+            // Clear configuration for every other non-Stripe payment method.
             $method->configuration = null;
             $method->credentials = null;
             $method->is_configured = false;
