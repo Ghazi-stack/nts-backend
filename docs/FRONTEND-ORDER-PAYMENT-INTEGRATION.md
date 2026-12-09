@@ -2197,11 +2197,7 @@ Shared pricing rules (from `App\Services\CheckoutPricing`, `App\Services\Currenc
         "quantity": 2,
         "lineTotal": 49.98
       }
-    ],
-    "couponItemDiscount": 5,
-    "couponShippingDiscount": 0,
-    "shippingCostAfterDiscount": 9.99,
-    "freeShipping": false
+    ]
   }
 }
 ```
@@ -2212,10 +2208,9 @@ Field meaning:
 - `displayCurrency`: the currency the shopper selected. It differs from `currency` only when `isDisplayOnlyCurrency` is true. `displayCurrency.exchangeRate` is the stored rate of the selected currency (string, 6 decimals).
 - `displayAmountDecimal`, `displayShippingCost`: the charge amounts converted to the display currency (`amount × displayRate ÷ chargeRate`), rounded to the display currency's decimals. Show these when `isDisplayOnlyCurrency` is true.
 - `coupon`: `null` when no coupon was sent. `discountAmount` is the coupon's configured value (not the money discount), and `discountType` is the stored type.
-- `convertedCouponDiscount`: the coupon's money discount in the charge currency.
+- `convertedCouponDiscount`: the coupon's money discount **off the products**, in the charge currency. A shipping coupon's part is not in it: it is already taken off `shippingCost`.
 - `manualDiscount`: the draft manual discount in the charge currency (0 unless a merchant quote is loaded for the signed-in shopper).
-- `shippingCost`: in the charge currency. The shipping cost **before** the coupon (unchanged).
-- **New (display only, existing fields unchanged):** `couponItemDiscount` and `couponShippingDiscount` split `convertedCouponDiscount` (their sum) into the part off the products and the part off shipping. `shippingCostAfterDiscount` = `shippingCost` − `couponShippingDiscount` (never below 0). `freeShipping` is `true` when a valid `free_shipping` coupon is applied. All in the charge currency; 0 / `false` without a coupon. To show it like BigCommerce: the shipping line shows `shippingCostAfterDiscount` (or "Free" when `freeShipping`), and the discounts line shows `couponItemDiscount` plus `manualDiscount`. The total stays `amountDecimal`. Example, GBP 10 off shipping with shipping GBP 25.78: `couponItemDiscount` 0, `couponShippingDiscount` 10, `shippingCostAfterDiscount` 15.78.
+- `shippingCost`: in the charge currency. The shipping cost **after** a shipping coupon: a `shipping_discount` coupon is subtracted (never below 0), and a `free_shipping` coupon makes it `0`. `displayShippingCost` follows it. Show it as the shipping line; the total stays `amountDecimal`. Example: shipping GBP 25.78 with a GBP 10 shipping coupon gives `shippingCost` 15.78 and `convertedCouponDiscount` 0. (`order_calculations.shipping_cost` keeps the full quote.)
 - `matchedRate`: single-address with a quote: one rate object with snake_case keys, without the record-only keys `shipping_charge`, `handling_fee`, `show_handling_fee_separately`, `breakdown`, `decimals`, and with camelCase `shippingCharge`, `handlingFee`, `showHandlingFeeSeparately` added. Multi-address: a **list** of such objects, one per destination. Otherwise `null`.
 - `items[]`: camelCase. `basePrice` is the raw `products.price` column (a decimal string as Eloquent returns it), not necessarily the catalog price used (`ShippingPackageBuilder::catalogPrice`, which may be a sale price). `convertedPrice` is the unit price in the charge currency, and `lineTotal` is the line total in the charge currency.
 

@@ -8079,19 +8079,17 @@ class OrderController extends Controller
             $displayDecimals = app(\App\Services\CurrencyConverter::class)->decimals($displayCurrency);
             $timer->mark('record');
 
-            // Coupon discount split, for display only (charge currency):
-            // convertedCouponDiscount = couponItemDiscount + couponShippingDiscount.
-            // shippingCost and amountDecimal are unchanged.
+            // Display (charge currency): a shipping coupon is shown on the
+            // shipping line, so shippingCost is the shipping after the coupon
+            // (0 with free shipping) and convertedCouponDiscount is only the
+            // products part. amountDecimal / amount are unchanged, and
+            // order_calculations keeps the full shipping and coupon discount.
             $couponApplied          = !empty($coupon) && isset($couponResult) && !empty($couponResult['valid']);
-            $couponItemDiscount     = $couponApplied ? (float) $couponResult['itemDiscount'] : 0.0;
-            $couponShippingDiscount = $couponApplied ? (float) $couponResult['shippingDiscount'] : 0.0;
-            $roundedShippingCost    = round($shippingCost, $decimalPlaces);
-            $couponBreakdown = [
-                'couponItemDiscount'        => $couponItemDiscount,
-                'couponShippingDiscount'    => $couponShippingDiscount,
-                'shippingCostAfterDiscount' => round(max(0.0, $roundedShippingCost - $couponShippingDiscount), $decimalPlaces),
-                'freeShipping'              => $couponApplied && !empty($couponResult['freeShipping']),
-            ];
+            $couponShippingDiscount = $couponApplied ? (float) ($couponResult['shippingDiscount'] ?? 0) : 0.0;
+            $displayedShippingCost  = round(max(0.0, round($shippingCost, $decimalPlaces) - $couponShippingDiscount), $decimalPlaces);
+            $displayedCouponDiscount = $couponApplied
+                ? round(max(0.0, (float) ($convertedCouponDiscount ?? 0) - $couponShippingDiscount), $decimalPlaces)
+                : ($convertedCouponDiscount ?? 0);
 
             return response()->json([
                 'status' => true,
@@ -8102,17 +8100,17 @@ class OrderController extends Controller
                     'displayCurrency'         => $displayCurrencyData,
                     'isDisplayOnlyCurrency'   => $isDisplayOnlyCurrency,
                     'displayAmountDecimal'    => round(round($calculatedTotal, $decimalPlaces) * $displayRatio, $displayDecimals),
-                    'displayShippingCost'     => round(round($shippingCost, $decimalPlaces) * $displayRatio, $displayDecimals),
+                    'displayShippingCost'     => round($displayedShippingCost * $displayRatio, $displayDecimals),
                     'coupon'                  => $couponData,
                     'manualDiscount'          => $manualDiscount,
-                    'convertedCouponDiscount' => $convertedCouponDiscount ?? 0,
-                    'shippingCost'            => round($shippingCost, $decimalPlaces),
+                    'convertedCouponDiscount' => $displayedCouponDiscount,
+                    'shippingCost'            => $displayedShippingCost,
                     // Established response shape; the full rate is kept in order_calculations.
                     'matchedRate'             => \App\Services\FedEx\ShippingRateService::responseRate($matchedRate),
                     'items'                   => $items,
                     // Whether orderId led to an order_calculations row.
                     'calculationRecorded'     => $calculationRecorded,
-                ] + $couponBreakdown + $dashboardSession,
+                ] + $dashboardSession,
             ])->header('Server-Timing', $timer->header());
         } catch (\Illuminate\Validation\ValidationException $e) {
             // Invalid input (unknown product, bad quantity, missing currency)
