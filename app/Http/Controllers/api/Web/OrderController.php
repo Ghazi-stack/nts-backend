@@ -5385,13 +5385,11 @@ class OrderController extends Controller
                 }
 
                 if (!empty($coupon)) {
-                    // Location limit: every destination must be allowed.
+                    // Location and shipping-method limits: every destination
+                    // must be allowed (its server-resolved address and method).
                     foreach ($validated['destinations'] as $dest) {
-                        $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $couponLines, $couponContext + [
+                        $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $couponLines, $couponContext + $this->couponDestinationContext($dest) + [
                             'shippingCost' => $multiShipping,
-                            'countryCode'  => \App\Services\CouponDiscountCalculator::countryCode($dest['country'] ?? null),
-                            'state'        => $dest['state'] ?? null,
-                            'postalCode'   => $dest['zip'] ?? null,
                         ]);
                         if (!$couponResult['valid']) {
                             return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
@@ -7279,6 +7277,25 @@ class OrderController extends Controller
      * discount. An invalid coupon adds nothing here; the order's own coupon
      * validation still rejects it afterwards.
      */
+    /**
+     * Coupon location / shipping-method context of one multi-address
+     * destination: its server-resolved address (destination.country_code)
+     * and method (methodId) after resolveMultiDestinationQuotes, else the
+     * row's own country / state / zip.
+     */
+    private function couponDestinationContext(array $dest): array
+    {
+        $to = is_array($dest['destination'] ?? null) ? $dest['destination'] : [];
+
+        return [
+            'countryCode'      => \App\Services\CouponDiscountCalculator::countryCode($to['country_code'] ?? $to['countryCode'] ?? null)
+                ?? \App\Services\CouponDiscountCalculator::countryCode($dest['countryCode'] ?? $dest['country'] ?? null),
+            'state'            => ($to['state'] ?? null) ?: ($dest['state'] ?? null),
+            'postalCode'       => ($to['postal_code'] ?? $to['postalCode'] ?? null) ?: ($dest['zip'] ?? null),
+            'shippingMethodId' => $dest['methodId'] ?? $dest['method_id'] ?? null,
+        ];
+    }
+
     private function shippingMerchandiseDiscount($coupon, array $couponLines, array $context, float $exchangeRate, float $manualDiscountBase): float
     {
         $discount = max(0.0, $manualDiscountBase);
@@ -7888,19 +7905,21 @@ class OrderController extends Controller
 
                 $convertedCouponDiscount = 0;
                 if ($coupon) {
-                    $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($items), [
-                        'shippingCost'   => array_sum(array_map(fn($d) => (float) ($d['shippingCost'] ?? 0), $validated['destinations'])),
-                        'exchangeRate'   => $exchangeRate,
-                        'currencyCode'   => $currency->code,
-                        'decimals'       => $decimalPlaces,
-                        'manualDiscount' => $manualDiscount,
-                        'userId'         => $couponUser?->id,
-                        'email'          => $couponUser?->email,
-                        'countryCode'    => \App\Services\CouponDiscountCalculator::countryCode($validated['destinations'][0]['country'] ?? null),
-                        'state'          => $validated['destinations'][0]['state'] ?? null,
-                    ]);
-                    if (!$couponResult['valid']) {
-                        return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
+                    // Location and shipping-method limits: every destination
+                    // must be allowed (its server-resolved address and method).
+                    foreach ($validated['destinations'] as $dest) {
+                        $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($items), $this->couponDestinationContext($dest) + [
+                            'shippingCost'   => array_sum(array_map(fn($d) => (float) ($d['shippingCost'] ?? 0), $validated['destinations'])),
+                            'exchangeRate'   => $exchangeRate,
+                            'currencyCode'   => $currency->code,
+                            'decimals'       => $decimalPlaces,
+                            'manualDiscount' => $manualDiscount,
+                            'userId'         => $couponUser?->id,
+                            'email'          => $couponUser?->email,
+                        ]);
+                        if (!$couponResult['valid']) {
+                            return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
+                        }
                     }
                     $convertedCouponDiscount = $couponResult['discount'];
                 }
