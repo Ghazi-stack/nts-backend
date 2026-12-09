@@ -10,7 +10,7 @@ This guide tests the dashboard manual discount workflow end to end:
 
 The importable collection is `docs/postman/MANUAL-DISCOUNT-API.postman_collection.json`. It runs the same requests in the same order.
 
-The contract has three fields: `type`, `manualDiscount` and `sessionToken`. There is no `action` field.
+Dashboard calculations use their own endpoint, `POST {{baseUrl}}/dashboard/orders/order-calculate` (the storefront `web/orders/order-calculate` has no dashboard mode and ignores `type`). The contract has two fields: `manualDiscount` and `sessionToken` (plus `orderId` for an existing draft). There is no `action` field. The endpoint also accepts staff-set item prices, `products[].price`.
 
 ## How the examples were produced
 
@@ -86,7 +86,7 @@ No other header is required. `Idempotency-Key` is not used by these endpoints.
 
 | Endpoint | Store owner | Staff member needs |
 |---|---|---|
-| `POST /web/orders/order-calculate` with `"type": "dashboard"` | allowed | membership of the store + `add_order` |
+| `POST /dashboard/orders/order-calculate` | allowed | membership of the store + `add_order` |
 | `POST /dashboard/orders/existing-customer`, `/new-customer` | allowed | membership + `add_order` |
 | `GET /dashboard/orders/get-draft-order` | allowed | membership + `all_orders` |
 
@@ -96,13 +96,12 @@ Accounts with `userRole` 2 (customers) are always refused.
 
 ## B. Start a dashboard discount session
 
-`POST {{baseUrl}}/web/orders/order-calculate`
+`POST {{baseUrl}}/dashboard/orders/order-calculate`
 
 Rule: send `manualDiscount` **without** `sessionToken` to start a session.
 
 ```json
 {
-  "type": "dashboard",
   "manualDiscount": 51.42,
   "isMultiAddress": false,
   "selectedCurrency": { "id": {{currencyId}} },
@@ -116,7 +115,6 @@ Rule: send `manualDiscount` **without** `sessionToken` to start a session.
 
 | Field | Rule | Meaning |
 |---|---|---|
-| `type` | `"dashboard"` | Dashboard mode: staff token checked on every request |
 | `manualDiscount` | numeric ≥ 0 | The discount, in the selected currency. Here it starts a session |
 | `sessionToken` | absent | No session yet, so the server creates one |
 | `isMultiAddress` | boolean, required | `false` for one address (multi-address uses `destinations[]`, as on the storefront) |
@@ -179,7 +177,6 @@ Rule: send `sessionToken` **without** `manualDiscount` for an ordinary recalcula
 
 ```json
 {
-  "type": "dashboard",
   "sessionToken": "{{sessionTokenA}}",
   "isMultiAddress": false,
   "selectedCurrency": { "id": {{currencyId}} },
@@ -213,7 +210,6 @@ Rule: `sessionToken` **and** `manualDiscount` together are an explicit update.
 
 ```json
 {
-  "type": "dashboard",
   "sessionToken": "{{sessionTokenA}}",
   "manualDiscount": 60.00,
   "isMultiAddress": false,
@@ -388,7 +384,6 @@ The draft context is `orderId` (the draft's `id`). No session is needed, and non
 
 ```json
 {
-  "type": "dashboard",
   "orderId": "{{draftIdA}}",
   "isMultiAddress": false,
   "selectedCurrency": { "id": {{currencyId}} },
@@ -429,25 +424,25 @@ Each session is a separate row with its own random token. Every lookup requires 
 
 ## J. Security testing
 
-All requests are `POST {{baseUrl}}/web/orders/order-calculate` with the cart fields of section B, unless noted.
+All requests are `POST {{baseUrl}}/dashboard/orders/order-calculate` with the cart fields of section B, unless noted. Missing or invalid logins may be rejected by the route middleware (`auth:sanctum`, `tenant.dashboard`, `permission:add_order`) with its own 401/403 message before the staff check runs.
 
 | Case | Change from section B | Expected (captured) |
 |---|---|---|
-| Missing authentication | no `Authorization` header | `401 {"status":false,"message":"Dashboard authentication is required."}` |
+| Missing authentication | no `Authorization` header | `401` (or the middleware's 401/403) |
 | Invalid staff token | `Authorization: Bearer 999\|invalid` | `401` same message |
 | Expired or revoked staff token | an expired / logged-out token | `401` same message (covered by automated tests) |
 | Missing `add_order` | `Bearer {{viewerToken}}` | `403 {"status":false,"message":"You do not have permission to create orders in this store."}` |
-| No mode field | `{"type":"dashboard", …cart}` without `manualDiscount`, `sessionToken` or `orderId` | `422 {"status":false,"message":"sessionToken, manualDiscount or orderId is required.","errors":{"sessionToken":["sessionToken, manualDiscount or orderId is required."]}}` |
+| No mode field | `{…cart}` without `manualDiscount`, `sessionToken` or `orderId` | `422 {"status":false,"message":"sessionToken, manualDiscount or orderId is required.","errors":{"sessionToken":["sessionToken, manualDiscount or orderId is required."]}}` |
 | Negative discount | `"manualDiscount": -5` | `422 {"status":false,"message":"The manualDiscount must be 0 or more.","errors":{"manualDiscount":[…]}}` |
 | Invalid session token | `"sessionToken": "aaaa…(64)"` | `404 {"status":false,"message":"Manual discount session not found."}` |
 | Another staff member's session | `Bearer {{colleagueToken}}`, `"sessionToken": "{{sessionTokenA}}"` (with or without `manualDiscount`) | `404` same message; the saved amount is unchanged |
 | Another store's session | the same token with another store's `X-Store-Hash` | `404` same message when you are staff (`add_order`) of that store too; otherwise `403` first (automated test) |
 | Expired session | a session not used for 12 h | `410 {"status":false,"message":"The manual discount session has expired. Start a new one."}` |
-| Frontend manipulating `manualDiscount` on recalculation | storefront request (no `type`) with `"manualDiscount": 50` | `200`, `manualDiscount 0`: ignored (captured) |
+| Frontend manipulating `manualDiscount` on recalculation | storefront request (`web/orders/order-calculate`) with `"manualDiscount": 50` | `200`, `manualDiscount 0`: ignored (captured) |
 | Draft recalculation with `manualDiscount` | section H plus `"manualDiscount": 999` | `200`, the draft's saved discount (captured: 60) |
 | Draft save with `manualDiscount` | section E plus `"manualDiscount": 999` | ignored; the session amount is saved (automated test) |
-| Storefront using `type: dashboard` (no token) | `"type": "dashboard"` without `Authorization` | `401 Dashboard authentication is required.` |
-| Storefront using `type: dashboard` (customer token) | `Bearer {{shopperToken}}` | `401 Dashboard authentication is required.` (captured) |
+| Storefront sending `type: dashboard` | `web/orders/order-calculate` with `"type": "dashboard"`, with or without a token | `200`, storefront total: `type` and `manualDiscount` ignored, no session |
+| Customer token on the dashboard endpoint | `Bearer {{shopperToken}}` | `401`/`403` |
 
 For the draft save endpoints:
 - an unknown session, or another staff member's session, returns `422 {"status":false,"message":"Manual discount session not found."}`;

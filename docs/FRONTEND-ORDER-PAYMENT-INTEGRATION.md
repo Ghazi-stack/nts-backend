@@ -316,8 +316,9 @@ sequenceDiagram
   API-->>B: 200 {order_number} (draft converted in place)
 ```
 - The draft is chosen **only** by the server-side cart context. No draft id, quote token or discount goes in `order-calculate`/`place-order`.
+- **Staff-set item prices in a draft** (dashboard "Manually set the price", saved in `order_cart_item_products`): while the shopper's draft is the current cart context, the storefront `order-calculate` and `place-order` price those products at the draft price (converted from the draft's currency to the checkout currency, like its manual discount); the order items keep that price. Other products use the catalog price. A `price` sent by the storefront is never read.
 - The draft's manual discount is applied by the server. The browser's `manualDiscount` is ignored.
-- **Dashboard order creation (staff):** the dashboard uses the same `POST /api/web/orders/order-calculate` with `"type": "dashboard"` and its dashboard Bearer token. Before the draft exists, the manual discount lives in a server-side **manual discount session** (`manualDiscount` starts it, `sessionToken` recalculates with it, both together update it); an existing draft is recalculated with `orderId`. See "Dashboard mode" under `POST /orders/order-calculate`.
+- **Dashboard order creation (staff):** the dashboard uses its own `POST /api/dashboard/orders/order-calculate` with its dashboard Bearer token (same calculation as the storefront endpoint; `web/orders/order-calculate` has no dashboard mode). Before the draft exists, the manual discount lives in a server-side **manual discount session** (`manualDiscount` starts it, `sessionToken` recalculates with it, both together update it); an existing draft is recalculated with `orderId`. It also accepts staff-set item prices (`products[].price`, "Customize > Manually set the price"). See "Dashboard endpoint" under `POST /orders/order-calculate`.
 - `order-calculate` quotes only the selected shipping method and FedEx service, and returns a `Server-Timing` header with per-stage durations (shown in the browser's network panel).
 - `DELETE /api/web/orders/draft-orders/{id}` lets the shopper discard a draft (§8.3).
 - Errors: 401 `Current draft context is invalid or expired.`, 403 `Draft context does not belong to the authenticated user.`, 404 `Draft order not found.` / `Draft cart is empty.` (the context is reset to the normal cart; reload it).
@@ -2139,9 +2140,9 @@ Shared pricing rules (from `App\Services\CheckoutPricing`, `App\Services\Currenc
 | `coupon.couponCode` | string | required with `coupon` | |
 | `shippingCost` | numeric | no | Not used as the fee. If it is non-zero and no method/destination is sent, the request fails with 422. |
 | `discountAmount` | numeric | no | Validated, **ignored**. |
-| `manualDiscount` | numeric | no | Validated, **ignored** on the storefront. Dashboard mode: starts a session (without `sessionToken`) or updates it (with `sessionToken`); ≥ 0, in the selected currency. Ignored with `orderId`. |
-| `type` | string | no | `"dashboard"` selects dashboard mode (staff Bearer token required). Absent or anything else: storefront mode, unchanged. |
-| `sessionToken` | string ≤ 128 | no | Dashboard mode only: the manual discount session token returned when the session started. |
+| `manualDiscount` | numeric | no | Validated, **ignored** on the storefront. Dashboard endpoint only: starts a session (without `sessionToken`) or updates it (with `sessionToken`); ≥ 0, in the selected currency. Ignored with `orderId`. |
+| `type` | string | no | Accepted and **ignored**. `web/orders/order-calculate` is always storefront; dashboard order creation uses `POST /api/dashboard/orders/order-calculate`. |
+| `sessionToken` | string ≤ 128 | no | Dashboard endpoint only: the manual discount session token returned when the session started. |
 | `orderId` | string of 1–20 digits | no | Regex `^\d{1,20}$`. A draft's internal id or a placed order's number (leading zeros kept, e.g. "0004"). A calculation row is written only when the order belongs to the **signed-in caller** in this store; otherwise it is ignored (`data.calculationRecorded: false`). |
 
 **Shipping rules (single address):**
@@ -2243,11 +2244,34 @@ Field meaning:
   - Do not compute totals client-side for payment. The server ignores client prices, shipping fees, discounts and exchange rates.
   - For a display-only currency, show `displayAmountDecimal` / `displayShippingCost` in `displayCurrency`, and tell the shopper that the charge happens in `currency`.
   - Send `orderId` only if you need a calculation record for the signed-in shopper's own draft. It is not needed for normal checkout. `data.calculationRecorded` says whether a row was written.
-**Dashboard mode (`"type": "dashboard"`): manual discount sessions**
+**Dashboard endpoint: `POST /api/dashboard/orders/order-calculate` (custom item prices)**
 
-Used by dashboard order creation (existing-customer and new-customer drafts). The storefront never sends `type`. A step-by-step Postman guide is in `docs/MANUAL-DISCOUNT-API-TESTING.md`.
+A separate endpoint for dashboard order creation, next to `orders/existing-customer` and `orders/new-customer` (middleware `store.hash`, `tenant.dashboard`, `permission:add_order`). `POST /api/web/orders/order-calculate` is storefront only: it never reads an item price and has no dashboard mode (`type` is ignored).
 
-- **Authentication on every request.** `Authorization: Bearer <dashboard login token>` (the `token` from `POST /api/auth/login`, the same one `/api/dashboard/*` uses) and `X-Store-Hash`. The token is checked against the central database: it must exist (not revoked), not be expired, belong to a dashboard user (not a customer account), and that user must own the store or be a member with the `add_order` permission in it. No or invalid token → **401** `Dashboard authentication is required.`; no store access or no `add_order` → **403** `You do not have permission to create orders in this store.` `type: "dashboard"` never falls back to storefront mode.
+- Same calculation, request body and response as `web/orders/order-calculate`, plus the dashboard parts below; `type` is not needed. Sessions (`manualDiscount` / `sessionToken`), `orderId`, coupon, shipping, currency and multi-address all work the same.
+- **Extra: `products[].price`** (and `destinations[].products[].price`): optional, numeric ≥ 0. The unit price staff set in "Customize > Manually set the price for this item", in the charge currency (the same value sent as `products[].price` to `existing-customer` / `new-customer`). The line is priced at it (rounded to the currency's decimals); the coupon applies to it. A line without `price` uses the catalog price. The product's own price is not changed.
+- The response shape is unchanged: `items[].convertedPrice` is the custom price and `items[].lineTotal` = price × quantity (`basePrice` stays the catalog price).
+- Shipping quotes still use the catalog prices (as `existing-customer` / `new-customer` do), so a price-based free-shipping minimum is not affected by a custom price.
+- Send the same `products` (with the same `price`) to `existing-customer` / `new-customer` together with `data.amount`. The order items, order list, order detail, invoice and order email then show the custom price.
+
+```json
+POST /api/dashboard/orders/order-calculate
+Authorization: Bearer 12|dashboard-token…
+X-Store-Hash: store-abcdefghijkl
+
+{ "manualDiscount": 10,
+  "isMultiAddress": false, "selectedCurrency": { "id": 1 },
+  "method_id": 41, "service_type": "flat_rate",
+  "destination": { "country_code": "US", "state": "CA", "postal_code": "90001" },
+  "products": [ { "product_id": 94612, "quantity": 2, "price": 20 } ] }
+```
+→ `data.amount` 4250 (2 × 20.00 + 12.50 shipping − 10.00), `data.items[0].convertedPrice` 20.
+
+**Dashboard endpoint: manual discount sessions**
+
+Used by dashboard order creation (existing-customer and new-customer drafts). Only on `POST /api/dashboard/orders/order-calculate`. A step-by-step Postman guide is in `docs/MANUAL-DISCOUNT-API-TESTING.md`.
+
+- **Authentication on every request.** `Authorization: Bearer <dashboard login token>` (the `token` from `POST /api/auth/login`, the same one `/api/dashboard/*` uses) and `X-Store-Hash`. The token is checked against the central database: it must exist (not revoked), not be expired, belong to a dashboard user (not a customer account), and that user must own the store or be a member with the `add_order` permission in it. No or invalid token → **401** `Dashboard authentication is required.`; no store access or no `add_order` → **403** `You do not have permission to create orders in this store.` The dashboard endpoint never falls back to storefront mode.
 - **A session** holds one draft workflow's manual discount on the server (tenant table `pending_manual_discounts`). Its token is generated by the server (64 hex characters), returned **once**, and stored only as a hash. It belongs to that staff member and store: anyone else's token, or another store's, is "not found". One staff member may keep several sessions open at once (several tabs or drafts); each is independent. A session expires 12 hours after its last successful use (`DASHBOARD_MANUAL_DISCOUNT_SESSION_MINUTES`).
 - **The mode follows from the fields sent.** There is no other selector:
 
@@ -2265,11 +2289,11 @@ Used by dashboard order creation (existing-customer and new-customer drafts). Th
 
 Start (staff opens "create order" and enters a 10.00 discount):
 ```json
-POST /api/web/orders/order-calculate
+POST /api/dashboard/orders/order-calculate
 Authorization: Bearer 12|dashboard-token…
 X-Store-Hash: store-abcdefghijkl
 
-{ "type": "dashboard", "manualDiscount": 10,
+{ "manualDiscount": 10,
   "isMultiAddress": false, "selectedCurrency": { "id": 1 },
   "method_id": 41, "service_type": "flat_rate",
   "destination": { "country_code": "US", "state": "CA", "postal_code": "90001" },
@@ -2281,9 +2305,9 @@ X-Store-Hash: store-abcdefghijkl
             "calculationRecorded": false,
             "sessionToken": "9f0c…64 hex…e1", "sessionExpiresAt": "2026-12-08T22:15:03+00:00" } }
 ```
-- Recalculate (cart, coupon, currency or shipping changed): `{ "type": "dashboard", "sessionToken": "9f0c…e1", …cart fields… }` → `data.manualDiscount` = the saved discount in the selected currency.
-- Change the discount: `{ "type": "dashboard", "sessionToken": "9f0c…e1", "manualDiscount": 7.25, …cart fields… }`.
-- Existing draft: `{ "type": "dashboard", "orderId": "3021", …cart fields… }` (the draft's `id`). No session is needed; the draft's saved discount is used.
+- Recalculate (cart, coupon, currency or shipping changed): `{ "sessionToken": "9f0c…e1", …cart fields… }` → `data.manualDiscount` = the saved discount in the selected currency.
+- Change the discount: `{ "sessionToken": "9f0c…e1", "manualDiscount": 7.25, …cart fields… }`.
+- Existing draft: `{ "orderId": "3021", …cart fields… }` (the draft's `id`). No session is needed; the draft's saved discount is used.
 
 Dashboard-mode errors (in addition to the table above):
 

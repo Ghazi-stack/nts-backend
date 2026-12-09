@@ -15,11 +15,12 @@ use Mockery;
 use Tests\Support\MysqlIntegrationTestCase;
 
 /**
- * POST /api/web/orders/order-calculate on MySQL, through its real routes and
- * middleware, with real Sanctum tokens:
+ * POST /api/web/orders/order-calculate (storefront) and
+ * POST /api/dashboard/orders/order-calculate (dashboard) on MySQL, through
+ * their real routes and middleware, with real Sanctum tokens:
  *  - storefront requests calculate as before and ignore a client
- *    manualDiscount (ECOMAPI-05);
- *  - "type": "dashboard" requests need a valid dashboard (central) login with
+ *    manualDiscount (ECOMAPI-05) and "type": "dashboard";
+ *  - dashboard requests need a valid dashboard (central) login with
  *    store access and add_order, on every request;
  *  - a manual discount session (manualDiscount starts it, sessionToken
  *    recalculates with it, both update it) keeps one draft workflow's
@@ -168,7 +169,21 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
             'customer account' => $customerAccount->createToken('auth_token', ['*'], now()->addDay())->plainTextToken,
         ] as $case => $token) {
             $response = $this->dashboardCalculate(['manualDiscount' => 10], $token);
-            $this->assertSame(401, $response->status(), $case . ': ' . $response->getContent());
+            // Rejected by the route middleware or by the staff check.
+            $this->assertContains($response->status(), [401, 403], $case . ': ' . $response->getContent());
+        }
+        $this->assertSame(0, DB::table('pending_manual_discounts')->count());
+    }
+
+    /** The storefront endpoint has no dashboard mode: "type": "dashboard" changes nothing there. */
+    public function test_the_storefront_endpoint_ignores_type_dashboard(): void
+    {
+        foreach ([null, $this->staffToken()] as $token) {
+            $response = $this->calculate(['type' => 'dashboard', 'manualDiscount' => 10], $token);
+            $response->assertOk();
+            $this->assertSame(8811, $response->json('data.amount'));
+            $this->assertEquals(0.0, $response->json('data.manualDiscount'));
+            $this->assertArrayNotHasKey('sessionToken', $response->json('data'));
         }
         $this->assertSame(0, DB::table('pending_manual_discounts')->count());
     }
@@ -413,6 +428,68 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
             $this->draftPayload(['customerId' => $this->customerId, 'sessionToken' => $session]), $token);
         $this->assertSame(422, $retry->status(), $retry->getContent());
         $this->assertSame(2, DB::table('orders')->where('is_draft', 1)->count()); // the fixture draft + this one
+    }
+
+    /**
+     * Dashboard "Customize > Manually set the price": the dashboard
+     * order-calculate prices the line at the staff price, and the placed
+     * order keeps that price. web/orders/order-calculate never reads a price.
+     */
+    public function test_a_dashboard_custom_item_price_is_calculated_and_stored(): void
+    {
+        $customLines = [['product_id' => self::LAMP, 'quantity' => 2, 'price' => 20]];
+        $token = $this->staffToken();
+        $this->shopperToken();
+
+        // Storefront endpoint: catalog price only (75.61 + 12.50), even with a staff token and "type": "dashboard" (2 x 75.61 + 12.50).
+        $this->assertSame(8811, $this->calculate(['products' => [['product_id' => self::LAMP, 'quantity' => 1, 'price' => 1]]])->json('data.amount'));
+        $this->assertSame(16372, $this->calculate(['type' => 'dashboard', 'manualDiscount' => 10, 'products' => $customLines], $token)->json('data.amount'));
+
+        $calculated = $this->dashboardCalculate(['manualDiscount' => 10, 'products' => $customLines], $token);
+        $calculated->assertOk();
+        // 2 x 20.00 + 12.50 - 10.00
+        $this->assertSame(4250, $calculated->json('data.amount'));
+        $this->assertEquals(20.0, $calculated->json('data.items.0.convertedPrice'));
+        $this->assertEquals(40.0, $calculated->json('data.items.0.lineTotal'));
+
+        $created = $this->dashboard('POST', '/api/dashboard/orders/existing-customer', $this->draftPayload([
+            'customerId' => $this->customerId,
+            'sessionToken' => $calculated->json('data.sessionToken'),
+            'amount' => 4250,
+            'products' => $customLines,
+        ]), $token);
+        $this->assertSame(200, $created->status(), $created->getContent());
+
+        $draft = $this->latestDraft();
+        $this->assertEquals(42.5, (float) $draft->total_amount);
+        $this->assertEquals(20.0, (float) DB::table('order_items')->where('order_id', $draft->id)->value('price'));
+        $this->assertEquals(20.0, (float) DB::table('order_cart_item_products')->where('order_id', $draft->id)->value('price'));
+
+        // The customer opens the draft link: the storefront prices the line at
+        // the draft's saved staff price (never a price the shopper sends).
+        $shopperToken = $this->shopperToken();
+        $quoteToken = substr((string) $draft->isdrafturl, strpos((string) $draft->isdrafturl, 'quoteToken=') + strlen('quoteToken='));
+        $this->app['auth']->forgetGuards();
+        $loaded = $this->postJson('/api/web/cart/load-saved-quote', ['quoteToken' => $quoteToken],
+            ['X-Store-Hash' => self::STORE_HASH, 'Authorization' => 'Bearer ' . $shopperToken]);
+        $this->assertSame(200, $loaded->status(), $loaded->getContent());
+
+        $shopperLines = [['product_id' => self::LAMP, 'quantity' => 2, 'price' => 999]];
+        $data = $this->calculate(['products' => $shopperLines], $shopperToken)->json('data');
+        // 2 x 20.00 + 12.50 - 10.00 (the draft's discount)
+        $this->assertSame(4250, $data['amount']);
+        $this->assertEquals(20.0, $data['items'][0]['convertedPrice']);
+
+        // Another currency: the draft's USD price converted (20.00 x 0.9), like its discount (9.00).
+        $data = $this->calculate([
+            'products' => $shopperLines,
+            'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '0.9'],
+        ], $shopperToken)->json('data');
+        $this->assertEquals(18.0, $data['items'][0]['convertedPrice']);
+        $this->assertEquals(9.0, $data['manualDiscount']);
+
+        // A shopper without that draft gets the catalog price.
+        $this->assertSame(16372, $this->calculate(['products' => $shopperLines])->json('data.amount'));
     }
 
     /** New customer: the same, in the session's currency. */
@@ -704,10 +781,10 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         return $user->createToken('auth_token', ['*'], now()->addDay())->plainTextToken;
     }
 
-    /** order-calculate as the dashboard calls it. */
+    /** The dashboard order-calculate endpoint (its own route and middleware). */
     private function dashboardCalculate(array $extra, ?string $token)
     {
-        return $this->calculate(['type' => 'dashboard'] + $extra, $token);
+        return $this->dashboard('POST', '/api/dashboard/orders/order-calculate', $this->payload($extra), $token);
     }
 
     /** Starts a session (manualDiscount without sessionToken): its token. */

@@ -420,6 +420,9 @@ Route::prefix('dashboard')->middleware([
 
         Route::post('/existing-customer', 'storeFromDashboard');
         Route::post('/new-customer', 'storeNewCustomerOrder');
+        // Dashboard order-calculate: as web/orders/order-calculate with
+        // "type": "dashboard", plus staff-set item prices (products.*.price).
+        Route::post('/order-calculate', 'calculateDashboardOrder');
     });
 
     // Orders — Search

@@ -57,6 +57,65 @@ class CheckoutPricing
         ];
     }
 
+    /**
+     * A line at a staff-set unit price (dashboard "Manually set the price"),
+     * already in $currency. Same shape as line(); unitPrice is the custom price.
+     */
+    public function customLine(float $customPrice, int $quantity, Currency $currency): array
+    {
+        $unitPrice = round(max(0.0, $customPrice), $this->decimals($currency));
+        $lineTotal = BigDecimal::of((string) $unitPrice)->multipliedBy($quantity)
+            ->toScale($this->decimals($currency), RoundingMode::HALF_UP);
+
+        return [
+            'unitPrice'      => $unitPrice,
+            'convertedPrice' => $unitPrice,
+            'lineTotal'      => (float) (string) $lineTotal,
+        ];
+    }
+
+    /**
+     * A draft's staff-set unit prices (dashboard "Manually set the price",
+     * order_cart_item_products), keyed by product id, in the draft's own
+     * currency; the latest row per product. Empty without a draft.
+     *
+     * @return array<int, float>
+     */
+    public function draftItemPrices(?Order $draft): array
+    {
+        if (!$draft) {
+            return [];
+        }
+
+        $prices = [];
+        $rows = \App\Models\OrderCartItemProduct::query()
+            ->where('order_id', $draft->id)
+            ->orderBy('id')
+            ->get(['product_id', 'price']);
+        foreach ($rows as $row) {
+            $prices[(int) $row->product_id] = (float) $row->price;
+        }
+
+        return $prices;
+    }
+
+    /**
+     * A line at a draft's staff-set unit price, converted from the draft's
+     * currency to the charge currency the same way as its manual discount.
+     */
+    public function draftLine(float $draftPrice, Order $draft, int $quantity, Currency $currency): array
+    {
+        $charge = $this->savedManualDiscount(
+            $draftPrice,
+            $draft->currency_code,
+            (float) ($draft->exchange_rate ?? 0),
+            $draft->store_id,
+            $currency
+        )['charge'];
+
+        return $this->customLine($charge, $quantity, $currency);
+    }
+
     /** Sum of amounts, exact, rounded to the currency's decimals. */
     public function sum(array $amounts, Currency $currency): float
     {

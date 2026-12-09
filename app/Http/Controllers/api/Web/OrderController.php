@@ -5181,16 +5181,24 @@ class OrderController extends Controller
                 }
             }
 
-            $resolvePrice = function (int $productId, $fallbackPrice) use ($existingDraft) {
-                if ($existingDraft) {
-                    $row = \App\Models\OrderCartItemProduct::query()
-                        ->where('order_id', $existingDraft->id)
-                        ->where('product_id', $productId)
-                        ->latest('id')
-                        ->first();
-                    if ($row) return (float) $row->price;
+            // The draft's staff-set unit prices (dashboard "Manually set the
+            // price"), saved in the draft's currency; converted to the charge
+            // currency like its manual discount. Never read from the request.
+            $draftPrices = $pricing->draftItemPrices($existingDraft);
+            $draftLine = function (Product $product, int $quantity) use ($pricing, $currency, $existingDraft, $draftPrices): ?array {
+                if (!$existingDraft || !array_key_exists((int) $product->id, $draftPrices)) {
+                    return null;
                 }
-                return (float) $fallbackPrice;
+
+                return $pricing->draftLine($draftPrices[(int) $product->id], $existingDraft, $quantity, $currency);
+            };
+            // Order item unit price in the charge currency: the draft price, else the catalog price.
+            $resolvePrice = function (Product $product) use ($draftLine, $exchangeRate, $decimalPlaces): float {
+                $line = $draftLine($product, 1);
+
+                return $line !== null
+                    ? (float) $line['convertedPrice']
+                    : round(\App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product) * $exchangeRate, $decimalPlaces);
             };
 
             // ===== COUPON FETCH =====
@@ -5280,7 +5288,7 @@ class OrderController extends Controller
                     if (!$product) {
                         return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
                     }
-                    $line = $pricing->line($product, (int) $item['quantity'], $currency);
+                    $line = $draftLine($product, (int) $item['quantity']) ?? $pricing->line($product, (int) $item['quantity'], $currency);
                     $calculatedTotal += $line['lineTotal'];
                     $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $line['convertedPrice']];
                     $calculationItems[] = ['productId' => $product->id, 'name' => $product->name, 'sku' => $product->sku, 'basePrice' => $product->price, 'convertedPrice' => $line['convertedPrice'], 'quantity' => $item['quantity'], 'lineTotal' => $line['lineTotal']];
@@ -5372,7 +5380,7 @@ class OrderController extends Controller
                         if (!$product) {
                             return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
                         }
-                        $line = $pricing->line($product, (int) $item['quantity'], $currency);
+                        $line = $draftLine($product, (int) $item['quantity']) ?? $pricing->line($product, (int) $item['quantity'], $currency);
                         $calculatedTotal += $line['lineTotal'];
                         $destinationGross[$destIndexForGross] += (float) $line['lineTotal'];
                         $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $line['convertedPrice']];
@@ -5763,7 +5771,7 @@ class OrderController extends Controller
                             'store_id'   => $storeId,
                             'product_id' => $product->id,
                             'quantity'   => $item['quantity'],
-                            'price'      => round($resolvePrice($product->id, \App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product)) * $exchangeRate, $decimalPlaces),
+                            'price'      => $resolvePrice($product),
                         ]);
                         if (!$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
                             // The finally block rolls the checkout transaction back.
@@ -5853,7 +5861,7 @@ class OrderController extends Controller
                                 'store_id'   => $storeId,
                                 'product_id' => $product->id,
                                 'quantity'   => $item['quantity'],
-                                'price'      => round($resolvePrice($product->id, \App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product)) * $exchangeRate, $decimalPlaces),
+                                'price'      => $resolvePrice($product),
                             ]);
                             if (!$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
                                 // The finally block rolls the checkout transaction back.
@@ -7410,15 +7418,26 @@ class OrderController extends Controller
    }
 
    /**
-    * POST /api/web/orders/order-calculate: the authoritative total.
-    *
-    * Storefront (no "type"): a client manualDiscount is ignored (ECOMAPI-05);
-    * only the signed-in shopper's current draft (cart context) supplies one.
-    *
-    * Dashboard order creation ("type": "dashboard"): the Bearer token must be
-    * a valid dashboard (central) login of the store owner or of a member with
-    * add_order (DashboardStaffAuthorizer), checked on every request; anything
-    * else is 401/403. The manual discount then comes from the server:
+    * POST /api/web/orders/order-calculate: the authoritative storefront total.
+    * A client manualDiscount is ignored (ECOMAPI-05); only the signed-in
+    * shopper's current draft (cart context) supplies one. "type" is accepted
+    * and ignored: dashboard order creation has its own endpoint,
+    * calculateDashboardOrder().
+    */
+   public function calculate(Request $request)
+    {
+        return $this->calculateOrder($request, false);
+    }
+
+    /**
+     * POST /api/dashboard/orders/order-calculate: the total for dashboard order
+     * creation. The same calculation as the storefront endpoint (calculateOrder),
+     * plus the dashboard parts below.
+     *
+     * The Bearer token must be a valid dashboard (central) login of the store
+     * owner or of a member with add_order (DashboardStaffAuthorizer), checked
+     * on every request; anything else is 401/403. The manual discount then
+     * comes from the server:
     *  - "orderId": an existing draft of this store (its saved discount; a
     *    manualDiscount or sessionToken in the request is ignored);
     *  - "manualDiscount" without "sessionToken": starts a session
@@ -7432,8 +7451,22 @@ class OrderController extends Controller
     * ("session_token" is not part of the API).
     * Products, quantities, shipping, coupon and currency always come from the
     * request, as for the storefront.
+    * Staff-set unit prices: products.*.price (and
+    * destinations.*.products.*.price), in the charge currency, from
+    * "Customize > Manually set the price for this item". A line without a
+    * price uses the catalog price.
     */
-   public function calculate(Request $request)
+    public function calculateDashboardOrder(Request $request)
+    {
+        return $this->calculateOrder($request, true);
+    }
+
+    /**
+     * The order-calculate calculation, shared so both endpoints price orders
+     * the same way. $isDashboard: the dashboard endpoint (staff check, manual
+     * discount session or draft orderId, staff-set prices); false: storefront.
+     */
+    private function calculateOrder(Request $request, bool $isDashboard)
     {
         $timer = new \App\Support\StageTimer();
         try {
@@ -7494,7 +7527,7 @@ class OrderController extends Controller
                 // which may have leading zeros ("0004").
                 'orderId'          => ['nullable', 'regex:/\A\d{1,20}\z/'],
 
-                // Dashboard order creation (see the docblock).
+                // "type": accepted for compatibility, ignored (the endpoint decides).
                 'type'             => 'nullable|string|max:20',
                 'sessionToken'     => 'nullable|string|max:128',
             ]);
@@ -7515,12 +7548,12 @@ class OrderController extends Controller
                 return response()->json(['status' => false, 'message' => 'Store not selected'], 400);
             }
 
-            // Dashboard requests: authenticated and authorized on every call
-            // (a "type" alone grants nothing). Storefront requests are unchanged.
+            // Dashboard endpoint: authenticated and authorized on every call.
+            // The storefront endpoint never enters this mode, whatever "type" says.
             $staffUser = null;
             $sessionMode = null;
             $sessionToken = '';
-            if (($validated['type'] ?? null) === 'dashboard') {
+            if ($isDashboard) {
                 $staff = app(\App\Services\Auth\DashboardStaffAuthorizer::class)->authorize($request, 'add_order');
                 if ($staff['status'] === \App\Services\Auth\DashboardStaffAuthorizer::NOT_STAFF) {
                     return response()->json(['status' => false, 'message' => 'Dashboard authentication is required.'], 401);
@@ -7558,6 +7591,29 @@ class OrderController extends Controller
                         'message' => 'The manualDiscount must be 0 or more.',
                         'errors' => ['manualDiscount' => ['The manualDiscount must be 0 or more.']],
                     ], 422);
+                }
+            }
+
+            // Staff-set unit prices (dashboard "Customize" > "Manually set the
+            // price for this item"), in the charge currency, as the dashboard
+            // order endpoints store them. Only on the dashboard endpoint, after
+            // the staff check above; the storefront endpoint never reads them.
+            if ($isDashboard && $staffUser) {
+                $customPrices = $request->validate([
+                    'products.*.price'                => 'nullable|numeric|min:0',
+                    'destinations.*.products.*.price' => 'nullable|numeric|min:0',
+                ]);
+                foreach ($customPrices['products'] ?? [] as $lineIndex => $priceLine) {
+                    if (isset($priceLine['price'], $validated['products'][$lineIndex])) {
+                        $validated['products'][$lineIndex]['price'] = (float) $priceLine['price'];
+                    }
+                }
+                foreach ($customPrices['destinations'] ?? [] as $destinationIndex => $priceDestination) {
+                    foreach ($priceDestination['products'] ?? [] as $lineIndex => $priceLine) {
+                        if (isset($priceLine['price'], $validated['destinations'][$destinationIndex]['products'][$lineIndex])) {
+                            $validated['destinations'][$destinationIndex]['products'][$lineIndex]['price'] = (float) $priceLine['price'];
+                        }
+                    }
                 }
             }
 
@@ -7656,6 +7712,7 @@ class OrderController extends Controller
             // ECOMAPI-05: a client manualDiscount is never trusted. The discount
             // comes from a record saved on the server (see the docblock).
             $staffDraft = null;
+            $storefrontDraft = null;
             $discountSession = null;
             $capManualDiscount = false;
             $requestedOrderId = trim((string) ($validated['orderId'] ?? ''));
@@ -7715,8 +7772,25 @@ class OrderController extends Controller
                 }
             } else {
                 $couponUser = auth('sanctum')->user();
-                $draftManualDiscount = $pricing->draftManualDiscount($this->trustedDraft((int) $storeId, $couponUser), $currency);
+                $storefrontDraft = $this->trustedDraft((int) $storeId, $couponUser);
+                $draftManualDiscount = $pricing->draftManualDiscount($storefrontDraft, $currency);
             }
+
+            // Unit price of a line: the staff price sent to the dashboard
+            // endpoint; on the storefront, the staff-set price saved on the
+            // shopper's own draft (server-side, as its manual discount);
+            // otherwise the catalog price. A storefront request price is never read.
+            $storefrontDraftPrices = $pricing->draftItemPrices($storefrontDraft);
+            $pricedLine = function (array $item, Product $product) use ($pricing, $currency, $storefrontDraft, $storefrontDraftPrices): array {
+                if (isset($item['price'])) {
+                    return $pricing->customLine((float) $item['price'], (int) $item['quantity'], $currency);
+                }
+                if ($storefrontDraft && array_key_exists((int) $product->id, $storefrontDraftPrices)) {
+                    return $pricing->draftLine($storefrontDraftPrices[(int) $product->id], $storefrontDraft, (int) $item['quantity'], $currency);
+                }
+
+                return $pricing->line($product, (int) $item['quantity'], $currency);
+            };
 
             // Saved in its own currency: converted to the charge currency (and
             // to base for shipping conditions) as place-order does.
@@ -7777,7 +7851,7 @@ class OrderController extends Controller
                     if (!$product) {
                         return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
                     }
-                    $line = $pricing->line($product, (int) $item['quantity'], $currency);
+                    $line = $pricedLine($item, $product);
                     $calculatedTotal += $line['lineTotal'];
 
                     $items[] = [
@@ -7886,7 +7960,7 @@ class OrderController extends Controller
                         if (!$product) {
                             return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
                         }
-                        $line = $pricing->line($product, (int) $item['quantity'], $currency);
+                        $line = $pricedLine($item, $product);
                         $calculatedTotal += $line['lineTotal'];
 
                         $items[] = [
@@ -10158,7 +10232,8 @@ class OrderController extends Controller
                 $productId = $item['product_id'] ?? $item['productId'];
                 $hasPrice  = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '';
                 if ($hasPrice) {
-                    $price = (float) $item['price'];
+                    // Staff-set price, at the order currency's precision (as order-calculate prices it).
+                    $price = round((float) $item['price'], $lineDecimals);
                 } else {
                     $basePrice = (float) Product::where('store_id', $storeId)->findOrFail($productId)->price;
                     $price = round($basePrice * $exchangeRate, $lineDecimals);
@@ -10581,7 +10656,7 @@ class OrderController extends Controller
                                 'user_id' => $formUserId,
                                 'product_id' => $productId,
                                 'cart_id' => $cartRow->id,
-                                'price' => (float) $raw['price'],
+                                'price' => round((float) $raw['price'], $lineDecimals),
                                 'qty' => $qty,
                             ]);
                         }
@@ -13393,7 +13468,8 @@ class OrderController extends Controller
                     $hasPrice = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '';
 
                     if ($hasPrice) {
-                        $price = (float) $item['price'];
+                        // Staff-set price, at the order currency's precision (as order-calculate prices it).
+                        $price = round((float) $item['price'], $lineDecimals);
                     } else {
                         $basePrice = (float) Product::where('store_id', $storeId)->findOrFail($productId)->price;
                         $price = round($basePrice * $exchangeRate, $lineDecimals);
@@ -13953,7 +14029,7 @@ class OrderController extends Controller
                                     'user_id'    => $formUserId,
                                     'product_id' => $productId,
                                     'cart_id'    => $cartRow->id,
-                                    'price'      => (float) $raw['price'],
+                                    'price'      => round((float) $raw['price'], $lineDecimals),
                                     'qty'        => $qty,
                                 ]);
                             }
