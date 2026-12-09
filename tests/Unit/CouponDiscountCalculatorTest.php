@@ -350,4 +350,43 @@ class CouponDiscountCalculatorTest extends TestCase
     {
         $this->assertTrue($this->calculator()->calculate($this->coupon(['currencyCode' => 'usd']), $this->cart(), ['currencyCode' => 'Usd'])['valid']);
     }
+
+    // ---- Coupon currency differs from the (changed) store default ----
+
+    /** Live case: default USD, coupon created in GBP, order in GBP (rate 0.758239). */
+    public function test_coupon_amount_is_not_converted_in_its_own_currency(): void
+    {
+        $items = [
+            ['product_id' => 94434, 'quantity' => 1, 'price' => 56.640453],
+            ['product_id' => 94432, 'quantity' => 1, 'price' => 56.632871],
+        ];
+        $context = ['currencyCode' => 'GBP', 'exchangeRate' => 0.758239, 'decimals' => 6, 'shippingCost' => 25.780126];
+        $gbp = fn (array $attributes) => $this->coupon($attributes + ['currencyCode' => 'GBP']);
+
+        $this->assertSame(20.0, $this->calculator()->calculate($gbp(['discountType' => 'per_item_discount']), $items, $context)['discount']);
+        $this->assertSame(10.0, $this->calculator()->calculate($gbp([]), $items, $context)['discount']);
+        $this->assertSame(10.0, $this->calculator()->calculate($gbp(['discountType' => 'shipping_discount']), $items, $context)['discount']);
+        $this->assertSame(25.780126, $this->calculator()->calculate($gbp(['discountType' => 'free_shipping', 'discountAmount' => '0']), $items, $context)['discount']);
+        $this->assertSame(11.327332, $this->calculator()->calculate($gbp(['discountType' => 'percentage_discount']), $items, $context)['discount']);
+    }
+
+    public function test_minimum_purchase_is_not_converted_in_the_coupon_currency(): void
+    {
+        $context = ['currencyCode' => 'GBP', 'exchangeRate' => 0.758239];
+
+        // Subtotal 90 (GBP): a GBP 100 minimum is not met, a GBP 90 minimum is.
+        $this->assertSame(
+            'A minimum purchase of 100.00 is required to use this coupon.',
+            $this->calculator()->calculate($this->coupon(['currencyCode' => 'GBP', 'minimumPurchase' => '100']), $this->cart(), $context + ['decimals' => 2])['message']
+        );
+        $this->assertTrue($this->calculator()->calculate($this->coupon(['currencyCode' => 'GBP', 'minimumPurchase' => '90']), $this->cart(), $context + ['decimals' => 2])['valid']);
+    }
+
+    public function test_default_currency_coupon_is_unchanged(): void
+    {
+        // Coupon and order in the store default (USD): rate 1, as before.
+        $result = $this->calculator()->calculate($this->coupon(['currencyCode' => 'USD', 'discountType' => 'per_item_discount']), $this->cart(), ['currencyCode' => 'USD', 'exchangeRate' => 1]);
+
+        $this->assertSame(30.0, $result['discount']);
+    }
 }

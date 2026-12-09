@@ -18,9 +18,12 @@ use Illuminate\Support\Facades\DB;
  * currency (context currencyCode; the store default currency when not
  * given). A coupon without a currency uses the store default currency.
  *
- * Discount types (coupon amounts are in the coupon's currency; the order's
- * exchange rate is applied as before, which is 1 for the coupon's currency
- * while it is the store default; percentages are not converted):
+ * Discount types (coupon amounts and minimum are in the coupon's currency.
+ * When the caller names the order currency (context currencyCode) and it is
+ * the coupon's, they are used as they are: a GBP 10 coupon takes GBP 10 off
+ * a GBP order, even after the store default changed to another currency.
+ * Without currencyCode the order's exchangeRate is applied as before; it is 1
+ * for the store default currency. Percentages are never converted):
  *  - per_item_discount   amount off each eligible item (x quantity), never more than the item price
  *  - percentage_discount percent off the eligible items' subtotal
  *  - per_total_discount  amount off the order subtotal (all items), never more than the subtotal
@@ -83,6 +86,11 @@ class CouponDiscountCalculator
         // ---- Currency (only the currency the coupon was created in) ----
         if ($message = $this->currencyError($coupon, $context)) {
             return $this->fail($message);
+        }
+        // The order is in the coupon's own currency: its amounts need no
+        // conversion (the items and shipping are in that currency too).
+        if ($this->orderInCouponCurrency($coupon, $context)) {
+            $rate = 1.0;
         }
 
         // ---- Applies to (products / categories) ----
@@ -195,6 +203,14 @@ class CouponDiscountCalculator
         $code = strtoupper(trim((string) ($coupon->currencyCode ?? '')));
 
         return $code !== '' ? $code : $this->defaultCurrencyCode($coupon->store_id ?? current_store_id());
+    }
+
+    /** Whether the caller named the order currency and it is the coupon's currency. */
+    private function orderInCouponCurrency(CouponCode $coupon, array $context): bool
+    {
+        $orderCurrency = strtoupper(trim((string) ($context['currencyCode'] ?? '')));
+
+        return $orderCurrency !== '' && $orderCurrency === $this->couponCurrencyCode($coupon);
     }
 
     /** Error when the order is charged in a currency other than the coupon's. */

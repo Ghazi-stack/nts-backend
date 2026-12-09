@@ -418,18 +418,37 @@ class CouponCodeController extends Controller
             ? []
             : \App\Models\Product::where('store_id', $storeId)->whereIn('id', $productIds)->pluck('price', 'id')->all();
 
+        // Optional shopper currency (charge currency): prices and shipping are
+        // converted into it, so the discount is in that currency and a coupon
+        // of another currency is rejected. Without it: default currency, as before.
+        $chargeCurrency = $this->couponChargeCurrency($storeId, $request);
+        $converter = app(\App\Services\CurrencyConverter::class);
+        $toCharge = function (float $amount) use ($chargeCurrency, $converter): float {
+            if (!$chargeCurrency) {
+                return $amount;
+            }
+            try {
+                return (float) $converter->fromDefault($amount, $chargeCurrency);
+            } catch (\InvalidArgumentException) {
+                return $amount;
+            }
+        };
+
         $items = array_map(fn($productId) => [
             'product_id' => $productId,
             'quantity'   => $quantities[$productId] ?? 1,
-            'price'      => (float) ($prices[$productId] ?? 0),
+            'price'      => $toCharge((float) ($prices[$productId] ?? 0)),
         ], $productIds);
+
+        $shippingCost = is_numeric($request->input('shippingCost')) ? max(0.0, (float) $request->input('shippingCost')) : 0.0;
 
         return app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $items, $context + [
             'checkMinimum'     => !empty($quantities),
-            // Optional: the shopper's currency, so a coupon of another currency is rejected here too.
-            'currencyCode'     => $this->couponChargeCurrencyCode($storeId, $request),
-            // Optional: lets the response show a shipping / free shipping discount.
-            'shippingCost'     => is_numeric($request->input('shippingCost')) ? max(0.0, (float) $request->input('shippingCost')) : 0.0,
+            'currencyCode'     => $chargeCurrency ? strtoupper((string) $chargeCurrency->code) : null,
+            'exchangeRate'     => $chargeCurrency ? (float) $converter->rate($chargeCurrency) : 1.0,
+            'decimals'         => $chargeCurrency ? $converter->decimals($chargeCurrency) : null,
+            // Optional (default currency): lets the response show a shipping / free shipping discount.
+            'shippingCost'     => $toCharge($shippingCost),
             'countryCode'      => $request->input('countryCode'),
             'state'            => $request->input('state'),
             'postalCode'       => $request->input('postalCode'),
@@ -438,12 +457,12 @@ class CouponCodeController extends Controller
     }
 
     /**
-     * Charge currency code of the optional `currencyId` (or `currencyCode`)
+     * Charge currency of the optional `currencyId` (or `currencyCode`)
      * request value, as checkout charges it: a display-only currency is
-     * charged in the store default currency. Null when not sent or unknown
-     * (the calculator then uses the store default currency).
+     * charged in the store default currency. Null when not sent, unknown or
+     * without a valid rate (the calculator then uses the store default currency).
      */
-    private function couponChargeCurrencyCode($storeId, Request $request): ?string
+    private function couponChargeCurrency($storeId, Request $request): ?\App\Models\Currency
     {
         $currencyId   = $request->input('currencyId');
         $currencyCode = strtoupper(trim((string) $request->input('currencyCode', '')));
@@ -463,7 +482,13 @@ class CouponCodeController extends Controller
             $currency = \App\Models\Currency::where('store_id', $storeId)->where('is_default', true)->first() ?? $currency;
         }
 
-        return strtoupper((string) $currency->code);
+        try {
+            app(\App\Services\CurrencyConverter::class)->rate($currency);
+        } catch (\InvalidArgumentException) {
+            return null;
+        }
+
+        return $currency;
     }
 
     private function normalizeIds($ids): array
