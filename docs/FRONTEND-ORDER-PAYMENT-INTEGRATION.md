@@ -2195,7 +2195,11 @@ Shared pricing rules (from `App\Services\CheckoutPricing`, `App\Services\Currenc
         "quantity": 2,
         "lineTotal": 49.98
       }
-    ]
+    ],
+    "couponItemDiscount": 5,
+    "couponShippingDiscount": 0,
+    "shippingCostAfterDiscount": 9.99,
+    "freeShipping": false
   }
 }
 ```
@@ -2208,7 +2212,8 @@ Field meaning:
 - `coupon`: `null` when no coupon was sent. `discountAmount` is the coupon's configured value (not the money discount), and `discountType` is the stored type.
 - `convertedCouponDiscount`: the coupon's money discount in the charge currency.
 - `manualDiscount`: the draft manual discount in the charge currency (0 unless a merchant quote is loaded for the signed-in shopper).
-- `shippingCost`: in the charge currency.
+- `shippingCost`: in the charge currency. The shipping cost **before** the coupon (unchanged).
+- **New (display only, existing fields unchanged):** `couponItemDiscount` and `couponShippingDiscount` split `convertedCouponDiscount` (their sum) into the part off the products and the part off shipping. `shippingCostAfterDiscount` = `shippingCost` − `couponShippingDiscount` (never below 0). `freeShipping` is `true` when a valid `free_shipping` coupon is applied. All in the charge currency; 0 / `false` without a coupon. To show it like BigCommerce: the shipping line shows `shippingCostAfterDiscount` (or "Free" when `freeShipping`), and the discounts line shows `couponItemDiscount` plus `manualDiscount`. The total stays `amountDecimal`. Example, GBP 10 off shipping with shipping GBP 25.78: `couponItemDiscount` 0, `couponShippingDiscount` 10, `shippingCostAfterDiscount` 15.78.
 - `matchedRate`: single-address with a quote: one rate object with snake_case keys, without the record-only keys `shipping_charge`, `handling_fee`, `show_handling_fee_separately`, `breakdown`, `decimals`, and with camelCase `shippingCharge`, `handlingFee`, `showHandlingFeeSeparately` added. Multi-address: a **list** of such objects, one per destination. Otherwise `null`.
 - `items[]`: camelCase. `basePrice` is the raw `products.price` column (a decimal string as Eloquent returns it), not necessarily the catalog price used (`ShippingPackageBuilder::catalogPrice`, which may be a sale price). `convertedPrice` is the unit price in the charge currency, and `lineTotal` is the line total in the charge currency.
 

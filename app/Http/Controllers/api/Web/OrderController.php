@@ -7986,6 +7986,20 @@ class OrderController extends Controller
             $displayDecimals = app(\App\Services\CurrencyConverter::class)->decimals($displayCurrency);
             $timer->mark('record');
 
+            // Coupon discount split, for display only (charge currency):
+            // convertedCouponDiscount = couponItemDiscount + couponShippingDiscount.
+            // shippingCost and amountDecimal are unchanged.
+            $couponApplied          = !empty($coupon) && isset($couponResult) && !empty($couponResult['valid']);
+            $couponItemDiscount     = $couponApplied ? (float) $couponResult['itemDiscount'] : 0.0;
+            $couponShippingDiscount = $couponApplied ? (float) $couponResult['shippingDiscount'] : 0.0;
+            $roundedShippingCost    = round($shippingCost, $decimalPlaces);
+            $couponBreakdown = [
+                'couponItemDiscount'        => $couponItemDiscount,
+                'couponShippingDiscount'    => $couponShippingDiscount,
+                'shippingCostAfterDiscount' => round(max(0.0, $roundedShippingCost - $couponShippingDiscount), $decimalPlaces),
+                'freeShipping'              => $couponApplied && !empty($couponResult['freeShipping']),
+            ];
+
             return response()->json([
                 'status' => true,
                 'data'   => [
@@ -8005,7 +8019,7 @@ class OrderController extends Controller
                     'items'                   => $items,
                     // Whether orderId led to an order_calculations row.
                     'calculationRecorded'     => $calculationRecorded,
-                ] + $dashboardSession,
+                ] + $couponBreakdown + $dashboardSession,
             ])->header('Server-Timing', $timer->header());
         } catch (\Illuminate\Validation\ValidationException $e) {
             // Invalid input (unknown product, bad quantity, missing currency)
