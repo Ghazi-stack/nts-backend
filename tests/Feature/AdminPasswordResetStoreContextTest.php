@@ -253,6 +253,27 @@ class AdminPasswordResetStoreContextTest extends TestCase
         $this->assertNull($this->resetRow($this->shared));
     }
 
+    public function test_serverblinks_real_registry_values_resolve_its_store_link(): void
+    {
+        Mail::fake();
+
+        // serverblink's central row: base_url with a trailing slash,
+        // legacy_store_id 10, provisioning_status active.
+        DB::connection('central')->table('stores')->where('store_hash', self::SERVERBLINK_HASH)
+            ->update(['base_url' => 'https://blink.advertsedge.com/', 'legacy_store_id' => 10, 'provisioning_status' => 'active']);
+
+        $this->forgot($this->shared, self::SERVERBLINK_HASH)->assertOk();
+        $this->assertBrandedFor($this->onlyForgotMail(), 'Serverblink', self::SERVERBLINK_HASH, 'https://blink.advertsedge.com');
+
+        // Without a store in the request there is no store, so no store link
+        // and no storeHash: the unbranded fallback.
+        $this->forgot($this->shared, null)->assertOk();
+        $fallback = $this->forgotMails()[1];
+        $this->assertNull($fallback->store);
+        $this->assertSame('#', $fallback->storePath);
+        $this->assertStringNotContainsString('storeHash=', $fallback->resetLink);
+    }
+
     public function test_a_store_url_saved_without_a_scheme_is_a_full_link(): void
     {
         Mail::fake();

@@ -74,6 +74,12 @@ class ShippingPackageBuilder
                 'weight'              => round($unitWeight * $quantity, 4),
                 'free_shipping'       => (bool) $product->getAttribute('free_shipping'),
                 'fixed_shipping_cost' => $fixed > 0 ? round($fixed, $moneyDecimals) : 0.0,
+                // Customs data for international carrier rates, as saved on
+                // the product (never defaulted here).
+                'name'                  => (string) ($product->getAttribute('name') ?? ''),
+                'commodity_description' => $product->getAttribute('commodity_description'),
+                'country_of_origin'     => $product->getAttribute('country_of_origin'),
+                'hs_codes'              => $product->getAttribute('hs_codes'),
             ];
             $weight += $unitWeight * $quantity;
             $subtotal += $unitPrice * $quantity;

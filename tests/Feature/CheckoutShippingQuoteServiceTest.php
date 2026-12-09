@@ -54,11 +54,17 @@ class CheckoutShippingQuoteServiceTest extends TestCase
                         && $package['items'] === [[
                             'product_id' => 8, 'quantity' => 2, 'unit_price' => 25.0, 'line_total' => 50.0,
                             'weight' => 5.0, 'free_shipping' => false, 'fixed_shipping_cost' => 0.0,
+                            // Customs data as saved on the product (none here).
+                            'name' => 'Widget', 'commodity_description' => null,
+                            'country_of_origin' => null, 'hs_codes' => null,
                         ]];
                 }),
                 70,
                 null,
-                'GBP'
+                'GBP',
+                // Full list: no selected method or service.
+                null,
+                null
             )
             ->andReturn(['success' => true, 'rates' => [
                 ['method_id' => 12, 'service_type' => 'GROUND', 'total_charge' => 9.75],

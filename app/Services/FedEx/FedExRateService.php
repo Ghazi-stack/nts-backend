@@ -103,6 +103,52 @@ class FedExRateService
             ];
         }
 
+        // Only the merchant's services that FedEx offers on this route
+        // (domestic vs international, residential vs business): FedEx
+        // rejects the others (SERVICETYPE.NOT.ALLOWED,
+        // RECIPIENT.COUNTRY.UNSERVICED, RECIPIENT.ADDRESSRESIDENTIAL.INVALID).
+        $routeServices = $this->servicesForRoute($config, $shipmentData, $enabledServices);
+
+        if ($routeServices === []) {
+            Log::info('No enabled FedEx service is offered on this route', [
+                'config_id' => $config->id,
+                'origin_country_code' => $this->originCountry($shipmentData),
+                'destination_country_code' => $this->destinationCountry($shipmentData),
+                'enabled_services' => $enabledServices,
+            ]);
+
+            return [
+                'success' => false,
+                'error'   => 'None of the enabled FedEx services is offered for this destination.',
+                'rates'   => [],
+            ];
+        }
+
+        $enabledServices = $routeServices;
+
+        // International rating requires customs commodities built from the
+        // cart's products. Never invented: without them nothing is sent.
+        if ($this->isInternational($shipmentData)) {
+            $customs = $this->customsCommodities($shipmentData);
+
+            if ($customs['missing'] !== []) {
+                Log::warning('FedEx international rates need product customs information', [
+                    'config_id' => $config->id,
+                    'destination_country_code' => $this->destinationCountry($shipmentData),
+                    'missing' => $customs['missing'],
+                ]);
+
+                return [
+                    'success' => false,
+                    'error'   => 'Customs information is missing for international FedEx rates: '
+                        . $this->describeMissingCustoms($customs['missing']),
+                    'rates'   => [],
+                ];
+            }
+
+            $shipmentData['customs_commodities'] = $customs['commodities'];
+        }
+
         $allRates = [];
         $errors = [];
 
@@ -337,18 +383,11 @@ class FedExRateService
             $rateType = 'ACCOUNT';
         }
 
-        $destinationType = strtoupper(
-            (string) ($config->destination_type ?? 'RESIDENTIAL')
-        );
-
-        /*
-         * Match the working FedEx request:
-         *
-         * residential is sent as a string "true"/"false".
-         */
-        $residential = $destinationType === 'RESIDENTIAL'
-            ? 'true'
-            : 'false';
+        // FedEx defines recipient.address.residential as a boolean. A
+        // "true"/"false" string is not a boolean, so it was not read as a
+        // residential designation (RECIPIENT.ADDRESSRESIDENTIAL.INVALID
+        // for Ground Home Delivery).
+        $residential = $this->isResidential($config);
 
         $weightUnit = strtoupper(
             (string) ($data['weight_unit'] ?? 'LB')
@@ -432,7 +471,8 @@ class FedExRateService
                         $config,
                         $data,
                         $weightUnit,
-                        $weightValue
+                        $weightValue,
+                        strtoupper($serviceType)
                     ),
                 ],
             ],
@@ -442,7 +482,237 @@ class FedExRateService
             unset($payload['requestedShipment']['preferredCurrency']);
         }
 
+        // International shipments: customs commodity data, required by
+        // FedEx for international rating (RATE.CUSTOMCLEARANCEDETAIL.INVALID).
+        if (!empty($data['customs_commodities'])) {
+            $payload['requestedShipment']['customsClearanceDetail'] = [
+                'commodities' => array_values($data['customs_commodities']),
+            ];
+        }
+
         return $payload;
+    }
+
+    /** Services FedEx offers only to residential addresses. */
+    private const RESIDENTIAL_ONLY_SERVICES = ['GROUND_HOME_DELIVERY'];
+
+    /** Services offered only within the United States. */
+    private const US_DOMESTIC_ONLY_SERVICES = ['GROUND_HOME_DELIVERY', 'SMART_POST'];
+
+    /** Services that do not accept a declared value. */
+    private const NO_DECLARED_VALUE_SERVICES = ['SMART_POST'];
+
+    /** Country pairs where FedEx Ground ships across the border (International Ground). */
+    private const CROSS_BORDER_GROUND = [['US', 'CA'], ['CA', 'US']];
+
+    /** Whether a service code is a FedEx international service. */
+    protected function isInternationalService(string $serviceType): bool
+    {
+        $serviceType = strtoupper($serviceType);
+
+        return str_starts_with($serviceType, 'INTERNATIONAL_')
+            || str_starts_with($serviceType, 'FEDEX_INTERNATIONAL_')
+            || str_starts_with($serviceType, 'EUROPE_FIRST_');
+    }
+
+    /**
+     * The enabled services FedEx offers on this route, in their configured
+     * order:
+     *  - international shipment: international services only, plus FedEx
+     *    Ground between the US and Canada (FedEx International Ground);
+     *  - domestic shipment: domestic services only; Ground Home Delivery
+     *    and FedEx Ground Economy (SMART_POST) only within the US;
+     *  - Ground Home Delivery only to a residential destination
+     *    (RECIPIENT.ADDRESSRESIDENTIAL.INVALID otherwise).
+     * Anything else FedEx still rejects for this route fails on its own;
+     * the other services are still returned.
+     *
+     * @param array<int, string> $services
+     * @return array<int, string>
+     */
+    protected function servicesForRoute(FedexConfiguration $config, array $data, array $services): array
+    {
+        $origin = $this->originCountry($data);
+        $destination = $this->destinationCountry($data);
+        $international = $origin !== $destination;
+        $residential = $this->isResidential($config);
+
+        return array_values(array_filter($services, function (string $service) use ($origin, $destination, $international, $residential) {
+            if ($international) {
+                if ($this->isInternationalService($service)) {
+                    return true;
+                }
+
+                return $service === 'FEDEX_GROUND'
+                    && in_array([$origin, $destination], self::CROSS_BORDER_GROUND, true);
+            }
+
+            if ($this->isInternationalService($service)) {
+                return false;
+            }
+
+            if (in_array($service, self::US_DOMESTIC_ONLY_SERVICES, true) && $origin !== 'US') {
+                return false;
+            }
+
+            if (in_array($service, self::RESIDENTIAL_ONLY_SERVICES, true)) {
+                return $residential;
+            }
+
+            return true;
+        }));
+    }
+
+    /** The merchant's destination type (FedEx setting): residential unless BUSINESS/COMMERCIAL. */
+    protected function isResidential(FedexConfiguration $config): bool
+    {
+        return strtoupper((string) ($config->destination_type ?? 'RESIDENTIAL')) === 'RESIDENTIAL';
+    }
+
+    protected function originCountry(array $data): string
+    {
+        return strtoupper(trim((string) ($data['origin_country_code'] ?? 'US')));
+    }
+
+    protected function destinationCountry(array $data): string
+    {
+        return strtoupper(trim((string) ($data['destination_country_code'] ?? 'US')));
+    }
+
+    protected function isInternational(array $data): bool
+    {
+        return $this->originCountry($data) !== $this->destinationCountry($data);
+    }
+
+    /**
+     * FedEx customs commodities for the carrier-shipped products, from the
+     * product records only (ShippingPackageBuilder items):
+     *  - description: commodity_description, else the product name;
+     *  - countryOfManufacture: country_of_origin (required by FedEx);
+     *  - harmonizedCode: the product's HS code for the destination country,
+     *    else its default HS code; optional (FedEx uses it for duty
+     *    estimates only), so omitted when the product has none;
+     *  - quantity / quantityUnits, unitPrice, customsValue (line total) and
+     *    weight (line weight), in the package's currency and weight unit.
+     * Nothing is defaulted: a product without a description or country of
+     * manufacture is reported in `missing`.
+     *
+     * @return array{commodities: array<int, array>, missing: array<int, array{productId: int|null, fields: array<int, string>}>}
+     */
+    protected function customsCommodities(array $data): array
+    {
+        $items = $data['customs_items'] ?? null;
+
+        if (!is_array($items) || $items === []) {
+            return ['commodities' => [], 'missing' => [['productId' => null, 'fields' => ['products']]]];
+        }
+
+        $currency = strtoupper((string) ($data['value_currency'] ?? 'USD'));
+        $weightUnit = strtoupper((string) ($data['weight_unit'] ?? 'LB'));
+        $destination = $this->destinationCountry($data);
+        $commodities = [];
+        $missing = [];
+
+        foreach ($items as $item) {
+            $quantity = (int) ($item['quantity'] ?? 0);
+            if ($quantity < 1) {
+                continue;
+            }
+
+            $productId = isset($item['product_id']) ? (int) $item['product_id'] : null;
+            $description = trim((string) ($item['commodity_description'] ?? ''));
+            if ($description === '') {
+                $description = trim((string) ($item['name'] ?? ''));
+            }
+            $country = strtoupper(trim((string) ($item['country_of_origin'] ?? '')));
+
+            $absent = [];
+            if ($description === '') {
+                $absent[] = 'commodityDescription';
+            }
+            if (!preg_match('/^[A-Z]{2}$/', $country)) {
+                $absent[] = 'countryOfOrigin';
+            }
+            if ($absent !== []) {
+                $missing[] = ['productId' => $productId, 'fields' => $absent];
+                continue;
+            }
+
+            $unitPrice = round((float) ($item['unit_price'] ?? 0), 2);
+            $lineTotal = round((float) ($item['line_total'] ?? $unitPrice * $quantity), 2);
+
+            $commodity = [
+                'description' => mb_substr($description, 0, 450),
+                'name' => mb_substr($description, 0, 450),
+                'quantity' => $quantity,
+                'quantityUnits' => 'PCS',
+                'unitPrice' => ['amount' => $unitPrice, 'currency' => $currency],
+                'customsValue' => ['amount' => $lineTotal, 'currency' => $currency],
+                'countryOfManufacture' => $country,
+            ];
+
+            $lineWeight = (float) ($item['weight'] ?? 0);
+            if ($lineWeight > 0) {
+                $commodity['weight'] = ['units' => $weightUnit, 'value' => round($lineWeight, 2)];
+            }
+
+            $harmonizedCode = $this->harmonizedCodeFor($item['hs_codes'] ?? null, $destination);
+            if ($harmonizedCode !== null) {
+                $commodity['harmonizedCode'] = $harmonizedCode;
+            }
+
+            $commodities[] = $commodity;
+        }
+
+        if ($commodities === [] && $missing === []) {
+            $missing[] = ['productId' => null, 'fields' => ['products']];
+        }
+
+        return ['commodities' => $commodities, 'missing' => $missing];
+    }
+
+    /**
+     * The product's HS code (products.hs_codes: [{country, code}]) for the
+     * destination country, else its default code (no country, or "ALL").
+     */
+    protected function harmonizedCodeFor(mixed $hsCodes, string $destination): ?string
+    {
+        if (is_string($hsCodes)) {
+            $hsCodes = json_decode($hsCodes, true);
+        }
+        if (!is_array($hsCodes)) {
+            return null;
+        }
+
+        $default = null;
+        foreach ($hsCodes as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $code = preg_replace('/[^0-9A-Za-z]/', '', (string) ($entry['code'] ?? ''));
+            if ($code === '') {
+                continue;
+            }
+            $country = strtoupper(trim((string) ($entry['country'] ?? '')));
+            if ($country === $destination) {
+                return $code;
+            }
+            if ($default === null && in_array($country, ['', 'ALL', '*', 'DEFAULT'], true)) {
+                $default = $code;
+            }
+        }
+
+        return $default;
+    }
+
+    /** "product 12: countryOfOrigin; product 14: commodityDescription, countryOfOrigin". */
+    protected function describeMissingCustoms(array $missing): string
+    {
+        return implode('; ', array_map(
+            static fn (array $entry) => ($entry['productId'] !== null ? 'product ' . $entry['productId'] : 'cart products')
+                . ': ' . implode(', ', $entry['fields']),
+            $missing
+        ));
     }
 
     /**
@@ -454,7 +724,8 @@ class FedExRateService
         FedexConfiguration $config,
         array $data,
         string $weightUnit,
-        string $weightValue
+        string $weightValue,
+        ?string $serviceType = null
     ): array {
         $package = [
             'weight' => [
@@ -491,16 +762,22 @@ class FedExRateService
         }
 
         /*
-         * Declared value is optional and controlled by the DB setting.
+         * Declared value is optional and controlled by the DB setting, and
+         * only for services that accept one: FedEx Ground Economy
+         * (SMART_POST) does not (DECLAREDVALUE.NOT.ALLOWED.FOR.SMARTPOST).
+         * Its currency is the package value's own (the store base
+         * currency), the same as the customs value: FedEx rejects a
+         * declared value whose currency differs from the customs value's.
          */
         if (
             !empty($config->include_package_value) &&
             isset($data['package_value']) &&
-            (float) $data['package_value'] > 0
+            (float) $data['package_value'] > 0 &&
+            !in_array(strtoupper((string) $serviceType), self::NO_DECLARED_VALUE_SERVICES, true)
         ) {
             $package['declaredValue'] = [
                 'amount' => (float) $data['package_value'],
-                'currency' => 'USD',
+                'currency' => strtoupper((string) ($data['value_currency'] ?? 'USD')),
             ];
         }
 

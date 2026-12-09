@@ -425,6 +425,36 @@ Base: `/api/dashboard/fedex-config`. Endpoints: `get-config/{methodId}`, `save-c
 `packageWeight` (required), `packageValue`, `packageLength`, `packageWidth`, `packageHeight`.
 Each returned rate has `serviceType`, `serviceName`, `displayName`, `totalCharge`, `currency`, `transitDays`, `deliveryDate`, ...
 
+#### Which FedEx services are requested (checkout)
+
+Of the method's `enabledServices`, checkout requests only the services FedEx offers on the route:
+
+| Route | Requested |
+|---|---|
+| Domestic (origin country = destination country) | Domestic services only. `GROUND_HOME_DELIVERY` and `SMART_POST` only within the US |
+| International | `INTERNATIONAL_*` / `FEDEX_INTERNATIONAL_*` / `EUROPE_FIRST_*` services, plus `FEDEX_GROUND` between the US and Canada (FedEx International Ground) |
+| `destinationType` = business (not `RESIDENTIAL`) | No `GROUND_HOME_DELIVERY` (residential only) |
+
+`recipient.address.residential` is sent as a JSON boolean from `destinationType`. A declared value
+(`includePackageValue`) is never sent for `SMART_POST`, and uses the store base currency (the same currency
+as the customs values). A service FedEx still rejects fails on its own; the other services are returned.
+
+#### International shipments: product customs data (merchant setup)
+
+FedEx requires customs commodity data to rate an international shipment. It is built from each FedEx-shipped
+product (not free-shipping or fixed-cost products) as saved on the product:
+
+| FedEx commodity field | Product field (dashboard) | Required |
+|---|---|---|
+| `description` | `commodityDescription`, else the product name | Yes |
+| `countryOfManufacture` | `countryOfOrigin` (2-letter ISO code, e.g. `US`) | **Yes** |
+| `harmonizedCode` | `hsCodes`: the entry for the destination country, else the entry with no country (or `ALL`) | No (used by FedEx for duty estimates only) |
+| `quantity`, `unitPrice`, `customsValue`, `weight` | cart quantity, product price, line total, line weight (LB) | Yes (from the cart) |
+
+Nothing is defaulted. When a FedEx-shipped product has no `countryOfOrigin` (or no description and no name),
+no international FedEx request is made: checkout shows the zone's other methods, and the log entry
+"FedEx international rates need product customs information" lists the product IDs and missing fields.
+
 ---
 
 ## 3. Checkout: shipping rates

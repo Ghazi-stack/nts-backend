@@ -300,6 +300,11 @@ class ShippingRateService
                 'package_value'            => $this->hasItemDetails($packageInfo)
                     ? $rules['carrier_value']
                     : ($packageInfo['package_value'] ?? $packageInfo['order_total'] ?? null),
+                // Currency of package_value and of the customs values: the
+                // store base currency (product prices).
+                'value_currency'           => $baseCurrency,
+                // Products the carrier ships, for international customs.
+                'customs_items'            => $this->carrierItems($packageInfo),
             ];
 
 
@@ -486,6 +491,26 @@ class ShippingRateService
         $charge = $method->calculateStaticRate($conditionSubtotal, $rules['weight'], max(1, $rules['count']));
 
         return $charge === null ? null : max(0.0, (float) $charge);
+    }
+
+    /**
+     * The package's products that the carrier ships: the same products
+     * packageRules() weighs and values (not free_shipping, no fixed cost).
+     * Empty without item details.
+     *
+     * @return array<int, array>
+     */
+    protected function carrierItems(array $packageInfo): array
+    {
+        if (!$this->hasItemDetails($packageInfo)) {
+            return [];
+        }
+
+        return array_values(array_filter($packageInfo['items'], static function ($item) {
+            return (int) ($item['quantity'] ?? 0) > 0
+                && empty($item['free_shipping'])
+                && (float) ($item['fixed_shipping_cost'] ?? 0) <= 0;
+        }));
     }
 
     /** Whether the package lists its products (built by ShippingPackageBuilder). */
