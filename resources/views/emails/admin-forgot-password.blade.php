@@ -325,41 +325,31 @@
         </table>
 
         <!-- Main Content -->
+        <!-- Inline styles: email clients drop the <style> margins, so spacing is set on each element. -->
         <table class="container">
           <tr>
             <td>
               <table class="row">
                 <tr>
-                  <th class="column">
+                  <th class="column" style="text-align:left;">
                     <table>
                       <tr>
-                        <th>
-                          <h1>Reset Your Password</h1>
+                        <th style="text-align:left;font-weight:400;">
+                          <h1 style="margin:0 0 28px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:28px;font-weight:500;line-height:34px;color:#333;text-align:left;">Reset Your Password</h1>
 
-                          <p>Hello{{ $userName ? ' ' . $userName : '' }},</p>
+                          <p style="margin:0 0 14px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;font-weight:400;">Hello{{ $userName ? ' ' . $userName : '' }},</p>
 
-                          <p>
-                            We received a request to reset the password for your
-                            <strong>{{ $storeName }}</strong> admin account.
+                          <p style="margin:0 0 14px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;font-weight:400;">We received a request to reset the password for your <strong style="font-weight:600;">{{ $storeName }}</strong> admin account.</p>
+
+                          <p style="margin:0 0 24px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;font-weight:400;">Click the button below to create a new password.</p>
+
+                          <p style="margin:0 0 24px;text-align:left;">
+                            <a href="{{ $resetLink }}" class="login-btn" style="display:inline-block;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:16px;font-weight:600;line-height:22px;color:#2199e8;text-decoration:underline;text-transform:uppercase;letter-spacing:1px;">RESET PASSWORD</a>
                           </p>
 
-                          <p>
-                            Click the button below to create a new password.
-                          </p>
+                          <p style="margin:0 0 14px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;font-weight:400;">This password reset link will expire in 60 minutes.</p>
 
-                          <p>
-                            <a href="{{ $resetLink }}" class="login-btn">
-                              RESET PASSWORD
-                            </a>
-                          </p>
-
-                          <p>
-                            This password reset link will expire in 60 minutes.
-                          </p>
-
-                          <p>
-                            If you did not request a password reset, you can safely ignore this email.
-                          </p>
+                          <p style="margin:0;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:22px;color:#333;text-align:left;font-weight:400;">If you did not request a password reset, you can safely ignore this email.</p>
                         </th>
                         <th class="expander"></th>
                       </tr>
@@ -421,16 +411,13 @@
                       <tr>
                         <th>
                           <p><strong>{{ $storeName }}</strong></p>
-                          @if($storePath !== '#')
                           <p><a href="{{ $storePath }}" target="_blank">{{ str_replace(['https://', 'http://'], '', $storePath) }}</a></p>
-                          @endif
                         </th>
                         <th class="expander"></th>
                       </tr>
                     </table>
                   </th>
 
-                  @if($storePath !== '#')
                   <th class="column column--md-3 column--xs-12">
                     <table class="store-button">
                       <tr>
@@ -441,7 +428,6 @@
                       </tr>
                     </table>
                   </th>
-                  @endif
                 </tr>
               </table>
             </td>
