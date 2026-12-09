@@ -7,6 +7,8 @@ use App\Models\ShippingZone;
 use App\Models\StoreShippingAddress;
 use Illuminate\Support\Facades\Log;
 use App\Models\Currency;
+use App\Models\LocalizationSetting;
+use App\Support\MeasurementUnits;
 use App\Services\CurrencyConversionService;
 use App\Services\CurrencyConverter;
 use App\Services\Shipping\ShippingZoneMatcher;
@@ -146,11 +148,14 @@ class ShippingRateService
         // Product rules (free shipping / fixed shipping cost) and the
         // subtotals every method evaluates its conditions on.
         $rules = $this->packageRules($packageInfo);
-        $targetCurrency = strtoupper($currency ?: 'USD');
         // Shipping amounts are configured in the store default currency,
         // like product prices, and converted with the store's own rates.
         $storeCurrencies = $this->storeCurrencies($storeId);
         $baseCurrency = $this->baseCurrencyCode($storeCurrencies);
+        // The order's selected currency (every checkout and order path
+        // passes it); without one, the store default currency, never an
+        // assumed USD.
+        $targetCurrency = strtoupper(trim((string) $currency)) ?: $baseCurrency;
         // Precision of configured amounts (store default currency) and of
         // the quoted currency: each currency's own decimal_places.
         $baseDecimals = $this->decimalsFor($baseCurrency, $storeCurrencies);
@@ -280,6 +285,21 @@ class ShippingRateService
                 continue;
             }
 
+            // Package value and customs values of the FedEx-shipped
+            // products, converted once from the store default currency to
+            // the order currency.
+            try {
+                $carrierValues = $this->carrierValues($packageInfo, $targetCurrency, $baseCurrency, $storeCurrencies);
+            } catch (\Throwable $e) {
+                Log::error('FedEx package value currency conversion failed', [
+                    'method_id' => $method->id,
+                    'currency' => $targetCurrency,
+                    'message' => $e->getMessage(),
+                ]);
+                continue;
+            }
+            $storeUnits = $this->storeUnits($storeId);
+
             $shipmentData = [
                 'origin_postal_code'       => $origin['postal_code'],
                 'origin_country_code'      => $origin['country_code'],
@@ -291,20 +311,21 @@ class ShippingRateService
                 'destination_city'         => $destination['city'] ?? null,
                 // Only products the carrier ships (not free / fixed-cost ones).
                 'total_weight'             => $rules['weight'] > 0 ? $rules['weight'] : ($packageInfo['total_weight'] ?? 1.0),
-                'weight_unit'              => $packageInfo['weight_unit'] ?? 'LB',
+                // The package's unit: the store's configured weight unit;
+                // FedExRateService converts it to LB or KG.
+                'weight_unit'              => $packageInfo['weight_unit'] ?? $storeUnits['weight'],
                 'package_length'           => $packageInfo['package_length'] ?? null,
                 'package_width'            => $packageInfo['package_width'] ?? null,
                 'package_height'           => $packageInfo['package_height'] ?? null,
-                'dimension_unit'           => $packageInfo['dimension_unit'] ?? 'IN',
-                // Declared value of the carrier-shipped products only.
-                'package_value'            => $this->hasItemDetails($packageInfo)
-                    ? $rules['carrier_value']
-                    : ($packageInfo['package_value'] ?? $packageInfo['order_total'] ?? null),
-                // Currency of package_value and of the customs values: the
-                // store base currency (product prices).
-                'value_currency'           => $baseCurrency,
-                // Products the carrier ships, for international customs.
-                'customs_items'            => $this->carrierItems($packageInfo),
+                'dimension_unit'           => $packageInfo['dimension_unit'] ?? $storeUnits['length'],
+                // Declared value of the carrier-shipped products only, in
+                // the order currency.
+                'package_value'            => $carrierValues['package_value'],
+                // Currency of package_value and of the customs values.
+                'value_currency'           => $carrierValues['currency'],
+                // Products the carrier ships, for international customs,
+                // with unit prices and line totals in that currency.
+                'customs_items'            => $carrierValues['items'],
             ];
 
 
@@ -511,6 +532,66 @@ class ShippingRateService
                 && empty($item['free_shipping'])
                 && (float) ($item['fixed_shipping_cost'] ?? 0) <= 0;
         }));
+    }
+
+    /**
+     * FedEx-shipped products' value in the order currency, converted once
+     * from the store default currency (product prices) with the store's
+     * own exchange rates:
+     *  - items: carrierItems() with unit_price and line_total converted;
+     *  - package_value: their line totals' sum (declared value), or the
+     *    package's own value when it lists no products;
+     *  - currency: the order currency, or the store default currency when
+     *    FedEx does not support the order currency (logged).
+     *
+     * @return array{currency: string, package_value: float|null, items: array<int, array>}
+     */
+    protected function carrierValues(array $packageInfo, string $targetCurrency, string $baseCurrency, array $storeCurrencies): array
+    {
+        $currency = $targetCurrency;
+        if (!FedExRateService::supportsCurrency($currency) && $currency !== $baseCurrency) {
+            Log::warning('FedEx does not support the order currency; package values use the store default currency', [
+                'currency' => $currency,
+                'base_currency' => $baseCurrency,
+            ]);
+            $currency = $baseCurrency;
+        }
+
+        $items = [];
+        foreach ($this->carrierItems($packageInfo) as $item) {
+            $item['unit_price'] = $this->convertAmount((float) ($item['unit_price'] ?? 0), $baseCurrency, $currency, $storeCurrencies);
+            $item['line_total'] = $this->convertAmount((float) ($item['line_total'] ?? 0), $baseCurrency, $currency, $storeCurrencies);
+            $items[] = $item;
+        }
+
+        if ($this->hasItemDetails($packageInfo)) {
+            $value = round(array_sum(array_column($items, 'line_total')), $this->decimalsFor($currency, $storeCurrencies));
+        } else {
+            $raw = $packageInfo['package_value'] ?? $packageInfo['order_total'] ?? null;
+            $value = $raw === null ? null : $this->convertAmount((float) $raw, $baseCurrency, $currency, $storeCurrencies);
+        }
+
+        return ['currency' => $currency, 'package_value' => $value, 'items' => $items];
+    }
+
+    /**
+     * Package labels of the store's configured weight and length units
+     * (localization physical_dimensions), for packages that do not name
+     * their own.
+     *
+     * @return array{weight: string, length: string}
+     */
+    protected function storeUnits(?int $storeId): array
+    {
+        return $this->remember('units|' . $storeId, function () use ($storeId) {
+            $defaults = LocalizationSetting::defaultSettings()['physical_dimensions'];
+            $dimensions = LocalizationSetting::forStore($storeId)['physical_dimensions'];
+
+            return [
+                'weight' => MeasurementUnits::weightLabel($dimensions['weight_unit'] ?? null) ?? MeasurementUnits::weightLabel($defaults['weight_unit']),
+                'length' => MeasurementUnits::lengthLabel($dimensions['length_unit'] ?? null) ?? MeasurementUnits::lengthLabel($defaults['length_unit']),
+            ];
+        });
     }
 
     /** Whether the package lists its products (built by ShippingPackageBuilder). */

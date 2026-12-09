@@ -81,7 +81,14 @@ class FedexConfigurationController extends Controller
         if ($error) return $error;
 
         $config = $method->fedexConfiguration;
-        if (!$config) return response()->json(['success' => true, 'data' => null, 'message' => 'No FedEx configuration found.']);
+        if (!$config) return response()->json([
+            'success' => true,
+            'data' => null,
+            'message' => 'No FedEx configuration found.',
+            // Saving this method without credentials uses the store's
+            // connected FedEx account (no separate registration per zone).
+            'connectedAccountAvailable' => $this->connectedAccount($method) !== null,
+        ]);
 
         return response()->json([
             'success' => true,
@@ -124,6 +131,22 @@ class FedexConfigurationController extends Controller
             'handlingFeeAmountType' => 'handling_fee_amount_type',
         ]);
 
+        // A zone's first FedEx configuration saved without credentials uses
+        // the FedEx account already connected for this store: one
+        // registration serves every zone. Each zone keeps its own services,
+        // packaging, rate type, drop-off and destination type.
+        if (!$method->fedexConfiguration && !array_intersect_key($configFields, array_flip(self::ACCOUNT_COLUMNS))) {
+            $account = $this->connectedAccount($method);
+            if ($account) {
+                foreach (self::ACCOUNT_COLUMNS as $column) {
+                    if ($account->{$column} !== null) {
+                        $configFields[$column] = $account->{$column};
+                    }
+                }
+                $configFields['is_connected'] = true;
+            }
+        }
+
         [$config, $method] = DB::connection($method->getConnectionName())->transaction(function () use ($method, $configFields, $methodFeeFields) {
             $config = FedexConfiguration::updateOrCreate(
                 ['shipping_method_id' => $method->id],
@@ -142,6 +165,21 @@ class FedexConfigurationController extends Controller
             'message' => 'FedEx configuration saved successfully.',
             'data' => $this->configurationData($config, $method),
         ]);
+    }
+
+    /** Account columns shared by every zone's FedEx configuration. */
+    private const ACCOUNT_COLUMNS = ['client_id', 'client_secret', 'account_number', 'api_base_url', 'ws_key', 'ws_password', 'meter_number'];
+
+    /** This store's most recently saved connected FedEx configuration, if any. */
+    private function connectedAccount(ShippingMethod $method): ?FedexConfiguration
+    {
+        return FedexConfiguration::query()
+            ->where('is_connected', true)
+            ->where('shipping_method_id', '!=', $method->id)
+            ->whereHas('shippingMethod', fn ($query) => $query->where('store_id', $method->store_id))
+            ->orderByDesc('updated_at')
+            ->orderByDesc('id')
+            ->first();
     }
 
     /** Existing FedEx config response with additive fee values from its method. */

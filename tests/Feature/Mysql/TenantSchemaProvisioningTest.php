@@ -160,6 +160,14 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
                     'custom_format' => $row->custom_format,
                 ], $urlDefaults));
 
+                // Default localization settings: one row, this store only, all three categories.
+                $localization = $this->rows("SELECT * FROM `{$store->tenant_database}`.`localization_settings`");
+                $this->assertCount(1, $localization);
+                $this->assertSame((int) $store->legacy_store_id, (int) $localization[0]->store_id);
+                $this->assertEquals(\App\Models\LocalizationSetting::defaultSettings()['country'], json_decode($localization[0]->country, true));
+                $this->assertEquals(\App\Models\LocalizationSetting::defaultSettings()['physical_dimensions'], json_decode($localization[0]->physical_dimensions, true));
+                $this->assertEquals(\App\Models\LocalizationSetting::defaultSettings()['date_timezone'], json_decode($localization[0]->date_timezone, true));
+
                 // Default USD currency in this tenant, for its own store ID (legacy_store_id, not stores.id).
                 $currencies = $this->rows("SELECT * FROM `{$store->tenant_database}`.`currencies`");
                 $this->assertCount(1, $currencies);

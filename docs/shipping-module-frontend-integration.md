@@ -419,6 +419,13 @@ Base: `/api/dashboard/fedex-config`. Endpoints: `get-config/{methodId}`, `save-c
 
 `get-config` returns `data` (configuration with camelCase keys), `allServices`, `pickupTypes` and
 `enabledServices`. These three are maps keyed by FedEx code (`FEDEX_GROUND`, `USE_SCHEDULED_PICKUP`). The codes are not converted.
+For a method with no configuration yet, `data` is `null` and the response adds `connectedAccountAvailable` (boolean, new):
+`true` when another zone of the store already has a connected FedEx account.
+
+**One FedEx account for every zone (new).** When a method's first `save-config` sends none of `clientId`, `clientSecret`,
+`accountNumber`, the store's connected FedEx account is reused (credentials, `apiBaseUrl`, legacy keys) and the method is
+saved as connected: no separate registration per zone. The zone still saves its own `enabledServices`, `packagingType`,
+`rateType`, `dropoffType`, `destinationType` and `includePackageValue`. Sending credentials keeps them, as before.
 `get-services` returns `services` and `pickupTypes`.
 
 `get-quote` parameters: `destinationCountry` (required), `destinationState`, `destinationZip`,
@@ -432,12 +439,33 @@ Of the method's `enabledServices`, checkout requests only the services FedEx off
 | Route | Requested |
 |---|---|
 | Domestic (origin country = destination country) | Domestic services only. `GROUND_HOME_DELIVERY` and `SMART_POST` only within the US |
-| International | `INTERNATIONAL_*` / `FEDEX_INTERNATIONAL_*` / `EUROPE_FIRST_*` services, plus `FEDEX_GROUND` between the US and Canada (FedEx International Ground) |
-| `destinationType` = business (not `RESIDENTIAL`) | No `GROUND_HOME_DELIVERY` (residential only) |
+| International | `INTERNATIONAL_*` / `FEDEX_INTERNATIONAL_*` / `EUROPE_FIRST_*` / `INTL_*` services, plus `FEDEX_GROUND` between the US and Canada (FedEx International Ground) |
+| `destinationType` = `COMMERCIAL` | No `GROUND_HOME_DELIVERY` (residential only) |
 
-`recipient.address.residential` is sent as a JSON boolean from `destinationType`. A declared value
-(`includePackageValue`) is never sent for `SMART_POST`, and uses the store base currency (the same currency
-as the customs values). A service FedEx still rejects fails on its own; the other services are returned.
+Settings come from the FedEx configuration of the method in the **matched zone** (a country zone before Rest of the World):
+its services, `packagingType` (sent when it is a FedEx package type), `rateType`, `dropoffType` and `destinationType`.
+
+- `recipient.address.residential` is a JSON boolean: `true` only for `destinationType` `RESIDENTIAL` (the column default is
+  `COMMERCIAL`). Changing the setting applies to the next quote.
+- `INTERNATIONAL_PRIORITY` (dashboard code) is requested as `FEDEX_INTERNATIONAL_PRIORITY`, its FedEx REST name; the rate
+  is returned with `serviceType` `INTERNATIONAL_PRIORITY`, so selecting and saving it works as before.
+- A declared value (`includePackageValue`) is never sent for `SMART_POST`.
+- A service FedEx still rejects fails on its own; the other services are returned.
+
+#### Units and currency of FedEx requests
+
+- **Weight and dimensions** are in the store's localization units (`physicalDimensions.weightUnit` / `lengthUnit`), as the
+  merchant enters product weights. FedEx requests convert them once: `oz`/`lbs` to `LB`, `g`/`kg`/`tonnes` to `KG`, and
+  dimensions are sent in the store's length unit (`in` → `IN`, `cm` → `CM`), independently of the weight unit (e.g. `LB` with
+  `CM`). The package total and each customs weight use the same weight conversion.
+  The checkout response's `package.weight_unit` names the store unit (`LB`, `KG`, `OZ`, `G`, `TONNES`); it was always `LB`.
+  A store without localization settings uses the defaults (`lbs`, `cm`): weights are read as pounds, as they were sent
+  before. A merchant-configured unit always wins.
+- **Currency**: the declared value and the customs `unitPrice`/`customsValue` are in the order's selected currency,
+  converted once from the store default currency with the store's exchange rates. Without a selected currency, the store
+  default currency is used (never an assumed USD). FedEx's own codes are used for amounts where they differ from ISO
+  (`GBP` → `UKL`, `JPY` → `JYE`, ...); `preferredCurrency` stays ISO, and FedEx charges returned as `UKL` come back as
+  `GBP`. An order currency FedEx does not support falls back to the store default currency (logged).
 
 #### International shipments: product customs data (merchant setup)
 
@@ -449,11 +477,21 @@ product (not free-shipping or fixed-cost products) as saved on the product:
 | `description` | `commodityDescription`, else the product name | Yes |
 | `countryOfManufacture` | `countryOfOrigin` (2-letter ISO code, e.g. `US`) | **Yes** |
 | `harmonizedCode` | `hsCodes`: the entry for the destination country, else the entry with no country (or `ALL`) | No (used by FedEx for duty estimates only) |
-| `quantity`, `unitPrice`, `customsValue`, `weight` | cart quantity, product price, line total, line weight (LB) | Yes (from the cart) |
+| `quantity`, `unitPrice`, `customsValue`, `weight` | cart quantity, product price and line total (order currency), line weight (`LB` or `KG`) | Yes (from the cart) |
 
-Nothing is defaulted. When a FedEx-shipped product has no `countryOfOrigin` (or no description and no name),
-no international FedEx request is made: checkout shows the zone's other methods, and the log entry
-"FedEx international rates need product customs information" lists the product IDs and missing fields.
+Nothing is defaulted; the store's default country is never used as a product's country of origin. When a FedEx-shipped
+product has no `countryOfOrigin` (or no description and no name), no international FedEx request is made: checkout shows
+the zone's other methods, and the log entry "FedEx international rates need product customs information" lists the
+product IDs and missing fields. Set them with the product create/update API (`countryOfOrigin`, `commodityDescription`,
+`hsCodes: [{country, code}]`).
+
+#### Localization defaults (stores)
+
+Every store has one `localization_settings` row. Missing categories get these defaults, without changing existing ones:
+country `US` / United States; physical dimensions `lbs`, `cm`, `.` decimal, `,` thousands, 2 places, `product_depth`;
+timezone America/New_York, `n/j/y`, DST on, `n/j/y \ @ g:i A`. New stores get them at provisioning; existing stores
+through `php artisan app:migrate-all-tenants` or `php artisan localization-settings:ensure-defaults [--tenant=<stores.id>]`
+(both idempotent).
 
 ---
 

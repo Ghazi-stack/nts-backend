@@ -5,6 +5,7 @@ namespace App\Services\FedEx;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use App\Models\FedexConfiguration;
+use App\Support\MeasurementUnits;
 use App\Models\FedexQuoteLog;
 use Carbon\Carbon;
 
@@ -125,6 +126,21 @@ class FedExRateService
         }
 
         $enabledServices = $routeServices;
+
+        // Weights are converted from the package's unit (the store's
+        // configured unit) to LB or KG; an unknown unit is never relabelled.
+        if (MeasurementUnits::carrierWeightUnit((string) ($shipmentData['weight_unit'] ?? '')) === null) {
+            Log::warning('FedEx rates skipped: unknown package weight unit', [
+                'config_id' => $config->id,
+                'weight_unit' => $shipmentData['weight_unit'] ?? null,
+            ]);
+
+            return [
+                'success' => false,
+                'error'   => 'The package weight unit is not supported for FedEx rates.',
+                'rates'   => [],
+            ];
+        }
 
         // International rating requires customs commodities built from the
         // cart's products. Never invented: without them nothing is sent.
@@ -389,11 +405,15 @@ class FedExRateService
         // for Ground Home Delivery).
         $residential = $this->isResidential($config);
 
-        $weightUnit = strtoupper(
-            (string) ($data['weight_unit'] ?? 'LB')
-        );
+        // The package weight is in the store's unit (weight_unit); FedEx
+        // takes LB or KG: oz/lbs are sent in LB, g/kg/tonnes in KG.
+        $storeWeightUnit = (string) ($data['weight_unit'] ?? '');
+        $weightUnit = MeasurementUnits::carrierWeightUnit($storeWeightUnit);
+        if ($weightUnit === null) {
+            throw new \InvalidArgumentException('Unsupported package weight unit: ' . $storeWeightUnit);
+        }
 
-        $totalWeight = $data['total_weight'] ?? 0;
+        $totalWeight = MeasurementUnits::toCarrierWeight((float) ($data['total_weight'] ?? 0), $storeWeightUnit);
 
         /*
          * FedEx sandbox's successful request used:
@@ -441,9 +461,8 @@ class FedExRateService
                     ],
                 ],
 
-                'serviceType' => $serviceType,
-
-                'serviceType' => strtoupper($serviceType),
+                // The merchant's service code, as FedEx's REST API names it.
+                'serviceType' => $this->requestServiceCode($serviceType),
 
                 'pickupType' => $pickupType,
 
@@ -459,12 +478,9 @@ class FedExRateService
                     ? strtoupper($preferredCurrency)
                     : null,
 
-                /*
-                * packagingType belongs to requestedShipment.
-                */
-                // 'packagingType' => strtoupper(
-                //     trim((string) ($config->packaging_type ?? 'YOUR_PACKAGING'))
-                // ),
+                // The merchant's packaging type (FedEx Package Types);
+                // removed below when it is not a FedEx value.
+                'packagingType' => strtoupper(trim((string) $config->packaging_type)),
 
                 'requestedPackageLineItems' => [
                     $this->buildPackageLineItem(
@@ -482,6 +498,10 @@ class FedExRateService
             unset($payload['requestedShipment']['preferredCurrency']);
         }
 
+        if (!in_array($payload['requestedShipment']['packagingType'], self::PACKAGING_TYPES, true)) {
+            unset($payload['requestedShipment']['packagingType']);
+        }
+
         // International shipments: customs commodity data, required by
         // FedEx for international rating (RATE.CUSTOMCLEARANCEDETAIL.INVALID).
         if (!empty($data['customs_commodities'])) {
@@ -491,6 +511,91 @@ class FedExRateService
         }
 
         return $payload;
+    }
+
+    /**
+     * FedEx currency codes that differ from ISO 4217 (FedEx API Reference,
+     * Currency Codes). The ISO code of these currencies is accepted only as
+     * a preferred currency, so monetary values (customs and declared values)
+     * use the FedEx code.
+     */
+    private const FEDEX_CURRENCY_CODES = [
+        'ARS' => 'ARN', 'KYD' => 'CID', 'CLP' => 'CHP', 'DOP' => 'RDD', 'XCD' => 'ECD',
+        'GBP' => 'UKL', 'JMD' => 'JAD', 'JPY' => 'JYE', 'KWD' => 'KUD', 'MXN' => 'NMP',
+        'TWD' => 'NTD', 'SGD' => 'SID', 'KRW' => 'WON', 'CHF' => 'SFR', 'AED' => 'DHS',
+    ];
+
+    /** ISO codes of the currencies FedEx supports (FedEx API Reference, Currency Codes). */
+    private const FEDEX_CURRENCIES = [
+        'ANG', 'ARS', 'AWG', 'AUD', 'BSD', 'BHD', 'BBD', 'BMD', 'BRL', 'BND', 'BGN', 'CAD', 'KYD',
+        'CLP', 'CNY', 'COP', 'CRC', 'EUR', 'CZK', 'DKK', 'DOP', 'XCD', 'EGP', 'GBP', 'GTQ', 'HKD',
+        'HUF', 'INR', 'IDR', 'ILS', 'JMD', 'JPY', 'KZT', 'KES', 'KWD', 'LYD', 'MOP', 'MYR', 'MUR',
+        'MZN', 'MXN', 'TWD', 'TRY', 'NZD', 'NOK', 'PKR', 'PAB', 'PHP', 'PLN', 'RON', 'RUB', 'SAR',
+        'SGD', 'SBD', 'ZAR', 'KRW', 'SEK', 'CHF', 'THB', 'TOP', 'TTD', 'UGX', 'AED', 'USD', 'UYU',
+        'VEF', 'VND', 'WST',
+    ];
+
+    /** FedEx Package Types (FedEx API Reference). */
+    private const PACKAGING_TYPES = [
+        'YOUR_PACKAGING', 'FEDEX_ENVELOPE', 'FEDEX_BOX', 'FEDEX_EXTRA_SMALL_BOX', 'FEDEX_SMALL_BOX',
+        'FEDEX_MEDIUM_BOX', 'FEDEX_LARGE_BOX', 'FEDEX_EXTRA_LARGE_BOX', 'FEDEX_10KG_BOX',
+        'FEDEX_25KG_BOX', 'FEDEX_PAK', 'FEDEX_TUBE',
+    ];
+
+    /**
+     * Stored service codes that FedEx's REST API names differently (FedEx
+     * API Reference, Service Types: FedEx International Priority is
+     * FEDEX_INTERNATIONAL_PRIORITY). Requests use the FedEx code; rates are
+     * returned under the merchant's code.
+     */
+    private const SERVICE_REQUEST_CODES = [
+        'INTERNATIONAL_PRIORITY' => 'FEDEX_INTERNATIONAL_PRIORITY',
+    ];
+
+    /** Whether FedEx supports this ISO currency. */
+    public static function supportsCurrency(?string $isoCode): bool
+    {
+        return in_array(strtoupper(trim((string) $isoCode)), self::FEDEX_CURRENCIES, true);
+    }
+
+    /** The FedEx code of an ISO currency, for monetary values (GBP -> UKL). */
+    public static function fedexCurrencyCode(string $isoCode): string
+    {
+        $isoCode = strtoupper(trim($isoCode));
+
+        return self::FEDEX_CURRENCY_CODES[$isoCode] ?? $isoCode;
+    }
+
+    /** The ISO code of a currency FedEx returns (UKL -> GBP). */
+    public static function isoCurrencyCode(string $code): string
+    {
+        $code = strtoupper(trim($code));
+        $iso = array_search($code, self::FEDEX_CURRENCY_CODES, true);
+
+        return $iso === false ? $code : $iso;
+    }
+
+    /** The service code sent to FedEx for a stored service code. */
+    protected function requestServiceCode(string $serviceType): string
+    {
+        $serviceType = strtoupper(trim($serviceType));
+
+        return self::SERVICE_REQUEST_CODES[$serviceType] ?? $serviceType;
+    }
+
+    /** The merchant's enabled code for a service FedEx returned. */
+    protected function configuredServiceCode(string $serviceType, array $enabledServices): string
+    {
+        if (in_array($serviceType, $enabledServices, true)) {
+            return $serviceType;
+        }
+        foreach ($enabledServices as $enabled) {
+            if ($this->requestServiceCode($enabled) === $serviceType) {
+                return $enabled;
+            }
+        }
+
+        return $serviceType;
     }
 
     /** Services FedEx offers only to residential addresses. */
@@ -512,7 +617,8 @@ class FedExRateService
 
         return str_starts_with($serviceType, 'INTERNATIONAL_')
             || str_starts_with($serviceType, 'FEDEX_INTERNATIONAL_')
-            || str_starts_with($serviceType, 'EUROPE_FIRST_');
+            || str_starts_with($serviceType, 'EUROPE_FIRST_')
+            || str_starts_with($serviceType, 'INTL_');
     }
 
     /**
@@ -563,10 +669,14 @@ class FedExRateService
         }));
     }
 
-    /** The merchant's destination type (FedEx setting): residential unless BUSINESS/COMMERCIAL. */
+    /**
+     * The destination type saved in this FedEx configuration (dashboard:
+     * Residential or Commercial). Only RESIDENTIAL is residential; the
+     * column's own default is COMMERCIAL.
+     */
     protected function isResidential(FedexConfiguration $config): bool
     {
-        return strtoupper((string) ($config->destination_type ?? 'RESIDENTIAL')) === 'RESIDENTIAL';
+        return strtoupper(trim((string) $config->destination_type)) === 'RESIDENTIAL';
     }
 
     protected function originCountry(array $data): string
@@ -607,8 +717,11 @@ class FedExRateService
             return ['commodities' => [], 'missing' => [['productId' => null, 'fields' => ['products']]]];
         }
 
-        $currency = strtoupper((string) ($data['value_currency'] ?? 'USD'));
-        $weightUnit = strtoupper((string) ($data['weight_unit'] ?? 'LB'));
+        // Amounts are in the order currency (value_currency), sent with its
+        // FedEx code; weights are converted from the store's unit.
+        $currency = self::fedexCurrencyCode((string) ($data['value_currency'] ?? ''));
+        $storeWeightUnit = (string) ($data['weight_unit'] ?? '');
+        $weightUnit = MeasurementUnits::carrierWeightUnit($storeWeightUnit);
         $destination = $this->destinationCountry($data);
         $commodities = [];
         $missing = [];
@@ -638,8 +751,9 @@ class FedExRateService
                 continue;
             }
 
-            $unitPrice = round((float) ($item['unit_price'] ?? 0), 2);
-            $lineTotal = round((float) ($item['line_total'] ?? $unitPrice * $quantity), 2);
+            // Already rounded to the order currency's precision by the caller.
+            $unitPrice = (float) ($item['unit_price'] ?? 0);
+            $lineTotal = (float) ($item['line_total'] ?? $unitPrice * $quantity);
 
             $commodity = [
                 'description' => mb_substr($description, 0, 450),
@@ -651,9 +765,9 @@ class FedExRateService
                 'countryOfManufacture' => $country,
             ];
 
-            $lineWeight = (float) ($item['weight'] ?? 0);
-            if ($lineWeight > 0) {
-                $commodity['weight'] = ['units' => $weightUnit, 'value' => round($lineWeight, 2)];
+            $lineWeight = MeasurementUnits::toCarrierWeight((float) ($item['weight'] ?? 0), $storeWeightUnit);
+            if ($weightUnit !== null && $lineWeight > 0) {
+                $commodity['weight'] = ['units' => $weightUnit, 'value' => $lineWeight];
             }
 
             $harmonizedCode = $this->harmonizedCodeFor($item['hs_codes'] ?? null, $destination);
@@ -749,25 +863,35 @@ class FedExRateService
             $this->hasPositiveDimension($width) &&
             $this->hasPositiveDimension($height)
         ) {
-            $dimUnit = strtoupper(
-                (string) ($data['dimension_unit'] ?? 'IN')
-            );
+            // Dimensions are sent in the package's own length unit (the
+            // store's configured unit, IN or CM), independently of the
+            // weight unit: FedEx only requires one dimension unit across
+            // all packages (RATE.PACKAGES.DIMENSION.UNIT.MISMATCH).
+            $fromUnit = (string) ($data['dimension_unit'] ?? '');
+            $dimUnit = MeasurementUnits::lengthLabel($fromUnit);
+            $converted = [];
+            foreach (['length' => $length, 'width' => $width, 'height' => $height] as $side => $value) {
+                $converted[$side] = $dimUnit === null ? null : MeasurementUnits::convertLength((float) $value, $fromUnit, $dimUnit);
+            }
 
-            $package['dimensions'] = [
-                'length' => (int) $length,
-                'width'  => (int) $width,
-                'height' => (int) $height,
-                'units'  => $dimUnit,
-            ];
+            if ($dimUnit !== null && !in_array(null, $converted, true)) {
+                $package['dimensions'] = [
+                    'length' => max(1, (int) round($converted['length'])),
+                    'width'  => max(1, (int) round($converted['width'])),
+                    'height' => max(1, (int) round($converted['height'])),
+                    'units'  => $dimUnit,
+                ];
+            }
         }
 
         /*
          * Declared value is optional and controlled by the DB setting, and
          * only for services that accept one: FedEx Ground Economy
          * (SMART_POST) does not (DECLAREDVALUE.NOT.ALLOWED.FOR.SMARTPOST).
-         * Its currency is the package value's own (the store base
-         * currency), the same as the customs value: FedEx rejects a
-         * declared value whose currency differs from the customs value's.
+         * Its currency is the package value's own (the order currency,
+         * with its FedEx code), the same as the customs value: FedEx
+         * rejects a declared value whose currency differs from the customs
+         * value's.
          */
         if (
             !empty($config->include_package_value) &&
@@ -777,7 +901,7 @@ class FedExRateService
         ) {
             $package['declaredValue'] = [
                 'amount' => (float) $data['package_value'],
-                'currency' => strtoupper((string) ($data['value_currency'] ?? 'USD')),
+                'currency' => self::fedexCurrencyCode((string) ($data['value_currency'] ?? '')),
             ];
         }
 
@@ -818,6 +942,10 @@ class FedExRateService
             if ($serviceType === '') {
                 continue;
             }
+
+            // A service requested under FedEx's code is returned under the
+            // merchant's (INTERNATIONAL_PRIORITY).
+            $serviceType = $this->configuredServiceCode($serviceType, $enabledServices);
 
             /*
              * Only configured services are allowed.
@@ -892,7 +1020,8 @@ class FedExRateService
                     (string) ($rated['rateType'] ?? '')
                 );
 
-                $responseCurrency = strtoupper(
+                // FedEx codes (UKL) read as ISO codes (GBP).
+                $responseCurrency = self::isoCurrencyCode(
                     (string) (
                         $rated['currency']
                         ?? $rated['shipmentRateDetail']['currency']
@@ -956,10 +1085,11 @@ class FedExRateService
                 ?? $bestRate['netCharge']
                 ?? 0;
 
-            $currency =
+            $currency = self::isoCurrencyCode((string) (
                 $bestRate['currency']
                 ?? $bestRate['shipmentRateDetail']['currency']
-                ?? 'USD';
+                ?? 'USD'
+            ));
 
             /*
              * Collect surcharges.

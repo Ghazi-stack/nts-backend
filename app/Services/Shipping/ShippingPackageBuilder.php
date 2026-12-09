@@ -2,12 +2,18 @@
 
 namespace App\Services\Shipping;
 
+use App\Models\LocalizationSetting;
 use App\Models\Product;
+use App\Support\MeasurementUnits;
 use RuntimeException;
 
 /**
  * Builds the shipping package that ShippingRateService quotes, from this
  * store's products only (never from client-supplied weights or prices).
+ *
+ * Weights are in the store's configured weight unit (localization
+ * physical_dimensions.weight_unit), as products store them: weight_unit
+ * names it (LB for lbs, as before). Carrier requests convert from it.
  *
  * Amounts are in the store's base currency (the currency of product prices
  * and of configured shipping amounts). The result keeps the existing
@@ -90,7 +96,7 @@ class ShippingPackageBuilder
 
         return [
             'total_weight'           => round($weight, 2),
-            'weight_unit'            => 'LB',
+            'weight_unit'            => self::storeWeightUnit($storeId),
             'order_total'            => $subtotal,
             'item_count'             => $count,
             'package_value'          => $subtotal,
@@ -216,6 +222,19 @@ class ShippingPackageBuilder
     }
 
     /** products.weight, else dimensions.weight (existing checkout rule). */
+    /**
+     * The package label (LB, KG, OZ, G, TONNES) of the store's configured
+     * weight unit: the unit products.weight and dimensions.weight are
+     * entered in.
+     */
+    public static function storeWeightUnit(?int $storeId): string
+    {
+        $unit = LocalizationSetting::forStore($storeId)['physical_dimensions']['weight_unit'] ?? null;
+
+        return MeasurementUnits::weightLabel($unit)
+            ?? MeasurementUnits::weightLabel(LocalizationSetting::defaultSettings()['physical_dimensions']['weight_unit']);
+    }
+
     public static function unitWeight(Product $product): float
     {
         $weight = (float) ($product->getAttribute('weight') ?? 0);

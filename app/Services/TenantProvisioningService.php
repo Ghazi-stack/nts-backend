@@ -13,6 +13,7 @@ use Database\Seeders\ShippingSeeder;
 use Database\Seeders\DefaultCurrencySeeder;
 use Database\Seeders\DefaultUrlSettingsSeeder;
 use Database\Seeders\DefaultMiscellaneousSettingsSeeder;
+use Database\Seeders\DefaultLocalizationSettingsSeeder;
 
 class TenantProvisioningService
 {
@@ -26,7 +27,8 @@ class TenantProvisioningService
         private ShippingSeeder $shippingSeeder,
         private DefaultCurrencySeeder $defaultCurrencySeeder,
         private DefaultUrlSettingsSeeder $defaultUrlSettingsSeeder,
-        private DefaultMiscellaneousSettingsSeeder $defaultMiscellaneousSettingsSeeder
+        private DefaultMiscellaneousSettingsSeeder $defaultMiscellaneousSettingsSeeder,
+        private DefaultLocalizationSettingsSeeder $defaultLocalizationSettingsSeeder
     ) {}
 
     public function provisionDatabase(int $registryStoreId): object
@@ -221,6 +223,20 @@ class TenantProvisioningService
                 'inserted_entities' => $urlSettingsResult['inserted'],
                 'updated_entities' => $urlSettingsResult['updated'],
                 'preserved_entities' => $urlSettingsResult['existing'],
+            ]);
+
+            // Localization defaults (country, physical dimensions,
+            // date/timezone) after the import: an imported store keeps its
+            // own settings; only missing categories are added.
+            $localizationResult = $this->defaultLocalizationSettingsSeeder->run($tenantStoreId);
+            if ($localizationResult['status'] === DefaultLocalizationSettingsSeeder::NO_TABLE) {
+                throw new RuntimeException('Tenant schema has no localization_settings table; localization defaults were not created.');
+            }
+            logger()->info('Default tenant localization settings ensured.', [
+                'registry_store_id' => $registryStoreId,
+                'legacy_store_id' => $tenantStoreId,
+                'created_categories' => $localizationResult['created'],
+                'preserved_categories' => $localizationResult['existing'],
             ]);
 
             // Default USD currency, after the import for the same reason as
