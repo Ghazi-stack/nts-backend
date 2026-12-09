@@ -70,6 +70,7 @@ class ShippingPackageBuilder
                 ? (float) $item['unit_price']
                 : ($listPrice ? (float) ($product->getAttribute('price') ?? 0) : self::catalogPrice($product));
             $unitWeight = self::unitWeight($product);
+            $unitDimensions = self::unitDimensions($product);
             $fixed = (float) ($product->getAttribute('fixed_shipping_cost') ?? 0);
 
             $lines[] = [
@@ -86,6 +87,11 @@ class ShippingPackageBuilder
                 'commodity_description' => $product->getAttribute('commodity_description'),
                 'country_of_origin'     => $product->getAttribute('country_of_origin'),
                 'hs_codes'              => $product->getAttribute('hs_codes'),
+                // One unit's dimensions (dimensions JSON), in the store's
+                // length unit; null when not saved.
+                'width'                 => $unitDimensions['width'],
+                'height'                => $unitDimensions['height'],
+                'depth'                 => $unitDimensions['depth'],
             ];
             $weight += $unitWeight * $quantity;
             $subtotal += $unitPrice * $quantity;
@@ -235,18 +241,48 @@ class ShippingPackageBuilder
             ?? MeasurementUnits::weightLabel(LocalizationSetting::defaultSettings()['physical_dimensions']['weight_unit']);
     }
 
+    /**
+     * One unit's shipping weight, in the store's weight unit: the weight in
+     * the product's dimensions JSON (what the dashboard and the importer
+     * save), else the top-level products.weight (legacy rows).
+     */
     public static function unitWeight(Product $product): float
     {
-        $weight = (float) ($product->getAttribute('weight') ?? 0);
-        if ($weight > 0) {
-            return $weight;
+        $dimensions = self::dimensionsOf($product);
+        if (isset($dimensions['weight']) && is_numeric($dimensions['weight']) && (float) $dimensions['weight'] > 0) {
+            return (float) $dimensions['weight'];
         }
 
+        return max(0.0, (float) ($product->getAttribute('weight') ?? 0));
+    }
+
+    /**
+     * One unit's width, height and depth from the product's dimensions JSON,
+     * in the store's length unit. A missing, non-numeric or non-positive
+     * value is null (never invented).
+     *
+     * @return array{width: float|null, height: float|null, depth: float|null}
+     */
+    public static function unitDimensions(Product $product): array
+    {
+        $dimensions = self::dimensionsOf($product);
+        $result = [];
+        foreach (['width', 'height', 'depth'] as $side) {
+            $value = $dimensions[$side] ?? null;
+            $result[$side] = is_numeric($value) && (float) $value > 0 ? (float) $value : null;
+        }
+
+        return $result;
+    }
+
+    /** The product's dimensions JSON as an array. */
+    private static function dimensionsOf(Product $product): array
+    {
         $dimensions = $product->dimensions;
         if (is_string($dimensions)) {
             $dimensions = json_decode($dimensions, true);
         }
 
-        return is_array($dimensions) ? max(0.0, (float) ($dimensions['weight'] ?? 0)) : 0.0;
+        return is_array($dimensions) ? $dimensions : [];
     }
 }

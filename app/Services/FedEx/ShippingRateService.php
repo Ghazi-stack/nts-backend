@@ -299,6 +299,13 @@ class ShippingRateService
                 continue;
             }
             $storeUnits = $this->storeUnits($storeId);
+            $packageBox = isset($packageInfo['package_length']) || isset($packageInfo['package_width']) || isset($packageInfo['package_height'])
+                ? [
+                    'length' => $packageInfo['package_length'] ?? null,
+                    'width'  => $packageInfo['package_width'] ?? null,
+                    'height' => $packageInfo['package_height'] ?? null,
+                ]
+                : $this->packageDimensions($carrierValues['items'], $storeUnits['factoring']);
 
             $shipmentData = [
                 'origin_postal_code'       => $origin['postal_code'],
@@ -314,10 +321,15 @@ class ShippingRateService
                 // The package's unit: the store's configured weight unit;
                 // FedExRateService converts it to LB or KG.
                 'weight_unit'              => $packageInfo['weight_unit'] ?? $storeUnits['weight'],
-                'package_length'           => $packageInfo['package_length'] ?? null,
-                'package_width'            => $packageInfo['package_width'] ?? null,
-                'package_height'           => $packageInfo['package_height'] ?? null,
+                // The package's own dimensions (dashboard), else the box of
+                // the FedEx-shipped cart products, in the store's length unit.
+                'package_length'           => $packageBox['length'],
+                'package_width'            => $packageBox['width'],
+                'package_height'           => $packageBox['height'],
                 'dimension_unit'           => $packageInfo['dimension_unit'] ?? $storeUnits['length'],
+                // The store's default country (localization), used for a
+                // product without its own country of origin.
+                'default_country_of_origin' => $storeUnits['country'],
                 // Declared value of the carrier-shipped products only, in
                 // the order currency.
                 'package_value'            => $carrierValues['package_value'],
@@ -575,23 +587,78 @@ class ShippingRateService
     }
 
     /**
-     * Package labels of the store's configured weight and length units
-     * (localization physical_dimensions), for packages that do not name
-     * their own.
+     * The store's localization settings that shipping uses:
+     *  - weight / length: package labels of physical_dimensions.weight_unit
+     *    and length_unit, for packages that do not name their own;
+     *  - factoring: physical_dimensions.factoring_dimension;
+     *  - country: country.country_code (2 letters), or null.
      *
-     * @return array{weight: string, length: string}
+     * @return array{weight: string, length: string, factoring: string, country: string|null}
      */
     protected function storeUnits(?int $storeId): array
     {
         return $this->remember('units|' . $storeId, function () use ($storeId) {
-            $defaults = LocalizationSetting::defaultSettings()['physical_dimensions'];
-            $dimensions = LocalizationSetting::forStore($storeId)['physical_dimensions'];
+            $defaults = LocalizationSetting::defaultSettings();
+            $settings = LocalizationSetting::forStore($storeId);
+            $dimensions = $settings['physical_dimensions'];
+            $country = strtoupper(trim((string) ($settings['country']['country_code'] ?? '')));
 
             return [
-                'weight' => MeasurementUnits::weightLabel($dimensions['weight_unit'] ?? null) ?? MeasurementUnits::weightLabel($defaults['weight_unit']),
-                'length' => MeasurementUnits::lengthLabel($dimensions['length_unit'] ?? null) ?? MeasurementUnits::lengthLabel($defaults['length_unit']),
+                'weight' => MeasurementUnits::weightLabel($dimensions['weight_unit'] ?? null)
+                    ?? MeasurementUnits::weightLabel($defaults['physical_dimensions']['weight_unit']),
+                'length' => MeasurementUnits::lengthLabel($dimensions['length_unit'] ?? null)
+                    ?? MeasurementUnits::lengthLabel($defaults['physical_dimensions']['length_unit']),
+                'factoring' => (string) ($dimensions['factoring_dimension'] ?? $defaults['physical_dimensions']['factoring_dimension']),
+                'country' => preg_match('/^[A-Z]{2}$/', $country) ? $country : null,
             ];
         });
+    }
+
+    /**
+     * The box of the FedEx-shipped cart products, from each product's
+     * dimensions JSON and quantity, in the store's length unit: the store's
+     * factoring dimension (localization factoring_dimension, e.g.
+     * product_depth) is stacked (unit value x quantity, summed); the other
+     * two are the largest product's. FedEx length is the depth.
+     *
+     * When any of these products has a missing or zero dimension, no
+     * dimensions are returned (FedEx rates without them) rather than
+     * inventing a measurement.
+     *
+     * @return array{length: float|null, width: float|null, height: float|null}
+     */
+    protected function packageDimensions(array $items, string $factoring): array
+    {
+        $none = ['length' => null, 'width' => null, 'height' => null];
+        if ($items === []) {
+            return $none;
+        }
+
+        $stacked = match ($factoring) {
+            'product_width' => 'width',
+            'product_height' => 'height',
+            default => 'depth',
+        };
+        $box = ['width' => 0.0, 'height' => 0.0, 'depth' => 0.0];
+
+        foreach ($items as $item) {
+            $quantity = max(0, (int) ($item['quantity'] ?? 0));
+            foreach (['width', 'height', 'depth'] as $side) {
+                $value = $item[$side] ?? null;
+                if (!is_numeric($value) || (float) $value <= 0) {
+                    return $none;
+                }
+                $box[$side] = $side === $stacked
+                    ? $box[$side] + (float) $value * $quantity
+                    : max($box[$side], (float) $value);
+            }
+        }
+
+        return [
+            'length' => round($box['depth'], 4),
+            'width'  => round($box['width'], 4),
+            'height' => round($box['height'], 4),
+        ];
     }
 
     /** Whether the package lists its products (built by ShippingPackageBuilder). */

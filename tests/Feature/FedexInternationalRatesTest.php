@@ -236,12 +236,12 @@ class FedexInternationalRatesTest extends TestCase
     }
 
     /** The store's localization physical dimensions units. */
-    private function units(string $weight, string $length): void
+    private function units(string $weight, string $length, string $factoring = 'product_depth'): void
     {
         DB::connection('tenant')->table('localization_settings')->updateOrInsert(['store_id' => self::STORE_ID], [
             'physical_dimensions' => json_encode([
                 'length_unit' => $length, 'weight_unit' => $weight, 'decimal_token' => '.',
-                'decimal_places' => 2, 'thousands_token' => ',', 'factoring_dimension' => 'product_depth',
+                'decimal_places' => 2, 'thousands_token' => ',', 'factoring_dimension' => $factoring,
             ]),
         ]);
     }
@@ -409,46 +409,66 @@ class FedexInternationalRatesTest extends TestCase
         $this->assertSame(201.94, $shipment['requestedPackageLineItems'][0]['declaredValue']['amount']);
     }
 
-    public function test_missing_customs_information_sends_nothing_and_keeps_other_methods(): void
+    /** The store's localization country. */
+    private function storeCountry(string $code): void
     {
-        $zone = $this->zone('GB');
-        $ok = $this->product();
-        $noCountry = $this->product(['name' => 'Unmarked part', 'country_of_origin' => null]);
-        $nothing = $this->product(['name' => '', 'commodity_description' => '', 'country_of_origin' => 'USA']);
-
-        $response = $this->rates(self::LONDON, [[$ok, 1], [$noCountry, 1], [$nothing, 1]]);
-
-        // No FedEx request at all: customs data is never invented.
-        $this->assertSame([], $this->requests);
-        $this->assertSame([], $this->fedexServices($response));
-
-        // The zone's other methods are still offered.
-        $this->assertTrue($response['success']);
-        $this->assertSame([$zone['flat']->id], collect($response['rates'])->pluck('method_id')->all());
+        DB::connection('tenant')->table('localization_settings')->where('store_id', self::STORE_ID)
+            ->update(['country' => json_encode(['country_code' => $code, 'default_country' => $code])]);
     }
 
-    public function test_missing_country_of_origin_is_never_filled_from_the_store_country(): void
+    public function test_a_product_without_a_country_of_origin_uses_the_store_default_country(): void
     {
         $this->zone('GB');
-        // The store's default country is the US: not used as a country of origin.
-        DB::connection('tenant')->table('localization_settings')->where('store_id', self::STORE_ID)
-            ->update(['country' => json_encode(['country_code' => 'US', 'default_country' => 'United States'])]);
-        $noCountry = $this->product(['country_of_origin' => null]);
-        $config = FedexConfiguration::query()->firstOrFail();
+        // Not the US: the fallback is the store's saved country, not a constant.
+        $this->storeCountry('PK');
+        $marked = $this->product(['name' => 'Fan', 'commodity_description' => 'Cooling fan', 'country_of_origin' => 'CN']);
+        $unmarked = $this->product(['name' => 'Rail', 'commodity_description' => 'Rail kit', 'country_of_origin' => null]);
+        $blank = $this->product(['name' => 'Cable', 'commodity_description' => 'Power cable', 'country_of_origin' => '']);
 
-        $result = app(FedExRateService::class)->getRates($config, [
+        $response = $this->rates(self::LONDON, [[$marked, 1], [$unmarked, 2], [$blank, 1]]);
+
+        $this->assertSame(['INTERNATIONAL_ECONOMY', 'INTERNATIONAL_PRIORITY'], $this->fedexServices($response));
+        $countries = collect($this->requestFor('INTERNATIONAL_ECONOMY')['requestedShipment']['customsClearanceDetail']['commodities'])
+            ->pluck('countryOfManufacture', 'description')->all();
+        // The product's own country takes precedence.
+        $this->assertSame(['Cooling fan' => 'CN', 'Rail kit' => 'PK', 'Power cable' => 'PK'], $countries);
+    }
+
+    public function test_without_a_valid_store_country_a_missing_product_country_is_reported(): void
+    {
+        $zone = $this->zone('GB');
+        $this->storeCountry('');
+        $noCountry = $this->product(['country_of_origin' => null]);
+
+        $response = $this->rates(self::LONDON, [[$noCountry, 1]]);
+
+        // Nothing invented: no FedEx request; the zone's other methods remain.
+        $this->assertSame([], $this->requests);
+        $this->assertSame([$zone['flat']->id], collect($response['rates'])->pluck('method_id')->all());
+
+        $result = app(FedExRateService::class)->getRates(FedexConfiguration::query()->firstOrFail(), [
             'origin_postal_code' => '91723', 'origin_country_code' => 'US',
             'destination_postal_code' => 'EC1V 9LT', 'destination_country_code' => 'GB',
             'total_weight' => 4, 'weight_unit' => 'LB', 'package_value' => 74.72, 'value_currency' => 'USD',
             'customs_items' => [['product_id' => $noCountry, 'name' => 'Server Rail Kit', 'quantity' => 1, 'unit_price' => 74.72, 'line_total' => 74.72, 'weight' => 4]],
         ]);
-
-        $this->assertFalse($result['success']);
         $this->assertSame(
             "Customs information is missing for international FedEx rates: product {$noCountry}: countryOfOrigin",
             $result['error']
         );
+    }
+
+    public function test_a_product_without_any_description_still_blocks_and_keeps_other_methods(): void
+    {
+        $zone = $this->zone('GB');
+        $ok = $this->product();
+        $nothing = $this->product(['name' => '', 'commodity_description' => '', 'country_of_origin' => 'US']);
+
+        $response = $this->rates(self::LONDON, [[$ok, 1], [$nothing, 1]]);
+
         $this->assertSame([], $this->requests);
+        $this->assertTrue($response['success']);
+        $this->assertSame([$zone['flat']->id], collect($response['rates'])->pluck('method_id')->all());
     }
 
     public function test_a_dashboard_package_without_products_has_no_international_fedex_rates(): void
@@ -708,6 +728,107 @@ class FedexInternationalRatesTest extends TestCase
         $this->rates(self::LOS_ANGELES, [[$this->product(), 1]]);
 
         $this->assertSame(['units' => 'KG', 'value' => '4'], $this->requests[0]['requestedShipment']['requestedPackageLineItems'][0]['weight']);
+    }
+
+    // ------------------------------------------------------- product dimensions
+
+    public function test_kg_cm_store_sends_the_product_dimensions_json(): void
+    {
+        $this->units('kg', 'cm');
+        $this->zone('GB');
+        // Values as the dashboard saves them (strings).
+        $productId = $this->product(['weight' => 0, 'dimensions' => json_encode(['weight' => '4', 'width' => '10', 'height' => '5', 'depth' => '20'])]);
+
+        $this->rates(self::LONDON, [[$productId, 1]]);
+
+        $package = $this->requestFor('INTERNATIONAL_ECONOMY')['requestedShipment']['requestedPackageLineItems'][0];
+        $this->assertSame(['units' => 'KG', 'value' => '4'], $package['weight']);
+        // FedEx length is the product depth; centimetres stay centimetres.
+        $this->assertSame(['length' => 20, 'width' => 10, 'height' => 5, 'units' => 'CM'], $package['dimensions']);
+    }
+
+    public function test_the_dimensions_json_weight_is_not_replaced_by_the_top_level_weight(): void
+    {
+        $this->zone('US', ['enabled_services' => ['FEDEX_GROUND']]);
+        $productId = $this->product(['weight' => 9, 'dimensions' => json_encode(['weight' => '4', 'width' => '0', 'height' => '0', 'depth' => '0'])]);
+
+        $package = $this->package([[$productId, 2]]);
+        $this->rates(self::LOS_ANGELES, [[$productId, 2]]);
+
+        $this->assertSame(8.0, $package['total_weight']);
+        $this->assertSame(['units' => 'LB', 'value' => '8'], $this->requests[0]['requestedShipment']['requestedPackageLineItems'][0]['weight']);
+    }
+
+    public function test_the_top_level_weight_is_used_only_without_a_dimensions_weight(): void
+    {
+        $this->zone('US', ['enabled_services' => ['FEDEX_GROUND']]);
+        $productId = $this->product(['weight' => 3, 'dimensions' => json_encode(['width' => '1'])]);
+
+        $this->rates(self::LOS_ANGELES, [[$productId, 1]]);
+
+        $this->assertSame(['units' => 'LB', 'value' => '3'], $this->requests[0]['requestedShipment']['requestedPackageLineItems'][0]['weight']);
+    }
+
+    public function test_multiple_products_and_quantities_build_the_package(): void
+    {
+        $this->units('kg', 'cm');
+        $this->zone('GB');
+        $a = $this->product(['name' => 'A', 'commodity_description' => 'A', 'dimensions' => json_encode(['weight' => '1.5', 'width' => '10', 'height' => '5', 'depth' => '20'])]);
+        $b = $this->product(['name' => 'B', 'commodity_description' => 'B', 'dimensions' => json_encode(['weight' => '0.5', 'width' => '12', 'height' => '3', 'depth' => '4'])]);
+        // Free and fixed-cost products do not ship with FedEx: not in the box.
+        $free = $this->product(['name' => 'F', 'free_shipping' => true, 'dimensions' => json_encode(['weight' => '50', 'width' => '99', 'height' => '99', 'depth' => '99'])]);
+        $fixed = $this->product(['name' => 'X', 'fixed_shipping_cost' => 5, 'dimensions' => json_encode(['weight' => '50', 'width' => '0', 'height' => '0', 'depth' => '0'])]);
+
+        $this->rates(self::LONDON, [[$a, 2], [$b, 3], [$free, 1], [$fixed, 1]]);
+
+        $shipment = $this->requestFor('INTERNATIONAL_ECONOMY')['requestedShipment'];
+        $package = $shipment['requestedPackageLineItems'][0];
+        // 1.5 x 2 + 0.5 x 3
+        $this->assertSame(['units' => 'KG', 'value' => '4.5'], $package['weight']);
+        // Depth (the store's factoring dimension) stacks: 20 x 2 + 4 x 3;
+        // width and height are the largest product's.
+        $this->assertSame(['length' => 52, 'width' => 12, 'height' => 5, 'units' => 'CM'], $package['dimensions']);
+        $this->assertSame(
+            [['units' => 'KG', 'value' => 3.0], ['units' => 'KG', 'value' => 1.5]],
+            array_column($shipment['customsClearanceDetail']['commodities'], 'weight')
+        );
+    }
+
+    public function test_the_store_factoring_dimension_decides_which_side_stacks(): void
+    {
+        $this->units('lbs', 'in', 'product_height');
+        $this->zone('US', ['enabled_services' => ['FEDEX_GROUND']]);
+        $a = $this->product(['dimensions' => json_encode(['weight' => '1', 'width' => '10', 'height' => '5', 'depth' => '20'])]);
+        $b = $this->product(['dimensions' => json_encode(['weight' => '1', 'width' => '12', 'height' => '3', 'depth' => '4'])]);
+
+        $this->rates(self::LOS_ANGELES, [[$a, 2], [$b, 3]]);
+
+        // Height stacks: 5 x 2 + 3 x 3; depth (length) and width are maxima.
+        $this->assertSame(
+            ['length' => 20, 'width' => 12, 'height' => 19, 'units' => 'IN'],
+            $this->requests[0]['requestedShipment']['requestedPackageLineItems'][0]['dimensions']
+        );
+    }
+
+    public function test_zero_or_missing_dimensions_send_no_dimensions(): void
+    {
+        $this->units('kg', 'cm');
+        $this->zone('US', ['enabled_services' => ['FEDEX_GROUND']]);
+        $zero = $this->product(['dimensions' => json_encode(['weight' => '4', 'width' => '0', 'height' => '0', 'depth' => '0'])]);
+        $missing = $this->product(['dimensions' => json_encode(['weight' => '1'])]);
+        $complete = $this->product(['dimensions' => json_encode(['weight' => '1', 'width' => '10', 'height' => '5', 'depth' => '20'])]);
+
+        $this->rates(self::LOS_ANGELES, [[$zero, 1]]);
+        $this->rates(self::LOS_ANGELES, [[$missing, 1]]);
+        // One product without dimensions: the box is unknown, so none is sent.
+        $this->rates(self::LOS_ANGELES, [[$complete, 1], [$zero, 1]]);
+
+        foreach ($this->requests as $payload) {
+            $package = $payload['requestedShipment']['requestedPackageLineItems'][0];
+            $this->assertArrayNotHasKey('dimensions', $package);
+            $this->assertSame('KG', $package['weight']['units']);
+        }
+        $this->assertSame('5', $this->requests[2]['requestedShipment']['requestedPackageLineItems'][0]['weight']['value']);
     }
 
     /** @return array<string, array{0:string, 1:string, 2:string, 3:string}> store weight, store length, FedEx weight, FedEx length */

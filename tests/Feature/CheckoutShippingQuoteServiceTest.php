@@ -70,6 +70,8 @@ class CheckoutShippingQuoteServiceTest extends TestCase
                             // Customs data as saved on the product (none here).
                             'name' => 'Widget', 'commodity_description' => null,
                             'country_of_origin' => null, 'hs_codes' => null,
+                            // No dimensions saved for this product.
+                            'width' => null, 'height' => null, 'depth' => null,
                         ]];
                 }),
                 70,

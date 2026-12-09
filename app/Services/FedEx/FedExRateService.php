@@ -698,14 +698,16 @@ class FedExRateService
      * FedEx customs commodities for the carrier-shipped products, from the
      * product records only (ShippingPackageBuilder items):
      *  - description: commodity_description, else the product name;
-     *  - countryOfManufacture: country_of_origin (required by FedEx);
+     *  - countryOfManufacture: the product's country_of_origin, else the
+     *    store's default country (localization country.country_code);
+     *    required by FedEx;
      *  - harmonizedCode: the product's HS code for the destination country,
      *    else its default HS code; optional (FedEx uses it for duty
      *    estimates only), so omitted when the product has none;
      *  - quantity / quantityUnits, unitPrice, customsValue (line total) and
      *    weight (line weight), in the package's currency and weight unit.
-     * Nothing is defaulted: a product without a description or country of
-     * manufacture is reported in `missing`.
+     * A product without a description (and name), or without a country when
+     * the store has no valid default country, is reported in `missing`.
      *
      * @return array{commodities: array<int, array>, missing: array<int, array{productId: int|null, fields: array<int, string>}>}
      */
@@ -723,6 +725,10 @@ class FedExRateService
         $storeWeightUnit = (string) ($data['weight_unit'] ?? '');
         $weightUnit = MeasurementUnits::carrierWeightUnit($storeWeightUnit);
         $destination = $this->destinationCountry($data);
+        // The store's default country (localization country.country_code)
+        // for a product without its own country of origin.
+        $storeCountry = strtoupper(trim((string) ($data['default_country_of_origin'] ?? '')));
+        $storeCountry = preg_match('/^[A-Z]{2}$/', $storeCountry) ? $storeCountry : null;
         $commodities = [];
         $missing = [];
 
@@ -738,6 +744,9 @@ class FedExRateService
                 $description = trim((string) ($item['name'] ?? ''));
             }
             $country = strtoupper(trim((string) ($item['country_of_origin'] ?? '')));
+            if (!preg_match('/^[A-Z]{2}$/', $country) && $storeCountry !== null) {
+                $country = $storeCountry;
+            }
 
             $absent = [];
             if ($description === '') {

@@ -461,6 +461,12 @@ its services, `packagingType` (sent when it is a FedEx package type), `rateType`
   The checkout response's `package.weight_unit` names the store unit (`LB`, `KG`, `OZ`, `G`, `TONNES`); it was always `LB`.
   A store without localization settings uses the defaults (`lbs`, `cm`): weights are read as pounds, as they were sent
   before. A merchant-configured unit always wins.
+- **Product values** come from the product's dimensions JSON (`weight`, `width`, `height`, `depth`). Its `weight` is the
+  shipping weight; the top-level product weight is used only when the JSON has none. The package is built from the
+  FedEx-shipped cart products and their quantities: weights are summed; the store's `factoringDimension` (e.g.
+  `product_depth`) is stacked (value x quantity, summed) and the other two sides are the largest product's. FedEx
+  `length` is the depth. When any of these products has a missing or zero width, height or depth, no dimensions are sent
+  (FedEx rates by weight); nothing is invented.
 - **Currency**: the declared value and the customs `unitPrice`/`customsValue` are in the order's selected currency,
   converted once from the store default currency with the store's exchange rates. Without a selected currency, the store
   default currency is used (never an assumed USD). FedEx's own codes are used for amounts where they differ from ISO
@@ -475,14 +481,14 @@ product (not free-shipping or fixed-cost products) as saved on the product:
 | FedEx commodity field | Product field (dashboard) | Required |
 |---|---|---|
 | `description` | `commodityDescription`, else the product name | Yes |
-| `countryOfManufacture` | `countryOfOrigin` (2-letter ISO code, e.g. `US`) | **Yes** |
+| `countryOfManufacture` | `countryOfOrigin` (2-letter ISO code, e.g. `US`), else the store's default country (Localization → Country, `countryCode`) | **Yes** |
 | `harmonizedCode` | `hsCodes`: the entry for the destination country, else the entry with no country (or `ALL`) | No (used by FedEx for duty estimates only) |
 | `quantity`, `unitPrice`, `customsValue`, `weight` | cart quantity, product price and line total (order currency), line weight (`LB` or `KG`) | Yes (from the cart) |
 
-Nothing is defaulted; the store's default country is never used as a product's country of origin. When a FedEx-shipped
-product has no `countryOfOrigin` (or no description and no name), no international FedEx request is made: checkout shows
-the zone's other methods, and the log entry "FedEx international rates need product customs information" lists the
-product IDs and missing fields. Set them with the product create/update API (`countryOfOrigin`, `commodityDescription`,
+A product's own `countryOfOrigin` always takes precedence; without one, the store's saved default country is used. When
+a FedEx-shipped product has no description and no name, or no country while the store has no valid default country, no
+international FedEx request is made: checkout shows the zone's other methods, and the log entry "FedEx international
+rates need product customs information" lists the product IDs and missing fields. Set them with the product create/update API (`countryOfOrigin`, `commodityDescription`,
 `hsCodes: [{country, code}]`).
 
 #### Localization defaults (stores)
