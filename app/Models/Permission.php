@@ -46,7 +46,8 @@ class Permission extends Model
     }
 
     /**
-     * "Admin Permissions to Remove" document (Dec 9, 2026): 68 permissions
+     * "Admin Permissions to Remove" document (Dec 9, 2026): 66 permissions
+     * (68 minus manage_order_settings and manage_abandoned_cart_settings, restored)
      * hidden from GET /dashboard/permissions. Their DB rows and existing user
      * assignments are kept (nothing is deleted), and route checks are not
      * changed. Commented out in PermissionSeeder as well (except the 3 stray
@@ -94,7 +95,7 @@ class Permission extends Model
         'edit_form_fields',                   // 122
         'delete_form_fields',                 // 123
         'manage_privacy_settings',            // 136
-        'manage_abandoned_cart_settings',     // 124
+        // 'manage_abandoned_cart_settings' restored 2026-12-09 (system_admin)
         'manage_cart_settings',               // 125
         'design_mode',                        // 82
         'view_storefront_during_maintenance', // 152
@@ -112,7 +113,7 @@ class Permission extends Model
         'import_tracking_numbers',            // 54
         'customer_groups',                    // 73
         'manage_tax_settings',                // 118
-        'manage_order_settings',              // 119
+        // 'manage_order_settings' restored 2026-12-09 (system_admin)
         'customize_order_statuses',           // 127
         'manage_dns_records',                 // 129
         'manage_pickup_methods',              // 134

@@ -32,11 +32,13 @@ use App\Models\Permission;
  * - "Legacy / no effect" entries exist for BigCommerce parity only and are not
  *   enforced anywhere yet.
  * - Lines marked "[Removed 2026-12-09]" are commented out per the
- *   "Admin Permissions to Remove" document (Dec 9, 2026): 65 here, plus the
+ *   "Admin Permissions to Remove" document (Dec 9, 2026): 63 here, plus the
  *   3 stray DB rows banners/logs/redirects. They are NOT in $removed, so the
  *   seeder does not delete their existing DB rows or user assignments; they
  *   are only hidden from GET /dashboard/permissions
- *   (Permission::HIDDEN_FROM_LIST). 59 permissions remain active.
+ *   (Permission::HIDDEN_FROM_LIST). 61 permissions remain active.
+ * - manage_order_settings and manage_abandoned_cart_settings were restored
+ *   (system_admin) on 2026-12-09 at the team's request.
  */
 class PermissionSeeder extends Seeder
 {
@@ -144,9 +146,9 @@ class PermissionSeeder extends Seeder
             ['group' => 'system_admin', 'name' => 'manage_payments', 'label' => 'Manage Payments', 'slug' => '/manage/settings/payments', 'sort_order' => 10],
             ['group' => 'system_admin', 'name' => 'manage_shipping', 'label' => 'Manage Shipping', 'slug' => '/manage/settings/shipping', 'sort_order' => 11],
             // [Removed 2026-12-09] ['group' => 'system_admin', 'name' => 'manage_tax_settings', 'label' => 'Manage Tax Settings', 'slug' => '/manage/settings/tax', 'sort_order' => 12],
-            // [Removed 2026-12-09] ['group' => 'system_admin', 'name' => 'manage_order_settings', 'label' => 'Manage Order Settings', 'slug' => '/manage/settings/orders', 'sort_order' => 13],
+            ['group' => 'system_admin', 'name' => 'manage_order_settings', 'label' => 'Manage Order Settings', 'slug' => '/manage/settings/orders', 'sort_order' => 13],
             // [Removed 2026-12-09] ['group' => 'system_admin', 'name' => 'manage_privacy_settings', 'label' => 'Manage Customer Privacy Settings', 'slug' => '/manage/settings/privacy', 'sort_order' => 14],
-            // [Removed 2026-12-09] ['group' => 'system_admin', 'name' => 'manage_abandoned_cart_settings', 'label' => 'Manage Abandoned Cart Settings', 'slug' => '/manage/settings/abandoned-cart', 'sort_order' => 15],
+            ['group' => 'system_admin', 'name' => 'manage_abandoned_cart_settings', 'label' => 'Manage Abandoned Cart Settings', 'slug' => '/manage/settings/abandoned-cart', 'sort_order' => 15],
             // [Removed 2026-12-09] ['group' => 'system_admin', 'name' => 'manage_cart_settings', 'label' => 'Manage Cart Settings', 'slug' => '/manage/settings/cart', 'sort_order' => 16],
             ['group' => 'system_admin', 'name' => 'import_products', 'label' => 'Import Catalog Entities', 'slug' => '/manage/products/import', 'sort_order' => 17],
             ['group' => 'system_admin', 'name' => 'import_customers', 'label' => 'Import Customers', 'slug' => '/manage/customers/import', 'sort_order' => 18],
