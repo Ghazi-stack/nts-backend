@@ -719,7 +719,8 @@ class PaymentSettingsController extends Controller
                     $methodCode,
                     $currency,
                     $validated['configuration'],
-                    $availableCountries
+                    $availableCountries,
+                    $validated['display_name'] ?? null
                 );
             } else {
                 $saved = $this->paymentSettings->saveConfiguration(
