@@ -2,12 +2,18 @@
 
 namespace App\Services\Shipping;
 
+use App\Models\LocalizationSetting;
 use App\Models\Product;
+use App\Support\MeasurementUnits;
 use RuntimeException;
 
 /**
  * Builds the shipping package that ShippingRateService quotes, from this
  * store's products only (never from client-supplied weights or prices).
+ *
+ * Weights are in the store's configured weight unit (localization
+ * physical_dimensions.weight_unit), as products store them: weight_unit
+ * names it (LB for lbs, as before). Carrier requests convert from it.
  *
  * Amounts are in the store's base currency (the currency of product prices
  * and of configured shipping amounts). The result keeps the existing
@@ -64,6 +70,7 @@ class ShippingPackageBuilder
                 ? (float) $item['unit_price']
                 : ($listPrice ? (float) ($product->getAttribute('price') ?? 0) : self::catalogPrice($product));
             $unitWeight = self::unitWeight($product);
+            $unitDimensions = self::unitDimensions($product);
             $fixed = (float) ($product->getAttribute('fixed_shipping_cost') ?? 0);
 
             $lines[] = [
@@ -80,6 +87,11 @@ class ShippingPackageBuilder
                 'commodity_description' => $product->getAttribute('commodity_description'),
                 'country_of_origin'     => $product->getAttribute('country_of_origin'),
                 'hs_codes'              => $product->getAttribute('hs_codes'),
+                // One unit's dimensions (dimensions JSON), in the store's
+                // length unit; null when not saved.
+                'width'                 => $unitDimensions['width'],
+                'height'                => $unitDimensions['height'],
+                'depth'                 => $unitDimensions['depth'],
             ];
             $weight += $unitWeight * $quantity;
             $subtotal += $unitPrice * $quantity;
@@ -90,7 +102,7 @@ class ShippingPackageBuilder
 
         return [
             'total_weight'           => round($weight, 2),
-            'weight_unit'            => 'LB',
+            'weight_unit'            => self::storeWeightUnit($storeId),
             'order_total'            => $subtotal,
             'item_count'             => $count,
             'package_value'          => $subtotal,
@@ -216,18 +228,61 @@ class ShippingPackageBuilder
     }
 
     /** products.weight, else dimensions.weight (existing checkout rule). */
+    /**
+     * The package label (LB, KG, OZ, G, TONNES) of the store's configured
+     * weight unit: the unit products.weight and dimensions.weight are
+     * entered in.
+     */
+    public static function storeWeightUnit(?int $storeId): string
+    {
+        $unit = LocalizationSetting::forStore($storeId)['physical_dimensions']['weight_unit'] ?? null;
+
+        return MeasurementUnits::weightLabel($unit)
+            ?? MeasurementUnits::weightLabel(LocalizationSetting::defaultSettings()['physical_dimensions']['weight_unit']);
+    }
+
+    /**
+     * One unit's shipping weight, in the store's weight unit: the weight in
+     * the product's dimensions JSON (what the dashboard and the importer
+     * save), else the top-level products.weight (legacy rows).
+     */
     public static function unitWeight(Product $product): float
     {
-        $weight = (float) ($product->getAttribute('weight') ?? 0);
-        if ($weight > 0) {
-            return $weight;
+        $dimensions = self::dimensionsOf($product);
+        if (isset($dimensions['weight']) && is_numeric($dimensions['weight']) && (float) $dimensions['weight'] > 0) {
+            return (float) $dimensions['weight'];
         }
 
+        return max(0.0, (float) ($product->getAttribute('weight') ?? 0));
+    }
+
+    /**
+     * One unit's width, height and depth from the product's dimensions JSON,
+     * in the store's length unit. A missing, non-numeric or non-positive
+     * value is null (never invented).
+     *
+     * @return array{width: float|null, height: float|null, depth: float|null}
+     */
+    public static function unitDimensions(Product $product): array
+    {
+        $dimensions = self::dimensionsOf($product);
+        $result = [];
+        foreach (['width', 'height', 'depth'] as $side) {
+            $value = $dimensions[$side] ?? null;
+            $result[$side] = is_numeric($value) && (float) $value > 0 ? (float) $value : null;
+        }
+
+        return $result;
+    }
+
+    /** The product's dimensions JSON as an array. */
+    private static function dimensionsOf(Product $product): array
+    {
         $dimensions = $product->dimensions;
         if (is_string($dimensions)) {
             $dimensions = json_decode($dimensions, true);
         }
 
-        return is_array($dimensions) ? max(0.0, (float) ($dimensions['weight'] ?? 0)) : 0.0;
+        return is_array($dimensions) ? $dimensions : [];
     }
 }

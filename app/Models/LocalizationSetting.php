@@ -26,31 +26,36 @@ class LocalizationSetting extends Model
         'date_timezone' => 'array',
     ];
 
+    /** The three localization categories (JSON columns). */
+    public const CATEGORIES = ['country', 'physical_dimensions', 'date_timezone'];
+
     /**
-     * Default localization settings.
+     * Default localization settings: given to a store when a category is
+     * missing (provisioning, backfill, first read). Never overwrites a
+     * category the store already has.
      */
     public static function defaultSettings(): array
     {
         return [
             'country' => [
-                'default_country' => 'United States',
                 'country_code' => 'US',
+                'default_country' => 'United States',
             ],
 
             'physical_dimensions' => [
-                'weight_unit' => 'oz',
-                'length_unit' => 'in',
-                'thousands_token' => ',',
+                'length_unit' => 'cm',
+                'weight_unit' => 'lbs',
                 'decimal_token' => '.',
                 'decimal_places' => 2,
+                'thousands_token' => ',',
                 'factoring_dimension' => 'product_depth',
             ],
 
             'date_timezone' => [
                 'timezone' => 'America/New_York',
-                'dst_enabled' => false,
-                'date_format' => 'M jS Y',
-                'extended_date_time_format' => 'M jS Y @ g:i A',
+                'date_format' => 'n/j/y',
+                'dst_enabled' => true,
+                'extended_date_time_format' => 'n/j/y \\ @ g:i A',
             ],
         ];
     }
@@ -71,7 +76,7 @@ class LocalizationSetting extends Model
 
         $defaults = self::defaultSettings();
 
-        return self::firstOrCreate(
+        $settings = self::firstOrCreate(
             [
                 'store_id' => (int) $storeId,
             ],
@@ -81,5 +86,52 @@ class LocalizationSetting extends Model
                 'date_timezone' => $defaults['date_timezone'],
             ]
         );
+
+        // A row missing one category gets only that category's defaults.
+        $changed = false;
+        foreach (self::CATEGORIES as $category) {
+            if (empty($settings->{$category})) {
+                $settings->{$category} = $defaults[$category];
+                $changed = true;
+            }
+        }
+        if ($changed) {
+            $settings->save();
+        }
+
+        return $settings;
+    }
+
+    /**
+     * Read-only localization settings of a store (tenant connection), for
+     * services that run outside the dashboard request (checkout, carrier
+     * rates). A missing row or category reads as its default; nothing is
+     * written here (provisioning and the backfill create the rows).
+     *
+     * @return array{country: array, physical_dimensions: array, date_timezone: array}
+     */
+    public static function forStore(?int $storeId): array
+    {
+        $defaults = self::defaultSettings();
+        $row = null;
+
+        if ($storeId) {
+            try {
+                $row = self::query()->where('store_id', $storeId)->first();
+            } catch (\Throwable $e) {
+                // No localization table in this tenant (yet): defaults.
+                report($e);
+            }
+        }
+
+        $settings = [];
+        foreach (self::CATEGORIES as $category) {
+            $value = $row?->{$category};
+            $settings[$category] = is_array($value) && $value !== []
+                ? array_merge($defaults[$category], $value)
+                : $defaults[$category];
+        }
+
+        return $settings;
     }
 }

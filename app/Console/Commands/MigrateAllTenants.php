@@ -95,6 +95,7 @@ class MigrateAllTenants extends Command
 
                 $this->ensureDefaultCurrency($store);
                 $this->ensureDefaultUrlSettings($store);
+                $this->ensureDefaultLocalizationSettings($store);
                 $this->ensureDefaultMiscellaneousSettings($store);
                 $this->pruneExcludedPaymentMethods($store);
 
@@ -188,6 +189,27 @@ class MigrateAllTenants extends Command
         } catch (Throwable $e) {
             report($e);
             $this->warn("Default URL settings check failed for store ID {$store->id}: {$e->getMessage()}");
+        }
+    }
+
+    /** Add only missing localization categories; existing settings are preserved. */
+    private function ensureDefaultLocalizationSettings(object $store): void
+    {
+        $legacyStoreId = (int) ($store->legacy_store_id ?? 0);
+        if ($legacyStoreId < 1) {
+            return;
+        }
+
+        try {
+            $result = app(\Database\Seeders\DefaultLocalizationSettingsSeeder::class)->run($legacyStoreId);
+            if ($result['status'] === \Database\Seeders\DefaultLocalizationSettingsSeeder::NO_TABLE) {
+                $this->warn("Localization settings table missing for store ID {$store->id}; run tenant migrations first.");
+            } elseif ($result['created'] !== []) {
+                $this->info('Default localization settings (' . implode(', ', $result['created']) . ") created for store ID {$store->id}.");
+            }
+        } catch (Throwable $e) {
+            report($e);
+            $this->warn("Localization settings check failed for store ID {$store->id}: {$e->getMessage()}");
         }
     }
 

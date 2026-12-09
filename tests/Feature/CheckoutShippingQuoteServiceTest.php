@@ -34,6 +34,19 @@ class CheckoutShippingQuoteServiceTest extends TestCase
             'id' => 8, 'store_id' => 70, 'name' => 'Widget', 'price' => 25,
             'sale_price' => 20, 'weight' => 2.5, 'dimensions' => null,
         ]);
+        // The store weighs its products in pounds (package weight_unit LB).
+        Schema::connection('tenant')->create('localization_settings', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('store_id')->unique();
+            $table->json('country')->nullable();
+            $table->json('physical_dimensions')->nullable();
+            $table->json('date_timezone')->nullable();
+            $table->timestamps();
+        });
+        DB::connection('tenant')->table('localization_settings')->insert([
+            'store_id' => 70,
+            'physical_dimensions' => json_encode(['weight_unit' => 'lbs', 'length_unit' => 'in']),
+        ]);
     }
 
     public function test_quote_uses_tenant_product_package_and_server_returned_rate(): void
@@ -57,6 +70,8 @@ class CheckoutShippingQuoteServiceTest extends TestCase
                             // Customs data as saved on the product (none here).
                             'name' => 'Widget', 'commodity_description' => null,
                             'country_of_origin' => null, 'hs_codes' => null,
+                            // No dimensions saved for this product.
+                            'width' => null, 'height' => null, 'depth' => null,
                         ]];
                 }),
                 70,
