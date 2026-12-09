@@ -5256,7 +5256,7 @@ class OrderController extends Controller
                     $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
                     $matchedRate = $multiRates;
                 } catch (\RuntimeException $e) {
-                    return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+                    return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
                 }
             } elseif (empty($validated['method_id']) || empty($validated['destination'])) {
                 return response()->json([
@@ -5304,7 +5304,7 @@ class OrderController extends Controller
                             $this->shippingMerchandiseDiscount($coupon ?? null, $couponLines, $couponContext + ['countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase)
                         );
                     } catch (\RuntimeException $e) {
-                        return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+                        return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
                     }
 
                     $shippingRateService = app(\App\Services\FedEx\ShippingRateService::class);
@@ -7400,6 +7400,9 @@ class OrderController extends Controller
                        $onlySelectedMethods
                    );
                } catch (\RuntimeException $e) {
+                   if (\App\Support\SafeErrorMessage::isInternal($e)) {
+                       throw $e;
+                   }
                    throw new \RuntimeException('Destination ' . ($destinationIndex + 1) . ': ' . $e->getMessage());
                }
 
@@ -7821,7 +7824,7 @@ class OrderController extends Controller
                     $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
                     $matchedRate = $multiRates;
                 } catch (\RuntimeException $e) {
-                    return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+                    return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
                 }
             } elseif (!empty($validated['method_id']) && !empty($validated['destination'])) {
                 // Pre-selection previews may have zero shipping. Non-zero
@@ -7877,7 +7880,7 @@ class OrderController extends Controller
                             $this->shippingMerchandiseDiscount($coupon ?? null, $this->couponItems($items), ['exchangeRate' => $exchangeRate, 'currencyCode' => $currency->code, 'decimals' => $decimalPlaces, 'manualDiscount' => $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase)
                         );
                     } catch (\RuntimeException $e) {
-                        return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+                        return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
                     }
 
                     $shippingRateService = app(\App\Services\FedEx\ShippingRateService::class);

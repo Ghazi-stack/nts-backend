@@ -500,7 +500,7 @@ class CouponDiscountCalculator
                     // the order's billing_informations row.
                     $q->orWhereIn('billing_information_id', function ($billing) use ($email) {
                         $billing->select('id')
-                            ->from('billing_informations')
+                            ->from((new \App\Models\BillingInformation())->getTable())
                             ->whereRaw('LOWER(email) = ?', [$email]);
                     });
                 }

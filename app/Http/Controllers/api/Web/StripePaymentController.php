@@ -1918,7 +1918,7 @@ class StripePaymentController extends Controller
                 $validated['serviceType'] ?? null
             );
         } catch (\RuntimeException $e) {
-            return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+            return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
         }
         $shippingCost = (float) $shippingRate['total_charge'];
 

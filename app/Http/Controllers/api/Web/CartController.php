@@ -2733,7 +2733,7 @@ class CartController extends Controller
                     + app(\App\Services\Shipping\ShippingPackageBuilder::class)->activeDraftManualDiscount((int) $storeId, $user)
                 );
             } catch (\RuntimeException $e) {
-                return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+                return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
             }
             $serviceType = $matchedRate['service_type'] ?? $serviceType;
             $methodType = $matchedRate['method_type'] ?? $methodType;
