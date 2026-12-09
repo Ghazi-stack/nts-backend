@@ -161,9 +161,9 @@ class UserPermissionsTest extends TestCase
 
     public function test_role_presets_match_the_bigcommerce_groups(): void
     {
-        $this->assertCount(30, \App\Models\Permission::idsForRole('sales_staff'));
-        $this->assertCount(84, \App\Models\Permission::idsForRole('sales_manager'));
-        $this->assertCount(124, \App\Models\Permission::idsForRole('store_administrator'));
+        $this->assertCount(21, \App\Models\Permission::idsForRole('sales_staff'));
+        $this->assertCount(46, \App\Models\Permission::idsForRole('sales_manager'));
+        $this->assertCount(59, \App\Models\Permission::idsForRole('store_administrator'));
         $this->assertNull(\App\Models\Permission::idsForRole('custom'));
     }
 
@@ -264,7 +264,7 @@ class UserPermissionsTest extends TestCase
     {
         (new PermissionSeeder())->run();
 
-        $this->assertCount(124, $this->storeUserPermissionIds($this->owner));
+        $this->assertCount(59, $this->storeUserPermissionIds($this->owner));
     }
 
     public function test_owner_login_returns_every_permission(): void
@@ -274,7 +274,7 @@ class UserPermissionsTest extends TestCase
             'password' => 'secret123',
         ])->assertOk()->assertJsonPath('isOwner', true)->json('permissions');
 
-        $this->assertSame(124, collect($groups)->sum(fn ($g) => count($g['permissions'])));
+        $this->assertSame(59, collect($groups)->sum(fn ($g) => count($g['permissions'])));
     }
 
     public function test_staff_login_still_returns_no_permissions_until_a_store_is_selected(): void
@@ -374,7 +374,7 @@ class UserPermissionsTest extends TestCase
 
         (new PermissionSeeder())->run();
 
-        $this->assertSame(124, $central->table('permissions')->count());
+        $this->assertSame(59, $central->table('permissions')->count());
         $this->assertFalse($central->table('permissions')->where('id', $oldId)->exists());
         $this->assertFalse($central->table('user_permissions')->where('permission_id', $oldId)->exists());
         // Assignments of kept permissions stay.
@@ -388,9 +388,9 @@ class UserPermissionsTest extends TestCase
     {
         $central = DB::connection('central');
 
-        $this->assertSame(30, $central->table('permissions')->where('group', 'sales_staff')->count());
-        $this->assertSame(54, $central->table('permissions')->where('group', 'sales_manager')->count());
-        $this->assertSame(40, $central->table('permissions')->where('group', 'system_admin')->count());
+        $this->assertSame(21, $central->table('permissions')->where('group', 'sales_staff')->count());
+        $this->assertSame(25, $central->table('permissions')->where('group', 'sales_manager')->count());
+        $this->assertSame(13, $central->table('permissions')->where('group', 'system_admin')->count());
 
         $this->assertSame(
             ['sales_manager', 'sales_staff', 'system_admin'],
@@ -399,7 +399,9 @@ class UserPermissionsTest extends TestCase
         $this->assertSame('sales_staff', $central->table('permissions')->where('name', 'all_orders')->value('group'));
         $this->assertSame('sales_manager', $central->table('permissions')->where('name', 'all_products')->value('group'));
         $this->assertSame('system_admin', $central->table('permissions')->where('name', 'manage_users')->value('group'));
-        $this->assertSame('Approve Selected', $central->table('permissions')->where('name', 'approve_reviews')->value('label'));
+        $this->assertSame('Edit Reviews', $central->table('permissions')->where('name', 'edit_reviews')->value('label'));
+        // Commented out of the seeder (Dec 9, 2026 removal document).
+        $this->assertFalse($central->table('permissions')->where('name', 'approve_reviews')->exists());
     }
 
     // ----------------------------------------------------------- store profile
@@ -466,10 +468,16 @@ class UserPermissionsTest extends TestCase
 
     public function test_approve_selected_allows_review_approval_route_permissions(): void
     {
-        $this->grant($this->staff, ['reviews', 'approve_reviews']);
+        // approve_reviews is commented out of the seeder (Dec 9, 2026
+        // removal document: "covered by edit_reviews"). The approve route
+        // still accepts edit_reviews.
+        $this->grant($this->staff, ['reviews', 'edit_reviews']);
 
         $this->assertSame(200, $this->middleware($this->staff, 'edit_reviews', 'approve_reviews'));
-        $this->assertSame(403, $this->middleware($this->staff, 'edit_reviews'));
+
+        DB::connection('central')->table('user_permissions')->where('user_id', $this->staff->id)->delete();
+        $this->grant($this->staff, ['reviews']);
+        $this->assertSame(403, $this->middleware($this->staff, 'edit_reviews', 'approve_reviews'));
     }
 
     public function test_several_names_mean_any_of_them(): void
@@ -651,6 +659,35 @@ class UserPermissionsTest extends TestCase
 
         $this->grant($this->staff, ['manage_users']);
         $this->dashboard()->getJson('/api/dashboard/permissions/user/' . $this->other->id, $this->headers())->assertOk();
+    }
+
+    public function test_permissions_from_the_removal_document_are_hidden_but_not_deleted(): void
+    {
+        $central = DB::connection('central');
+
+        // A live database still has the old rows (the seeder no longer
+        // creates them but does not delete them either).
+        $blogId = $central->table('permissions')->insertGetId([
+            'group' => 'sales_manager', 'name' => 'blog', 'label' => 'Manage News',
+            'slug' => '/manage/storefront/blog', 'sort_order' => 21,
+        ]);
+        $central->table('user_permissions')->insert([
+            'user_id' => $this->staff->id, 'permission_id' => $blogId, 'store_id' => self::STORE_ID,
+        ]);
+
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+        $names = collect($this->dashboard()->getJson('/api/dashboard/permissions', $this->headers())
+            ->assertOk()->json('data'))->flatMap(fn ($g) => collect($g['permissions'])->pluck('name'))->all();
+
+        $this->assertCount(59, $names);
+        $this->assertNotContains('blog', $names);
+        $this->assertSame([], array_values(array_intersect($names, \App\Models\Permission::HIDDEN_FROM_LIST)));
+
+        // Re-running the seeder keeps the row and the staff assignment,
+        // so the blog route keeps working for that staff member.
+        $this->seed(\Database\Seeders\PermissionSeeder::class);
+        $this->assertTrue($central->table('permissions')->where('id', $blogId)->exists());
+        $this->assertSame(200, $this->middleware($this->staff, 'blog'));
     }
 
     public function test_my_permissions_returns_every_permission_for_the_owner(): void

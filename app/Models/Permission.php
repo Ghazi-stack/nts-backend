@@ -45,6 +45,87 @@ class Permission extends Model
             ->all();
     }
 
+    /**
+     * "Admin Permissions to Remove" document (Dec 9, 2026): 68 permissions
+     * hidden from GET /dashboard/permissions. Their DB rows and existing user
+     * assignments are kept (nothing is deleted), and route checks are not
+     * changed. Commented out in PermissionSeeder as well (except the 3 stray
+     * rows banners/logs/redirects, which are not in the seeder).
+     */
+    public const HIDDEN_FROM_LIST = [
+        // Unused permissions from the Dec 5 review (53)
+        'banners',                            // 29  duplicate of manage_banners
+        'download_digital_products',          // 57
+        'product_options',                    // 58
+        'delete_orders_restorable',           // 50
+        'delete_orders_permanently',          // 51
+        'restore_orders',                     // 52
+        'manage_customer_store_credit',       // 72
+        'google_shopping_feed',               // 96
+        'product_statistics',                 // 104
+        'order_statistics',                   // 105
+        'customer_statistics',                // 106
+        'search_statistics',                  // 107
+        'manage_export_templates',            // 67
+        'list_products_on_ebay',              // 95
+        'list_products_on_facebook',          // 94
+        'manage_shopping_comparison_sites',   // 97
+        'manage_price_lists',                 // 135
+        'analytics_store_overview_report',    // 100
+        'marketing_report',                   // 101
+        'purchase_funnel_report',             // 102
+        'abandoned_carts_report',             // 103
+        'dashboard_insights_report',          // 40
+        'carts_report',                       // 98
+        'read_translations',                  // 149
+        'edit_translations',                  // 150
+        'delete_translations',                // 151
+        'approve_reviews',                    // 147 covered by edit_reviews
+        'edit_promotions',                    // 89
+        'add_promotions',                     // 90
+        'delete_promotions',                  // 91
+        'read_channels',                      // 148
+        'manage_gift_certificates',           // 80
+        'image_manager',                      // 79
+        'logs',                               // 35  duplicate of store_log
+        'redirects',                          // 36  duplicate of redirects_301
+        'manage_form_fields',                 // 120
+        'add_form_fields',                    // 121
+        'edit_form_fields',                   // 122
+        'delete_form_fields',                 // 123
+        'manage_privacy_settings',            // 136
+        'manage_abandoned_cart_settings',     // 124
+        'manage_cart_settings',               // 125
+        'design_mode',                        // 82
+        'view_storefront_during_maintenance', // 152
+        'manage_web_analytics',               // 109
+        'manage_data_warehouses',             // 110
+        'manage_customer_data_platforms',     // 111
+        'delete_locations',                   // 133
+        'read_webhooks',                      // 142
+        'update_ai_settings',                 // 144
+        'view_ai_settings',                   // 143
+        'view_ai_mcp_scope_grants',           // 145
+        'manage_ai_mcp_scope_grants',         // 146
+
+        // Additional permissions (15)
+        'import_tracking_numbers',            // 54
+        'customer_groups',                    // 73
+        'manage_tax_settings',                // 118
+        'manage_order_settings',              // 119
+        'customize_order_statuses',           // 127
+        'manage_dns_records',                 // 129
+        'manage_pickup_methods',              // 134
+        'manage_promotions',                  // 88
+        'view_locations',                     // 130
+        'create_locations',                   // 131
+        'edit_locations',                     // 132
+        'blog',                               // 25  "Manage News"
+        'real_time',                          // 31
+        'merchandising',                      // 32
+        'orders',                             // 33  Orders Report
+    ];
+
     /** Role slug => userRole number (roles table, user_role_id). */
     public const ROLE_NUMBERS = [
         'store_owner'         => 1,

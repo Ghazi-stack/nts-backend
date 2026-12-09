@@ -13,7 +13,10 @@ class PermissionController extends Controller
     // Get all permissions (grouped)
     public function index()
     {
-        $permissions = Permission::orderBy('group')
+        // Permissions from the Dec 9, 2026 removal document are not listed
+        // (their DB rows and assignments are kept).
+        $permissions = Permission::whereNotIn('name', Permission::HIDDEN_FROM_LIST)
+            ->orderBy('group')
             ->orderBy('sort_order')
             ->get()
             ->groupBy('group')
