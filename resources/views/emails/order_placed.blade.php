@@ -408,6 +408,8 @@
     $totalAmount = $orderData->total_amount ?? $orderData->totalAmount ?? 0;
     $shippingCost = $orderData->shipping_cost ?? $orderData->shippingCost ?? 0;
     $discountAmt = $orderData->discountAmount ?? 0;
+    // Shipping coupon (shipping_discount / free_shipping): shipping after it.
+    $shippingCouponPart = \App\Support\OrderCouponShipping::shippingPartFor($order);
     $manualDiscount = $orderData->manual_discount ?? $orderData->manualDiscount ?? 0;
     $orderStatus = $orderData->status ?? 'Pending';
     $orderComments = $orderData->comments ?? null;
@@ -596,6 +598,17 @@
                                                                         </th>
                                                                         <th class="total__value">
                                                                             <p><strong>{{ \App\Services\TransactionalEmailContext::money($shippingCost, $moneyFmt) }}</strong></p>
+                                                                        </th>
+                                                                    </tr>
+                                                                    @endif
+
+                                                                    @if($shippingCouponPart > 0)
+                                                                    <tr class="total__item">
+                                                                        <th class="total__name">
+                                                                            <p>Shipping After Discount:</p>
+                                                                        </th>
+                                                                        <th class="total__value">
+                                                                            <p><strong>{{ \App\Services\TransactionalEmailContext::money(max(0, (float) $shippingCost - $shippingCouponPart), $moneyFmt) }}</strong></p>
                                                                         </th>
                                                                     </tr>
                                                                     @endif

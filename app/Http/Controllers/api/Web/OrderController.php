@@ -383,6 +383,9 @@ class OrderController extends Controller
                 return $order;
             });
 
+            // Coupon types for shippingCostAfterDiscount, in one batch.
+            \App\Support\OrderCouponShipping::preloadCouponTypes($orders->getCollection(), (int) $storeId);
+
             return response()->json([
                 'status'     => true,
                 'message'    => 'Orders retrieved successfully',
@@ -780,6 +783,12 @@ class OrderController extends Controller
 
             // =======================================================
 
+            // shippingCostAfterDiscount: shipping after a shipping coupon.
+            $couponShipping = \App\Support\OrderCouponShipping::display(
+                $order,
+                \App\Support\OrderCouponShipping::couponType($order, (int) $storeId)
+            );
+
             return response()->json([
                 'status' => true,
                 'message' => 'Order retrieved successfully.',
@@ -808,6 +817,8 @@ class OrderController extends Controller
                     'isDisplayOnlyCurrency' => $isDisplayOnlyCurrency,
                     'displayTotalAmount' => $toDisplay($order->total_amount),
                     'displayShippingCost' => $toDisplay($order->shipping_cost),
+                    // New: shipping after a shipping_discount / free_shipping coupon (0 with free shipping).
+                    'shippingCostAfterDiscount' => $couponShipping['shippingCostAfterDiscount'],
                     'createdAt' => $order->created_at,
                     'updatedAt' => $order->updated_at,
                     // ISO-8601 (with offset), the same keys on every order endpoint.
@@ -1024,6 +1035,12 @@ class OrderController extends Controller
                     ];
                 })->values();
 
+            // shippingCostAfterDiscount: shipping after a shipping coupon.
+            $couponShipping = \App\Support\OrderCouponShipping::display(
+                $order,
+                \App\Support\OrderCouponShipping::couponType($order, (int) $order->store_id)
+            );
+
             // Build order response
             $orderResponse = [
                 // Public order id (the order number), never the internal orders.id.
@@ -1031,6 +1048,8 @@ class OrderController extends Controller
                 "orderNumber" => $order->order_number,
                 "status" => ucfirst($order->status),
                 "shippingCost" => $order->shipping_cost,
+                // New: shipping after a shipping_discount / free_shipping coupon (0 with free shipping).
+                "shippingCostAfterDiscount" => $couponShipping['shippingCostAfterDiscount'],
                 "comments" => $order->comments,
                 // Merchant-only: never sent to the storefront.
                 "staffNotes" => null,
@@ -8082,17 +8101,12 @@ class OrderController extends Controller
             $displayDecimals = app(\App\Services\CurrencyConverter::class)->decimals($displayCurrency);
             $timer->mark('record');
 
-            // Display (charge currency): a shipping coupon is shown on the
-            // shipping line, so shippingCost is the shipping after the coupon
-            // (0 with free shipping) and convertedCouponDiscount is only the
-            // products part. amountDecimal / amount are unchanged, and
-            // order_calculations keeps the full shipping and coupon discount.
+            // New key shippingCostAfterDiscount (charge currency): the shipping
+            // after a shipping_discount / free_shipping coupon (0 with free
+            // shipping); shippingCost otherwise. Existing keys are unchanged.
             $couponApplied          = !empty($coupon) && isset($couponResult) && !empty($couponResult['valid']);
             $couponShippingDiscount = $couponApplied ? (float) ($couponResult['shippingDiscount'] ?? 0) : 0.0;
-            $displayedShippingCost  = round(max(0.0, round($shippingCost, $decimalPlaces) - $couponShippingDiscount), $decimalPlaces);
-            $displayedCouponDiscount = $couponApplied
-                ? round(max(0.0, (float) ($convertedCouponDiscount ?? 0) - $couponShippingDiscount), $decimalPlaces)
-                : ($convertedCouponDiscount ?? 0);
+            $shippingCostAfterDiscount = round(max(0.0, round($shippingCost, $decimalPlaces) - $couponShippingDiscount), $decimalPlaces);
 
             return response()->json([
                 'status' => true,
@@ -8103,11 +8117,12 @@ class OrderController extends Controller
                     'displayCurrency'         => $displayCurrencyData,
                     'isDisplayOnlyCurrency'   => $isDisplayOnlyCurrency,
                     'displayAmountDecimal'    => round(round($calculatedTotal, $decimalPlaces) * $displayRatio, $displayDecimals),
-                    'displayShippingCost'     => round($displayedShippingCost * $displayRatio, $displayDecimals),
+                    'displayShippingCost'     => round(round($shippingCost, $decimalPlaces) * $displayRatio, $displayDecimals),
                     'coupon'                  => $couponData,
                     'manualDiscount'          => $manualDiscount,
-                    'convertedCouponDiscount' => $displayedCouponDiscount,
-                    'shippingCost'            => $displayedShippingCost,
+                    'convertedCouponDiscount' => $convertedCouponDiscount ?? 0,
+                    'shippingCost'            => round($shippingCost, $decimalPlaces),
+                    'shippingCostAfterDiscount' => $shippingCostAfterDiscount,
                     // Established response shape; the full rate is kept in order_calculations.
                     'matchedRate'             => \App\Services\FedEx\ShippingRateService::responseRate($matchedRate),
                     'items'                   => $items,

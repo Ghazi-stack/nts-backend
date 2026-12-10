@@ -495,6 +495,8 @@ All paths are under `/api`. **G** = guest allowed, **B** = Bearer required, **O*
 
 The exact auth for each route is in its section in §8. Where this table and §8 differ, §8 wins.
 
+**New key `shippingCostAfterDiscount`** (storefront order endpoints, rows 46–49, the place-order response, and every dashboard response built with `OrderResource`: order list, order detail, customer orders, search). The shipping after a `shipping_discount` / `free_shipping` coupon (`"0.000000"` with free shipping); without a shipping coupon it equals `shippingCost`. Example, order with $55 shipping and a $10 shipping coupon: `shippingCost` `"55.000000"` (unchanged), `shippingCostAfterDiscount` `"45.000000"`. `shippingCost`, `discountAmount` and `totalAmount` are unchanged. Drafts (quotes) return their stored shipping in it. Order emails and the invoice PDF add a "Shipping After Discount" line only for a shipping coupon; custom email templates can use `order.shipping_after_discount`.
+
 ### 6.2 Headers
 | Header | When | Notes |
 |---|---|---|
@@ -2173,6 +2175,7 @@ Shared pricing rules (from `App\Services\CheckoutPricing`, `App\Services\Currenc
     "manualDiscount": 0,
     "convertedCouponDiscount": 5,
     "shippingCost": 9.99,
+    "shippingCostAfterDiscount": 9.99,
     "matchedRate": {
       "method_id": 3,
       "method_type": "flat_rate",
@@ -2208,9 +2211,10 @@ Field meaning:
 - `displayCurrency`: the currency the shopper selected. It differs from `currency` only when `isDisplayOnlyCurrency` is true. `displayCurrency.exchangeRate` is the stored rate of the selected currency (string, 6 decimals).
 - `displayAmountDecimal`, `displayShippingCost`: the charge amounts converted to the display currency (`amount × displayRate ÷ chargeRate`), rounded to the display currency's decimals. Show these when `isDisplayOnlyCurrency` is true.
 - `coupon`: `null` when no coupon was sent. `discountAmount` is the coupon's configured value (not the money discount), and `discountType` is the stored type.
-- `convertedCouponDiscount`: the coupon's money discount **off the products**, in the charge currency. A shipping coupon's part is not in it: it is already taken off `shippingCost`.
+- `convertedCouponDiscount`: the coupon's money discount in the charge currency (products and shipping parts together).
 - `manualDiscount`: the draft manual discount in the charge currency (0 unless a merchant quote is loaded for the signed-in shopper).
-- `shippingCost`: in the charge currency. The shipping cost **after** a shipping coupon: a `shipping_discount` coupon is subtracted (never below 0), and a `free_shipping` coupon makes it `0`. `displayShippingCost` follows it. Show it as the shipping line; the total stays `amountDecimal`. Example: shipping GBP 25.78 with a GBP 10 shipping coupon gives `shippingCost` 15.78 and `convertedCouponDiscount` 0. (`order_calculations.shipping_cost` keeps the full quote.)
+- `shippingCost`: in the charge currency. The shipping cost **before** the coupon (unchanged).
+- `shippingCostAfterDiscount` (new): `shippingCost` minus a `shipping_discount` coupon (never below 0), `0` with a `free_shipping` coupon, otherwise equal to `shippingCost`. Example: shipping GBP 25.78 with a GBP 10 shipping coupon gives `shippingCost` 25.78, `shippingCostAfterDiscount` 15.78, `convertedCouponDiscount` 10. The total stays `amountDecimal`.
 - `matchedRate`: single-address with a quote: one rate object with snake_case keys, without the record-only keys `shipping_charge`, `handling_fee`, `show_handling_fee_separately`, `breakdown`, `decimals`, and with camelCase `shippingCharge`, `handlingFee`, `showHandlingFeeSeparately` added. Multi-address: a **list** of such objects, one per destination. Otherwise `null`.
 - `items[]`: camelCase. `basePrice` is the raw `products.price` column (a decimal string as Eloquent returns it), not necessarily the catalog price used (`ShippingPackageBuilder::catalogPrice`, which may be a sale price). `convertedPrice` is the unit price in the charge currency, and `lineTotal` is the line total in the charge currency.
 

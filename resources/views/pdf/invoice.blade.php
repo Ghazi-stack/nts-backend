@@ -349,6 +349,13 @@
                 <td class="label">Shipping:</td>
                 <td class="value">{{ $order->currency_symbol ?? '$' }}{{ number_format($order->shipping_cost ?? 0, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
             </tr>
+            @php $shippingCouponPart = \App\Support\OrderCouponShipping::shippingPartFor($order); @endphp
+            @if($shippingCouponPart > 0)
+            <tr>
+                <td class="label">Shipping After Discount:</td>
+                <td class="value">{{ $order->currency_symbol ?? '$' }}{{ number_format(max(0, (float) ($order->shipping_cost ?? 0) - $shippingCouponPart), $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
+            </tr>
+            @endif
             @if((float) ($order->discountAmount ?? 0) > 0)
             <tr>
                 <td class="label">Coupon Discount:</td>

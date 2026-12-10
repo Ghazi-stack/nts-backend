@@ -467,6 +467,18 @@
                                                                     </tr>
                                                                     @endif
 
+                                                                    @php $shippingCouponPart = \App\Support\OrderCouponShipping::shippingPartFor($order); @endphp
+                                                                    @if($shippingCouponPart > 0)
+                                                                    <tr>
+                                                                        <th style="width: 120px; padding-right: 30px;">
+                                                                            <p>Shipping After Discount:</p>
+                                                                        </th>
+                                                                        <th>
+                                                                            <p><strong>{{ \App\Services\TransactionalEmailContext::money(max(0, (float) $order->shipping_cost - $shippingCouponPart), $moneyFmt) }}</strong></p>
+                                                                        </th>
+                                                                    </tr>
+                                                                    @endif
+
                                                                     {{-- Sirf Shipped status pe yeh fields dikhengi --}}
                                                                     @if($newStatus === 'Shipped')
 

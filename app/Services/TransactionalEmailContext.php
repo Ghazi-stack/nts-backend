@@ -277,6 +277,8 @@ class TransactionalEmailContext
         }
 
         $shipping = (float) (data_get($order, 'shipping_cost') ?? data_get($order, 'shippingCost') ?? 0);
+        // Shipping after a shipping_discount / free_shipping coupon.
+        $shippingAfterDiscount = max(0.0, $shipping - \App\Support\OrderCouponShipping::shippingPartFor($order));
         $discount = (float) (data_get($order, 'discountAmount') ?? 0);
         $manual = (float) (data_get($order, 'manual_discount') ?? data_get($order, 'manualDiscount') ?? 0);
         $total = (float) (data_get($order, 'total_amount') ?? data_get($order, 'totalAmount') ?? 0);
@@ -296,6 +298,8 @@ class TransactionalEmailContext
             'subtotal_value'    => $subtotal,
             'shipping'          => self::money($shipping, $fmt),
             'shipping_value'    => $shipping,
+            'shipping_after_discount'       => self::money($shippingAfterDiscount, $fmt),
+            'shipping_after_discount_value' => $shippingAfterDiscount,
             'discount'          => $discount > 0 ? self::money($discount, $fmt) : '',
             'discount_value'    => $discount,
             'manual_discount'   => $manual > 0 ? self::money($manual, $fmt) : '',
@@ -586,6 +590,7 @@ class TransactionalEmailContext
             'order.item_count'      => 'Number of line items',
             'order.subtotal'        => 'Items subtotal',
             'order.shipping'        => 'Shipping cost',
+            'order.shipping_after_discount' => 'Shipping after a shipping coupon (same as order.shipping without one)',
             'order.discount'        => 'Coupon/automatic discount (empty if none)',
             'order.manual_discount' => 'Manual discount (empty if none)',
             'order.coupon_code'     => 'Coupon code',
