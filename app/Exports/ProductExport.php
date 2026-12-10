@@ -193,7 +193,8 @@ class ProductExport
         }
 
         try {
-            return \Carbon\Carbon::parse($value)->format('d/m/Y');
+            // Store-local day (localization timezone); column layout unchanged.
+            return \App\Support\StoreFormat::local($value, 'd/m/Y', $this->storeId) ?? '';
         } catch (\Throwable $e) {
             return (string) $value;
         }

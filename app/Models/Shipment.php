@@ -8,6 +8,12 @@ use Illuminate\Database\Eloquent\Model;
 
 class Shipment extends Model
 {
+    use \App\Models\Concerns\FormatsStoreDates;
+
+    /** Store-local formatted copies in the JSON (FormatsStoreDates). */
+    protected array $storeLocalDateTimes = ['created_at'];
+    protected array $storeLocalDates = ['date_shipped'];
+
     protected $connection = 'tenant';
      protected $fillable = [
         'order_id',

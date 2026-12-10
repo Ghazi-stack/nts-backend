@@ -20,6 +20,8 @@ class MyOrderResource extends JsonResource
             'exchangeRate'       => $this->exchange_rate,
             'created_at' => $this->created_at?->toDateTimeString(),
             'updated_at' => $this->updated_at?->toDateTimeString(),
+            'createdAtFormatted' => \App\Support\StoreFormat::dateTime($this->created_at, $this->store_id),
+            'updatedAtFormatted' => \App\Support\StoreFormat::dateTime($this->updated_at, $this->store_id),
 
             // ✅ RETURN REQUEST OBJECT
             'returnRequest' => $this->returnRequest ? [
@@ -30,6 +32,7 @@ class MyOrderResource extends JsonResource
                 'status'       => $this->returnRequest->status,
                 'isSubmit'     => (bool) $this->returnRequest->is_submit,
                 'createdAt'    => $this->returnRequest->created_at?->toDateTimeString(),
+                'createdAtFormatted' => \App\Support\StoreFormat::dateTime($this->returnRequest->created_at, $this->store_id),
             ] : null,
 
             'products' => $this->items->map(function ($item) {

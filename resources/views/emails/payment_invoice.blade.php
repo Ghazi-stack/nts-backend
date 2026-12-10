@@ -448,7 +448,7 @@
                                                                             <p>Date:</p>
                                                                         </th>
                                                                         <th>
-                                                                            <p><strong>{{ optional($order->created_at)->format('d M Y') }}</strong></p>
+                                                                            <p><strong>{{ \App\Support\StoreFormat::date($order->created_at, $order->store_id) }}</strong></p>
                                                                         </th>
                                                                     </tr>
 

@@ -251,6 +251,13 @@ class FedexConfigurationController extends Controller
         $originState = $storeAddress ? $storeAddress->state_code : config('shipping.origin_state', 'CA');
         $originCity = $storeAddress ? $storeAddress->city : config('shipping.origin_city', 'Covina');
 
+        // The merchant enters the test package in the store's units
+        // (localization settings); FedExRateService converts once.
+        $storeDimensions = \App\Models\LocalizationSetting::forStore((int) $method->store_id)['physical_dimensions'] ?? [];
+        $weightUnit = \App\Services\Shipping\ShippingPackageBuilder::storeWeightUnit((int) $method->store_id);
+        $lengthUnit = \App\Support\MeasurementUnits::lengthLabel($storeDimensions['length_unit'] ?? null)
+            ?? \App\Support\MeasurementUnits::lengthLabel(\App\Models\LocalizationSetting::defaultSettings()['physical_dimensions']['length_unit']);
+
         $shipmentData = [
             'origin_postal_code'       => $originPostal,
             'origin_country_code'      => $originCountry,
@@ -260,11 +267,11 @@ class FedexConfigurationController extends Controller
             'destination_country_code' => $validated['destinationCountry'],
             'destination_state'        => $validated['destinationState'] ?? null,
             'total_weight'             => $validated['packageWeight'],
-            'weight_unit'              => 'LB',
+            'weight_unit'              => $weightUnit,
             'package_length'           => $validated['packageLength'] ?? null,
             'package_width'            => $validated['packageWidth'] ?? null,
             'package_height'           => $validated['packageHeight'] ?? null,
-            'dimension_unit'           => 'IN',
+            'dimension_unit'           => $lengthUnit,
             'package_value'            => $validated['packageValue'] ?? null,
         ];
 

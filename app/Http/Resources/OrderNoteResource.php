@@ -27,6 +27,7 @@ class OrderNoteResource extends JsonResource
                     'email' => optional($this->order)->email,
                 ],
             'created_at' => $this->created_at->toDateTimeString(),
+            'createdAtFormatted' => \App\Support\StoreFormat::dateTime($this->created_at, $this->store_id ?? null),
         ];
     }
 }

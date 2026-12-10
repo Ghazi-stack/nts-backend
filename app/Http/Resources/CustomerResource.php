@@ -49,7 +49,7 @@ class CustomerResource extends JsonResource
                     ? $this->orders->where('is_draft', 0)->count()
                     : $this->orders()->where('is_draft', 0)->count())
             ),
-            'joinDate'            => optional($this->created_at)->format('M d, Y'),
+            'joinDate'            => \App\Support\StoreFormat::date($this->created_at, $this->store_id),
 
             'addresses'           => AddressResource::collection($this->whenLoaded('addresses')),
             'billingInformation'  => BillingInformationResource::collection($this->whenLoaded('billingInformations')),

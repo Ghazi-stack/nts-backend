@@ -250,11 +250,24 @@ class BannerController extends Controller
             return true;
         }
 
-        if ($start && $now->lt(\Carbon\Carbon::parse($start))) {
+        // Merchant-entered dates are store-local (localization settings
+        // timezone); a value with an explicit offset keeps it. A date-only
+        // end date includes that whole store-local day.
+        $localization = app(\App\Services\StoreLocalization::class);
+        $storeId = $localization->currentStoreId();
+
+        $startAt = $start ? $localization->parseLocalInput($start, $storeId) : null;
+        $endAt   = $end ? $localization->parseLocalInput($end, $storeId) : null;
+
+        if ($endAt && is_string($end) && preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($end))) {
+            $endAt = $endAt->copy()->setTimezone($localization->timezone($storeId))->endOfDay()->utc();
+        }
+
+        if ($startAt && $now->lt($startAt)) {
             return false;
         }
 
-        if ($end && $now->gt(\Carbon\Carbon::parse($end))) {
+        if ($endAt && $now->gt($endAt)) {
             return false;
         }
 

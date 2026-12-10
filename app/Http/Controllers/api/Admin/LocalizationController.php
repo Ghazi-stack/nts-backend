@@ -3,7 +3,9 @@
 namespace App\Http\Controllers\api\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Models\LocalizationSetting;
 use App\Services\LocalizationService;
+use App\Support\LocalizationOptions;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
 use InvalidArgumentException;
@@ -50,11 +52,7 @@ class LocalizationController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Localization settings retrieved successfully.',
-                'data' => $this->toCamelCase([
-                    'country' => $settings->country,
-                    'physical_dimensions' => $settings->physical_dimensions,
-                    'date_timezone' => $settings->date_timezone,
-                ]),
+                'data' => $this->settingsPayload($settings),
             ]);
         } catch (Throwable $e) {
             return $this->errorResponse($e);
@@ -68,7 +66,10 @@ class LocalizationController extends Controller
             'country.defaultCountry' => 'required|string|max:100',
             'country.countryCode' => 'required|string|size:2|alpha',
 
-            'physicalDimensions' => 'required|array:weightUnit,lengthUnit,thousandsToken,decimalToken,decimalPlaces,factoringDimension',
+            // dropdownOptions (and the other read-only keys of the GET
+            // response) are accepted so a client can send back what it
+            // read; they are ignored.
+            'physicalDimensions' => 'required|array:weightUnit,lengthUnit,thousandsToken,decimalToken,decimalPlaces,factoringDimension,dropdownOptions',
             'physicalDimensions.weightUnit' => 'required|in:oz,lbs,g,kg,tonnes',
             'physicalDimensions.lengthUnit' => 'required|in:in,cm',
             'physicalDimensions.thousandsToken' => 'required|string|size:1',
@@ -76,11 +77,16 @@ class LocalizationController extends Controller
             'physicalDimensions.decimalPlaces' => 'required|integer|between:0,4',
             'physicalDimensions.factoringDimension' => 'required|in:product_depth,product_width,product_height',
 
-            'dateTimezone' => 'required|array:timezone,dstEnabled,dateFormat,extendedDateTimeFormat',
+            'dateTimezone' => 'required|array:timezone,dstEnabled,dateFormat,extendedDateTimeFormat,customDateFormat,customExtendedDateTimeFormat,'
+                . 'dropdownOptions,timezoneLabel,dateFormatId,extendedDateTimeFormatId,dateFormatSelection,extendedDateTimeFormatSelection',
             'dateTimezone.timezone' => 'required|timezone',
             'dateTimezone.dstEnabled' => 'required|boolean',
-            'dateTimezone.dateFormat' => 'required|string',
-            'dateTimezone.extendedDateTimeFormat' => 'required|string',
+            // A format identifier (dropdownOptions value), "custom", or -
+            // for older clients - a PHP date format string.
+            'dateTimezone.dateFormat' => 'required|string|max:' . LocalizationOptions::EXTENDED_FORMAT_MAX,
+            'dateTimezone.extendedDateTimeFormat' => 'required|string|max:' . LocalizationOptions::EXTENDED_FORMAT_MAX,
+            'dateTimezone.customDateFormat' => 'nullable|string|max:' . LocalizationOptions::DATE_FORMAT_MAX,
+            'dateTimezone.customExtendedDateTimeFormat' => 'nullable|string|max:' . LocalizationOptions::EXTENDED_FORMAT_MAX,
         ]);
 
         if ($validator->fails()) {
@@ -93,6 +99,36 @@ class LocalizationController extends Controller
 
         try {
             $input = $validator->validated();
+
+            // Selected formats: predefined identifier or custom. A custom
+            // format is validated and kept separately for each field, also
+            // while a predefined option is selected.
+            $storedDateTimezone = $this->localizationService->getSettings()->date_timezone ?? [];
+            $date = LocalizationOptions::resolveInput(
+                'date',
+                (string) $input['dateTimezone']['dateFormat'],
+                $input['dateTimezone']['customDateFormat'] ?? null,
+                $storedDateTimezone
+            );
+            $extended = LocalizationOptions::resolveInput(
+                'extended',
+                (string) $input['dateTimezone']['extendedDateTimeFormat'],
+                $input['dateTimezone']['customExtendedDateTimeFormat'] ?? null,
+                $storedDateTimezone
+            );
+            $formatErrors = [];
+            foreach ([$date, $extended] as $resolved) {
+                if ($resolved['error'] !== null) {
+                    $formatErrors['dateTimezone.' . $resolved['error']['field']] = [$resolved['error']['message']];
+                }
+            }
+            if ($formatErrors !== []) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Validation failed.',
+                    'errors' => $formatErrors,
+                ], 422);
+            }
 
             // Convert camelCase request fields to snake_case
             // for the existing service and database structure.
@@ -111,12 +147,19 @@ class LocalizationController extends Controller
                     'factoring_dimension' => $input['physicalDimensions']['factoringDimension'],
                 ],
 
-                'date_timezone' => [
+                // date_format / extended_date_time_format stay the PHP
+                // formats every reader uses; the selection and the custom
+                // formats are stored next to them.
+                'date_timezone' => array_merge($storedDateTimezone, [
                     'timezone' => $input['dateTimezone']['timezone'],
                     'dst_enabled' => (bool) $input['dateTimezone']['dstEnabled'],
-                    'date_format' => $input['dateTimezone']['dateFormat'],
-                    'extended_date_time_format' => $input['dateTimezone']['extendedDateTimeFormat'],
-                ],
+                    'date_format' => $date['format'],
+                    'date_format_id' => $date['id'],
+                    'custom_date_format' => $date['customFormat'],
+                    'extended_date_time_format' => $extended['format'],
+                    'extended_date_time_format_id' => $extended['id'],
+                    'custom_extended_date_time_format' => $extended['customFormat'],
+                ]),
             ];
 
             $settings = $this->localizationService->updateAllSettings(
@@ -204,12 +247,46 @@ class LocalizationController extends Controller
         return response()->json([
             'success' => true,
             'message' => $message,
-            'data' => $this->toCamelCase([
-                'country' => $settings->country,
-                'physical_dimensions' => $settings->physical_dimensions,
-                'date_timezone' => $settings->date_timezone,
-            ]),
+            'data' => $this->settingsPayload($settings),
         ]);
+    }
+
+    /**
+     * The saved settings (unchanged keys) plus, per section, the dropdown
+     * options and the readable selection of each date format.
+     */
+    private function settingsPayload(LocalizationSetting $settings): array
+    {
+        $physical = $this->toCamelCase($settings->physical_dimensions ?? []);
+        $physical['dropdownOptions'] = LocalizationOptions::physicalDimensionOptions();
+
+        $stored = $settings->date_timezone ?? [];
+        $dateTimezone = $this->toCamelCase($stored);
+        $selections = [
+            'date' => LocalizationOptions::selection('date', $stored),
+            'extended' => LocalizationOptions::selection('extended', $stored),
+        ];
+        $describe = fn (array $selection) => [
+            'type' => $selection['type'],
+            'id' => $selection['id'],
+            'value' => $selection['format'],
+            'displayValue' => $selection['displayValue'],
+        ];
+
+        $dateTimezone['timezoneLabel'] = LocalizationOptions::timezoneLabel($stored['timezone'] ?? null);
+        $dateTimezone['dateFormatId'] = $selections['date']['id'];
+        $dateTimezone['dateFormatSelection'] = $describe($selections['date']);
+        $dateTimezone['customDateFormat'] = $selections['date']['customFormat'];
+        $dateTimezone['extendedDateTimeFormatId'] = $selections['extended']['id'];
+        $dateTimezone['extendedDateTimeFormatSelection'] = $describe($selections['extended']);
+        $dateTimezone['customExtendedDateTimeFormat'] = $selections['extended']['customFormat'];
+        $dateTimezone['dropdownOptions'] = LocalizationOptions::dateTimezoneOptions();
+
+        return [
+            'country' => $this->toCamelCase($settings->country ?? []),
+            'physicalDimensions' => $physical,
+            'dateTimezone' => $dateTimezone,
+        ];
     }
 
     /**

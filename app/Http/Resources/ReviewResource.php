@@ -30,6 +30,7 @@ class ReviewResource extends JsonResource
             'approved'   => $this->approved,
             'store_id'   => $this->store_id,
             'created_at' => $this->created_at->toDateTimeString(),
+            'createdAtFormatted' => \App\Support\StoreFormat::dateTime($this->created_at, $this->store_id ?? null),
         ];
     }
 }

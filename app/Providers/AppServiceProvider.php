@@ -13,7 +13,9 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        // Store localization settings are cached per request / queued job
+        // only (scoped), so a long-running worker never keeps stale ones.
+        $this->app->scoped(\App\Services\StoreLocalization::class);
     }
 
     /**

@@ -105,21 +105,25 @@ class CustomerController extends Controller
             }
 
             if ($request->filled('dateJoined')) {
+                // Days are the store's (localization timezone), queried as
+                // UTC boundaries.
+                $localization = app(\App\Services\StoreLocalization::class);
+                $localNow = $localization->now($localization->currentStoreId());
                 switch ($request->input('dateJoined')) {
                     case 'last_24_hours':
                         $query->where('created_at', '>=', now()->subHours(24));
                         break;
                     case 'last_7_days':
-                        $query->whereDate('created_at', '>=', now()->subDays(7)->toDateString());
+                        $query->where('created_at', '>=', $localNow->copy()->subDays(7)->startOfDay()->utc());
                         break;
                     case 'last_30_days':
-                        $query->whereDate('created_at', '>=', now()->subDays(30)->toDateString());
+                        $query->where('created_at', '>=', $localNow->copy()->subDays(30)->startOfDay()->utc());
                         break;
                     case 'today':
-                        $query->whereDate('created_at', today());
+                        $query->whereBetween('created_at', $localization->utcRange($localNow->copy()->startOfDay(), $localNow->copy()->endOfDay()));
                         break;
                     case 'yesterday':
-                        $query->whereDate('created_at', today()->subDay());
+                        $query->whereBetween('created_at', $localization->utcRange($localNow->copy()->subDay()->startOfDay(), $localNow->copy()->subDay()->endOfDay()));
                         break;
                     default:
                         return response()->json([
@@ -227,7 +231,7 @@ class CustomerController extends Controller
                     'customerGroup'       => $customer->customer_group,
                     'storeCredit'         => $customer->store_credit,
                     'receiveReviewEmails' => $customer->receive_review_emails,
-                    'joinDate'            => optional($customer->created_at)->format('M d, Y'),
+                    'joinDate'            => \App\Support\StoreFormat::date($customer->created_at, $customer->store_id),
                     'addresses'           => $customer->addresses,
                     'billingInformations' => $customer->billingInformations,
                     'totalOrders'         => $orders->count(),
@@ -1645,21 +1649,25 @@ class CustomerController extends Controller
             }
 
             if ($request->filled('dateJoined')) {
+                // Days are the store's (localization timezone), queried as
+                // UTC boundaries.
+                $localization = app(\App\Services\StoreLocalization::class);
+                $localNow = $localization->now($localization->currentStoreId());
                 switch ($request->input('dateJoined')) {
                     case 'last_24_hours':
                         $query->where('created_at', '>=', now()->subHours(24));
                         break;
                     case 'last_7_days':
-                        $query->whereDate('created_at', '>=', now()->subDays(7)->toDateString());
+                        $query->where('created_at', '>=', $localNow->copy()->subDays(7)->startOfDay()->utc());
                         break;
                     case 'last_30_days':
-                        $query->whereDate('created_at', '>=', now()->subDays(30)->toDateString());
+                        $query->where('created_at', '>=', $localNow->copy()->subDays(30)->startOfDay()->utc());
                         break;
                     case 'today':
-                        $query->whereDate('created_at', today());
+                        $query->whereBetween('created_at', $localization->utcRange($localNow->copy()->startOfDay(), $localNow->copy()->endOfDay()));
                         break;
                     case 'yesterday':
-                        $query->whereDate('created_at', today()->subDay());
+                        $query->whereBetween('created_at', $localization->utcRange($localNow->copy()->subDay()->startOfDay(), $localNow->copy()->subDay()->endOfDay()));
                         break;
                     default:
                         return response()->json([
@@ -1682,7 +1690,7 @@ class CustomerController extends Controller
                     $customer = $items->firstWhere('id', $row['id']);
 
                     $row['totalOrders'] = (int) ($customer->total_orders ?? 0);
-                    $row['joinDate']    = optional($customer->created_at)->format('M d, Y');
+                    $row['joinDate']    = \App\Support\StoreFormat::date($customer->created_at, $customer->store_id);
 
                     return $row;
                 })

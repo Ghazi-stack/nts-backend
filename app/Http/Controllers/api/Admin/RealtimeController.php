@@ -92,6 +92,7 @@ class RealtimeController extends Controller
                 'id'        => $row->id,
                 'label'     => $row->label ?: 'Visit from direct',
                 'createdAt' => optional($row->created_at)->toDateTimeString(),
+                'createdAtFormatted' => \App\Support\StoreFormat::dateTime($row->created_at, $storeId),
             ])->values(),
         ];
     }
@@ -330,7 +331,7 @@ class RealtimeController extends Controller
                     'totalSpent' => $totalSpent,
                     'orders'     => $ordersCount,
                     'lastPurchase' => $lastOrder ? [
-                        'date'    => optional($lastOrder->created_at)->toDateString(),
+                        'date'    => $this->localDate($lastOrder->created_at),
                         'daysAgo' => Carbon::parse($lastOrder->created_at)->diffInDays(now()),
                     ] : null,
                     'aov' => $ordersCount ? round($totalSpent / $ordersCount, 2) : 0,
@@ -358,7 +359,7 @@ class RealtimeController extends Controller
                     return [
                         'id'          => $order->public_id,
                         'orderNumber' => $order->order_number,
-                        'ordered'     => optional($order->created_at)->toDateString(),
+                        'ordered'     => $this->localDate($order->created_at),
                         'channel'     => $order->channel ?: 'Direct',
                         'totalAmount' => round((float) $order->total_amount, 2),
                         'subtotal'    => $subtotal,
@@ -377,7 +378,7 @@ class RealtimeController extends Controller
                         return [
                             'orderId'     => $order->public_id,
                             'orderNumber' => $order->order_number,
-                            'ordered'     => optional($order->created_at)->toDateString(),
+                            'ordered'     => $this->localDate($order->created_at),
                             'channel'     => $order->channel ?: 'Direct',
                             'productId'   => $item->product_id,
                             'product'     => $item->product->name ?? null,
@@ -459,7 +460,7 @@ class RealtimeController extends Controller
                     'orderNumber'  => $order->order_number,
                     'placedBy'     => $placedBy !== '' ? $placedBy : 'Anonymous',
                     'email'        => optional($order->customer)->email ?: $order->email,
-                    'placedOn'     => optional($order->created_at)->format('F d, Y \a\t h:i A'),
+                    'placedOn'     => \App\Support\StoreFormat::dateTime($order->created_at, $order->store_id),
                     'itemsOrdered' => (int) $items->sum('qty'),
                 ],
                 'items' => $items,
@@ -509,7 +510,7 @@ class RealtimeController extends Controller
             ->get()
             ->map(fn($row) => [
                 'order_id' => $row->order_id,
-                'date'     => Carbon::parse($row->created_at)->toDateString(),
+                'date'     => $this->localDate($row->created_at),
                 'qty'      => (int) $row->quantity,
                 'revenue'  => round((float) $row->price * (int) $row->quantity, 2),
             ]);
@@ -536,7 +537,7 @@ class RealtimeController extends Controller
                     'sku'     => $product->sku,
                     'image' => $this->productImageUrl($image),
                     'brand'   => $product->brand->name ?? null,
-                    'addedAt' => optional($product->created_at)->toDateString(),
+                    'addedAt' => $this->localDate($product->created_at),
                 ],
                 'stats' => [
                     'revenue'      => $revenue,
@@ -566,15 +567,15 @@ class RealtimeController extends Controller
         $compare = $request->query('compare', 'previous_period');
 
         if ($request->filled('dateFrom') && $request->filled('dateTo')) {
-            $from = Carbon::parse($request->query('dateFrom'))->startOfDay();
-            $to   = Carbon::parse($request->query('dateTo'))->endOfDay();
+            $from = Carbon::parse($request->query('dateFrom'), $this->storeZone())->startOfDay();
+            $to   = Carbon::parse($request->query('dateTo'), $this->storeZone())->endOfDay();
         } else {
             [$from, $to] = $this->presetRange($preset);
         }
 
         if ($request->filled('compareFrom') && $request->filled('compareTo')) {
-            $compareFrom = Carbon::parse($request->query('compareFrom'))->startOfDay();
-            $compareTo   = Carbon::parse($request->query('compareTo'))->endOfDay();
+            $compareFrom = Carbon::parse($request->query('compareFrom'), $this->storeZone())->startOfDay();
+            $compareTo   = Carbon::parse($request->query('compareTo'), $this->storeZone())->endOfDay();
         } elseif ($compare === 'previous_year') {
             $compareFrom = $from->copy()->subYear();
             $compareTo   = $to->copy()->subYear();
@@ -635,7 +636,7 @@ class RealtimeController extends Controller
 
     private function presetRange(string $preset): array
     {
-        $now = now();
+        $now = app(\App\Services\StoreLocalization::class)->now($this->localStoreId());
 
         return match ($preset) {
             'yesterday'       => [$now->copy()->subDay()->startOfDay(), $now->copy()->subDay()->endOfDay()],
@@ -661,7 +662,7 @@ class RealtimeController extends Controller
             ->whereHas('orders', function ($q) use ($storeId, $from, $to) {
                 $q->where('store_id', $storeId)
                     ->where('is_draft', 0)
-                    ->whereBetween('created_at', [$from, $to]);
+                    ->whereBetween('created_at', $this->utc($from, $to));
             })
             ->get();
 
@@ -681,7 +682,7 @@ class RealtimeController extends Controller
                 'firstChannel'    => $first->channel ?: 'Direct',
                 'lastOrderId'     => $last?->public_id,
                 'lastOrderNumber' => $last?->order_number,
-                'lastOrderDate'   => optional($last?->created_at)->toDateString(),
+                'lastOrderDate'   => $this->localDate($last?->created_at),
                 'lastOrderAmount' => $last ? round((float) $last->total_amount, 2) : 0,
                 'totalSpent'      => round((float) $inRange->sum('total_amount'), 2),
             ];
@@ -821,15 +822,15 @@ class RealtimeController extends Controller
         $compare = $request->query('compare', 'previous_period');
 
         if ($request->filled('dateFrom') && $request->filled('dateTo')) {
-            $from = Carbon::parse($request->query('dateFrom'))->startOfDay();
-            $to   = Carbon::parse($request->query('dateTo'))->endOfDay();
+            $from = Carbon::parse($request->query('dateFrom'), $this->storeZone())->startOfDay();
+            $to   = Carbon::parse($request->query('dateTo'), $this->storeZone())->endOfDay();
         } else {
             [$from, $to] = $this->orderPresetRange($preset);
         }
 
         if ($request->filled('compareFrom') && $request->filled('compareTo')) {
-            $compareFrom = Carbon::parse($request->query('compareFrom'))->startOfDay();
-            $compareTo   = Carbon::parse($request->query('compareTo'))->endOfDay();
+            $compareFrom = Carbon::parse($request->query('compareFrom'), $this->storeZone())->startOfDay();
+            $compareTo   = Carbon::parse($request->query('compareTo'), $this->storeZone())->endOfDay();
         } elseif ($compare === 'previous_year') {
             $compareFrom = $from->copy()->subYear();
             $compareTo   = $to->copy()->subYear();
@@ -844,7 +845,7 @@ class RealtimeController extends Controller
 
     private function orderPresetRange(string $preset): array
     {
-        $now = now();
+        $now = app(\App\Services\StoreLocalization::class)->now($this->localStoreId());
 
         return match ($preset) {
             'yesterday'       => [$now->copy()->subDay()->startOfDay(), $now->copy()->subDay()->endOfDay()],
@@ -867,7 +868,7 @@ class RealtimeController extends Controller
             ])
             ->where('store_id', $storeId)
             ->where('is_draft', 0)
-            ->whereBetween('created_at', [$from, $to])
+            ->whereBetween('created_at', $this->utc($from, $to))
             ->orderByDesc('id')
             ->get()
             ->map(function ($order) {
@@ -881,7 +882,7 @@ class RealtimeController extends Controller
                 return [
                     'id'                => $order->public_id,
                     'orderId'           => $order->order_number,
-                    'date'              => optional($order->created_at)->toDateString(),
+                    'date'              => $this->localDate($order->created_at),
                     'source'            => $order->channel ?: 'Direct',
                     'subtotal'          => $subtotal,
                     'lineItemDiscounts' => $lineDiscount,
@@ -1034,15 +1035,15 @@ class RealtimeController extends Controller
         $compare = $request->query('compare', 'previous_period');
 
         if ($request->filled('dateFrom') && $request->filled('dateTo')) {
-            $from = Carbon::parse($request->query('dateFrom'))->startOfDay();
-            $to   = Carbon::parse($request->query('dateTo'))->endOfDay();
+            $from = Carbon::parse($request->query('dateFrom'), $this->storeZone())->startOfDay();
+            $to   = Carbon::parse($request->query('dateTo'), $this->storeZone())->endOfDay();
         } else {
             [$from, $to] = $this->productPresetRange($preset);
         }
 
         if ($request->filled('compareFrom') && $request->filled('compareTo')) {
-            $compareFrom = Carbon::parse($request->query('compareFrom'))->startOfDay();
-            $compareTo   = Carbon::parse($request->query('compareTo'))->endOfDay();
+            $compareFrom = Carbon::parse($request->query('compareFrom'), $this->storeZone())->startOfDay();
+            $compareTo   = Carbon::parse($request->query('compareTo'), $this->storeZone())->endOfDay();
         } elseif ($compare === 'previous_year') {
             $compareFrom = $from->copy()->subYear();
             $compareTo   = $to->copy()->subYear();
@@ -1057,7 +1058,7 @@ class RealtimeController extends Controller
 
     private function productPresetRange(string $preset): array
     {
-        $now = now();
+        $now = app(\App\Services\StoreLocalization::class)->now($this->localStoreId());
 
         return match ($preset) {
             'yesterday'       => [$now->copy()->subDay()->startOfDay(), $now->copy()->subDay()->endOfDay()],
@@ -1085,7 +1086,7 @@ class RealtimeController extends Controller
             ->where('orders.store_id', $storeId)
             ->where('orders.is_draft', 0)
             ->whereNull('orders.deleted_at')
-            ->whereBetween('orders.created_at', [$from, $to])
+            ->whereBetween('orders.created_at', $this->utc($from, $to))
             ->get();
 
         $products = Product::query()
@@ -1157,12 +1158,12 @@ class RealtimeController extends Controller
             ->where('orders.is_draft', 0)
             ->whereNull('orders.deleted_at')
             ->where(function ($q) use ($from, $to, $compareFrom, $compareTo) {
-                $q->whereBetween('orders.created_at', [$from, $to])
-                    ->orWhereBetween('orders.created_at', [$compareFrom, $compareTo]);
+                $q->whereBetween('orders.created_at', $this->utc($from, $to))
+                    ->orWhereBetween('orders.created_at', $this->utc($compareFrom, $compareTo));
             })
             ->get()
             ->map(fn($row) => [
-                'date'    => Carbon::parse($row->created_at)->toDateString(),
+                'date'    => $this->localDate($row->created_at),
                 'revenue' => round((float) $row->price * (int) $row->quantity, 2),
             ])
             ->groupBy('date');
@@ -1211,5 +1212,28 @@ class RealtimeController extends Controller
             'Content-Type'        => 'text/csv',
             'Content-Disposition' => 'attachment; filename="products.csv"',
         ]);
+    }
+
+    /** The store's display zone (localization timezone). */
+    private function storeZone(): \DateTimeZone
+    {
+        return app(\App\Services\StoreLocalization::class)->timezone($this->localStoreId());
+    }
+
+    private function localStoreId(): ?int
+    {
+        return app(\App\Services\StoreLocalization::class)->currentStoreId();
+    }
+
+    /** UTC boundaries of a store-local range, for the UTC columns. */
+    private function utc(Carbon $from, Carbon $to): array
+    {
+        return app(\App\Services\StoreLocalization::class)->utcRange($from, $to);
+    }
+
+    /** Store-local calendar date ('Y-m-d') of a UTC timestamp. */
+    private function localDate(mixed $value): ?string
+    {
+        return app(\App\Services\StoreLocalization::class)->localDateString($value, $this->localStoreId());
     }
 }

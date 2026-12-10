@@ -286,7 +286,7 @@
                 <td><strong>Order:</strong></td>
                 <td>#{{ $order->order_number }}</td>
                 <td><strong>Order Date:</strong></td>
-                <td>{{ optional($order->created_at)->format('M d, Y') }}</td>
+                <td>{{ \App\Support\StoreFormat::date($order->created_at, $order->store_id) }}</td>
             </tr>
             <tr>
                 <td><strong>Payment Method:</strong></td>

@@ -19,6 +19,7 @@ class ContactRequestResource extends JsonResource
             'rmaNumber'     => $this->rma_number,
             'comments'      => $this->comments,
             'createdAt'     => $this->created_at?->format('d-m-Y H:i:s'),
+            'createdAtFormatted' => \App\Support\StoreFormat::dateTime($this->created_at, $this->store_id ?? null),
         ];
     }
 }

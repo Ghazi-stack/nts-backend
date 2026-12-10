@@ -476,7 +476,7 @@
                                       <p>Shipped Date:</p>
                                     </th>
                                     <th>
-                                      <p><strong>{{ \Carbon\Carbon::parse($shipment->date_shipped)->format('d M Y') }}</strong></p>
+                                      <p><strong>{{ \App\Support\StoreFormat::calendarDate($shipment->date_shipped, $shipment->store_id) }}</strong></p>
                                     </th>
                                   </tr>
                                 </table>

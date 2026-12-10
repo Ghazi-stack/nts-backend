@@ -1016,7 +1016,7 @@ class CouponCodeController extends Controller
 
             if (
                 !empty($coupon->expiration) &&
-                strtotime($coupon->expiration) < strtotime(date('Y-m-d'))
+                strtotime($coupon->expiration) < strtotime(app(\App\Services\StoreLocalization::class)->today(\App\Support\StoreFormat::store($coupon->store_id ?? null)))
             ) {
                 return response()->json([
                     'status'  => false,
@@ -1461,7 +1461,7 @@ class CouponCodeController extends Controller
                 ], 400);
             }
 
-            if (!empty($coupon->expiration) && strtotime($coupon->expiration) < strtotime(date('Y-m-d'))) {
+            if (!empty($coupon->expiration) && strtotime($coupon->expiration) < strtotime(app(\App\Services\StoreLocalization::class)->today(\App\Support\StoreFormat::store($coupon->store_id ?? null)))) {
                 return response()->json([
                     'status'  => false,
                     'message' => 'This coupon has expired.',

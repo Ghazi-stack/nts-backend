@@ -28,13 +28,17 @@ class HomeController extends Controller
         }
 
         $daysBack = $request->query('days', 7);
-        $start = Carbon::now()->subDays($daysBack - 1);
-        $end = Carbon::now();
+        // Store-local days (localization timezone); each day is queried as
+        // its UTC range.
+        $localization = app(\App\Services\StoreLocalization::class);
+        $start = $localization->now((int) $storeId)->subDays($daysBack - 1)->startOfDay();
+        $end = $localization->now((int) $storeId);
         $days = collect();
 
         for ($date = $start->copy(); $date->lte($end); $date->addDay()) {
             $label = $date->format('D');
             $dateStr = $date->toDateString();
+            [$dayStart, $dayEnd] = $localization->utcRange($date->copy()->startOfDay(), $date->copy()->endOfDay());
 
             $visits = VisitorSession::where('store_id', $storeId)
                 ->where('created_at', '>=', now()->subHours(24))
@@ -42,12 +46,12 @@ class HomeController extends Controller
 
             $orders = DB::table('orders')
                 ->where('store_id', $storeId)
-                ->whereDate('created_at', $dateStr)
+                ->whereBetween('created_at', [$dayStart, $dayEnd])
                 ->count();
 
             $revenue = DB::table('orders')
                 ->where('store_id', $storeId)
-                ->whereDate('created_at', $dateStr)
+                ->whereBetween('created_at', [$dayStart, $dayEnd])
                 ->sum('total_amount');
 
             $conversion = $visits > 0
@@ -57,6 +61,7 @@ class HomeController extends Controller
             $days->push([
                 'label' => $label,
                 'date' => $dateStr,
+                'dateFormatted' => \App\Support\StoreFormat::calendarDate($dateStr, (int) $storeId),
                 'visits' => $visits,
                 'orders' => $orders,
                 'revenue' => $revenue,
@@ -127,64 +132,73 @@ class HomeController extends Controller
         }
 
         $filter = $request->query('filter', 'today');
+        // Periods are the store's (localization timezone); the UTC
+        // columns are queried with converted boundaries below.
+        $localization = app(\App\Services\StoreLocalization::class);
+        $localNow = $localization->now((int) $storeId);
 
         switch ($filter) {
             case 'today':
-                $startDate = now()->startOfDay();
-                $endDate = now()->endOfDay();
-                $previousStart = now()->subDay()->startOfDay();
-                $previousEnd = now()->subDay()->endOfDay();
+                $startDate = $localNow->copy()->startOfDay();
+                $endDate = $localNow->copy()->endOfDay();
+                $previousStart = $localNow->copy()->subDay()->startOfDay();
+                $previousEnd = $localNow->copy()->subDay()->endOfDay();
                 break;
 
             case 'week_to_date':
-                $startDate = now()->startOfWeek();
-                $endDate = now()->endOfDay();
-                $previousStart = now()->subWeek()->startOfWeek();
-                $previousEnd = now()->subWeek()->endOfWeek();
+                $startDate = $localNow->copy()->startOfWeek();
+                $endDate = $localNow->copy()->endOfDay();
+                $previousStart = $localNow->copy()->subWeek()->startOfWeek();
+                $previousEnd = $localNow->copy()->subWeek()->endOfWeek();
                 break;
 
             case 'month_to_date':
-                $startDate = now()->startOfMonth();
-                $endDate = now()->endOfDay();
-                $previousStart = now()->subMonth()->startOfMonth();
-                $previousEnd = now()->subMonth()->endOfMonth();
+                $startDate = $localNow->copy()->startOfMonth();
+                $endDate = $localNow->copy()->endOfDay();
+                $previousStart = $localNow->copy()->subMonth()->startOfMonth();
+                $previousEnd = $localNow->copy()->subMonth()->endOfMonth();
                 break;
 
             case 'year_to_date':
-                $startDate = now()->startOfYear();
-                $endDate = now()->endOfDay();
-                $previousStart = now()->subYear()->startOfYear();
-                $previousEnd = now()->subYear()->endOfYear();
+                $startDate = $localNow->copy()->startOfYear();
+                $endDate = $localNow->copy()->endOfDay();
+                $previousStart = $localNow->copy()->subYear()->startOfYear();
+                $previousEnd = $localNow->copy()->subYear()->endOfYear();
                 break;
 
             case 'last_7_days':
-                $startDate = now()->subDays(7)->startOfDay();
-                $endDate = now()->endOfDay();
-                $previousStart = now()->subDays(14)->startOfDay();
-                $previousEnd = now()->subDays(7)->endOfDay();
+                $startDate = $localNow->copy()->subDays(7)->startOfDay();
+                $endDate = $localNow->copy()->endOfDay();
+                $previousStart = $localNow->copy()->subDays(14)->startOfDay();
+                $previousEnd = $localNow->copy()->subDays(7)->endOfDay();
                 break;
 
             case 'last_30_days':
-                $startDate = now()->subDays(30)->startOfDay();
-                $endDate = now()->endOfDay();
-                $previousStart = now()->subDays(60)->startOfDay();
-                $previousEnd = now()->subDays(30)->endOfDay();
+                $startDate = $localNow->copy()->subDays(30)->startOfDay();
+                $endDate = $localNow->copy()->endOfDay();
+                $previousStart = $localNow->copy()->subDays(60)->startOfDay();
+                $previousEnd = $localNow->copy()->subDays(30)->endOfDay();
                 break;
 
             case 'last_365_days':
-                $startDate = now()->subDays(365)->startOfDay();
-                $endDate = now()->endOfDay();
-                $previousStart = now()->subDays(730)->startOfDay();
-                $previousEnd = now()->subDays(365)->endOfDay();
+                $startDate = $localNow->copy()->subDays(365)->startOfDay();
+                $endDate = $localNow->copy()->endOfDay();
+                $previousStart = $localNow->copy()->subDays(730)->startOfDay();
+                $previousEnd = $localNow->copy()->subDays(365)->endOfDay();
                 break;
 
             default:
-                $startDate = now()->startOfDay();
-                $endDate = now()->endOfDay();
-                $previousStart = now()->subDay()->startOfDay();
-                $previousEnd = now()->subDay()->endOfDay();
+                $startDate = $localNow->copy()->startOfDay();
+                $endDate = $localNow->copy()->endOfDay();
+                $previousStart = $localNow->copy()->subDay()->startOfDay();
+                $previousEnd = $localNow->copy()->subDay()->endOfDay();
                 break;
         }
+
+        $displayStart = $startDate;
+        $displayEnd = $endDate;
+        [$startDate, $endDate] = $localization->utcRange($startDate, $endDate);
+        [$previousStart, $previousEnd] = $localization->utcRange($previousStart, $previousEnd);
 
         // Current period
         $visits = VisitorSession::where('store_id', $storeId)
@@ -232,9 +246,10 @@ class HomeController extends Controller
             'status' => true,
             'message' => 'Store count data retrieved successfully.',
             'filter' => $filter,
+            // Store-local dates in the store's date format.
             'dateRange' => [
-                'from' => $startDate->format('M d, Y'),
-                'to'   => $endDate->format('M d, Y'),
+                'from' => \App\Support\StoreFormat::calendarDate($displayStart, (int) $storeId),
+                'to'   => \App\Support\StoreFormat::calendarDate($displayEnd, (int) $storeId),
             ],
             'data' => [
                 'visits'     => $visits,

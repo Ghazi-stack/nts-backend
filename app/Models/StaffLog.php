@@ -6,6 +6,11 @@ use Illuminate\Database\Eloquent\Model;
 
 class StaffLog extends Model
 {
+    use \App\Models\Concerns\FormatsStoreDates;
+
+    /** Store-local formatted copies in the JSON (FormatsStoreDates). */
+    protected array $storeLocalDateTimes = ['created_at'];
+
     protected $connection = 'tenant';
 
     protected $fillable = [

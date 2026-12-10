@@ -50,7 +50,7 @@ class StaffLogController extends Controller
                 'id'          => $log->id,
                 'username'    => $log->username,
                 'action'      => $log->action,
-                'date'        => $log->created_at?->format('jS M Y @ g:i A'),
+                'date'        => app(\App\Services\StoreLocalization::class)->formatDateTime($log->created_at, (int) $log->store_id ?: null),
                 'ip_address'  => $log->ip_address,
                 'action_type' => $log->action_type,
             ];
@@ -127,7 +127,7 @@ class StaffLogController extends Controller
                 'username'   => $log->username,
                 'action'     => $log->action,
                 'actionType' => $log->action_type,
-                'date'       => $log->created_at?->format('jS M Y @ g:i A'),
+                'date'       => app(\App\Services\StoreLocalization::class)->formatDateTime($log->created_at, (int) $log->store_id ?: null),
                 'createdAt'  => $log->created_at?->toIso8601String(),
                 'ipAddress'  => $log->ip_address,
                 'modelType'  => $log->model_type,
@@ -221,7 +221,7 @@ class StaffLogController extends Controller
             'type'     => $log->type,
             'module'   => $log->module,
             'summary'  => $log->summary,
-            'date'     => $log->logged_at?->format('jS M Y @ h:i A'),
+            'date'     => app(\App\Services\StoreLocalization::class)->formatDateTime($log->logged_at, (int) $log->store_id ?: null),
         ];
 
         // ===================== SHIPPING QUOTE =====================

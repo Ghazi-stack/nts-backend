@@ -57,6 +57,15 @@ class PromotionResource extends JsonResource
             'banners'          => $p->banners,
             'createdAt'        => optional($p->created_at)->toDateTimeString(),
             'updatedAt'        => optional($p->updated_at)->toDateTimeString(),
+            // Store timezone and formats (localization settings); the
+            // ...Local values feed date/time inputs (send back as
+            // startDateLocal / endDateLocal).
+            'startDateFormatted' => \App\Support\StoreFormat::dateTime($p->starts_at, $p->store_id),
+            'endDateFormatted'   => \App\Support\StoreFormat::dateTime($p->ends_at, $p->store_id),
+            'startDateLocal'     => app(\App\Services\StoreLocalization::class)->toLocalInput($p->starts_at, \App\Support\StoreFormat::store($p->store_id)),
+            'endDateLocal'       => app(\App\Services\StoreLocalization::class)->toLocalInput($p->ends_at, \App\Support\StoreFormat::store($p->store_id)),
+            'createdAtFormatted' => \App\Support\StoreFormat::dateTime($p->created_at, $p->store_id),
+            'updatedAtFormatted' => \App\Support\StoreFormat::dateTime($p->updated_at, $p->store_id),
         ];
     }
 }

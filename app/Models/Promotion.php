@@ -8,7 +8,10 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 
 class Promotion extends Model
 {
-    use HasFactory;
+    use HasFactory, \App\Models\Concerns\FormatsStoreDates;
+
+    /** Store-local formatted copies in the JSON (FormatsStoreDates). */
+    protected array $storeLocalDateTimes = ['starts_at', 'ends_at', 'created_at'];
     protected $connection = 'tenant';
 
     public const KIND_AUTOMATIC = 'automatic';
