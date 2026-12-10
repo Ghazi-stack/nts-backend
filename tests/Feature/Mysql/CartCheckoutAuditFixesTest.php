@@ -205,8 +205,8 @@ class CartCheckoutAuditFixesTest extends MysqlIntegrationTestCase
             'billingFormData' => ['first_name' => 'Ada'], 'shippingFormData' => null,
         ], ['X-Session-ID' => 'guest-d']))->getData(true)['data'];
         foreach (['store_id' => 'storeId', 'session_id' => 'sessionId', 'billing_form_data' => 'billingFormData', 'shipping_form_data' => 'shippingFormData', 'created_at' => 'createdAt'] as $snake => $camel) {
-            $this->assertArrayHasKey($camel, $form);
-            $this->assertArrayNotHasKey($snake, $form);
+            $this->assertArrayHasKey($snake, $form);
+            $this->assertSame($form[$snake], $form[$camel], $camel);
         }
         // The saved form JSON is returned exactly as it was sent.
         $this->assertSame(['first_name' => 'Ada'], $form['billingFormData']);

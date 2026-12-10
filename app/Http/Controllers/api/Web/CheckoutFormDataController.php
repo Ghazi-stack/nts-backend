@@ -172,19 +172,35 @@ class CheckoutFormDataController extends Controller
         return response()->json([
             'status' => true,
             'message' => 'Checkout form saved successfully.',
-            'data' => $this->formResponse($checkout)
+            'data' => $this->formResponse($checkout, true)
         ]);
     }
 
     /**
-     * The saved form with camelCase top-level keys only (billingFormData,
-     * shippingFormData, sessionId, quoteToken, ...). The saved form JSON is
-     * returned exactly as it was sent (its own keys are not converted).
+     * The saved form. The saved form JSON is returned exactly as it was sent
+     * (its own keys are not converted).
+     *
+     * camelCase top-level keys only (billingFormData, shippingFormData,
+     * sessionId, quoteToken, ...), except with $legacyKeys (POST
+     * /api/web/checkout-form/save): its established response, the model
+     * columns (snake_case) plus a camelCase alias of each top-level key.
      */
-    private function formResponse(?CheckoutFormData $checkout): ?array
+    private function formResponse(?CheckoutFormData $checkout, bool $legacyKeys = false): ?array
     {
         if (!$checkout) {
             return null;
+        }
+
+        if ($legacyKeys) {
+            $data = $checkout->toArray();
+            foreach ($data as $key => $value) {
+                $camelKey = ApiCase::camelKey((string) $key);
+                if ($camelKey !== $key && !array_key_exists($camelKey, $data)) {
+                    $data[$camelKey] = $value;
+                }
+            }
+
+            return $data;
         }
 
         $data = [];

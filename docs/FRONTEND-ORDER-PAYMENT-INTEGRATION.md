@@ -19,7 +19,7 @@ Responses no longer return a snake_case key **next to** its camelCase twin. Only
 | `order-calculate` `data.matchedRate` | snake_case rate keys (same as above) |
 | Saved cart shipping rate, read (`GET cart/get/shipping-by-rate`). **Not** `POST cart/add/shipping-by-rate`, which keeps its established snake_case keys with camelCase aliases. | `data.method_id`, `rate.method_id`, `rate.service_type`, `rate.method_type`, `rate.total_charge` |
 | `cart/clear-all` / delete cart items | `deleted_items`, `deleted_count` |
-| `checkout-form/save`, `checkout-form/get` (`data`) | `store_id`, `user_id`, `session_id`, `quote_token`, `billing_form_data`, `shipping_form_data`, `created_at`, `updated_at` (the saved form JSON inside is returned as sent) |
+| `checkout-form/get` (`data`). **Not** `POST checkout-form/save`, which keeps its established snake_case keys with camelCase aliases. | `store_id`, `user_id`, `session_id`, `quote_token`, `billing_form_data`, `shipping_form_data`, `created_at`, `updated_at` (the saved form JSON inside is returned as sent) |
 | `place-order` success / replay / offline replay | `order_number`, `payment_intent_id`, `payment_status`, `capture_method` |
 | `place-order` `requires_action` (200) | `payment_intent_client_secret`, `payment_intent_id`, `payment_status`, `order_number` |
 | `place-order` card declined (402) | `decline_code` |
@@ -1493,7 +1493,7 @@ These endpoints store the shopper's in-progress billing and shipping form so it 
 - **Headers:** `X-Store-Hash`, and `Authorization` or `X-Session-ID`.
 - **Query parameters:** None.
 - **Request body:** None.
-- **Success response:** `200`. `data` is the `CheckoutFormData` row with camelCase top-level keys only (`id`, `storeId`, `userId`, `sessionId`, `quoteToken`, `billingFormData`, `shippingFormData`, `createdAt`, `updatedAt`), or `null`. `POST /checkout-form/save` returns the same shape. The saved form JSON is returned exactly as sent; `session_id` is now the normalized value.
+- **Success response:** `200`. `data` is the `CheckoutFormData` row with camelCase top-level keys only (`id`, `storeId`, `userId`, `sessionId`, `quoteToken`, `billingFormData`, `shippingFormData`, `createdAt`, `updatedAt`), or `null`. `POST /checkout-form/save` returns its established shape instead (see below). The saved form JSON is returned exactly as sent; `session_id` is now the normalized value.
 ```json
 {
   "status": true,
@@ -1538,7 +1538,7 @@ These endpoints store the shopper's in-progress billing and shipping form so it 
 | billingFormData | object | no | Any keys. Stored as `billing_form_data`. |
 | shippingFormData | object | no | Any keys. Stored as `shipping_form_data`. |
 
-- **Success response:** `200` `{ "status": true, "message": "Checkout form saved successfully.", "data": { ...same model shape as GET... } }`
+- **Success response:** `200` `{ "status": true, "message": "Checkout form saved successfully.", "data": { ... } }`. `data` keeps this endpoint's established shape: the `CheckoutFormData` columns (snake_case: `id`, `store_id`, `user_id`, `session_id`, `quote_token`, `billing_form_data`, `shipping_form_data`, `created_at`, `updated_at`) followed by a camelCase alias of each top-level key (`storeId`, `userId`, `sessionId`, `quoteToken`, `billingFormData`, `shippingFormData`, `createdAt`, `updatedAt`), same values. The saved form JSON is returned exactly as sent. (`GET /checkout-form/get` returns the camelCase keys only.)
 - **Errors:**
 
 | status | message / body | when |
