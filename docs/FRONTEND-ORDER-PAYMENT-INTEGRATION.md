@@ -497,6 +497,8 @@ The exact auth for each route is in its section in §8. Where this table and §8
 
 **New key `shippingCostAfterDiscount`** (storefront order endpoints, rows 46–49, the place-order response, and every dashboard response built with `OrderResource`: order list, order detail, customer orders, search). The shipping after a `shipping_discount` / `free_shipping` coupon (`"0.000000"` with free shipping); without a shipping coupon it equals `shippingCost`. Example, order with $55 shipping and a $10 shipping coupon: `shippingCost` `"55.000000"` (unchanged), `shippingCostAfterDiscount` `"45.000000"`. `shippingCost`, `discountAmount` and `totalAmount` are unchanged. Drafts (quotes) return their stored shipping in it. Order emails and the invoice PDF add a "Shipping After Discount" line only for a shipping coupon; custom email templates can use `order.shipping_after_discount`.
 
+**New key `couponType`** (the same responses, and order-calculate): the applied coupon's discount type, the value of the coupon's radio button (`per_item_discount`, `percentage_discount`, `per_total_discount`, `shipping_discount`, `free_shipping`); `null` without a coupon. For placed orders it is the type recorded when the order was placed, else the coupon's current type (`null` when the coupon no longer exists). In order-calculate it equals `coupon.discountType`.
+
 ### 6.2 Headers
 | Header | When | Notes |
 |---|---|---|
@@ -1989,7 +1991,7 @@ A coupon is **applied** by sending `coupon.couponCode` to order-calculate and pl
 | 400 | `Product IDs are required to apply this coupon.` | The coupon is limited to products or categories and no ids were sent. |
 | 400 | `This coupon is not applicable to the products in your cart.` | No product or category matches. |
 | 400 | `This coupon can only be used for orders in USD.` | `currencyId` / `currencyCode` was sent and its charge currency is not the coupon's currency. Order-calculate and place-order return the same message with 422. |
-| 400 | One of: `A minimum purchase of X is required to use this coupon.`, `This coupon cannot be combined with other discounts.`, `This coupon has reached its usage limit.`, `You have already used this coupon.`, `This coupon is not available for your shipping address.`, `This coupon is not available for the selected shipping method.` | A `CouponDiscountCalculator` rule failed. |
+| 400 | One of: `A minimum purchase of X is required to use this coupon.` (X with the order currency's symbol and the currency's decimals, e.g. `$100.000000` at 6 decimals; `USD 100.000000` when the store has no such currency set up), `This coupon cannot be combined with other discounts.`, `This coupon has reached its usage limit.`, `You have already used this coupon.`, `This coupon is not available for your shipping address.`, `This coupon is not available for the selected shipping method.` | A `CouponDiscountCalculator` rule failed. |
 | 400 | `Token or X-Session-ID is required` | No identity. This is checked **after** the rule checks. |
 | 429 | Laravel throttle response | More than 30 calls per minute. |
 | 500 | `Something went wrong` + `error` | |
@@ -2176,6 +2178,7 @@ Shared pricing rules (from `App\Services\CheckoutPricing`, `App\Services\Currenc
     "convertedCouponDiscount": 5,
     "shippingCost": 9.99,
     "shippingCostAfterDiscount": 9.99,
+    "couponType": "percentage",
     "matchedRate": {
       "method_id": 3,
       "method_type": "flat_rate",

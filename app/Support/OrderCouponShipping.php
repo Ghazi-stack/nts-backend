@@ -62,17 +62,34 @@ final class OrderCouponShipping
             return 0.0;
         }
 
-        try {
-            $couponType = $order->getAttribute('coupon_type_for_shipping')
-                ?? self::couponType($order, (int) $order->store_id);
-        } catch (\Throwable $e) {
-            // A lookup failure must never stop an email or invoice.
-            report($e);
+        return self::shippingPart($order, self::couponTypeFor($order));
+    }
 
-            return 0.0;
+    /**
+     * couponType key: the applied coupon's discount type (the dashboard radio
+     * button value, e.g. shipping_discount), as order-calculate returns it in
+     * coupon.discountType. Null without a coupon, for anything that is not an
+     * Order model, or when the lookup fails (never breaks a response).
+     */
+    public static function couponTypeFor(mixed $order): ?string
+    {
+        if (!$order instanceof Order || empty($order->coupon_code)) {
+            return null;
         }
 
-        return self::shippingPart($order, $couponType);
+        // Set by preloadCouponTypes ('' = looked up, none found).
+        $preloaded = $order->getAttribute('coupon_type_for_shipping');
+        if ($preloaded !== null) {
+            return $preloaded === '' ? null : (string) $preloaded;
+        }
+
+        try {
+            return self::couponType($order, (int) $order->store_id);
+        } catch (\Throwable $e) {
+            report($e);
+
+            return null;
+        }
     }
 
     /** Sets coupon_type_for_shipping on each order of a list (two queries). */
@@ -80,16 +97,20 @@ final class OrderCouponShipping
     {
         $types = self::couponTypes($orders, $storeId);
         foreach ($orders as $order) {
-            if (isset($types[$order->id])) {
-                $order->setAttribute('coupon_type_for_shipping', $types[$order->id]);
+            if (array_key_exists($order->id, $types)) {
+                // '' when none was found, so no per-order lookup follows.
+                $order->setAttribute('coupon_type_for_shipping', $types[$order->id] ?? '');
             }
         }
     }
 
-    /** Response keys for one order: ['shippingCostAfterDiscount' => ...]. */
+    /** Response keys for one order: shippingCostAfterDiscount and couponType. */
     public static function display(Order $order, ?string $couponType): array
     {
-        return ['shippingCostAfterDiscount' => self::afterDiscount($order, $couponType)];
+        return [
+            'shippingCostAfterDiscount' => self::afterDiscount($order, $couponType),
+            'couponType'                => empty($order->coupon_code) ? null : $couponType,
+        ];
     }
 
     /** The part of the order's coupon discount that is off shipping. */
@@ -111,7 +132,8 @@ final class OrderCouponShipping
      */
     public static function couponTypes(Collection $orders, int $storeId): array
     {
-        $withCoupon = $orders->filter(fn ($order) => !$order->is_draft && !empty($order->coupon_code));
+        // Drafts too (for couponType); shippingPart() still ignores them.
+        $withCoupon = $orders->filter(fn ($order) => !empty($order->coupon_code));
         if ($withCoupon->isEmpty()) {
             return [];
         }

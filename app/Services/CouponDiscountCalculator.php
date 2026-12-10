@@ -112,7 +112,7 @@ class CouponDiscountCalculator
         $minimum = round((float) ($coupon->minimumPurchase ?? 0) * $rate, $decimals);
         $checkMinimum = ($context['checkMinimum'] ?? true) !== false;
         if ($checkMinimum && $minimum > 0 && !empty($items) && round($subtotal, $decimals) < $minimum) {
-            return $this->fail('A minimum purchase of ' . number_format($minimum, $decimals) . ' is required to use this coupon.');
+            return $this->fail('A minimum purchase of ' . $this->money($coupon, $context, $minimum, $decimals) . ' is required to use this coupon.');
         }
 
         // ---- Exclude cart-level discounts ----
@@ -518,6 +518,41 @@ class CouponDiscountCalculator
     }
 
     // ------------------------------------------------------------ helpers
+
+    /**
+     * Amount for a shopper message in the order currency, with its symbol
+     * ("$100.000000"), using the store's own currency formatting (symbol,
+     * its position, separators). The number keeps the same decimals as
+     * before (all of them, e.g. 6). Without a configured currency:
+     * "USD 100.000000"; plain number on failure.
+     */
+    private function money(CouponCode $coupon, array $context, float $amount, int $decimals): string
+    {
+        try {
+            $code = strtoupper(trim((string) ($context['currencyCode'] ?? ''))) ?: $this->couponCurrencyCode($coupon);
+            if ($code) {
+                $currency = $this->currencyFor($coupon->store_id ?? current_store_id(), $code);
+
+                if ($currency) {
+                    $currency = (clone $currency)->forceFill(['decimal_places' => $decimals]);
+
+                    return app(\App\Services\CurrencyConverter::class)->format($amount, $currency);
+                }
+
+                return $code . ' ' . number_format($amount, $decimals);
+            }
+        } catch (\Throwable $e) {
+            report($e);
+        }
+
+        return number_format($amount, $decimals);
+    }
+
+    /** The store's currency for a code (symbol and formatting), or null. */
+    protected function currencyFor(int|string|null $storeId, string $code): ?\App\Models\Currency
+    {
+        return app(CurrencyPrecision::class)->currency($storeId, $code);
+    }
 
     private function jsonList($value): array
     {

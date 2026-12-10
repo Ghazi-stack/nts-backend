@@ -819,6 +819,8 @@ class OrderController extends Controller
                     'displayShippingCost' => $toDisplay($order->shipping_cost),
                     // New: shipping after a shipping_discount / free_shipping coupon (0 with free shipping).
                     'shippingCostAfterDiscount' => $couponShipping['shippingCostAfterDiscount'],
+                    // New: the applied coupon's discount type, null without a coupon.
+                    'couponType' => $couponShipping['couponType'],
                     'createdAt' => $order->created_at,
                     'updatedAt' => $order->updated_at,
                     // ISO-8601 (with offset), the same keys on every order endpoint.
@@ -1050,6 +1052,8 @@ class OrderController extends Controller
                 "shippingCost" => $order->shipping_cost,
                 // New: shipping after a shipping_discount / free_shipping coupon (0 with free shipping).
                 "shippingCostAfterDiscount" => $couponShipping['shippingCostAfterDiscount'],
+                // New: the applied coupon's discount type, null without a coupon.
+                "couponType" => $couponShipping['couponType'],
                 "comments" => $order->comments,
                 // Merchant-only: never sent to the storefront.
                 "staffNotes" => null,
@@ -8123,6 +8127,8 @@ class OrderController extends Controller
                     'convertedCouponDiscount' => $convertedCouponDiscount ?? 0,
                     'shippingCost'            => round($shippingCost, $decimalPlaces),
                     'shippingCostAfterDiscount' => $shippingCostAfterDiscount,
+                    // New: the applied coupon's discount type (same as coupon.discountType), null without one.
+                    'couponType'              => $couponData['discountType'] ?? null,
                     // Established response shape; the full rate is kept in order_calculations.
                     'matchedRate'             => \App\Services\FedEx\ShippingRateService::responseRate($matchedRate),
                     'items'                   => $items,

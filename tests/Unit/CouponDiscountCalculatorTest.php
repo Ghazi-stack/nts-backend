@@ -37,6 +37,16 @@ class CouponDiscountCalculatorTest extends TestCase
             {
                 return 'USD';
             }
+
+            /** Store currencies: GBP (£, 6 decimals) and USD ($); others not configured. */
+            protected function currencyFor(int|string|null $storeId, string $code): ?\App\Models\Currency
+            {
+                $symbols = ['GBP' => '£', 'USD' => '$'];
+
+                return isset($symbols[$code])
+                    ? (new \App\Models\Currency())->forceFill(['code' => $code, 'symbol' => $symbols[$code], 'decimal_places' => 6, 'symbol_location' => 'left'])
+                    : null;
+            }
         };
     }
 
@@ -376,10 +386,24 @@ class CouponDiscountCalculatorTest extends TestCase
 
         // Subtotal 90 (GBP): a GBP 100 minimum is not met, a GBP 90 minimum is.
         $this->assertSame(
-            'A minimum purchase of 100.00 is required to use this coupon.',
+            'A minimum purchase of £100.00 is required to use this coupon.',
             $this->calculator()->calculate($this->coupon(['currencyCode' => 'GBP', 'minimumPurchase' => '100']), $this->cart(), $context + ['decimals' => 2])['message']
         );
         $this->assertTrue($this->calculator()->calculate($this->coupon(['currencyCode' => 'GBP', 'minimumPurchase' => '90']), $this->cart(), $context + ['decimals' => 2])['valid']);
+    }
+
+    public function test_minimum_purchase_message_shows_the_currency_symbol(): void
+    {
+        // Currency with 6 decimals: all of them are shown, as before.
+        $this->assertSame(
+            'A minimum purchase of $100.000000 is required to use this coupon.',
+            $this->calculator()->calculate($this->coupon(['currencyCode' => 'USD', 'minimumPurchase' => '100']), $this->cart(), ['currencyCode' => 'USD', 'decimals' => 6])['message']
+        );
+        // Currency not configured in the store: its code.
+        $this->assertSame(
+            'A minimum purchase of EUR 100.000000 is required to use this coupon.',
+            $this->calculator()->calculate($this->coupon(['currencyCode' => 'EUR', 'minimumPurchase' => '100']), $this->cart(), ['currencyCode' => 'EUR', 'decimals' => 6])['message']
+        );
     }
 
     public function test_default_currency_coupon_is_unchanged(): void

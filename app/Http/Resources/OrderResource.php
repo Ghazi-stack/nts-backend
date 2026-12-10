@@ -24,6 +24,8 @@ class OrderResource extends JsonResource
             // New: shipping after a shipping_discount / free_shipping coupon
             // (placed orders; the stored shipping otherwise).
             'shippingCostAfterDiscount' => \App\Support\OrderCouponShipping::afterDiscountFor($this->resource),
+            // New: the applied coupon's discount type (e.g. shipping_discount), null without a coupon.
+            'couponType'         => \App\Support\OrderCouponShipping::couponTypeFor($this->resource),
             'comments'           => $this->comments,
             'staffNotes'         => $this->staff_notes,
             'isDraft'            => (bool) $this->is_draft,

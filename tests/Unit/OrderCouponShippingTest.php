@@ -55,6 +55,29 @@ class OrderCouponShippingTest extends TestCase
         $this->assertSame(0.0, OrderCouponShipping::shippingPartFor(['shipping_cost' => 55]));
     }
 
+    public function test_coupon_type_key(): void
+    {
+        $this->assertSame(
+            ['shippingCostAfterDiscount' => '45.000000', 'couponType' => 'shipping_discount'],
+            OrderCouponShipping::display($this->order([]), 'shipping_discount')
+        );
+        $this->assertSame('percentage_discount', OrderCouponShipping::display($this->order([]), 'percentage_discount')['couponType']);
+        // No coupon: null.
+        $this->assertNull(OrderCouponShipping::display($this->order(['coupon_code' => null]), 'shipping_discount')['couponType']);
+
+        // Preloaded type (lists); '' = looked up, none found.
+        $this->assertSame('free_shipping', OrderCouponShipping::couponTypeFor($this->order(['coupon_type_for_shipping' => 'free_shipping'])));
+        $this->assertNull(OrderCouponShipping::couponTypeFor($this->order(['coupon_type_for_shipping' => ''])));
+        $this->assertSame(0.0, OrderCouponShipping::shippingPartFor($this->order(['coupon_type_for_shipping' => ''])));
+        // A draft with a coupon still names its type, but keeps its shipping.
+        $draft = $this->order(['is_draft' => true, 'coupon_type_for_shipping' => 'shipping_discount']);
+        $this->assertSame('shipping_discount', OrderCouponShipping::couponTypeFor($draft));
+        $this->assertSame('55.000000', OrderCouponShipping::afterDiscountFor($draft));
+        // Not an order, or no coupon: null.
+        $this->assertNull(OrderCouponShipping::couponTypeFor(['coupon_code' => 'X']));
+        $this->assertNull(OrderCouponShipping::couponTypeFor($this->order(['coupon_code' => null])));
+    }
+
     public function test_drafts_keep_the_shipping(): void
     {
         $this->assertSame('55.000000', OrderCouponShipping::afterDiscount($this->order(['is_draft' => true]), 'shipping_discount'));
