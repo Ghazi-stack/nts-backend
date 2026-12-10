@@ -200,7 +200,7 @@ class LocalizationController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Standard physical dimensions retrieved successfully.',
-                'data' => $this->physicalPayload($data),
+                'data' => $this->physicalPayload($data, false),
             ]);
         } catch (Throwable $e) {
             return $this->errorResponse($e);
@@ -231,7 +231,7 @@ class LocalizationController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Standard date and timezone formats retrieved successfully.',
-                'data' => $this->dateTimezonePayload($data),
+                'data' => $this->dateTimezonePayload($data, false),
             ]);
         } catch (Throwable $e) {
             return $this->errorResponse($e);
@@ -267,13 +267,16 @@ class LocalizationController extends Controller
 
     /**
      * Physical dimensions (saved or a country's standard ones): the values
-     * as stored, their readable selections and the dropdown options.
+     * as stored and their readable selections. The dropdown options are
+     * only part of the main settings response ($withOptions).
      */
-    private function physicalPayload(array $stored): array
+    private function physicalPayload(array $stored, bool $withOptions = true): array
     {
         $physical = $this->toCamelCase($stored);
         $physical += LocalizationOptions::physicalSelections($stored);
-        $physical['dropdownOptions'] = LocalizationOptions::physicalDimensionOptions();
+        if ($withOptions) {
+            $physical['dropdownOptions'] = LocalizationOptions::physicalDimensionOptions();
+        }
 
         return $physical;
     }
@@ -281,9 +284,10 @@ class LocalizationController extends Controller
     /**
      * Date and timezone settings (saved or a country's standard ones): the
      * PHP formats and IANA zone as stored, the selected options (a format
-     * matching no option is "custom") and the dropdown options.
+     * matching no option is "custom"). The dropdown options are only part
+     * of the main settings response ($withOptions).
      */
-    private function dateTimezonePayload(array $stored): array
+    private function dateTimezonePayload(array $stored, bool $withOptions = true): array
     {
         $dateTimezone = $this->toCamelCase($stored);
         $selections = [
@@ -306,7 +310,9 @@ class LocalizationController extends Controller
         $dateTimezone['extendedDateTimeFormatId'] = $selections['extended']['id'];
         $dateTimezone['extendedDateTimeFormatSelection'] = $describe($selections['extended']);
         $dateTimezone['customExtendedDateTimeFormat'] = $selections['extended']['customFormat'];
-        $dateTimezone['dropdownOptions'] = LocalizationOptions::dateTimezoneOptions();
+        if ($withOptions) {
+            $dateTimezone['dropdownOptions'] = LocalizationOptions::dateTimezoneOptions();
+        }
 
         return $dateTimezone;
     }

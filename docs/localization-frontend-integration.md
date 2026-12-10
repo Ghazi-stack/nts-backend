@@ -60,7 +60,7 @@ Notes:
 
 ## Standard (country) defaults
 
-`standard-date-timezone` and `standard-physical-dimensions` return a country's preset in the same shape as the matching section of the GET response. The raw keys are unchanged and still come first. The response also includes the selections, the custom formats and `dropdownOptions`. Most country presets use date formats that match no option, for example US `n/j/y`. Those are reported as `custom`, with the format in `customDateFormat` / `customExtendedDateTimeFormat`. To apply a preset, send these values back in the PUT body. An unknown country returns `422`.
+`standard-date-timezone` and `standard-physical-dimensions` return a country's preset in the same shape as the matching section of the GET response. The raw keys are unchanged and still come first. The response also includes the selections and the custom formats. It has no `dropdownOptions`: only `GET /api/dashboard/settings/localization` returns the option lists. Most country presets use date formats that match no option, for example US `n/j/y`. Those are reported as `custom`, with the format in `customDateFormat` / `customExtendedDateTimeFormat`. To apply a preset, send these values back in the PUT body. An unknown country returns `422`.
 
 ## PUT request
 
