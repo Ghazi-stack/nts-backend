@@ -15,9 +15,9 @@ Responses no longer return a snake_case key **next to** its camelCase twin. Only
 
 | Endpoint / response | Removed snake_case keys (use the camelCase key) |
 |---|---|
-| `GET|POST /web/checkout/get-shipping-rates`, `/dashboard/checkout/get-shipping-rates` (every rate, `zone`, `origin`, `data.package`, also the 422 body) | `total_charge`, `method_id`, `method_type`, `service_type`, `display_name`, `transit_days`, `delivery_date`, `is_fedex`, `service_name`, `delivery_day`, `rate_type`, `postal_code`, `country_code`, `total_weight`, `weight_unit`, `item_count`, … |
+| `GET|POST /dashboard/checkout/get-shipping-rates` (every rate, `zone`, `origin`, `data.package`, also the 422 body). **Not** `/web/checkout/get-shipping-rates`, which keeps its established snake_case keys with camelCase aliases (§8 get-shipping-rates). | `total_charge`, `method_id`, `method_type`, `service_type`, `display_name`, `transit_days`, `delivery_date`, `is_fedex`, `service_name`, `delivery_day`, `rate_type`, `postal_code`, `country_code`, `total_weight`, `weight_unit`, `item_count`, … |
 | `order-calculate` `data.matchedRate` | snake_case rate keys (same as above) |
-| Saved cart shipping rate (`cart/add/shipping-by-rate`, `cart/get-shipping-rate`) | `data.method_id`, `rate.method_id`, `rate.service_type`, `rate.method_type`, `rate.total_charge` |
+| Saved cart shipping rate, read (`GET cart/get/shipping-by-rate`). **Not** `POST cart/add/shipping-by-rate`, which keeps its established snake_case keys with camelCase aliases. | `data.method_id`, `rate.method_id`, `rate.service_type`, `rate.method_type`, `rate.total_charge` |
 | `cart/clear-all` / delete cart items | `deleted_items`, `deleted_count` |
 | `checkout-form/save`, `checkout-form/get` (`data`) | `store_id`, `user_id`, `session_id`, `quote_token`, `billing_form_data`, `shipping_form_data`, `created_at`, `updated_at` (the saved form JSON inside is returned as sent) |
 | `place-order` success / replay / offline replay | `order_number`, `payment_intent_id`, `payment_status`, `capture_method` |
@@ -112,7 +112,7 @@ The response returns the public `order_number`, which is the only order id the f
 - Get rates from `GET|POST /api/web/checkout/get-shipping-rates` and keep the chosen rate's `method_id` and `service_type`. `place-order` re-quotes shipping on the server and matches `method_id` (+ `service_type`) for the given `destination`.
 - Single address: send `methodId`/`method_id`, `serviceType`/`service_type` and `destination: { countryCode|country_code, state, city, postalCode|postal_code }` (both spellings accepted in `order-calculate` and `place-order`, single and multi-address). Without a method **and** a destination, the call fails with 422 `A valid server-quoted shipping method and destination are required.`
 - Multi-address: each `destinations[]` entry carries its own address, `methodId`, `serviceType`, `destination` and `products`.
-- When `currency` is omitted, `get-shipping-rates` uses the store default currency (USD only if the store has none). Rates carry camelCase keys only (`totalCharge`, `methodId`, `serviceType`); the snake_case duplicates were removed (§0).
+- When `currency` is omitted, `get-shipping-rates` uses the store default currency (USD only if the store has none). The storefront rates keep their snake_case keys with camelCase aliases (`total_charge`/`totalCharge`, `method_id`/`methodId`, `service_type`/`serviceType`).
 - The shipping rate saved with `cart/add/shipping-by-rate` only restores the UI. Checkout never reads it; place-order deletes it for the cart it checked out.
 
 ### 2.6 Payment method selection
@@ -1412,27 +1412,29 @@ If the cart is already empty: `200` `{ "status": true, "message": "Cart is alrea
     "id": 57,
     "storeId": 4,
     "cartIds": [812, 813],
+    "method_id": 33,
     "country": "United States",
     "state": "CA",
     "city": "Los Angeles",
     "zip": "90210",
     "rate": {
-      "methodId": 33,
-      "serviceType": "flat_rate",
-      "methodType": "flat_rate",
-      "totalCharge": 8,
+      "method_id": 33,
+      "service_type": "flat_rate",
+      "method_type": "flat_rate",
+      "total_charge": 8,
       "currency": "USD",
       "chargeTotal": 8,
-      "chargeCurrency": "USD"
+      "chargeCurrency": "USD",
+      "methodId": 33, "serviceType": "flat_rate", "methodType": "flat_rate", "totalCharge": 8
     },
     "methodId": 33
   }
 }
 ```
-  - camelCase keys only (§0): `methodId` (top level and in `rate`), `serviceType`, `methodType`, `totalCharge`.
+  - Established response of this endpoint: `method_id` (top level and in `rate`), `rate.service_type`, `rate.method_type` and `rate.total_charge`, with the camelCase aliases `methodId`, `serviceType`, `methodType` and `totalCharge` (same values). `GET /cart/get/shipping-by-rate` returns the camelCase keys only.
   - `rate.currency`, `rate.chargeTotal` and `rate.chargeCurrency` are present only when the tenant has the currency columns **and** the row has a `currency`.
-  - For a display-only currency, `totalCharge` and `currency` are the display amount and code, and `chargeTotal` and `chargeCurrency` are the amount actually charged.
-  - `methodId` is `null` for rows saved before the column existed.
+  - For a display-only currency, `total_charge`/`totalCharge` and `currency` are the display amount and code, and `chargeTotal` and `chargeCurrency` are the amount actually charged.
+  - `method_id`/`methodId` is `null` for rows saved before the column existed.
 - **Errors:**
 
 | status | message / body | when |
@@ -1455,7 +1457,7 @@ If the cart is already empty: `200` `{ "status": true, "message": "Cart is alrea
 - **Headers:** `X-Store-Hash`, and `Authorization` or `X-Session-ID`.
 - **Query parameters:** None. `cartIds` is no longer read.
 - **Request body:** None.
-- **Success response:** `200` `{ "status": true, "message": "Shipping rate fetched successfully.", "data": { ...same shape as the save response... } }`
+- **Success response:** `200` `{ "status": true, "message": "Shipping rate fetched successfully.", "data": { ... } }`. Same fields as the save response, but **camelCase keys only**: no top-level `method_id`, and `rate` is `{ methodId, serviceType, methodType, totalCharge, currency?, chargeTotal?, chargeCurrency? }`.
 - **Errors:**
 
 | status | message / body | when |
@@ -1856,7 +1858,7 @@ When the dynamic-settings flag is off, Stripe stays listed with card only. Link 
 | couponCode | string | no | Alias `coupon_code`. Only affects methods that use the discounted subtotal. Invalid codes are ignored here. |
 | package.total_weight, package.weight_unit, package.order_total, package.item_count, package.package_value | | no | **Dashboard only.** The storefront must not send these. The package is built from the cart. camelCase aliases are accepted. |
 
-- **Success response:** `200`. **camelCase keys only** (in `data.rates`, each rate, `zone`, `origin`, `data.package`, also in the 422 failure body). The snake_case duplicates were removed (§0). Values are unchanged. `data.rates` is an **object**, and the list is `data.rates.rates`.
+- **Success response:** `200`. The established storefront shape: the rate keys are **snake_case**, and every snake_case key (in `data.rates`, each rate, `zone`, `origin`, `data.package`, also in the 422 failure body) has a **camelCase alias** with the same value appended next to it (`totalCharge`, `methodId`, `serviceType`, `methodType`, `displayName`, `transitDays`, `deliveryDate`, `isFedex`, `countryCode`, `postalCode`, `totalWeight`, `weightUnit`, `itemCount`, ...). `shippingCharge`, `handlingFee` and `showHandlingFeeSeparately` are camelCase only. Values are unchanged. The example shows the camelCase keys; each one with a snake_case name (`methodId` ← `method_id`) is also returned under that name. (The dashboard endpoint returns the camelCase keys only.) `data.rates` is an **object**, and the list is `data.rates.rates`.
 ```json
 {
   "status": true,
