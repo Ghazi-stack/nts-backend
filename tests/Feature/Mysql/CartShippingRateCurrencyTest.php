@@ -131,7 +131,7 @@ class CartShippingRateCurrencyTest extends MysqlIntegrationTestCase
         $this->assertSame('PKR', $ground['currency']);
         $this->assertEquals(19.14, $ground['chargeTotal']);
         $this->assertSame('USD', $ground['chargeCurrency']);
-        $this->assertEqualsWithDelta(5300.47, $ground['totalCharge'], 0.001); // 19.14 x 276.9316 = 5300.4708
+        $this->assertEqualsWithDelta(5300.47, $ground['total_charge'], 0.001); // 19.14 x 276.9316 = 5300.4708
 
         // The payload from the report: rate currency inside rate, amount as a string.
         $saved = $this->save([
@@ -141,7 +141,7 @@ class CartShippingRateCurrencyTest extends MysqlIntegrationTestCase
         ]);
         $this->assertSame(201, $saved->status(), $saved->getContent());
         $rate = $saved->getData(true)['data']['rate'];
-        $this->assertEqualsWithDelta(5300.47, $rate['totalCharge'], 0.001);
+        $this->assertEqualsWithDelta(5300.47, $rate['total_charge'], 0.001);
         $this->assertSame('PKR', $rate['currency']);
         $this->assertEqualsWithDelta(19.14, $rate['chargeTotal'], 0.0001);
         $this->assertSame('USD', $rate['chargeCurrency']);
@@ -165,13 +165,13 @@ class CartShippingRateCurrencyTest extends MysqlIntegrationTestCase
     public function test_usd_rate_is_saved_in_usd(): void
     {
         $this->cart();
-        $this->assertEquals(12.5, $this->rateFor($this->rates('USD'), self::FLAT_ID)['totalCharge']);
+        $this->assertEquals(12.5, $this->rateFor($this->rates('USD'), self::FLAT_ID)['total_charge']);
 
         $saved = $this->save(['countryCode' => 'US', 'state' => 'CA', 'zip' => '93313', 'currency' => 'USD',
             'rate' => ['method_id' => self::FLAT_ID, 'service_type' => 'flat_rate', 'method_type' => 'flat_rate', 'total_charge' => 12.5]]);
         $this->assertSame(201, $saved->status(), $saved->getContent());
         $rate = $saved->getData(true)['data']['rate'];
-        $this->assertEquals(12.5, $rate['totalCharge']);
+        $this->assertEquals(12.5, $rate['total_charge']);
         $this->assertSame('USD', $rate['currency']);
         $this->assertEquals(12.5, $rate['chargeTotal']);
         $this->assertSame('USD', $rate['chargeCurrency']);
@@ -182,15 +182,15 @@ class CartShippingRateCurrencyTest extends MysqlIntegrationTestCase
     {
         $this->cart();
         $rates = $this->rates('EUR');
-        $this->assertEquals(11.25, $this->rateFor($rates, self::FLAT_ID)['totalCharge']);   // 12.50 x 0.9
-        $this->assertEquals(17.5, $this->rateFor($rates, self::FEDEX_ID)['totalCharge']);
+        $this->assertEquals(11.25, $this->rateFor($rates, self::FLAT_ID)['total_charge']);   // 12.50 x 0.9
+        $this->assertEquals(17.5, $this->rateFor($rates, self::FEDEX_ID)['total_charge']);
 
         foreach ([[self::FLAT_ID, 'flat_rate', 11.25], [self::FEDEX_ID, 'FEDEX_GROUND', 17.5]] as [$methodId, $service, $expected]) {
             $saved = $this->save(['countryCode' => 'US', 'state' => 'CA', 'zip' => '93313',
                 'rate' => ['methodId' => $methodId, 'serviceType' => $service, 'totalCharge' => 0.01, 'currency' => 'EUR']]);
             $this->assertSame(201, $saved->status(), $saved->getContent());
             $rate = $saved->getData(true)['data']['rate'];
-            $this->assertEquals($expected, $rate['totalCharge'], $service);
+            $this->assertEquals($expected, $rate['total_charge'], $service);
             $this->assertSame('EUR', $rate['currency']);
             // Transactional: charged in EUR, the same amount.
             $this->assertEquals($expected, $rate['chargeTotal']);
@@ -205,7 +205,7 @@ class CartShippingRateCurrencyTest extends MysqlIntegrationTestCase
         $saved = $this->save(['countryCode' => 'US', 'state' => 'CA', 'zip' => '93313', 'rate' => ['method_id' => self::FLAT_ID]]);
         $this->assertSame(201, $saved->status(), $saved->getContent());
         $rate = $saved->getData(true)['data']['rate'];
-        $this->assertEquals(12.5, $rate['totalCharge']);
+        $this->assertEquals(12.5, $rate['total_charge']);
         $this->assertSame('USD', $rate['currency']);
     }
 
@@ -237,7 +237,7 @@ class CartShippingRateCurrencyTest extends MysqlIntegrationTestCase
         $saved = $this->save(['countryCode' => 'US', 'state' => 'CA', 'zip' => '93313',
             'rate' => ['method_id' => self::FEDEX_ID, 'service_type' => 'FEDEX_GROUND', 'currency' => 'PKR']]);
         $this->assertSame(201, $saved->status(), $saved->getContent());
-        $this->assertEqualsWithDelta(5300.47, $saved->getData(true)['data']['rate']['totalCharge'], 0.001);
+        $this->assertEqualsWithDelta(5300.47, $saved->getData(true)['data']['rate']['total_charge'], 0.001);
 
         // The draft (totalled in USD product prices) gets 19.14, not 5300.47.
         $order = DB::table('orders')->where('is_draft', 1)->latest('id')->first();
@@ -274,7 +274,7 @@ class CartShippingRateCurrencyTest extends MysqlIntegrationTestCase
             'rate' => ['method_id' => self::FLAT_ID, 'currency' => 'PKR']]);
         $this->assertSame(201, $saved->status(), $saved->getContent());
         // 12.50 x 276.9316 = 3461.645 (store 4), never 12.50 x 1000 (store 5).
-        $this->assertEqualsWithDelta(3461.645, $saved->getData(true)['data']['rate']['totalCharge'], 0.0051, 'Half-cent rounding either way.');
+        $this->assertEqualsWithDelta(3461.645, $saved->getData(true)['data']['rate']['total_charge'], 0.0051, 'Half-cent rounding either way.');
     }
 
     // ------------------------------------------------------------ helpers
@@ -302,7 +302,7 @@ class CartShippingRateCurrencyTest extends MysqlIntegrationTestCase
     private function rateFor(array $rates, int $methodId): array
     {
         foreach ($rates as $rate) {
-            if ((int) $rate['methodId'] === $methodId) {
+            if ((int) $rate['method_id'] === $methodId) {
                 return $rate;
             }
         }

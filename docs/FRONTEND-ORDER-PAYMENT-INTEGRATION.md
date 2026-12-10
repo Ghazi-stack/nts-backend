@@ -17,7 +17,7 @@ Responses no longer return a snake_case key **next to** its camelCase twin. Only
 |---|---|
 | `GET|POST /dashboard/checkout/get-shipping-rates` (every rate, `zone`, `origin`, `data.package`, also the 422 body). **Not** `/web/checkout/get-shipping-rates`, which keeps its established snake_case keys with camelCase aliases (§8 get-shipping-rates). | `total_charge`, `method_id`, `method_type`, `service_type`, `display_name`, `transit_days`, `delivery_date`, `is_fedex`, `service_name`, `delivery_day`, `rate_type`, `postal_code`, `country_code`, `total_weight`, `weight_unit`, `item_count`, … |
 | `order-calculate` `data.matchedRate` | snake_case rate keys (same as above) |
-| Saved cart shipping rate (`cart/add/shipping-by-rate`, `cart/get-shipping-rate`) | `data.method_id`, `rate.method_id`, `rate.service_type`, `rate.method_type`, `rate.total_charge` |
+| Saved cart shipping rate, read (`GET cart/get/shipping-by-rate`). **Not** `POST cart/add/shipping-by-rate`, which keeps its established snake_case keys with camelCase aliases. | `data.method_id`, `rate.method_id`, `rate.service_type`, `rate.method_type`, `rate.total_charge` |
 | `cart/clear-all` / delete cart items | `deleted_items`, `deleted_count` |
 | `checkout-form/save`, `checkout-form/get` (`data`) | `store_id`, `user_id`, `session_id`, `quote_token`, `billing_form_data`, `shipping_form_data`, `created_at`, `updated_at` (the saved form JSON inside is returned as sent) |
 | `place-order` success / replay / offline replay | `order_number`, `payment_intent_id`, `payment_status`, `capture_method` |
@@ -1412,27 +1412,29 @@ If the cart is already empty: `200` `{ "status": true, "message": "Cart is alrea
     "id": 57,
     "storeId": 4,
     "cartIds": [812, 813],
+    "method_id": 33,
     "country": "United States",
     "state": "CA",
     "city": "Los Angeles",
     "zip": "90210",
     "rate": {
-      "methodId": 33,
-      "serviceType": "flat_rate",
-      "methodType": "flat_rate",
-      "totalCharge": 8,
+      "method_id": 33,
+      "service_type": "flat_rate",
+      "method_type": "flat_rate",
+      "total_charge": 8,
       "currency": "USD",
       "chargeTotal": 8,
-      "chargeCurrency": "USD"
+      "chargeCurrency": "USD",
+      "methodId": 33, "serviceType": "flat_rate", "methodType": "flat_rate", "totalCharge": 8
     },
     "methodId": 33
   }
 }
 ```
-  - camelCase keys only (§0): `methodId` (top level and in `rate`), `serviceType`, `methodType`, `totalCharge`.
+  - Established response of this endpoint: `method_id` (top level and in `rate`), `rate.service_type`, `rate.method_type` and `rate.total_charge`, with the camelCase aliases `methodId`, `serviceType`, `methodType` and `totalCharge` (same values). `GET /cart/get/shipping-by-rate` returns the camelCase keys only.
   - `rate.currency`, `rate.chargeTotal` and `rate.chargeCurrency` are present only when the tenant has the currency columns **and** the row has a `currency`.
-  - For a display-only currency, `totalCharge` and `currency` are the display amount and code, and `chargeTotal` and `chargeCurrency` are the amount actually charged.
-  - `methodId` is `null` for rows saved before the column existed.
+  - For a display-only currency, `total_charge`/`totalCharge` and `currency` are the display amount and code, and `chargeTotal` and `chargeCurrency` are the amount actually charged.
+  - `method_id`/`methodId` is `null` for rows saved before the column existed.
 - **Errors:**
 
 | status | message / body | when |
@@ -1455,7 +1457,7 @@ If the cart is already empty: `200` `{ "status": true, "message": "Cart is alrea
 - **Headers:** `X-Store-Hash`, and `Authorization` or `X-Session-ID`.
 - **Query parameters:** None. `cartIds` is no longer read.
 - **Request body:** None.
-- **Success response:** `200` `{ "status": true, "message": "Shipping rate fetched successfully.", "data": { ...same shape as the save response... } }`
+- **Success response:** `200` `{ "status": true, "message": "Shipping rate fetched successfully.", "data": { ... } }`. Same fields as the save response, but **camelCase keys only**: no top-level `method_id`, and `rate` is `{ methodId, serviceType, methodType, totalCharge, currency?, chargeTotal?, chargeCurrency? }`.
 - **Errors:**
 
 | status | message / body | when |

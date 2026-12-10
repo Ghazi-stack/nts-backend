@@ -104,7 +104,7 @@ class CartShippingRateMethodIdTest extends MysqlIntegrationTestCase
             'rate' => ['method_id' => self::METHOD_ID, 'service_type' => 'flat_rate', 'method_type' => 'flat_rate', 'total_charge' => 12.5],
         ]));
         $this->assertSame(201, $saved->status(), $saved->getContent());
-        $this->assertSame(self::METHOD_ID, $saved->getData(true)['data']['methodId']);
+        $this->assertSame(self::METHOD_ID, $saved->getData(true)['data']['method_id']);
 
         $fetched = app(CartController::class)->getShippingRate($this->request('GET', '/api/web/cart/get/shipping-by-rate'))->getData(true)['data'];
         $this->assertSame(self::METHOD_ID, $fetched['methodId']);
