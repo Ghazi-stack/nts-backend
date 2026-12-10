@@ -107,21 +107,23 @@ class CartShippingRateMethodIdTest extends MysqlIntegrationTestCase
         $this->assertSame(self::METHOD_ID, $saved->getData(true)['data']['method_id']);
 
         $fetched = app(CartController::class)->getShippingRate($this->request('GET', '/api/web/cart/get/shipping-by-rate'))->getData(true)['data'];
-        $this->assertSame(self::METHOD_ID, $fetched['methodId']);
-        $this->assertSame(self::METHOD_ID, $fetched['rate']['methodId']);
-        $this->assertNotSame($fetched['id'], $fetched['methodId'], 'Not the shipping rate record id.');
+        $this->assertSame(self::METHOD_ID, $fetched['method_id']);
+        $this->assertSame(self::METHOD_ID, $fetched['rate']['method_id']);
+        $this->assertNotSame($fetched['id'], $fetched['method_id'], 'Not the shipping rate record id.');
         // Existing fields unchanged.
         foreach (['id', 'storeId', 'cartIds', 'country', 'state', 'city', 'zip'] as $key) {
             $this->assertArrayHasKey($key, $fetched);
         }
-        // camelCase keys only (no snake_case duplicates); the currency of the amount is added.
+        // Existing rate keys first; the currency of the amount is added.
         $this->assertSame(
-            ['methodId', 'serviceType', 'methodType', 'totalCharge', 'currency', 'chargeTotal', 'chargeCurrency'],
-            array_keys($fetched['rate'])
+            ['method_id', 'service_type', 'method_type', 'total_charge', 'currency', 'chargeTotal', 'chargeCurrency'],
+            array_slice(array_keys($fetched['rate']), 0, 7)
         );
-        $this->assertArrayNotHasKey('method_id', $fetched);
+        // camelCase aliases appended after the existing keys (same values).
+        $this->assertSame(['methodId', 'serviceType', 'methodType', 'totalCharge'], array_slice(array_keys($fetched['rate']), 7));
+        $this->assertSame(self::METHOD_ID, $fetched['methodId']);
 
-        $this->assertOrderCalculateMatches($fetched['methodId']);
+        $this->assertOrderCalculateMatches($fetched['method_id']);
     }
 
     public function test_dashboard_draft_rate_returns_the_selected_method_id_for_order_calculate(): void
@@ -160,11 +162,11 @@ class CartShippingRateMethodIdTest extends MysqlIntegrationTestCase
 
         $fetched = app(CartController::class)->getShippingRate($this->request('GET', '/api/web/cart/get/shipping-by-rate'))->getData(true)['data'];
         $this->assertSame((int) $rateRow->id, $fetched['id']);
-        $this->assertSame(self::METHOD_ID, $fetched['methodId']);
-        $this->assertSame(self::METHOD_ID, $fetched['rate']['methodId']);
-        $this->assertNotSame($fetched['id'], $fetched['methodId'], 'Not the shipping rate record id.');
+        $this->assertSame(self::METHOD_ID, $fetched['method_id']);
+        $this->assertSame(self::METHOD_ID, $fetched['rate']['method_id']);
+        $this->assertNotSame($fetched['id'], $fetched['method_id'], 'Not the shipping rate record id.');
 
-        $this->assertOrderCalculateMatches($fetched['methodId']);
+        $this->assertOrderCalculateMatches($fetched['method_id']);
     }
 
     public function test_a_method_of_another_store_is_rejected_and_legacy_rows_return_null(): void
@@ -200,8 +202,8 @@ class CartShippingRateMethodIdTest extends MysqlIntegrationTestCase
             'method_type' => 'flat_rate', 'total_charge' => 12.5, 'created_at' => now(), 'updated_at' => now(),
         ]);
         $fetched = app(CartController::class)->getShippingRate($this->request('GET', '/x'))->getData(true)['data'];
-        $this->assertNull($fetched['methodId']);
-        $this->assertNull($fetched['rate']['methodId']);
+        $this->assertNull($fetched['method_id']);
+        $this->assertNull($fetched['rate']['method_id']);
     }
 
     public function test_camel_case_rate_from_the_checkout_rates_api_is_accepted(): void

@@ -1347,9 +1347,9 @@ class CheckoutShippingController extends Controller
                     'message'   => $rates['error'] ?? 'No shipping methods are available for this address.',
                     'errorCode' => $rates['code'] ?? 'NO_ELIGIBLE_RATES',
                     'data'      => [
-                        'rates' => $this->ratesResponse($request, $rates),
+                        'rates' => $this->legacyRatesResponse($rates),
 
-                        'package' => self::packageResponse($request, $packageInfo),
+                        'package' => self::packageResponse($packageInfo),
                     ],
                 ], 422);
             }
@@ -1366,9 +1366,9 @@ class CheckoutShippingController extends Controller
                 'status'  => true,
                 'message' => 'Shipping rates retrieved successfully.',
                 'data'    => [
-                    'rates' => $this->ratesResponse($request, $rates),
+                    'rates' => $this->legacyRatesResponse($rates),
 
-                    'package' => self::packageResponse($request, $packageInfo),
+                    'package' => self::packageResponse($packageInfo),
                 ],
             ], 200);
 
@@ -1430,46 +1430,10 @@ class CheckoutShippingController extends Controller
     }
 
     /**
-     * Whether the request is the storefront endpoint
-     * /api/web/checkout/get-shipping-rates, which keeps its established
-     * response: snake_case keys with a camelCase alias next to each one.
-     * The dashboard endpoint (same method) returns camelCase keys only.
-     */
-    private static function usesLegacyRateKeys(Request $request): bool
-    {
-        return $request->is('api/web/checkout/get-shipping-rates');
-    }
-
-    /** data.rates for this request (see usesLegacyRateKeys()). */
-    private function ratesResponse(Request $request, mixed $rates): mixed
-    {
-        return self::usesLegacyRateKeys($request)
-            ? $this->legacyRatesResponse($rates)
-            : $this->camelRatesResponse($rates);
-    }
-
-    /**
-     * data.rates with camelCase keys only. The charge breakdown the service
-     * adds for order records is not part of it; totalCharge includes every
-     * part (shippingCharge + handlingFee). Values are never changed: stored
-     * enum values such as rest_of_world and FedEx codes such as
-     * FEDEX_GROUND stay as they are.
-     */
-    private function camelRatesResponse(mixed $rates): mixed
-    {
-        if (!is_array($rates)) {
-            return $rates;
-        }
-        if (isset($rates['rates']) && is_array($rates['rates'])) {
-            $rates['rates'] = ShippingRateService::responseRate($rates['rates']);
-        }
-
-        return ApiCase::toCamel($rates);
-    }
-
-    /**
-     * data.rates in the established storefront shape (web endpoint only):
-     * the service's snake_case keys without the record-only ones
+     * data.rates in the established response shape of get-shipping-rates
+     * (/api/web/checkout/get-shipping-rates and
+     * /api/dashboard/checkout/get-shipping-rates): the service's snake_case
+     * keys without the record-only ones
      * (shipping_charge, handling_fee, show_handling_fee_separately,
      * breakdown, decimals), the camelCase shippingCharge / handlingFee /
      * showHandlingFeeSeparately split, and a camelCase alias next to every
@@ -1502,7 +1466,7 @@ class CheckoutShippingController extends Controller
     /**
      * The response with a camelCase alias next to every snake_case key, at
      * any depth (total_charge → totalCharge, method_id → methodId,
-     * zone.type stays). Used only for the web get-shipping-rates response.
+     * zone.type stays). Used only for the get-shipping-rates responses.
      * Values are never changed.
      */
     private static function withCamelAliases(mixed $data): mixed
@@ -1528,19 +1492,14 @@ class CheckoutShippingController extends Controller
         return $result;
     }
 
-    /**
-     * data.package: on the web endpoint the established snake_case keys with
-     * camelCase aliases; otherwise camelCase keys only.
-     */
-    private static function packageResponse(Request $request, array $packageInfo): array
+    /** data.package in the established snake_case shape, with camelCase aliases. */
+    private static function packageResponse(array $packageInfo): array
     {
-        $package = [
+        return self::withCamelAliases([
             'total_weight' => $packageInfo['total_weight'],
             'weight_unit'  => $packageInfo['weight_unit'],
             'item_count'   => $packageInfo['item_count'],
-        ];
-
-        return self::usesLegacyRateKeys($request) ? self::withCamelAliases($package) : ApiCase::toCamel($package);
+        ]);
     }
 
     /** The store's enabled default currency code; USD when the store has none. */

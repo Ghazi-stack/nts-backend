@@ -2833,7 +2833,7 @@ class CartController extends Controller
             return response()->json([
                 'status'  => true,
                 'message' => 'Shipping rate saved successfully.',
-                'data'    => $this->shippingRateData($shippingRate, true),
+                'data'    => $this->shippingRateData($shippingRate),
             ], 201);
         } catch (ValidationException $e) {
 
@@ -3027,67 +3027,46 @@ class CartController extends Controller
     }
 
     /**
-     * Saved shipping rate, with methodId: the shipping_methods.id the rate
-     * was chosen from, which order-calculate expects as its methodId (not
-     * this record's id). Returned both at the top level and inside rate,
-     * like the rates list. Null for rates saved before the method was
-     * recorded.
-     *
-     * camelCase keys only, except with $legacyKeys (POST
-     * /api/web/cart/add/shipping-by-rate): its established response, where
-     * method_id (top level and in rate), rate.service_type,
-     * rate.method_type and rate.total_charge are kept next to their
-     * camelCase aliases.
+     * Saved shipping rate in the existing response shape, plus method_id:
+     * the shipping_methods.id the rate was chosen from, which order-calculate
+     * expects as its method_id (not this record's id). Returned both at the
+     * top level and inside rate, like the rates list. Null for rates saved
+     * before the method was recorded.
      */
-    private function shippingRateData(CartShippingRate $shippingRate, bool $legacyKeys = false): array
+    private function shippingRateData(CartShippingRate $shippingRate): array
     {
         $methodId = $shippingRate->shipping_method_id;
 
-        if ($legacyKeys) {
-            $rate = [
-                'method_id'    => $methodId,
-                'service_type' => $shippingRate->service_type,
-                'method_type'  => $shippingRate->method_type,
-                'total_charge' => $shippingRate->total_charge,
-            ];
-        } else {
-            $rate = [
-                'methodId'    => $methodId,
-                'serviceType' => $shippingRate->service_type,
-                'methodType'  => $shippingRate->method_type,
-                'totalCharge' => $shippingRate->total_charge,
-            ];
-        }
-        // Currency of the total charge and the charged amount, as in the
-        // rates list. Absent for rates saved before the currency was recorded.
+        $rate = [
+            'method_id'    => $methodId,
+            'service_type' => $shippingRate->service_type,
+            'method_type'  => $shippingRate->method_type,
+            'total_charge' => $shippingRate->total_charge,
+        ];
+        // Currency of total_charge and the charged amount, as in the rates
+        // list. Absent for rates saved before the currency was recorded.
         if ($shippingRate->currency) {
             $rate['currency'] = $shippingRate->currency;
             $rate['chargeTotal'] = $shippingRate->charge_total;
             $rate['chargeCurrency'] = $shippingRate->charge_currency;
         }
-        if ($legacyKeys) {
-            // camelCase aliases after the snake_case keys (established shape).
-            $rate += [
-                'methodId'    => $methodId,
-                'serviceType' => $shippingRate->service_type,
-                'methodType'  => $shippingRate->method_type,
-                'totalCharge' => $shippingRate->total_charge,
-            ];
-        }
+        // camelCase aliases (CLAUDE.md); the snake_case keys above are kept
+        // for existing clients.
+        $rate += [
+            'methodId'    => $methodId,
+            'serviceType' => $shippingRate->service_type,
+            'methodType'  => $shippingRate->method_type,
+            'totalCharge' => $shippingRate->total_charge,
+        ];
 
         // This record only restores the shopper's selection in the UI.
         // order-calculate and place-order never read it: they re-quote the
         // methodId / serviceType / destination sent in their own request.
-        $data = [
+        return [
             'id'        => $shippingRate->id,
             'storeId'   => $shippingRate->store_id,
             'cartIds'   => $shippingRate->cart_ids,
-        ];
-        if ($legacyKeys) {
-            $data['method_id'] = $methodId;
-        }
-
-        return $data + [
+            'method_id' => $methodId,
             'country'   => $shippingRate->country,
             'state'     => $shippingRate->state,
             'city'      => $shippingRate->city,

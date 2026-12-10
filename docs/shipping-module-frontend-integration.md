@@ -16,18 +16,14 @@ requests may still send the old snake_case keys (`zone_type`, `display_name`,
 wins if both are sent. Their responses contain camelCase keys only and their
 validation errors are keyed by the camelCase field (`displayName`).
 
-**Checkout shipping rates** (section 3):
-
-- `/dashboard/checkout/get-shipping-rates` returns **camelCase keys only**
-  (`totalCharge`, `methodId`, `displayName`, `totalWeight`, ...).
-- `/web/checkout/get-shipping-rates` (storefront) keeps its **established
-  response**: the snake_case keys (`total_charge`, `method_id`,
-  `display_name`, `total_weight`, `origin.postal_code`, ...) with a camelCase
-  alias next to each one (`totalCharge`, `methodId`, ...), plus the camelCase
-  `shippingCharge`, `handlingFee` and `showHandlingFeeSeparately` split.
-
-Both accept both request spellings, and their validation error keys stay
-snake_case (`destination.country_code`). The amounts are the same on both.
+**Checkout shipping rates** (`/web/checkout/get-shipping-rates` and
+`/dashboard/checkout/get-shipping-rates`, section 3) keep their **established
+response**: the snake_case keys (`total_charge`, `method_id`, `display_name`,
+`total_weight`, `origin.postal_code`, ...) with a camelCase alias next to each
+one (`totalCharge`, `methodId`, ...), plus the camelCase `shippingCharge`,
+`handlingFee` and `showHandlingFeeSeparately` split. Both accept both request
+spellings, and their validation error keys stay snake_case
+(`destination.country_code`).
 
 Enum **values** are unchanged (`flat_rate`, `per_order`, `rest_of_world`,
 `zip_range`, FedEx codes such as `FEDEX_GROUND`).
@@ -534,7 +530,7 @@ through `php artisan app:migrate-all-tenants` or `php artisan localization-setti
 
 ### 3.2 Success: `200`
 
-The example is the dashboard response (**camelCase keys only**). The storefront endpoint `/web/checkout/get-shipping-rates` returns the same values in its established shape: every snake_case key (`method_id`, `total_charge`, `origin.postal_code`, `package.total_weight`, ...) with a camelCase alias appended next to it (`methodId`, `totalCharge`, `postalCode`, `totalWeight`, ...); `shippingCharge`, `handlingFee` and `showHandlingFeeSeparately` are camelCase only. Values are unchanged (`flat_rate`, `FEDEX_GROUND`, `rest_of_world`).
+The response is the same on both endpoints (storefront and dashboard): every snake_case key (`method_id`, `total_charge`, `origin.postal_code`, `package.total_weight`, ...) with a camelCase alias appended next to it (`methodId`, `totalCharge`, `postalCode`, `totalWeight`, ...); `shippingCharge`, `handlingFee` and `showHandlingFeeSeparately` are camelCase only. Values are unchanged (`flat_rate`, `FEDEX_GROUND`, `rest_of_world`). The example shows the snake_case keys and the camelCase split.
 
 ```json
 {
@@ -544,17 +540,19 @@ The example is the dashboard response (**camelCase keys only**). The storefront 
     "rates": {
       "success": true,
       "zone": { "id": 14, "name": "LA", "type": "zip" },
-      "origin": { "postalCode": "91723", "countryCode": "US", "state": "CA", "city": "Covina" },
+      "origin": { "postal_code": "91723", "country_code": "US", "state": "CA", "city": "Covina", "postalCode": "91723", "countryCode": "US" },
       "rates": [
         {
+          "method_id": 33, "method_type": "flat_rate", "display_name": "LA Courier",
+          "currency": "USD", "transit_days": null, "delivery_date": null,
+          "service_type": "flat_rate", "is_fedex": false, "total_charge": 8,
+          "shippingCharge": 8, "handlingFee": 0, "showHandlingFeeSeparately": false,
           "methodId": 33, "methodType": "flat_rate", "displayName": "LA Courier",
-          "totalCharge": 8, "currency": "USD", "transitDays": null, "deliveryDate": null,
-          "serviceType": "flat_rate", "isFedex": false,
-          "shippingCharge": 8, "handlingFee": 0, "showHandlingFeeSeparately": false
+          "transitDays": null, "deliveryDate": null, "serviceType": "flat_rate", "isFedex": false, "totalCharge": 8
         }
       ]
     },
-    "package": { "totalWeight": 2.5, "weightUnit": "LB", "itemCount": 2 }
+    "package": { "total_weight": 2.5, "weight_unit": "LB", "item_count": 2, "totalWeight": 2.5, "weightUnit": "LB", "itemCount": 2 }
   }
 }
 ```

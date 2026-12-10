@@ -182,7 +182,7 @@ class CartCheckoutAuditFixesTest extends MysqlIntegrationTestCase
 
     // ------------------------------------------------------------------ #30
 
-    public function test_responses_carry_camel_case_keys_only(): void
+    public function test_responses_carry_camel_case_aliases_next_to_the_existing_keys(): void
     {
         $this->guestCartRow('guest-d', 2);
 
@@ -192,14 +192,13 @@ class CartCheckoutAuditFixesTest extends MysqlIntegrationTestCase
         $this->assertSame(200, $rates->status(), $rates->getContent());
         $data = $rates->getData(true)['data'];
         $rate = $data['rates']['rates'][0];
-        $this->assertEquals(12.5, $rate['totalCharge']);
-        $this->assertArrayNotHasKey('total_charge', $rate);
+        $this->assertEquals(12.5, $rate['total_charge']);
+        $this->assertSame($rate['total_charge'], $rate['totalCharge']);
+        $this->assertSame(self::METHOD_ID, $rate['method_id']);
         $this->assertSame(self::METHOD_ID, $rate['methodId']);
-        $this->assertArrayNotHasKey('method_id', $rate);
         $this->assertSame('flat_rate', $rate['serviceType']);
         $this->assertSame('country', $data['rates']['zone']['type']);
-        $this->assertArrayHasKey('totalWeight', $data['package']);
-        $this->assertArrayNotHasKey('total_weight', $data['package']);
+        $this->assertSame($data['package']['total_weight'], $data['package']['totalWeight']);
 
         $form = app(CheckoutFormDataController::class)->store($this->request('POST', '/x', [
             'billingFormData' => ['first_name' => 'Ada'], 'shippingFormData' => null,
