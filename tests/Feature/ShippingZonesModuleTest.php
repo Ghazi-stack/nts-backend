@@ -448,25 +448,25 @@ class ShippingZonesModuleTest extends TestCase
         $this->dashboard()->putJson("/api/dashboard/shipping-methods/update-method/{$copy}", ['flatRateAmount' => 9, 'displayName' => 'Express'], $this->headers())->assertOk();
 
         // Duplicates calculate independently.
-        $this->assertEquals([$flat->id => 5, $copy => 9], $rates()->pluck('total_charge', 'method_id')->all());
+        $this->assertEquals([$flat->id => 5, $copy => 9], $rates()->pluck('totalCharge', 'methodId')->all());
 
         // Disabled methods are not quoted; deleted ones cannot be selected.
         $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$flat->id}", [], $this->headers())->assertOk();
-        $this->assertEquals([$copy => 9], $rates()->pluck('total_charge', 'method_id')->all());
+        $this->assertEquals([$copy => 9], $rates()->pluck('totalCharge', 'methodId')->all());
         $this->dashboard()->deleteJson("/api/dashboard/shipping-methods/delete-method/{$flat->id}", [], $this->headers())->assertOk();
         $this->assertNull(\App\Models\ShippingMethod::idForStore($flat->id, self::STORE_ID));
 
         // Pickup in store is quoted at no shipping cost once enabled.
         $pickup = $this->methodOf($zone, 'pickup_in_store');
         $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$pickup->id}", [], $this->headers())->assertOk();
-        $pickupRate = $rates()->firstWhere('method_id', $pickup->id);
-        $this->assertSame('pickup_in_store', $pickupRate['method_type']);
-        $this->assertEquals(0, $pickupRate['total_charge']);
+        $pickupRate = $rates()->firstWhere('methodId', $pickup->id);
+        $this->assertSame('pickup_in_store', $pickupRate['methodType']);
+        $this->assertEquals(0, $pickupRate['totalCharge']);
 
         // FedEx without a connection never quotes.
         $fedex = $this->methodOf($zone, 'fedex_realtime');
         $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$fedex->id}", [], $this->headers())->assertOk();
-        $this->assertNull($rates()->firstWhere('method_id', $fedex->id));
+        $this->assertNull($rates()->firstWhere('methodId', $fedex->id));
     }
 
     /** Zone created through the dashboard API (with its defaults); returns its id. */
@@ -614,19 +614,19 @@ class ShippingZonesModuleTest extends TestCase
             ->assertJsonPath('data.rates.success', true)
             ->assertJsonPath('data.rates.zone.name', 'LA')
             ->assertJsonPath('data.rates.zone.type', 'zip');
-        $names = collect($response->json('data.rates.rates'))->pluck('display_name')->all();
+        $names = collect($response->json('data.rates.rates'))->pluck('displayName')->all();
         $this->assertSame(['LA Courier'], $names, 'Methods must not be inherited from broader zones.');
-        $this->assertEquals(3, $response->json('data.rates.rates.0.total_charge'));
+        $this->assertEquals(3, $response->json('data.rates.rates.0.totalCharge'));
 
         $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '94105'])->assertOk()
             ->assertJsonPath('data.rates.zone.type', 'state')
-            ->assertJsonPath('data.rates.rates.0.display_name', 'California Standard');
+            ->assertJsonPath('data.rates.rates.0.displayName', 'California Standard');
         $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk()
             ->assertJsonPath('data.rates.zone.type', 'country')
-            ->assertJsonPath('data.rates.rates.0.display_name', 'US Standard');
+            ->assertJsonPath('data.rates.rates.0.displayName', 'US Standard');
         $this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->assertOk()
             ->assertJsonPath('data.rates.zone.type', 'rest_of_world')
-            ->assertJsonPath('data.rates.rates.0.display_name', 'International');
+            ->assertJsonPath('data.rates.rates.0.displayName', 'International');
     }
 
     public function test_zone_without_active_methods_blocks_shipping(): void
@@ -665,7 +665,7 @@ class ShippingZonesModuleTest extends TestCase
             ->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
 
         $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'], self::STORE_ID, ['orderTotal' => 150])
-            ->assertOk()->assertJsonPath('data.rates.rates.0.total_charge', 0);
+            ->assertOk()->assertJsonPath('data.rates.rates.0.totalCharge', 0);
     }
 
     public function test_storefront_cart_checkout_uses_zone_rates(): void
@@ -684,8 +684,8 @@ class ShippingZonesModuleTest extends TestCase
         ], $this->headers() + ['X-Session-ID' => 'guest-1'])
             ->assertOk()
             ->assertJsonPath('data.rates.zone.name', 'California')
-            ->assertJsonPath('data.rates.rates.0.display_name', 'California Standard')
-            ->assertJsonPath('data.package.item_count', 2);
+            ->assertJsonPath('data.rates.rates.0.displayName', 'California Standard')
+            ->assertJsonPath('data.package.itemCount', 2);
     }
 
     public function test_shipping_rate_service_used_by_order_creation_matches_zone(): void
@@ -735,7 +735,7 @@ class ShippingZonesModuleTest extends TestCase
         // Store 10 never matches store 11's zone (falls to its own ROW).
         $this->assertSame('Rest of World', $this->matcher()->match(self::STORE_ID, 'FR')->name);
         $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'])->assertOk()
-            ->assertJsonPath('data.rates.rates.0.display_name', 'International');
+            ->assertJsonPath('data.rates.rates.0.displayName', 'International');
         // Store 11 only sees its own zone.
         $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'], self::OTHER_STORE_ID)
             ->assertStatus(422)->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE');
@@ -1100,14 +1100,14 @@ class ShippingZonesModuleTest extends TestCase
     }
 
     /**
-     * The frontend-integrated contract of get-shipping-rates (before the
-     * camelCase refactor of 57e6af5): snake_case keys, the service result
-     * under data.rates, the package summary under data.package.
+     * The get-shipping-rates contract: camelCase keys only (no snake_case
+     * duplicates), the service result under data.rates, the package summary
+     * under data.package. Both request spellings are accepted.
      */
-    public function test_checkout_rates_keep_the_established_snake_case_response(): void
+    public function test_checkout_rates_return_camel_case_keys_only(): void
     {
         $this->standardZones();
-        $rateKeys = ['currency', 'delivery_date', 'display_name', 'handlingFee', 'is_fedex', 'method_id', 'method_type', 'service_type', 'shippingCharge', 'showHandlingFeeSeparately', 'total_charge', 'transit_days'];
+        $rateKeys = ['currency', 'deliveryDate', 'displayName', 'handlingFee', 'isFedex', 'methodId', 'methodType', 'serviceType', 'shippingCharge', 'showHandlingFeeSeparately', 'totalCharge', 'transitDays'];
 
         foreach ([
             'snake_case request' => ['destination' => ['country_code' => 'US', 'state' => 'CA', 'postal_code' => '90210'],
@@ -1122,47 +1122,39 @@ class ShippingZonesModuleTest extends TestCase
             $this->assertTrue($json['status']);
             $this->assertSame('Shipping rates retrieved successfully.', $json['message']);
             $this->assertSame(['rates', 'package'], array_keys($json['data']), $label);
-            // The established keys come first, unchanged; camelCase aliases
-            // (same values) are appended after them (additive, CLAUDE.md).
+            $this->assertNoSnakeKeys($json['data'], "{$label}: data");
             $this->assertSame(['success', 'zone', 'origin', 'rates'], array_keys($json['data']['rates']), $label);
             $this->assertTrue($json['data']['rates']['success']);
             $this->assertSame(['id', 'name', 'type'], array_keys($json['data']['rates']['zone']));
-            $this->assertSame(['postal_code', 'country_code', 'state', 'city'], array_slice(array_keys($json['data']['rates']['origin']), 0, 4));
-            $this->assertSame(['postalCode', 'countryCode'], array_slice(array_keys($json['data']['rates']['origin']), 4));
-            $this->assertSame(['total_weight' => 2, 'weight_unit' => 'LB', 'item_count' => 1], array_slice($json['data']['package'], 0, 3), $label);
-            $this->assertSame(['totalWeight' => 2, 'weightUnit' => 'LB', 'itemCount' => 1], array_slice($json['data']['package'], 3), $label);
+            $this->assertSame(['postalCode', 'countryCode', 'state', 'city'], array_slice(array_keys($json['data']['rates']['origin']), 0, 4));
+            $this->assertSame(['totalWeight' => 2, 'weightUnit' => 'LB', 'itemCount' => 1], $json['data']['package'], $label);
 
             $rate = $json['data']['rates']['rates'][0];
-            $keys = array_values(array_filter(array_keys($rate), fn ($key) => !in_array($key, ['deliveryDate', 'displayName', 'isFedex', 'methodId', 'methodType', 'serviceType', 'totalCharge', 'transitDays'], true)));
+            $keys = array_keys($rate);
             sort($keys);
-            $this->assertSame($rateKeys, $keys, "{$label}: legacy keys plus explicit camelCase fee display fields");
-            foreach (['method_id' => 'methodId', 'method_type' => 'methodType', 'service_type' => 'serviceType', 'display_name' => 'displayName',
-                'total_charge' => 'totalCharge', 'transit_days' => 'transitDays', 'delivery_date' => 'deliveryDate', 'is_fedex' => 'isFedex'] as $snake => $camel) {
-                $this->assertArrayHasKey($camel, $rate, "{$label}: camelCase alias of {$snake}");
-                $this->assertSame($rate[$snake], $rate[$camel], "{$label}: {$camel} equals {$snake}");
-            }
-            $this->assertIsInt($rate['method_id']);
-            $this->assertSame('flat_rate', $rate['method_type']);
-            $this->assertSame('flat_rate', $rate['service_type']);
-            $this->assertSame('LA Courier', $rate['display_name']);
-            $this->assertEquals(3, $rate['total_charge']);
+            $this->assertSame($rateKeys, $keys, "{$label}: camelCase keys only");
+            $this->assertIsInt($rate['methodId']);
+            $this->assertSame('flat_rate', $rate['methodType']);
+            $this->assertSame('flat_rate', $rate['serviceType']);
+            $this->assertSame('LA Courier', $rate['displayName']);
+            $this->assertEquals(3, $rate['totalCharge']);
             $this->assertEquals(3, $rate['shippingCharge']);
             $this->assertEquals(0, $rate['handlingFee']);
             $this->assertFalse($rate['showHandlingFeeSeparately']);
             $this->assertSame('USD', $rate['currency']);
-            $this->assertNull($rate['transit_days']);
-            $this->assertNull($rate['delivery_date']);
-            $this->assertFalse($rate['is_fedex']);
+            $this->assertNull($rate['transitDays']);
+            $this->assertNull($rate['deliveryDate']);
+            $this->assertFalse($rate['isFedex']);
         }
 
-        // Failure: same envelope with status false, errorCode and the snake_case data.
+        // Failure: same envelope with status false, errorCode and the camelCase data.
         $fail = $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'], self::OTHER_STORE_ID)->assertStatus(422)->json();
         $this->assertSame(['status', 'message', 'errorCode', 'data'], array_keys($fail));
         $this->assertFalse($fail['status']);
         $this->assertSame('NO_SHIPPING_ZONE', $fail['errorCode']);
         $this->assertSame(['success', 'code', 'error', 'rates'], array_keys($fail['data']['rates']));
         $this->assertSame([], $fail['data']['rates']['rates']);
-        $this->assertSame(['total_weight', 'weight_unit', 'item_count', 'totalWeight', 'weightUnit', 'itemCount'], array_keys($fail['data']['package']));
+        $this->assertSame(['totalWeight', 'weightUnit', 'itemCount'], array_keys($fail['data']['package']));
 
         // Validation errors are keyed in snake_case, with the old envelope.
         $invalid = $this->dashboard()->postJson('/api/dashboard/checkout/get-shipping-rates', ['destination' => ['state' => 'CA']], $this->headers())
@@ -1196,13 +1188,13 @@ class ShippingZonesModuleTest extends TestCase
         $rates = collect($response->json('data.rates.rates'));
 
         foreach ([$fixed, $percentage] as $method) {
-            $rate = $rates->firstWhere('method_id', $method->id);
+            $rate = $rates->firstWhere('methodId', $method->id);
             $this->assertNotNull($rate);
             $this->assertEquals(0, $rate['handlingFee']);
             $this->assertFalse($rate['showHandlingFeeSeparately']);
         }
-        $this->assertEquals(7, $rates->firstWhere('method_id', $fixed->id)['total_charge']);
-        $this->assertEquals(10, $rates->firstWhere('method_id', $percentage->id)['total_charge']);
+        $this->assertEquals(7, $rates->firstWhere('methodId', $fixed->id)['totalCharge']);
+        $this->assertEquals(10, $rates->firstWhere('methodId', $percentage->id)['totalCharge']);
     }
 
     public function test_fedex_checkout_rate_api_returns_each_service_with_one_method_fee(): void
@@ -1241,11 +1233,11 @@ class ShippingZonesModuleTest extends TestCase
             ->assertOk()
             ->assertJsonPath('data.rates.success', true);
         $rates = collect($response->json('data.rates.rates'))
-            ->where('method_id', $method->id)
+            ->where('methodId', $method->id)
             ->values();
 
-        $this->assertSame(['FEDEX_GROUND', 'FEDEX_2_DAY'], $rates->pluck('service_type')->all());
-        $this->assertEquals([25, 45], $rates->pluck('total_charge')->all());
+        $this->assertSame(['FEDEX_GROUND', 'FEDEX_2_DAY'], $rates->pluck('serviceType')->all());
+        $this->assertEquals([25, 45], $rates->pluck('totalCharge')->all());
         $this->assertEquals([20, 40], $rates->pluck('shippingCharge')->all());
         $this->assertEquals([5, 5], $rates->pluck('handlingFee')->all());
         $this->assertSame([true, true], $rates->pluck('showHandlingFeeSeparately')->all());
@@ -1378,7 +1370,7 @@ class ShippingZonesModuleTest extends TestCase
         $this->app->instance(FedExRateService::class, $fedexRates);
 
         $fixedRate = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
-        $this->assertEquals(120, $fixedRate['total_charge']);
+        $this->assertEquals(120, $fixedRate['totalCharge']);
         $this->assertEquals(100, $fixedRate['shippingCharge']);
         $this->assertEquals(20, $fixedRate['handlingFee']);
 
@@ -1389,7 +1381,7 @@ class ShippingZonesModuleTest extends TestCase
             ->assertJsonPath('data.handlingFeeAmount', '10.00')
             ->assertJsonPath('data.handlingFeeAmountType', 'percentage');
         $percentageRate = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
-        $this->assertEquals(110, $percentageRate['total_charge']);
+        $this->assertEquals(110, $percentageRate['totalCharge']);
         $this->assertEquals(10, $percentageRate['handlingFee']);
 
         $this->dashboard()->postJson($saveEndpoint, [
@@ -1409,7 +1401,7 @@ class ShippingZonesModuleTest extends TestCase
             ->assertJsonPath('data.handlingFeeAmount', '0.00')
             ->assertJsonPath('data.handlingFeeAmountType', 'fixed');
         $zero = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
-        $this->assertEquals(100, $zero['total_charge']);
+        $this->assertEquals(100, $zero['totalCharge']);
         $this->assertEquals(0, $zero['handlingFee']);
 
         $this->dashboard()->postJson($saveEndpoint, [
@@ -1418,7 +1410,7 @@ class ShippingZonesModuleTest extends TestCase
         ], $this->headers())->assertOk();
         DB::connection('tenant')->table('shipping_zones')->where('id', $zone->id)->update(['handling_fee_type' => 'none']);
         $noneRate = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
-        $this->assertEquals(100, $noneRate['total_charge']);
+        $this->assertEquals(100, $noneRate['totalCharge']);
         $this->assertEquals(0, $noneRate['handlingFee']);
 
         $retrieved = $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$method->id}", $this->headers())

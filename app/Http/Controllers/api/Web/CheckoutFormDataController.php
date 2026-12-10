@@ -177,9 +177,9 @@ class CheckoutFormDataController extends Controller
     }
 
     /**
-     * The saved form in the existing shape (model columns) plus camelCase
-     * aliases of the top-level keys (CLAUDE.md). The snake_case keys are kept
-     * for existing clients. The saved form JSON is returned as it was sent.
+     * The saved form with camelCase top-level keys only (billingFormData,
+     * shippingFormData, sessionId, quoteToken, ...). The saved form JSON is
+     * returned exactly as it was sent (its own keys are not converted).
      */
     private function formResponse(?CheckoutFormData $checkout): ?array
     {
@@ -187,12 +187,9 @@ class CheckoutFormDataController extends Controller
             return null;
         }
 
-        $data = $checkout->toArray();
-        foreach ($data as $key => $value) {
-            $camelKey = ApiCase::camelKey((string) $key);
-            if ($camelKey !== $key && !array_key_exists($camelKey, $data)) {
-                $data[$camelKey] = $value;
-            }
+        $data = [];
+        foreach ($checkout->toArray() as $key => $value) {
+            $data[ApiCase::camelKey((string) $key)] = $value;
         }
 
         return $data;

@@ -180,6 +180,7 @@ class OrderItemController extends Controller
         $data = $items->map(function ($item) use ($request) {
             $row = (new OrderItemResource($item))->resolve($request);
             $row['productId'] = $row['product_id'] ?? $item->product_id;
+            unset($row['product_id']); // camelCase only (productId)
             if (!$item->product) {
                 // Product deleted since the order was placed.
                 $row['product'] = null;

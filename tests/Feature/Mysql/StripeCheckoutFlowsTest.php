@@ -158,7 +158,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $response = $this->placeOrder()->assertOk()->assertJsonPath('status', true);
 
-        $this->assertSame('1001', $response->json('order_number'));
+        $this->assertSame('1001', $response->json('orderNumber'));
         foreach (array_keys($this->stripeApi->requests) as $i) {
             $this->assertNull($this->stripeApi->stripeAccountHeaderFor($i), 'Legacy mode must not send Stripe-Account.');
             $this->assertSame('Bearer sk_test_legacy_platform', $this->stripeApi->authorizationFor($i));
@@ -352,7 +352,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $response = $this->placeOrder()->assertStatus(402)->assertJsonPath('status', false)
             ->assertJsonPath('error', 'Your card was declined.')
             ->assertJsonPath('code', 'card_declined')
-            ->assertJsonPath('decline_code', 'generic_decline');
+            ->assertJsonPath('declineCode', 'generic_decline');
 
         $this->assertArrayNotHasKey('file', $response->json());
         $this->assertArrayNotHasKey('line', $response->json());
@@ -374,9 +374,9 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $this->placeOrder()->assertOk()
             ->assertJsonPath('status', 'requires_action')
-            ->assertJsonPath('payment_intent_id', 'pi_3ds')
-            ->assertJsonPath('payment_intent_client_secret', 'pi_3ds_secret')
-            ->assertJsonPath('order_number', null);
+            ->assertJsonPath('paymentIntentId', 'pi_3ds')
+            ->assertJsonPath('paymentIntentClientSecret', 'pi_3ds_secret')
+            ->assertJsonPath('orderNumber', null);
         $this->assertSame(0, DB::table('orders')->count());
         $this->assertSame(0, DB::table('customers')->count());
         $this->assertSame(10, (int) DB::table('products')->value('current_stock'));
@@ -388,8 +388,8 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $this->placeOrder(['paymentIntentId' => 'pi_3ds'])->assertOk()
             ->assertJsonPath('status', true)
-            ->assertJsonPath('payment_intent_id', 'pi_3ds')
-            ->assertJsonPath('order_number', '1001');
+            ->assertJsonPath('paymentIntentId', 'pi_3ds')
+            ->assertJsonPath('orderNumber', '1001');
         $this->assertSame(1, DB::table('orders')->count());
         $this->assertSame(1, DB::table('customers')->count(), 'The PaymentIntent retry must keep the original checkout customer.');
         $this->assertSame('pi_3ds', DB::table('payments')->value('stripe_session_id'));
@@ -421,7 +421,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $this->placeOrder()->assertOk()
             ->assertJsonPath('message', 'Order already placed successfully.')
-            ->assertJsonPath('order_number', '1001');
+            ->assertJsonPath('orderNumber', '1001');
         $this->assertSame(1, DB::table('orders')->count());
         $this->assertSame(1, DB::table('payments')->count());
         $this->assertSame(1, DB::table('customers')->count(), 'A PaymentIntent idempotent retry must not add a checkout customer.');
@@ -695,10 +695,10 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $response->assertOk()
             ->assertJsonPath('status', true)
-            ->assertJsonPath('order_number', '1001')
-            ->assertJsonPath('payment_intent_id', null)
-            ->assertJsonPath('payment_status', null)
-            ->assertJsonPath('capture_method', null);
+            ->assertJsonPath('orderNumber', '1001')
+            ->assertJsonPath('paymentIntentId', null)
+            ->assertJsonPath('paymentStatus', null)
+            ->assertJsonPath('captureMethod', null);
         $this->assertOfflineOrderRecorded('Cash on delivery');
     }
 
@@ -715,7 +715,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->placeOrder($this->offlinePayload('bank_deposit', 'Bank deposit', ['paymentMethodId' => '']))
             ->assertOk()
             ->assertJsonPath('status', true)
-            ->assertJsonPath('order_number', '1001');
+            ->assertJsonPath('orderNumber', '1001');
         $this->assertOfflineOrderRecorded('Bank deposit');
     }
 
@@ -824,9 +824,9 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->placeOrder(['paymentMethod' => 'Stripe', 'paymentMethodCode' => 'stripe'])
             ->assertOk()
             ->assertJsonPath('status', true)
-            ->assertJsonPath('payment_intent_id', 'pi_ok')
-            ->assertJsonPath('payment_status', 'requires_capture')
-            ->assertJsonPath('capture_method', 'manual');
+            ->assertJsonPath('paymentIntentId', 'pi_ok')
+            ->assertJsonPath('paymentStatus', 'requires_capture')
+            ->assertJsonPath('captureMethod', 'manual');
 
         $this->assertSame('pi_ok', DB::table('payments')->value('stripe_session_id'));
         $this->assertSame('authorized', DB::table('payments')->value('payment_status'));
@@ -1344,7 +1344,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
             ->on('POST', '/v1/payment_intents', $this->intent('pi_ok', 'requires_capture'));
 
-        $orderNumber = $this->placeOrder()->assertOk()->json('order_number');
+        $orderNumber = $this->placeOrder()->assertOk()->json('orderNumber');
 
         $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
             'X-Store-Hash' => self::STORE_HASH,
@@ -1359,7 +1359,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->app['auth']->forgetGuards();
         $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
 
-        $orderNumber = $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk()->json('order_number');
+        $orderNumber = $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk()->json('orderNumber');
         $this->assertSame('guest-session-from-test', DB::table('orders')->value('session_id'));
 
         $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
@@ -1371,7 +1371,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
     public function test_guest_order_detail_with_a_placeholder_bearer_token_is_still_a_guest_request(): void
     {
         $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
-        $orderNumber = $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk()->json('order_number');
+        $orderNumber = $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk()->json('orderNumber');
 
         foreach (['Bearer null', 'Bearer undefined', 'Bearer '] as $authorization) {
             $this->getJson('/api/web/orders/order-detail?orderId=' . $orderNumber, [
@@ -1618,7 +1618,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
     {
         $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
 
-        $orderNumber = $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk()->json('order_number');
+        $orderNumber = $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk()->json('orderNumber');
 
         $order = DB::table('orders')->first();
         $this->assertSame('1001', $orderNumber);
@@ -1691,7 +1691,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->customerWithUser('ada@example.test');
         $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
 
-        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk()->assertJsonPath('order_number', '0004');
+        $this->placeOrder($this->offlinePayload('cash_on_delivery', 'Cash on delivery'))->assertOk()->assertJsonPath('orderNumber', '0004');
 
         $this->assertSame(4, (int) $this->onlyCalculation()->order_id);
         $this->getJson('/api/web/orders/order-detail?orderId=0004', ['X-Store-Hash' => self::STORE_HASH])
@@ -1774,7 +1774,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             ->assertJsonPath('status', false)
             ->assertJsonPath('reason', 'payment_declined')
             ->assertJsonPath('error', 'Your card has insufficient funds.')
-            ->assertJsonPath('decline_code', 'insufficient_funds')
+            ->assertJsonPath('declineCode', 'insufficient_funds')
             ->assertJsonPath('declineCode', 'insufficient_funds');
         $this->assertSame(0, DB::table('orders')->count());
     }
@@ -1788,8 +1788,8 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->placeOrder()->assertOk()
             // Legacy keys kept.
             ->assertJsonPath('status', 'requires_action')
-            ->assertJsonPath('payment_intent_client_secret', 'pi_3ds_secret')
-            ->assertJsonPath('payment_intent_id', 'pi_3ds')
+            ->assertJsonPath('paymentIntentClientSecret', 'pi_3ds_secret')
+            ->assertJsonPath('paymentIntentId', 'pi_3ds')
             // Same structure as the other responses.
             ->assertJsonPath('requiresAction', true)
             ->assertJsonPath('paymentIntentId', 'pi_3ds')
@@ -1804,7 +1804,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->placeOrder(['paymentIntentId' => 'pi_3ds'])->assertOk()
             ->assertJsonPath('status', true)
             ->assertJsonPath('requiresAction', false)
-            ->assertJsonPath('order_number', '1001')
+            ->assertJsonPath('orderNumber', '1001')
             ->assertJsonPath('orderNumber', '1001')
             ->assertJsonPath('orderNumbers', ['1001'])
             ->assertJsonPath('paymentIntentId', 'pi_3ds')
@@ -1844,10 +1844,10 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $this->postJson('/api/web/orders/place-order', $payload, $headers)->assertOk()
             ->assertJsonPath('message', 'Order placed successfully.')
-            ->assertJsonPath('order_number', '1001');
+            ->assertJsonPath('orderNumber', '1001');
         $this->postJson('/api/web/orders/place-order', $payload, $headers)->assertOk()
             ->assertJsonPath('message', 'Order already placed successfully.')
-            ->assertJsonPath('order_number', '1001')
+            ->assertJsonPath('orderNumber', '1001')
             ->assertJsonPath('data.0.orderNumber', '1001');
 
         $this->assertSame(1, DB::table('orders')->count());
@@ -1864,7 +1864,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             'email' => 'someone.else@example.test',
         ]), array_replace($headers, ['X-Session-ID' => 'another-guest']))->assertOk()
             ->assertJsonPath('message', 'Order placed successfully.')
-            ->assertJsonPath('order_number', '1002');
+            ->assertJsonPath('orderNumber', '1002');
     }
 
     public function test_offline_double_submit_without_a_key_is_one_order_but_the_cart_can_be_ordered_again_later(): void
@@ -1873,10 +1873,10 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $headers = ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'guest-session-from-test'];
         $payload = $this->offlinePayload('cash_on_delivery', 'Cash on delivery');
 
-        $this->postJson('/api/web/orders/place-order', $payload, $headers)->assertOk()->assertJsonPath('order_number', '1001');
+        $this->postJson('/api/web/orders/place-order', $payload, $headers)->assertOk()->assertJsonPath('orderNumber', '1001');
         $this->postJson('/api/web/orders/place-order', $payload, $headers)->assertOk()
             ->assertJsonPath('message', 'Order already placed successfully.')
-            ->assertJsonPath('order_number', '1001');
+            ->assertJsonPath('orderNumber', '1001');
         $this->assertSame(1, DB::table('orders')->count());
         $this->assertSame(1, DB::table('billing_information')->count(), 'A duplicate offline submission does not create another billing record.');
         $this->assertSame(1, DB::table('customers')->count());
@@ -1884,7 +1884,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->travel(\App\Services\OfflineCheckoutIdempotency::FINGERPRINT_WINDOW_SECONDS + 5)->seconds();
         $this->postJson('/api/web/orders/place-order', $payload, $headers)->assertOk()
             ->assertJsonPath('message', 'Order placed successfully.')
-            ->assertJsonPath('order_number', '1002');
+            ->assertJsonPath('orderNumber', '1002');
         $this->assertSame(2, DB::table('orders')->count());
         $this->assertSame(2, DB::table('billing_information')->count(), 'Each new order gets one related billing record.');
         $this->assertSame(1, DB::table('customers')->count(), 'A later offline order with the same email reuses the guest customer.');
@@ -2303,9 +2303,9 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         $first = $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])
             ->assertOk()->assertJsonPath('status', true)->assertJsonPath('message', 'Order placed successfully.');
-        $orderNumber = $first->json('order_number');
+        $orderNumber = $first->json('orderNumber');
         $this->assertNotNull($orderNumber);
-        $this->assertSame($orderNumber, $first->json('data.0.orderNumber') ?? $first->json('data.0.order_number'));
+        $this->assertSame($orderNumber, $first->json('data.0.orderNumber'));
 
         // Session and intent are read on the session's own account.
         foreach (['/v1/checkout/sessions/cs_test_1', '/v1/payment_intents/pi_gb'] as $path) {
@@ -2334,7 +2334,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
 
         // Retried place-order and a late webhook return the same order.
         $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])
-            ->assertOk()->assertJsonPath('order_number', $orderNumber)->assertJsonPath('message', 'Order already placed successfully.');
+            ->assertOk()->assertJsonPath('orderNumber', $orderNumber)->assertJsonPath('message', 'Order already placed successfully.');
         $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject())->assertOk();
         $this->assertSame([1, 1, 9], [DB::table('orders')->count(), DB::table('payments')->count(), (int) DB::table('products')->value('current_stock')]);
 
@@ -2363,7 +2363,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         // Redelivery and the late browser call do not duplicate it.
         $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject(), 'evt_cs_again')->assertOk();
         $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])
-            ->assertOk()->assertJsonPath('order_number', $orderNumber);
+            ->assertOk()->assertJsonPath('orderNumber', $orderNumber);
         $this->assertSame([1, 1], [DB::table('orders')->count(), DB::table('payments')->count()]);
         $this->assertSame(1, DB::table('billing_information')->count(), 'Webhook redelivery and browser retry do not duplicate billing records.');
     }
@@ -2414,7 +2414,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         // intent authorized; the order is created as authorized.
         $this->paidSessionRoutes(['payment_status' => 'unpaid'], 'requires_capture');
         $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])
-            ->assertOk()->assertJsonPath('capture_method', 'manual');
+            ->assertOk()->assertJsonPath('captureMethod', 'manual');
         $this->assertSame('authorized', DB::table('payments')->value('payment_status'));
         $this->assertSame('Awaiting Payment', DB::table('orders')->value('status'));
     }
@@ -2995,7 +2995,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->paidSessionRoutes();
         $this->stripeApi->on('POST', '/v1/checkout/sessions/cs_test_1', $this->sessionObject());
         $orderNumber = $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])
-            ->assertOk()->json('order_number');
+            ->assertOk()->json('orderNumber');
         $this->assertSame('1001', (string) $orderNumber);
         [$intentIndex, $intentUpdate] = $this->stripeRequestTo('POST', '/v1/payment_intents/pi_gb');
         $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor($intentIndex));
@@ -3010,7 +3010,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame([], array_filter($this->stripeApi->requests, fn ($r) => str_starts_with($r['path'], '/v1/customers')));
 
         // Retries and webhook redelivery describe nothing again.
-        $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])->assertOk()->assertJsonPath('order_number', $orderNumber);
+        $this->placeOrder(['paymentMethodId' => '', 'checkoutSessionId' => 'cs_test_1'])->assertOk()->assertJsonPath('orderNumber', $orderNumber);
         $this->signedConnectWebhook('checkout.session.completed', $this->sessionObject(), 'evt_cs_retry')->assertOk();
         $this->assertSame(1, $this->stripeRequestCount('POST', '/v1/payment_intents/pi_gb'));
         $this->assertSame(0, $this->stripeRequestCount('POST', '/v1/checkout/sessions/cs_test_1'));

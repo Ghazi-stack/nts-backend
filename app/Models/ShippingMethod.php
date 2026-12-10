@@ -104,27 +104,26 @@ class ShippingMethod extends Model
                 // by_weight ya by_order_total — konsi value pe range check karni hai
                 $value = $this->charge_shipping_by === 'by_order_total' ? $orderTotal : $totalWeight;
 
+                // Shipping charge = default shipping cost + the cost of the
+                // one range the weight / order total falls in. The handling
+                // fee is added by the caller (ShippingRateService), once.
+                $default = $this->defaultShippingCost($orderTotal);
+
                 // ── Ranges defined hain to unke hisaab se ──
                 if (!empty($this->ranges) && is_array($this->ranges)) {
-                    foreach ($this->ranges as $range) {
-                        $from = isset($range['from']) ? (float) $range['from'] : 0;
-                        $upTo = isset($range['up_to']) ? (float) $range['up_to'] : 0;
-
-                        // "From" is inclusive, "Up to (but not including)"
-                        // exclusive, as the dashboard labels it: 601 up to
-                        // 701 matches 601 .. 700.99, not 701. A range without
-                        // a valid upper limit or cost never matches.
-                        if (!isset($range['up_to'], $range['cost']) || !is_numeric($range['up_to'])
-                            || !is_numeric($range['cost']) || $upTo <= $from) {
-                            continue;
-                        }
-                        if ($value >= $from && $value < $upTo) {
-                            return max(0.0, (float) $range['cost']);
-                        }
+                    $rangeCost = $this->matchingRangeCost($value);
+                    if ($rangeCost !== null) {
+                        return ($default ?? 0.0) + $rangeCost;
                     }
                     // No range matched: the default shipping cost applies
                     // when configured, otherwise the method is not offered.
-                    return $this->defaultShippingCost($orderTotal);
+                    return $default;
+                }
+
+                // Only a default shipping cost configured (no ranges and no
+                // legacy weight rate): that cost.
+                if ($this->weight_rate_amount === null && $default !== null) {
+                    return $default;
                 }
 
                 // ── Ranges nahi hain to single weight_threshold logic ──
@@ -145,7 +144,35 @@ class ShippingMethod extends Model
     }
 
     /**
-     * Ranges method fallback when no range matches: default_shipping_cost,
+     * Cost of the first valid range containing $value, or null when none
+     * does. "From" is inclusive and "Up to (but not including)" exclusive,
+     * as the dashboard labels it: 601 up to 701 matches 601 .. 700.99, not
+     * 701. A range without a valid upper limit or cost never matches. Only
+     * one range's cost is ever returned.
+     */
+    public function matchingRangeCost(float $value): ?float
+    {
+        foreach ((array) $this->ranges as $range) {
+            if (!is_array($range) || !isset($range['up_to'], $range['cost'])
+                || !is_numeric($range['up_to']) || !is_numeric($range['cost'])) {
+                continue;
+            }
+            $from = isset($range['from']) && is_numeric($range['from']) ? (float) $range['from'] : 0.0;
+            $upTo = (float) $range['up_to'];
+            if ($upTo <= $from) {
+                continue;
+            }
+            if ($value >= $from && $value < $upTo) {
+                return max(0.0, (float) $range['cost']);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Default shipping cost of a ranges method (always part of its charge):
+     * default_shipping_cost,
      * as a fixed amount or (rate_display_type "percentage") as that
      * percentage of the order total basis. Null when not configured.
      */

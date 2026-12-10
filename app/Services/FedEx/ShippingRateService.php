@@ -912,13 +912,19 @@ class ShippingRateService
      * line (shipping_charge + handling_fee = total_charge); otherwise it is
      * included in shipping_charge and handling_fee is 0. breakdown keeps the
      * actual components for order records.
+     *
+     * Rate keys added for order records; not part of the API responses.
      */
-    /** Rate keys added for order records; not part of the existing API responses. */
     public const RECORD_ONLY_KEYS = ['shipping_charge', 'handling_fee', 'show_handling_fee_separately', 'breakdown', 'decimals'];
 
     /**
-     * A rate (or a list of rates) in the established API response shape:
-     * without RECORD_ONLY_KEYS. total_charge already includes every part.
+     * A rate (or a list of rates) as returned by the API: camelCase keys
+     * only, without RECORD_ONLY_KEYS. totalCharge is the amount checkout
+     * charges (it includes every part); shippingCharge + handlingFee =
+     * totalCharge, where handlingFee is the actual handling fee and
+     * shippingCharge everything else (method charge, e.g. default shipping
+     * cost + matching range cost, and fixed product charges).
+     * showHandlingFeeSeparately only says how the storefront displays them.
      */
     public static function responseRate(mixed $rate): mixed
     {
@@ -931,20 +937,21 @@ class ShippingRateService
 
         $response = array_diff_key($rate, array_flip(self::RECORD_ONLY_KEYS));
 
-        // Keep the legacy total_charge key and expose a camelCase split for
-        // storefronts that opt into separate checkout display.
         if (array_key_exists('total_charge', $rate)) {
-            $separate = (bool) ($rate['show_handling_fee_separately'] ?? false);
-            $handlingFee = $separate ? (float) ($rate['handling_fee'] ?? 0) : 0.0;
             // The rate currency's precision (recorded by withCharges); rates
             // without it are only cleaned of float noise.
             $decimals = isset($rate['decimals']) && is_numeric($rate['decimals']) ? (int) $rate['decimals'] : 6;
-            $response['shippingCharge'] = round((float) $rate['total_charge'] - $handlingFee, $decimals);
+            $total = (float) $rate['total_charge'];
+            // The breakdown keeps the fee also when it is shown combined
+            // (then the record's handling_fee is 0).
+            $handlingFee = (float) ($rate['breakdown']['handling_fee'] ?? $rate['handling_fee'] ?? 0);
+            $handlingFee = min(max(0.0, $handlingFee), max(0.0, $total));
+            $response['shippingCharge'] = round($total - $handlingFee, $decimals);
             $response['handlingFee'] = round($handlingFee, $decimals);
-            $response['showHandlingFeeSeparately'] = $separate;
+            $response['showHandlingFeeSeparately'] = (bool) ($rate['show_handling_fee_separately'] ?? false);
         }
 
-        return $response;
+        return \App\Support\ApiCase::toCamel($response);
     }
 
     /** $decimals: the rate currency's decimal places (recorded on the rate as "decimals"). */

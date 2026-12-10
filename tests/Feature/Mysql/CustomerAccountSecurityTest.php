@@ -71,9 +71,10 @@ class CustomerAccountSecurityTest extends MysqlIntegrationTestCase
         $this->assertStringNotContainsString('tenant_user_secret', $body);
         $this->assertStringNotContainsString('db.internal.example', $body);
 
-        // Existing keys kept, camelCase added; storeId is the operational id.
+        // camelCase keys only (no snake_case duplicates); storeId is the operational id.
         $this->assertSame(self::REGISTRY_ID, $store['id']);
-        $this->assertSame(self::STORE_ID, $store['legacy_store_id']);
+        $this->assertSame(self::STORE_ID, $store['legacyStoreId']);
+        $this->assertArrayNotHasKey('legacy_store_id', $store);
         $this->assertSame(self::STORE_ID, $store['storeId']);
         $this->assertSame(self::STORE_HASH, $store['storeHash']);
         $this->assertSame('https://alpha.example', $store['baseUrl']);
@@ -315,11 +316,10 @@ class CustomerAccountSecurityTest extends MysqlIntegrationTestCase
 
         $item = $this->request('GET', '/api/web/customer-address/list', token: $token)->assertOk()
             ->json('data.customerAddresses.0');
-        // Old keys kept.
+        // `type` is the record kind; snake_case duplicates are not returned.
         $this->assertSame('customer_address', $item['type']);
-        $this->assertSame('Commercial', $item['address_type']);
-        $this->assertSame('12 Main St', $item['address_line_1']);
-        // camelCase keys added.
+        $this->assertArrayNotHasKey('address_type', $item);
+        $this->assertArrayNotHasKey('address_line_1', $item);
         $this->assertSame('Commercial', $item['addressType']);
         $this->assertSame('12 Main St', $item['addressLine1']);
         $this->assertSame('Ada', $item['firstName']);

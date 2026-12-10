@@ -1319,8 +1319,6 @@ class CartController extends Controller
                 'status'  => true,
                 'message' => 'Cart cleared successfully.',
                 'data'    => [
-                    'deleted_items' => $deletedCount,
-                    // camelCase alias; deleted_items is kept for existing clients.
                     'deletedItems'  => $deletedCount,
                 ],
             ], 200);
@@ -3029,9 +3027,9 @@ class CartController extends Controller
     }
 
     /**
-     * Saved shipping rate in the existing response shape, plus method_id:
-     * the shipping_methods.id the rate was chosen from, which order-calculate
-     * expects as its method_id (not this record's id). Returned both at the
+     * Saved shipping rate (camelCase keys only), with methodId: the
+     * shipping_methods.id the rate was chosen from, which order-calculate
+     * expects as its methodId (not this record's id). Returned both at the
      * top level and inside rate, like the rates list. Null for rates saved
      * before the method was recorded.
      */
@@ -3040,26 +3038,18 @@ class CartController extends Controller
         $methodId = $shippingRate->shipping_method_id;
 
         $rate = [
-            'method_id'    => $methodId,
-            'service_type' => $shippingRate->service_type,
-            'method_type'  => $shippingRate->method_type,
-            'total_charge' => $shippingRate->total_charge,
+            'methodId'    => $methodId,
+            'serviceType' => $shippingRate->service_type,
+            'methodType'  => $shippingRate->method_type,
+            'totalCharge' => $shippingRate->total_charge,
         ];
-        // Currency of total_charge and the charged amount, as in the rates
+        // Currency of totalCharge and the charged amount, as in the rates
         // list. Absent for rates saved before the currency was recorded.
         if ($shippingRate->currency) {
             $rate['currency'] = $shippingRate->currency;
             $rate['chargeTotal'] = $shippingRate->charge_total;
             $rate['chargeCurrency'] = $shippingRate->charge_currency;
         }
-        // camelCase aliases (CLAUDE.md); the snake_case keys above are kept
-        // for existing clients.
-        $rate += [
-            'methodId'    => $methodId,
-            'serviceType' => $shippingRate->service_type,
-            'methodType'  => $shippingRate->method_type,
-            'totalCharge' => $shippingRate->total_charge,
-        ];
 
         // This record only restores the shopper's selection in the UI.
         // order-calculate and place-order never read it: they re-quote the
@@ -3068,7 +3058,6 @@ class CartController extends Controller
             'id'        => $shippingRate->id,
             'storeId'   => $shippingRate->store_id,
             'cartIds'   => $shippingRate->cart_ids,
-            'method_id' => $methodId,
             'country'   => $shippingRate->country,
             'state'     => $shippingRate->state,
             'city'      => $shippingRate->city,
@@ -3368,8 +3357,6 @@ class CartController extends Controller
             return response()->json([
                 'status'        => true,
                 'message'       => 'Cart items deleted successfully.',
-                'deleted_count' => $deletedCount,
-                // camelCase alias; deleted_count is kept for existing clients.
                 'deletedCount'  => $deletedCount,
             ], 200);
         } catch (Exception $e) {

@@ -166,7 +166,7 @@ class StorefrontOrderAfterPlacementTest extends MysqlIntegrationTestCase
             $this->assertSame('1001', $order['orderNumber']);
             $this->assertNull($order['staffNotes']);
             $this->assertArrayNotHasKey('ipAddress', $order);
-            $this->assertSame(['payment_status', 'amount', 'discountAmount', 'paymentStatus'], array_keys($order['payment']));
+            $this->assertSame(['amount', 'discountAmount', 'paymentStatus'], array_keys($order['payment']));
             $this->assertArrayNotHasKey('id', $order['billingInformation']);
             $this->assertArrayNotHasKey('userId', $order['billingInformation']);
             $this->assertArrayNotHasKey('costPrice', $order['products'][0]);

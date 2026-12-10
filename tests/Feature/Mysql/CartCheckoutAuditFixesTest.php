@@ -182,7 +182,7 @@ class CartCheckoutAuditFixesTest extends MysqlIntegrationTestCase
 
     // ------------------------------------------------------------------ #30
 
-    public function test_responses_carry_camel_case_aliases_next_to_the_existing_keys(): void
+    public function test_responses_carry_camel_case_keys_only(): void
     {
         $this->guestCartRow('guest-d', 2);
 
@@ -192,20 +192,21 @@ class CartCheckoutAuditFixesTest extends MysqlIntegrationTestCase
         $this->assertSame(200, $rates->status(), $rates->getContent());
         $data = $rates->getData(true)['data'];
         $rate = $data['rates']['rates'][0];
-        $this->assertEquals(12.5, $rate['total_charge']);
-        $this->assertSame($rate['total_charge'], $rate['totalCharge']);
-        $this->assertSame(self::METHOD_ID, $rate['method_id']);
+        $this->assertEquals(12.5, $rate['totalCharge']);
+        $this->assertArrayNotHasKey('total_charge', $rate);
         $this->assertSame(self::METHOD_ID, $rate['methodId']);
+        $this->assertArrayNotHasKey('method_id', $rate);
         $this->assertSame('flat_rate', $rate['serviceType']);
         $this->assertSame('country', $data['rates']['zone']['type']);
-        $this->assertSame($data['package']['total_weight'], $data['package']['totalWeight']);
+        $this->assertArrayHasKey('totalWeight', $data['package']);
+        $this->assertArrayNotHasKey('total_weight', $data['package']);
 
         $form = app(CheckoutFormDataController::class)->store($this->request('POST', '/x', [
             'billingFormData' => ['first_name' => 'Ada'], 'shippingFormData' => null,
         ], ['X-Session-ID' => 'guest-d']))->getData(true)['data'];
         foreach (['store_id' => 'storeId', 'session_id' => 'sessionId', 'billing_form_data' => 'billingFormData', 'shipping_form_data' => 'shippingFormData', 'created_at' => 'createdAt'] as $snake => $camel) {
-            $this->assertArrayHasKey($snake, $form);
-            $this->assertSame($form[$snake], $form[$camel], $camel);
+            $this->assertArrayHasKey($camel, $form);
+            $this->assertArrayNotHasKey($snake, $form);
         }
         // The saved form JSON is returned exactly as it was sent.
         $this->assertSame(['first_name' => 'Ada'], $form['billingFormData']);
@@ -216,7 +217,7 @@ class CartCheckoutAuditFixesTest extends MysqlIntegrationTestCase
         $this->assertArrayHasKey('billingFormData', $invalid->getData(true)['errors']);
 
         $cleared = app(CartController::class)->clearCart($this->request('DELETE', '/x', [], ['X-Session-ID' => 'guest-d']))->getData(true);
-        $this->assertSame(['deleted_items' => 1, 'deletedItems' => 1], $cleared['data']);
+        $this->assertSame(['deletedItems' => 1], $cleared['data']);
     }
 
     // ------------------------------------------------------------------ #32

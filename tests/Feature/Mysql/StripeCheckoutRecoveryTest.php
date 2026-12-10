@@ -285,7 +285,7 @@ class StripeCheckoutRecoveryTest extends MysqlIntegrationTestCase
         $orderNumber = DB::table('orders')->value('order_number');
         $this->completeSession()->assertOk()
             ->assertJsonPath('message', 'Order already placed successfully.')
-            ->assertJsonPath('order_number', $orderNumber);
+            ->assertJsonPath('orderNumber', $orderNumber);
 
         // payment_intent.* for the recorded payment, delivered twice.
         $intentEvent = $this->sessionIntent('succeeded');
@@ -319,7 +319,7 @@ class StripeCheckoutRecoveryTest extends MysqlIntegrationTestCase
             ->assertJsonPath('message', 'Order already placed successfully.');
 
         $this->assertSame('order_created', $outcome);
-        $this->assertSame((string) DB::table('orders')->value('order_number'), (string) $browser->json('order_number'));
+        $this->assertSame((string) DB::table('orders')->value('order_number'), (string) $browser->json('orderNumber'));
         $this->assertSame([1, 1, 9], [DB::table('orders')->count(), DB::table('payments')->count(), (int) DB::table('products')->value('current_stock')]);
         $this->assertSame('completed', DB::table('stripe_checkout_sessions')->value('status'));
         $this->assertSame(0, $this->stripeRequestCount('POST', '/v1/refunds'));

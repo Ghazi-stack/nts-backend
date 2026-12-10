@@ -59,8 +59,10 @@ class StorefrontOrderResource extends OrderResource
                 foreach (self::HIDDEN_PAYMENT_KEYS as $key) {
                     unset($payment[$key]);
                 }
+                // camelCase only (paymentStatus replaces payment_status).
                 if (array_key_exists('payment_status', $payment)) {
                     $payment['paymentStatus'] = $payment['payment_status'];
+                    unset($payment['payment_status']);
                 }
             }
             $data['payment'] = $payment;

@@ -270,7 +270,7 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
         // A manipulated shipping cost is ignored.
         $data = $this->calculate([[self::PRODUCT_ID, 1]], self::FLAT, self::US, extra: ['shippingCost' => 0.01]);
         $this->assertEquals(12.50, $data['shippingCost']);
-        $this->assertSame(self::FLAT, $data['matchedRate']['method_id']);
+        $this->assertSame(self::FLAT, $data['matchedRate']['methodId']);
         $this->assertEquals(75.61, $data['items'][0]['lineTotal']);
         $this->assertEquals(88.11, $data['amountDecimal']);
 
@@ -280,7 +280,7 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
         $this->assertEquals(9.00, $this->calculate($lines, self::PER_ITEM, self::US)['shippingCost']);
         $free = $this->calculate($lines, self::FREE, self::US);
         $this->assertEquals(0, $free['shippingCost']);
-        $this->assertSame(self::FREE, $free['matchedRate']['method_id']);
+        $this->assertSame(self::FREE, $free['matchedRate']['methodId']);
         $this->assertEquals(171.22, $free['amountDecimal']);
 
         // Different destination, its own zone's rate.
@@ -335,7 +335,7 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
 
         $this->assertEquals([75.61, 40.0], array_column($data['items'], 'lineTotal'));
         $this->assertEquals(42.50, $data['shippingCost']);            // 12.50 + 30.00
-        $this->assertEquals([self::FLAT, self::CANADA], array_column($data['matchedRate'], 'method_id'));
+        $this->assertEquals([self::FLAT, self::CANADA], array_column($data['matchedRate'], 'methodId'));
         $this->assertEquals(158.11, $data['amountDecimal']);          // 115.61 + 42.50
     }
 

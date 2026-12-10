@@ -16,13 +16,14 @@ requests may still send the old snake_case keys (`zone_type`, `display_name`,
 wins if both are sent. Their responses contain camelCase keys only and their
 validation errors are keyed by the camelCase field (`displayName`).
 
-**Exception: checkout shipping rates** (`/web/checkout/get-shipping-rates`
-and `/dashboard/checkout/get-shipping-rates`, section 3) keep their established
-snake_case response (`total_charge`, `method_id`, `total_weight`, ...) and
-snake_case validation error keys (`destination.country_code`). Their requests
-accept both spellings. The additive `shippingCharge`, `handlingFee`, and
-`showHandlingFeeSeparately` fields are camelCase and expose the optional
-separate-display breakdown; legacy keys remain unchanged.
+**Checkout shipping rates** (`/web/checkout/get-shipping-rates` and
+`/dashboard/checkout/get-shipping-rates`, section 3) also return **camelCase
+keys only** (`totalCharge`, `methodId`, `displayName`, `totalWeight`, ...).
+**Breaking change:** the snake_case duplicates they used to return next to the
+camelCase keys (`total_charge`, `method_id`, `display_name`, `total_weight`,
+`weight_unit`, `item_count`, `origin.postal_code`, ...) were removed. Their
+requests still accept both spellings, and their validation error keys stay
+snake_case (`destination.country_code`).
 
 Enum **values** are unchanged (`flat_rate`, `per_order`, `rest_of_world`,
 `zip_range`, FedEx codes such as `FEDEX_GROUND`).
@@ -342,7 +343,7 @@ Every zone has these methods, BigCommerce-style. Static methods:
 | --- | --- | --- |
 | `free_shipping` | Free shipping | One per zone. `freeShippingMinOrder` empty (no minimum). |
 | `flat_rate` | Flat rate | `flatRateAmount` empty: not offered at checkout until an amount is set. |
-| `flat_rate_weight` | Ship by weight or order total | `chargeShippingBy: by_weight`, no ranges: not offered until ranges (or a weight rate) are set. |
+| `flat_rate_weight` | Ship by weight or order total | `chargeShippingBy: by_weight`, no ranges: not offered until ranges, a default shipping cost (or a weight rate) are set. |
 | `pickup_in_store` | Pickup in store | No shipping charge. |
 
 Real-time carrier: one `fedex_realtime` method, **FedEx**, with `fedexConfiguration: null` (not connected). It returns rates only after it is connected through the FedEx configuration endpoints (section 2.12) and enabled. No credentials are ever created by default.
@@ -529,7 +530,7 @@ through `php artisan app:migrate-all-tenants` or `php artisan localization-setti
 
 ### 3.2 Success: `200`
 
-The response is **snake_case** (the established storefront contract; it was not converted to camelCase).
+The response uses **camelCase keys only** (no snake_case duplicates). Values are unchanged (`flat_rate`, `FEDEX_GROUND`, `rest_of_world`).
 
 ```json
 {
@@ -539,24 +540,32 @@ The response is **snake_case** (the established storefront contract; it was not 
     "rates": {
       "success": true,
       "zone": { "id": 14, "name": "LA", "type": "zip" },
-      "origin": { "postal_code": "91723", "country_code": "US", "state": "CA", "city": "Covina" },
+      "origin": { "postalCode": "91723", "countryCode": "US", "state": "CA", "city": "Covina" },
       "rates": [
         {
-          "method_id": 33, "method_type": "flat_rate", "display_name": "LA Courier",
-          "total_charge": 8, "currency": "USD", "transit_days": null, "delivery_date": null,
-          "service_type": "flat_rate", "is_fedex": false,
+          "methodId": 33, "methodType": "flat_rate", "displayName": "LA Courier",
+          "totalCharge": 8, "currency": "USD", "transitDays": null, "deliveryDate": null,
+          "serviceType": "flat_rate", "isFedex": false,
           "shippingCharge": 8, "handlingFee": 0, "showHandlingFeeSeparately": false
         }
       ]
     },
-    "package": { "total_weight": 2.5, "weight_unit": "LB", "item_count": 2 }
+    "package": { "totalWeight": 2.5, "weightUnit": "LB", "itemCount": 2 }
   }
 }
 ```
 
-`total_charge` is the amount checkout charges for the rate. It includes fixed product shipping charges and the selected zone or method handling fee (section 3.4). The camelCase fee display fields split the amount only when configured; the detailed internal breakdown is stored with the order (section 3.6).
+`totalCharge` is the amount checkout charges for the rate, and the amount order calculation and placement charge. It includes fixed product shipping charges and the selected zone or method handling fee (section 3.4). It is always split as `shippingCharge + handlingFee = totalCharge`:
 
-`data.rates.zone.type` is `zip` | `state` | `country` | `rest_of_world`. FedEx rates also carry `service_name`, `delivery_day`, `surcharges` and `rate_type`. For a display-only currency, rates also carry `chargeTotal` and `chargeCurrency`, and `data.rates.isDisplayOnlyCurrency` is `true` (these three keys were camelCase in the established contract too).
+- `handlingFee`: the handling fee actually applied (fixed, or a percentage of the method's charge), 0 when none applies.
+- `shippingCharge`: everything else. For **Ship by weight or order total** it is the **default shipping cost + the cost of the matching range** (plus any fixed product shipping charges).
+- `showHandlingFeeSeparately` only says how to display them: `true` = show `shippingCharge` and `handlingFee` as two lines; `false` = show `totalCharge` as one shipping line.
+
+The detailed internal breakdown is stored with the order (section 3.6).
+
+**Ship by weight or order total** (`flat_rate_weight`): the cart's total weight (`chargeShippingBy: by_weight`) or the order subtotal (`by_order_total`) selects **one** range, `from` ≤ value < `upTo` ("Up to, but not including"). The charge is `defaultShippingCost` (a percentage of the subtotal with `rateDisplayType: percentage`) **plus** that range's `cost`. When no range matches, the default shipping cost alone is charged; without a default cost the method is not offered. Example: default $15, matching range $0, fixed handling fee $222 → `shippingCharge` 15, `handlingFee` 222, `totalCharge` 237. With a matching range of $10 → 25 + 222 = 247.
+
+`data.rates.zone.type` is `zip` | `state` | `country` | `rest_of_world`. FedEx rates also carry `serviceName`, `deliveryDay`, `surcharges` and `rateType`. For a display-only currency, rates also carry `chargeTotal` and `chargeCurrency`, and `data.rates.isDisplayOnlyCurrency` is `true` (these three keys were camelCase in the established contract too).
 
 ### 3.3 No shipping available: `422` (changed)
 

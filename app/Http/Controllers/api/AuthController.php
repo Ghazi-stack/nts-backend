@@ -1798,7 +1798,8 @@ class AuthController extends Controller
 
     /**
      * The store as returned to a storefront (register, check-token): the
-     * existing snake_case keys, whitelisted, plus camelCase aliases.
+     * whitelisted columns, with camelCase keys for the fields that have one
+     * (no snake_case duplicates).
      * `id` is the central registry id (unchanged contract); `storeId` is the
      * operational id (legacy_store_id when set).
      */
@@ -1822,7 +1823,7 @@ class AuthController extends Controller
             $payload['store_address'] = json_last_error() === JSON_ERROR_NONE ? $decoded : $payload['store_address'];
         }
 
-        return $payload + [
+        $camel = [
             'storeId'          => $payload['legacy_store_id'] ?? $payload['id'],
             'legacyStoreId'    => $payload['legacy_store_id'],
             'storeHash'        => $payload['store_hash'],
@@ -1833,6 +1834,12 @@ class AuthController extends Controller
             'createdAt'        => $payload['created_at'],
             'updatedAt'        => $payload['updated_at'],
         ];
+        // camelCase only: the snake_case names of these fields are not repeated.
+        foreach (['legacy_store_id', 'store_hash', 'base_url', 'store_address', 'store_address_full', 'address_type', 'created_at', 'updated_at'] as $snake) {
+            unset($payload[$snake]);
+        }
+
+        return $payload + $camel;
     }
 
     // public function register(Request $request)

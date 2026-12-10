@@ -1430,61 +1430,32 @@ class CheckoutShippingController extends Controller
     }
 
     /**
-     * data.rates in the established response shape. The charge breakdown
-     * the service adds for order records (shipping_charge, handling_fee,
-     * show_handling_fee_separately, breakdown) is not part of this
-     * contract; total_charge already includes every part.
+     * data.rates as returned by the API: camelCase keys only. The charge
+     * breakdown the service adds for order records is not part of it;
+     * totalCharge includes every part (shippingCharge + handlingFee).
+     * Values are never changed: stored enum values such as rest_of_world
+     * and FedEx codes such as FEDEX_GROUND stay as they are.
      */
     private function legacyRatesResponse(mixed $rates): mixed
     {
-        if (!is_array($rates) || !isset($rates['rates']) || !is_array($rates['rates'])) {
+        if (!is_array($rates)) {
             return $rates;
         }
-        $rates['rates'] = ShippingRateService::responseRate($rates['rates']);
+        if (isset($rates['rates']) && is_array($rates['rates'])) {
+            $rates['rates'] = ShippingRateService::responseRate($rates['rates']);
+        }
 
-        return self::withCamelAliases($rates);
+        return ApiCase::toCamel($rates);
     }
 
-    /**
-     * The response with a camelCase alias next to every snake_case key, at
-     * any depth (total_charge → totalCharge, method_id → methodId,
-     * zone.type stays). The snake_case keys are kept for existing clients
-     * (CLAUDE.md: additive change at the HTTP boundary; the
-     * ShippingRateService array that OrderController reads is unchanged).
-     * Values are never changed: stored enum values such as rest_of_world and
-     * FedEx codes such as FEDEX_GROUND stay as they are.
-     */
-    private static function withCamelAliases(mixed $data): mixed
-    {
-        if (!is_array($data)) {
-            return $data;
-        }
-
-        $result = [];
-        foreach ($data as $key => $value) {
-            $result[$key] = self::withCamelAliases($value);
-        }
-        foreach ($data as $key => $value) {
-            if (!is_string($key)) {
-                continue;
-            }
-            $camelKey = ApiCase::camelKey($key);
-            if ($camelKey !== $key && !array_key_exists($camelKey, $result)) {
-                $result[$camelKey] = $result[$key];
-            }
-        }
-
-        return $result;
-    }
-
-    /** data.package in the established snake_case shape, with camelCase aliases. */
+    /** data.package: camelCase keys only. */
     private static function packageResponse(array $packageInfo): array
     {
-        return self::withCamelAliases([
-            'total_weight' => $packageInfo['total_weight'],
-            'weight_unit'  => $packageInfo['weight_unit'],
-            'item_count'   => $packageInfo['item_count'],
-        ]);
+        return [
+            'totalWeight' => $packageInfo['total_weight'],
+            'weightUnit'  => $packageInfo['weight_unit'],
+            'itemCount'   => $packageInfo['item_count'],
+        ];
     }
 
     /** The store's enabled default currency code; USD when the store has none. */

@@ -2171,14 +2171,12 @@ class StripePaymentController extends Controller
                 'status' => true,
                 'message' => 'Express Checkout PaymentIntent updated.',
                 'data' => [
-                    'payment_intent_id' => $updatedIntent->id,
+                    // camelCase only (no snake_case duplicates).
+                    'paymentIntentId' => $updatedIntent->id,
                     'amount' => $totalAmount,
-                    'amount_cents' => $stripeAmount,
+                    'amountCents' => $stripeAmount,
                     'currency' => $updatedIntent->currency,
                     'status' => $updatedIntent->status,
-                    // camelCase aliases (the snake_case keys are kept).
-                    'paymentIntentId' => $updatedIntent->id,
-                    'amountCents' => $stripeAmount,
                 ],
             ]);
         } catch (\Stripe\Exception\ApiErrorException $e) {

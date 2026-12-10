@@ -1170,8 +1170,10 @@ class CustomerController extends Controller
                     $calc = $calculations->get(\App\Services\OrderCalculationRecorder::orderNumberKey($order->order_number));
                     $resource['amountDecimal'] = $calc ? (float) $calc->amount_decimal : null;
 
-                    // Additive camelCase / ISO-8601 keys next to the legacy
-                    // snake_case ones (order_number, total_amount, created_at, updated_at).
+                    // camelCase orderNumber / totalAmount replace the resource's
+                    // snake_case order_number / total_amount (no duplicates);
+                    // ISO-8601 copies of the dates are added.
+                    unset($resource['order_number'], $resource['total_amount']);
                     $resource['orderNumber']  = $order->order_number;
                     $resource['totalAmount']  = $order->total_amount;
                     $resource['isDraft']      = (bool) $order->is_draft;

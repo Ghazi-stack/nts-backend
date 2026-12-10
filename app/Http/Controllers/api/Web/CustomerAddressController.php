@@ -45,30 +45,12 @@ class CustomerAddressController extends Controller
 
         foreach ($customerAddresses as $address) {
             $result[] = [
+                // `type` is the record kind ("customer_address");
+                // Residential/Commercial is `addressType` (= `type` in
+                // customer-address/store|update).
                 'type'             => 'customer_address',
-                'id'               => $address->id,
-                'store_id'         => $address->store_id,
-                'customer_id'      => $address->customer_id,
-                'first_name'       => $address->first_name,
-                'last_name'        => $address->last_name,
-                'company_name'     => $address->company_name,
-                'phone_number'     => $address->phone_number,
-                'address_line_1'   => $address->address_line_1,
-                'address_line_2'   => $address->address_line_2,
-                'city'             => $address->city,
-                'state'            => $address->state,
-                'zip'              => $address->zip,
-                'country'          => $address->country,
-                'address_type'          => $address->type,
-                'is_default'       => (bool) $address->is_default,
-                'created_at'       => optional($address->created_at)->toDateTimeString(),
-                'updated_at'       => optional($address->updated_at)->toDateTimeString(),
-
-                // camelCase keys (additive; the snake_case keys above stay).
-                // `type` above is the record kind ("customer_address");
-                // Residential/Commercial is `addressType` (= address_type,
-                // and = `type` in customer-address/store|update).
                 'recordType'       => 'customer_address',
+                'id'               => $address->id,
                 'storeId'          => $address->store_id,
                 'customerId'       => $address->customer_id,
                 'firstName'        => $address->first_name,
@@ -77,6 +59,10 @@ class CustomerAddressController extends Controller
                 'phoneNumber'      => $address->phone_number,
                 'addressLine1'     => $address->address_line_1,
                 'addressLine2'     => $address->address_line_2,
+                'city'             => $address->city,
+                'state'            => $address->state,
+                'zip'              => $address->zip,
+                'country'          => $address->country,
                 'addressType'      => $address->type,
                 'isDefault'        => (bool) $address->is_default,
                 'createdAt'        => optional($address->created_at)->toDateTimeString(),
@@ -87,7 +73,6 @@ class CustomerAddressController extends Controller
         return response()->json([
             'status' => true,
             'data'   => [
-                'customer_addresses' => $result,
                 'customerAddresses'  => $result,
             ]
         ]);

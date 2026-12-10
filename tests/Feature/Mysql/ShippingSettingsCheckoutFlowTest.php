@@ -97,18 +97,19 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
     {
         $this->cart([[$this->widgetId, 1], [$this->fixedId, 1]]); // subtotal 35
 
-        // Checkout rates (established snake_case contract): flat 12.50 + fixed 3 + handling 2.
+        // Checkout rates (camelCase keys only): flat 12.50 + fixed 3 + handling 2.
         $rates = app(CheckoutShippingController::class)->getRates($this->request('POST', '/x', [
             'destination' => ['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '93313'],
         ]));
         $this->assertSame(200, $rates->status(), $rates->getContent());
         $flat = $this->rateFor($rates->getData(true)['data']['rates']['rates'], self::FLAT_ID);
-        $this->assertEquals(17.5, $flat['total_charge']);
+        $this->assertEquals(17.5, $flat['totalCharge']);
         // The breakdown is kept with orders, not added to this response.
         $this->assertArrayNotHasKey('breakdown', $flat);
         $this->assertArrayNotHasKey('handling_fee', $flat);
+        $this->assertArrayNotHasKey('total_charge', $flat);
         // Free shipping (35 >= 30) covers the fixed-cost product too (exclude_fixed_shipping_products off) and carries no handling fee.
-        $this->assertEquals(0, $this->rateFor($rates->getData(true)['data']['rates']['rates'], self::FREE_ID)['total_charge']);
+        $this->assertEquals(0, $this->rateFor($rates->getData(true)['data']['rates']['rates'], self::FREE_ID)['totalCharge']);
 
         // Saving the selected rate stores the server total, not the client's.
         $saved = app(CartController::class)->saveShippingRate($this->request('POST', '/x', [
@@ -122,10 +123,10 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
         $data = $this->calculate([[$this->widgetId, 1], [$this->fixedId, 1]], self::FLAT_ID);
         $this->assertEquals(17.5, $data['shippingCost']);
         $this->assertEquals(52.5, $data['amountDecimal']); // 35 + 17.50
-        // Established response shape: no record-only breakdown keys in
-        // matchedRate; the camelCase display split (shippingCharge,
-        // handlingFee, showHandlingFeeSeparately) is part of the rate.
-        $this->assertSame(['currency', 'delivery_date', 'display_name', 'handlingFee', 'is_fedex', 'method_id', 'method_type', 'service_type', 'shippingCharge', 'showHandlingFeeSeparately', 'total_charge', 'transit_days'],
+        // matchedRate: camelCase keys only, no record-only breakdown keys;
+        // the display split (shippingCharge, handlingFee,
+        // showHandlingFeeSeparately) is part of the rate.
+        $this->assertSame(['currency', 'deliveryDate', 'displayName', 'handlingFee', 'isFedex', 'methodId', 'methodType', 'serviceType', 'shippingCharge', 'showHandlingFeeSeparately', 'totalCharge', 'transitDays'],
             collect(array_keys($data['matchedRate']))->sort()->values()->all());
     }
 
@@ -264,7 +265,7 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
                 'isdraftcart' => 1, 'quote_token' => 'old-draft', 'created_at' => now(), 'updated_at' => now()],
         ]);
         $rates = $this->rates();
-        $this->assertEquals(14.5, $this->rateFor($rates, self::FLAT_ID)['total_charge'], 'Draft rows were mixed into the normal cart estimate.');
+        $this->assertEquals(14.5, $this->rateFor($rates, self::FLAT_ID)['totalCharge'], 'Draft rows were mixed into the normal cart estimate.');
         $this->assertNull($this->rateFor($rates, self::FREE_ID, false), '25 < 30: free shipping must not be offered.');
 
         // A merchant draft (35, manual discount 10 from the staff member's session) becomes the current cart.
@@ -293,7 +294,7 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
         // (without the manual discount it would be: 35 >= 30), as at placement.
         $rates = $this->rates();
         $this->assertNull($this->rateFor($rates, self::FREE_ID, false), 'The estimate ignored the draft manual discount.');
-        $this->assertEquals(17.5, $this->rateFor($rates, self::FLAT_ID)['total_charge']);
+        $this->assertEquals(17.5, $this->rateFor($rates, self::FLAT_ID)['totalCharge']);
 
         $saved = app(CartController::class)->saveShippingRate($this->request('POST', '/x', [
             'countryCode' => 'US', 'state' => 'CA', 'zip' => '93313', 'rate' => ['methodId' => self::FREE_ID],
@@ -401,7 +402,7 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
     private function rateFor(array $rates, int $methodId, bool $required = true): ?array
     {
         foreach ($rates as $rate) {
-            if ((int) $rate['method_id'] === $methodId) {
+            if ((int) $rate['methodId'] === $methodId) {
                 return $rate;
             }
         }

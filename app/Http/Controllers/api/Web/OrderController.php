@@ -4663,15 +4663,15 @@ class OrderController extends Controller
             ->where('id', $pending->order_id)
             ->get();
 
-        return response()->json([
+        // Same camelCase body as place-order (placeOrderBody).
+        return response()->json($this->placeOrderBody([
             'status' => true,
             'message' => 'Order already placed successfully.',
             'payment_intent_id' => $pending->payment_intent_id,
             'payment_status' => null,
             'capture_method' => $pending->capture_method,
             'order_number' => $orders->first()?->order_number,
-            'data' => \App\Http\Resources\StorefrontOrderResource::collection($orders),
-        ]);
+        ], $orders));
     }
 
     private function normalizeGuestSessionId(?string $sessionId): ?string
@@ -6155,17 +6155,13 @@ class OrderController extends Controller
                 // Nothing is kept until the payment succeeds. After Stripe.js
                 // handles the action, resubmit with paymentIntentId; the
                 // order number is assigned on that final submission.
-                // 200: not an error, the payment needs the shopper. The
-                // legacy keys stay; requiresAction/nextAction give the same
-                // structure as the other place-order responses.
+                // 200: not an error, the payment needs the shopper.
+                // requiresAction/nextAction give the same structure as the
+                // other place-order responses (camelCase keys only).
                 return response()->json([
                     'status' => 'requires_action',
                     'requiresAction' => true,
                     'message' => 'Additional authentication is required to complete the payment.',
-                    'payment_intent_client_secret' => $intent->client_secret,
-                    'payment_intent_id' => $intent->id,
-                    'payment_status' => $intent->status,
-                    'order_number' => null,
                     'paymentIntentClientSecret' => $intent->client_secret,
                     'paymentIntentId' => $intent->id,
                     'paymentStatus' => $intent->status,
@@ -6850,7 +6846,6 @@ class OrderController extends Controller
                 ], array_filter([
                     'error'        => $e->getError()->message ?? 'Your card was declined.',
                     'code'         => $e->getError()->code ?? null,
-                    'decline_code' => $e->getError()->decline_code ?? null,
                     'declineCode'  => $e->getError()->decline_code ?? null,
                 ], fn ($value) => $value !== null)), 402);
             }
@@ -6872,15 +6867,18 @@ class OrderController extends Controller
     }
 
     /**
-     * A place-order success body: the legacy snake_case keys, their camelCase
-     * equivalents and the orders. Every placed order of the checkout is in
+     * A place-order success body with camelCase keys for the order and
+     * payment fields (the callers' snake_case names are replaced, not
+     * duplicated) and the orders. Every placed order of the checkout is in
      * data (one per destination for multi-address checkouts).
      */
     private function placeOrderBody(array $body, $orders): array
     {
         $orders = collect($orders);
+        $camel = $body;
+        unset($camel['order_number'], $camel['payment_intent_id'], $camel['payment_status'], $camel['capture_method']);
 
-        return array_merge($body, [
+        return array_merge($camel, [
             'requiresAction'   => false,
             'orderNumber'      => $body['order_number'] ?? null,
             'orderNumbers'     => $orders->pluck('order_number')->filter()->values()->all(),
@@ -9446,6 +9444,7 @@ class OrderController extends Controller
             }, array_values($products));
         }
         $data['isSubmit'] = (bool) ($data['is_submit'] ?? false);
+        unset($data['is_submit']); // camelCase only (isSubmit)
         $data['createdAtIso'] = \App\Support\StorefrontOrderAccess::iso($returnRequest->created_at);
 
         return $data;
@@ -11334,7 +11333,7 @@ class OrderController extends Controller
             $data['paymentMethod'] = $hasPayment
                 ? [
                     'method'          => $billingPm ?: 'Credit Card (Via Stripe)',
-                    'paymentStatus'   => $data['payment']['payment_status'] ?? null,
+                    'paymentStatus'   => $data['payment']['paymentStatus'] ?? null,
                     'paymentIntentId' => $data['payment']['payment_intent_id'] ?? null,
                     'amount'          => $data['payment']['amount'] ?? null,
                     'riskLevel'       => $data['payment']['risk_level'] ?? null,

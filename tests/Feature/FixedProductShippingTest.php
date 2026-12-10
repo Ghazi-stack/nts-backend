@@ -646,8 +646,8 @@ class FixedProductShippingTest extends TestCase
         $rate = ShippingRateService::responseRate($this->rates([[$fixed, 1]])['rates'][0]);
 
         $this->assertSame([
-            'method_id', 'method_type', 'display_name', 'currency', 'transit_days', 'delivery_date',
-            'service_type', 'is_fedex', 'total_charge', 'shippingCharge', 'handlingFee', 'showHandlingFeeSeparately',
+            'methodId', 'methodType', 'displayName', 'currency', 'transitDays', 'deliveryDate',
+            'serviceType', 'isFedex', 'totalCharge', 'shippingCharge', 'handlingFee', 'showHandlingFeeSeparately',
         ], array_keys($rate));
     }
 }

@@ -562,7 +562,7 @@ class ShippingSettingsCalculationTest extends TestCase
         $this->assertSame([20.0, 40.0], array_column($carrierRates, 'total_charge'), 'The carrier response is not mutated or fee-adjusted in place.');
 
         $apiRate = ShippingRateService::responseRate($rates[0]);
-        $this->assertSame(25.0, $apiRate['total_charge']);
+        $this->assertSame(25.0, $apiRate['totalCharge']);
         $this->assertSame(20.0, $apiRate['shippingCharge']);
         $this->assertSame(5.0, $apiRate['handlingFee']);
         $this->assertTrue($apiRate['showHandlingFeeSeparately']);
@@ -729,7 +729,8 @@ class ShippingSettingsCalculationTest extends TestCase
             'method_type' => 'flat_rate_weight', 'charge_shipping_by' => 'by_order_total', 'default_shipping_cost' => 30,
             'ranges' => [['from' => 601, 'up_to' => 701, 'cost' => 600]],
         ]);
-        $cases = ['601' => 600.0, '700.99' => 600.0, '701' => 30.0, '600.99' => 30.0, '50' => 30.0];
+        // Default cost + the matching range's cost; the default alone outside every range.
+        $cases = ['601' => 630.0, '700.99' => 630.0, '701' => 30.0, '600.99' => 30.0, '50' => 30.0];
         foreach ($cases as $price => $expected) {
             $p = $this->product(['price' => (float) $price]);
             $this->assertSame($expected, $this->rateFor($this->rates([[$p, 1]]), $method->id)['total_charge'], "subtotal {$price}");
@@ -746,8 +747,8 @@ class ShippingSettingsCalculationTest extends TestCase
         ]);
         $p = $this->product(['price' => 800]);
 
-        // 800 - 100 = 700 -> range 600; 800 without discount -> 10% default = 80.
-        $this->assertSame(600.0, $this->rateFor($this->rates([[$p, 1]], 100.0), $method->id)['total_charge']);
+        // 800 - 100 = 700 -> 10% default (70) + range 600; 800 without discount -> 10% default = 80.
+        $this->assertSame(670.0, $this->rateFor($this->rates([[$p, 1]], 100.0), $method->id)['total_charge']);
         $this->assertSame(80.0, $this->rateFor($this->rates([[$p, 1]]), $method->id)['total_charge']);
     }
 
@@ -808,7 +809,8 @@ class ShippingSettingsCalculationTest extends TestCase
             'show_handling_fee_separately' => true, 'breakdown' => ['handling_fee' => 3.4],
         ]);
 
-        $this->assertSame(37.4, $rate['total_charge']);
+        $this->assertSame(37.4, $rate['totalCharge']);
+        $this->assertArrayNotHasKey('total_charge', $rate);
         $this->assertSame(34.0, $rate['shippingCharge']);
         $this->assertSame(3.4, $rate['handlingFee']);
         $this->assertTrue($rate['showHandlingFeeSeparately']);

@@ -147,9 +147,9 @@ class StripeExpressCheckoutTest extends MysqlIntegrationTestCase
         // camelCase key; the client's shippingCost is ignored.
         $this->express('update-intent', ['paymentIntentId' => 'pi_ex', 'currency' => 'GBP', 'shippingCost' => 0])
             ->assertOk()
-            ->assertJsonPath('data.payment_intent_id', 'pi_ex')
+            ->assertJsonMissingPath('data.payment_intent_id')
             ->assertJsonPath('data.paymentIntentId', 'pi_ex')
-            ->assertJsonPath('data.amount_cents', 2400)
+            ->assertJsonMissingPath('data.amount_cents')
             ->assertJsonPath('data.amountCents', 2400);
 
         [$index, $request] = $this->stripeRequestTo('POST', '/v1/payment_intents/pi_ex');
