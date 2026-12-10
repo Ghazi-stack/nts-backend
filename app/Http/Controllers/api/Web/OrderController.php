@@ -4684,6 +4684,51 @@ class OrderController extends Controller
      * Stripe billing details. This is copied from the billing record created
      * for this order, never from the customer's mutable profile.
      */
+    /**
+     * Adds a checkout shipping address to the customer's address book
+     * (customer_addresses), unless the same address is already there.
+     * The duplicate check matches customer-address/store.
+     */
+    private function addToCustomerAddressBook(int $storeId, int $customerId, ?array $address): void
+    {
+        if (!$address || trim((string) ($address['addressLine1'] ?? '')) === '') {
+            return;
+        }
+
+        $columns = [
+            'first_name'     => $address['firstName'] ?? null,
+            'last_name'      => $address['lastName'] ?? null,
+            'company_name'   => $address['companyName'] ?? null,
+            'phone_number'   => $address['phone'] ?? null,
+            'address_line_1' => $address['addressLine1'],
+            'address_line_2' => $address['addressLine2'] ?? null,
+            'city'           => $address['city'] ?? null,
+            'state'          => $address['state'] ?? null,
+            'zip'            => $address['zip'] ?? null,
+            'country'        => $address['country'] ?? null,
+        ];
+
+        $duplicateQuery = CustomerAddress::query()
+            ->where('store_id', $storeId)
+            ->where('customer_id', $customerId);
+        foreach ($columns as $column => $value) {
+            $duplicateQuery->whereRaw(
+                'LOWER(TRIM(COALESCE(' . $column . ', ""))) = ?',
+                [strtolower(trim((string) $value))]
+            );
+        }
+        if ($duplicateQuery->exists()) {
+            return;
+        }
+
+        CustomerAddress::create($columns + [
+            'store_id'    => $storeId,
+            'customer_id' => $customerId,
+            'is_default'  => false,
+            'type'        => 'Residential',
+        ]);
+    }
+
     private function billingAddressSnapshot(?BillingInformation $billing): ?array
     {
         if (!$billing) {
@@ -6279,6 +6324,17 @@ class OrderController extends Controller
                     'shipping_address' => $shippingData,
                     'billing_address'  => $billingData,
                 ]);
+            }
+
+            // "Save this address in my address book": the address book
+            // (customer-address/list) reads customer_addresses, so a signed-in
+            // shopper's shipping address is added there too. Inside the order
+            // transaction: a failed order saves nothing.
+            if (($validated['isSaveAddressForShipping'] ?? false) && $currentUser && $customer) {
+                $addressBookEntries = $isMulti ? $validated['destinations'] : [$shippingData];
+                foreach ($addressBookEntries as $addressBookEntry) {
+                    $this->addToCustomerAddressBook($storeId, (int) $customer->id, $addressBookEntry);
+                }
             }
 
             $riskData = [
