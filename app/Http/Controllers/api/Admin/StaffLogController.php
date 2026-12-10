@@ -53,6 +53,13 @@ class StaffLogController extends Controller
                 'date'        => app(\App\Services\StoreLocalization::class)->formatDateTime($log->created_at, (int) $log->store_id ?: null),
                 'ip_address'  => $log->ip_address,
                 'action_type' => $log->action_type,
+
+                // Links (CTA) in the dashboard: the record the action was
+                // on (e.g. CustomerMessage + its id for "message sent") and
+                // the order number when the action is about an order.
+                'modelType'   => $log->model_type,
+                'modelId'     => $log->model_id,
+                'orderNumber' => $this->logOrderNumber($log),
             ];
         });
 
@@ -132,6 +139,7 @@ class StaffLogController extends Controller
                 'ipAddress'  => $log->ip_address,
                 'modelType'  => $log->model_type,
                 'modelId'    => $log->model_id,
+                'orderNumber' => $this->logOrderNumber($log),
                 'changes'    => $changes,
                 'oldValues'  => $log->old_values,
                 'newValues'  => $log->new_values,
@@ -302,5 +310,20 @@ class StaffLogController extends Controller
             'status' => true,
             'data'   => $data,
         ]);
+    }
+
+    /**
+     * The order number a staff log entry is about (for the order link in
+     * the dashboard), from the values saved with it; null when none.
+     */
+    private function logOrderNumber($log): ?string
+    {
+        foreach ([$log->new_values, $log->old_values] as $values) {
+            if (is_array($values) && isset($values['order_number']) && $values['order_number'] !== '') {
+                return (string) $values['order_number'];
+            }
+        }
+
+        return null;
     }
 }

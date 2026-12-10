@@ -611,7 +611,7 @@ Route::prefix('dashboard')->middleware([
         Route::put('/update/{id}', 'updateMessage');
         Route::post('/delete', 'deleteMessages');
     });
-
+ 
     // Customers — Add
     Route::prefix('customers')->middleware(['store.hash', 'tenant.dashboard', 'permission:add_customer'])->group(function () {
         Route::post('/add-customer', [CustomerController::class, 'store']);
