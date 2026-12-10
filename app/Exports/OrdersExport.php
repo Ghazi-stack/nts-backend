@@ -174,7 +174,7 @@ class OrdersExport
             $fullName,
             $this->attr($customer, 'email') ?: $this->str($order->email ?? '') ?: $this->attr($billing, 'email'),
             $this->attr($customer, 'phone') ?: $this->str($order->phone ?? '') ?: $this->attr($billing, 'phone'),
-            optional($order->created_at)->format('d/m/Y') ?: '0',
+            \App\Support\StoreFormat::local($order->created_at, 'd/m/Y', $this->storeId) ?: '0',
             $this->str($order->status ?? '') ?: '0',
             $subtotalInc,
             $subtotalEx,

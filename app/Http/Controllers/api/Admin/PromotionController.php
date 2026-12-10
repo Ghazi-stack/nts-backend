@@ -89,8 +89,14 @@ class PromotionController extends Controller
                 'code'        => $p->code,
                 'startDate'   => optional($p->starts_at)->toDateTimeString(),
                 'endDate'     => optional($p->ends_at)->toDateTimeString(),
-                'startLabel'  => optional($p->starts_at)?->format('D, M j, Y g:i A'),
-                'endLabel'    => $p->ends_at ? $p->ends_at->format('D, M j, Y g:i A') : 'Not set',
+                // Store timezone and extended date/time format.
+                'startLabel'  => \App\Support\StoreFormat::dateTime($p->starts_at, $p->store_id),
+                'endLabel'    => $p->ends_at ? \App\Support\StoreFormat::dateTime($p->ends_at, $p->store_id) : 'Not set',
+                'startDateFormatted' => \App\Support\StoreFormat::dateTime($p->starts_at, $p->store_id),
+                'endDateFormatted'   => \App\Support\StoreFormat::dateTime($p->ends_at, $p->store_id),
+                // Store-local values for date/time inputs (send back as startDateLocal / endDateLocal).
+                'startDateLocal' => app(\App\Services\StoreLocalization::class)->toLocalInput($p->starts_at, \App\Support\StoreFormat::store($p->store_id)),
+                'endDateLocal'   => app(\App\Services\StoreLocalization::class)->toLocalInput($p->ends_at, \App\Support\StoreFormat::store($p->store_id)),
             ];
         })->values();
 
@@ -164,6 +170,10 @@ class PromotionController extends Controller
                 ], 400);
             }
 
+            $this->applyLocalScheduleInputs($request, [
+                'startDateLocal' => 'startDate', 'endDateLocal' => 'endDate',
+                'coupon.validFromLocal' => 'coupon.validFrom', 'coupon.validUntilLocal' => 'coupon.validUntil',
+            ]);
             $validated = $request->validate([
                 'kind'                => ['nullable', Rule::in(['automatic', 'coupon'])],
                 'editor'              => ['nullable', Rule::in(['standard', 'legacy'])],
@@ -279,8 +289,8 @@ class PromotionController extends Controller
                 fputcsv($out, [
                     $row->code,
                     $row->status === 'used' ? 1 : 0,
-                    optional($row->created_at)?->toIso8601String(),
-                    optional($row->used_at)?->toIso8601String() ?: '',
+                    \App\Support\StoreFormat::dateTime($row->created_at, $row->store_id) ?? '',
+                    \App\Support\StoreFormat::dateTime($row->used_at, $row->store_id) ?? '',
                 ]);
             }
             fclose($out);
@@ -295,6 +305,7 @@ class PromotionController extends Controller
                 return response()->json(['status' => false, 'message' => 'Store not selected or token invalid.'], 400);
             }
 
+            $this->applyLocalScheduleInputs($request, ['validFromLocal' => 'validFrom', 'validUntilLocal' => 'validUntil']);
             $validated = $request->validate([
                 'promotionId'  => ['required', 'integer'],
                 'count'        => ['required', 'integer', 'min:1'],
@@ -394,11 +405,15 @@ class PromotionController extends Controller
             $q->where('code', 'like', "%{$search}%");
         }
 
+        // Filter days are the store's (localization timezone).
+        $localization = app(\App\Services\StoreLocalization::class);
         if ($request->filled('validFrom')) {
-            $q->whereDate('valid_from', '>=', $request->get('validFrom'));
+            $range = $localization->dayRangeUtc($request->get('validFrom'), $localization->currentStoreId());
+            $range ? $q->where('valid_from', '>=', $range[0]) : $q->whereRaw('1 = 0');
         }
         if ($request->filled('validUntil')) {
-            $q->whereDate('valid_until', '<=', $request->get('validUntil'));
+            $range = $localization->dayRangeUtc($request->get('validUntil'), $localization->currentStoreId());
+            $range ? $q->where('valid_until', '<=', $range[1]) : $q->whereRaw('1 = 0');
         }
 
         $rows = $q->orderBy('id')->get();
@@ -410,11 +425,12 @@ class PromotionController extends Controller
                 'promotionId' => $promotion->id,
                 'count'       => $rows->count(),
                 'codes'       => $rows->map(function ($row) {
+                    // Store timezone and extended date/time format.
                     $from = $row->valid_from
-                        ? $row->valid_from->format('D, M j, Y, g:i A')
+                        ? \App\Support\StoreFormat::dateTime($row->valid_from, $row->store_id)
                         : 'Not set';
                     $until = $row->valid_until
-                        ? $row->valid_until->format('D, M j, Y, g:i A')
+                        ? \App\Support\StoreFormat::dateTime($row->valid_until, $row->store_id)
                         : 'Not set';
 
                     return [
@@ -423,11 +439,14 @@ class PromotionController extends Controller
                         'status'     => $row->status,
                         'uses'       => $row->status === 'used' ? 1 : 0,
                         'created'    => optional($row->created_at)?->toDateTimeString(),
-                        'createdLabel' => optional($row->created_at)?->format('D, M j, Y, g:i A'),
+                        'createdLabel' => \App\Support\StoreFormat::dateTime($row->created_at, $row->store_id),
                         'validFrom'  => optional($row->valid_from)?->toDateTimeString(),
                         'validUntil' => optional($row->valid_until)?->toDateTimeString(),
                         'validLabel' => $from . ' - ' . $until,
                         'lastUsed'   => optional($row->used_at)?->toDateTimeString(),
+                        'validFromLocal'  => app(\App\Services\StoreLocalization::class)->toLocalInput($row->valid_from, \App\Support\StoreFormat::store($row->store_id)),
+                        'validUntilLocal' => app(\App\Services\StoreLocalization::class)->toLocalInput($row->valid_until, \App\Support\StoreFormat::store($row->store_id)),
+                        'lastUsedFormatted' => \App\Support\StoreFormat::dateTime($row->used_at, $row->store_id),
                     ];
                 })->values(),
             ],
@@ -442,6 +461,7 @@ class PromotionController extends Controller
                 return response()->json(['status' => false, 'message' => 'Store not selected or token invalid.'], 400);
             }
 
+            $this->applyLocalScheduleInputs($request, ['validFromLocal' => 'validFrom', 'validUntilLocal' => 'validUntil']);
             $validated = $request->validate([
                 'ids'        => ['required', 'array', 'min:1'],
                 'ids.*'      => ['integer'],
@@ -660,6 +680,10 @@ class PromotionController extends Controller
                 ], 404);
             }
 
+            $this->applyLocalScheduleInputs($request, [
+                'startDateLocal' => 'startDate', 'endDateLocal' => 'endDate',
+                'coupon.validFromLocal' => 'coupon.validFrom', 'coupon.validUntilLocal' => 'coupon.validUntil',
+            ]);
             $validated = $request->validate([
                 'kind'                => ['nullable', Rule::in(['automatic', 'coupon'])],
                 'editor'              => ['nullable', Rule::in(['standard', 'legacy'])],
@@ -859,6 +883,35 @@ class PromotionController extends Controller
                 'message' => 'Failed to delete promotion',
                 'error'   => $e->getMessage(),
             ], 500);
+        }
+    }
+
+    /**
+     * Opt-in store-local schedule inputs: a "...Local" key (date/time in the
+     * store's localization timezone, as shown in startDateLocal etc.) is
+     * converted to UTC and used as the original key. Requests without them
+     * are unchanged (the original keys are stored as sent). An unreadable
+     * value is passed through so the date rule reports it.
+     *
+     * @param array<string, string> $map local key => original key (dot notation allowed)
+     */
+    private function applyLocalScheduleInputs(Request $request, array $map): void
+    {
+        $localization = app(\App\Services\StoreLocalization::class);
+        $storeId = $localization->currentStoreId();
+        $input = $request->all();
+        $changed = false;
+        foreach ($map as $localKey => $key) {
+            if (!\Illuminate\Support\Arr::has($input, $localKey)) {
+                continue;
+            }
+            $value = \Illuminate\Support\Arr::get($input, $localKey);
+            $utc = $localization->parseLocalInput($value, $storeId);
+            \Illuminate\Support\Arr::set($input, $key, $utc ? $utc->format('Y-m-d H:i:s') : $value);
+            $changed = true;
+        }
+        if ($changed) {
+            $request->replace($input);
         }
     }
 }

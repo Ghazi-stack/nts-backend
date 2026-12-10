@@ -222,7 +222,27 @@ class OrderResource extends JsonResource
             'shippedAtIso' => \App\Support\StorefrontOrderAccess::iso(
                 $this->shipment?->date_shipped ?: $this->shipped_at
             ),
+            // Store timezone and date formats (localization settings).
+            'createdAtFormatted' => $this->storeLocalization()->formatDateTime($this->created_at, $this->storeIdForDates()),
+            'updatedAtFormatted' => $this->storeLocalization()->formatDateTime($this->updated_at, $this->storeIdForDates()),
+            // The shipment's ship date is a calendar date (never shifted);
+            // otherwise the order's shipped timestamp.
+            'shippedAtFormatted' => $this->shipment?->date_shipped
+                ? $this->storeLocalization()->formatCalendarDate($this->shipment->date_shipped, $this->storeIdForDates())
+                : $this->storeLocalization()->formatDateTime($this->shipped_at, $this->storeIdForDates()),
         ];
+    }
+
+    private function storeLocalization(): \App\Services\StoreLocalization
+    {
+        return app(\App\Services\StoreLocalization::class);
+    }
+
+    private function storeIdForDates(): ?int
+    {
+        $storeId = $this->store_id ?? current_store_id();
+
+        return is_numeric($storeId) && (int) $storeId > 0 ? (int) $storeId : null;
     }
 
     protected function resolveBillingAddress(): ?array

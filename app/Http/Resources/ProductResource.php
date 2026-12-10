@@ -19,6 +19,8 @@ class ProductResource extends JsonResource
         //     ? round(($retailPrice / $msrp) * 100, 2)
         //     : 0;
 
+        $localization = app(\App\Services\StoreLocalization::class);
+        $storeId = is_numeric($this->store_id) && (int) $this->store_id > 0 ? (int) $this->store_id : null;
         $dimensions = [];
         if (is_array($this->dimensions)) {
             $dimensions = $this->dimensions;
@@ -65,6 +67,15 @@ class ProductResource extends JsonResource
                 'height' => $dimensions['height'] ?? 0,
                 'depth'  => $dimensions['depth'] ?? 0,
             ],
+            // The store's localization units (values are stored in them,
+            // never converted) and the values formatted for display.
+            'measurementUnits' => $localization->units($storeId),
+            'dimensionsFormatted' => [
+                'weight' => $localization->formatMeasurement($dimensions['weight'] ?? null, 'weight', $storeId),
+                'width'  => $localization->formatMeasurement($dimensions['width'] ?? null, 'length', $storeId),
+                'height' => $localization->formatMeasurement($dimensions['height'] ?? null, 'length', $storeId),
+                'depth'  => $localization->formatMeasurement($dimensions['depth'] ?? null, 'length', $storeId),
+            ],
             'quantity' => $this->additional['quantity'] ?? $this->quantity,
             'trackInventory' => $this->track_inventory,
             'currentStock' => $this->current_stock,
@@ -95,6 +106,8 @@ class ProductResource extends JsonResource
             'storeId' => $this->store_id,
             'createdAt' => $this->created_at,
             'updatedAt' => $this->updated_at,
+            'createdAtFormatted' => $localization->formatDateTime($this->created_at, $storeId),
+            'updatedAtFormatted' => $localization->formatDateTime($this->updated_at, $storeId),
             'image' => ProductImageResource::collection($this->whenLoaded('images')),
             'description' => optional($this->content)->description,
             'warranty' => optional($this->content)->warranty,
@@ -151,7 +164,7 @@ class ProductResource extends JsonResource
                     "@type" => "Person",
                     "name" => $review->user->name ?? 'Anonymous'
                 ],
-                "datePublished" => $review->created_at->format('M d, Y'),
+                "datePublished" => \App\Support\StoreFormat::date($review->created_at, $review->store_id ?? null),
                 "reviewBody" => $review->comment ?? '',
                 "name" => substr($review->comment ?? '', 0, 50) . '...',
                 "reviewRating" => [

@@ -26,6 +26,7 @@ class ReturnRequestResource extends JsonResource
             'status'       => $this->status,
             'is_submit'    => (bool) $this->is_submit,
             'createdAt'    => $this->created_at?->format('Y-m-d H:i:s'),
+            'createdAtFormatted' => \App\Support\StoreFormat::dateTime($this->created_at, $this->store_id ?? null),
 
             'product' => $this->order
                 ? $this->order->items

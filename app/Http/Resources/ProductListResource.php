@@ -44,6 +44,12 @@ class ProductListResource extends JsonResource
                 'height' => $dimensions['height'] ?? 0,
                 'depth'  => $dimensions['depth'] ?? 0,
             ],
+            // The store's units (values are stored in them, never converted)
+            // and the values formatted with its decimals and separators.
+            ...app(\App\Services\StoreLocalization::class)->measurementPayload(
+                $dimensions,
+                \App\Support\StoreFormat::store($this->store_id)
+            ),
             // Only primary image
             'image' => ProductImageResource::collection($this->whenLoaded('images')),
 

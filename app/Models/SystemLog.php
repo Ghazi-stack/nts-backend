@@ -6,6 +6,11 @@ use Illuminate\Database\Eloquent\Model;
 
 class SystemLog extends Model
 {
+    use \App\Models\Concerns\FormatsStoreDates;
+
+    /** Store-local formatted copies in the JSON (FormatsStoreDates). */
+    protected array $storeLocalDateTimes = ['logged_at', 'created_at'];
+
     protected $fillable = [
         'store_id',
         'order_id',

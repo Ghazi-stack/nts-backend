@@ -75,7 +75,9 @@ class ShipmentExport
             $this->prettyDate($shipment->date_shipped),
             // "ORDER ID" is the public order id (the order number).
             $order?->public_id ?? '',
-            $this->prettyDate($order?->created_at),
+            // Order placed time in the store's timezone (date_shipped is a
+            // calendar date and is not shifted).
+            $order?->created_at ? (\App\Support\StoreFormat::local($order->created_at, 'M jS Y', \App\Support\StoreFormat::store($order->store_id ?? null)) ?? '') : '',
             $this->str($shipment->tracking_number ?? ''),
             $method,
             $billFull,

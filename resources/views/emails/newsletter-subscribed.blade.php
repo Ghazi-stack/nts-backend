@@ -442,7 +442,7 @@
                                                                         <th>
                                                                             <p>
                                                                                 <strong>
-                                                                                    {{ $newsletter->created_at->format('M d, Y h:i A') }}
+                                                                                    {{ \App\Support\StoreFormat::dateTime($newsletter->created_at, $newsletter->store_id) }}
                                                                                 </strong>
                                                                             </p>
                                                                         </th>

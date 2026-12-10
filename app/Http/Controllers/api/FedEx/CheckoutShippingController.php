@@ -896,8 +896,11 @@ class CheckoutShippingController extends Controller
                         2
                     ),
 
+                    // A package without its own unit is in the store's
+                    // weight unit (localization settings), not always LB.
                     'weight_unit'   => strtoupper(
-                        $packageFromRequest['weight_unit'] ?? 'LB'
+                        $packageFromRequest['weight_unit']
+                            ?? \App\Services\Shipping\ShippingPackageBuilder::storeWeightUnit((int) $storeId)
                     ),
 
                     'order_total'   => round(

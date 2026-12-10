@@ -340,6 +340,8 @@ class LocalizationService
         $settings->date_timezone = $data['date_timezone'];
 
         $settings->save();
+        // Later formatting in this request uses the new settings.
+        app(\App\Services\StoreLocalization::class)->forget((int) $settings->store_id);
 
         return $settings->fresh();
     }

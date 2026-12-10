@@ -259,7 +259,7 @@
             </tr>
             <tr>
                 <td><strong>Order Date:</strong></td>
-                <td>{{ optional($order->created_at)->format('M d, Y') }}</td>
+                <td>{{ \App\Support\StoreFormat::date($order->created_at, $order->store_id) }}</td>
                 <td>&nbsp;</td>
                 <td>&nbsp;</td>
             </tr>

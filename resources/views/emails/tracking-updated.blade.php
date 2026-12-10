@@ -513,7 +513,7 @@
                                                                         <th>
                                                                             <p>
                                                                                 <strong>
-                                                                                    {{ $shipment->date_shipped ? \Carbon\Carbon::parse($shipment->date_shipped)->format('M d, Y') : 'N/A' }}
+                                                                                    {{ $shipment->date_shipped ? \App\Support\StoreFormat::calendarDate($shipment->date_shipped, $shipment->store_id) : 'N/A' }}
                                                                                 </strong>
                                                                             </p>
                                                                         </th>

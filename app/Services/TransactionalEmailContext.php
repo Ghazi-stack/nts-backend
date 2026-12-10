@@ -291,7 +291,7 @@ class TransactionalEmailContext
         return [
             'id'                => (string) (data_get($order, 'order_number') ?? data_get($order, 'orderNumber') ?? 'N/A'),
             'status'            => $status,
-            'date'              => $createdAt ? \Illuminate\Support\Carbon::parse($createdAt)->format('M d, Y h:i A') : '',
+            'date'              => $createdAt ? (\App\Support\StoreFormat::dateTime($createdAt, data_get($order, 'store_id')) ?? '') : '',
             'items'             => $items,
             'item_count'        => count($items),
             'subtotal'          => self::money($subtotal, $fmt),

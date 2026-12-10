@@ -20,8 +20,10 @@ class ShipmentResource extends JsonResource
             'shippedBy'        => $this->shipped_by,
             'packingSlipNotes' => $this->packing_slip_note,
             'trackingNumber'   => $this->tracking_number,
-            'createdAt'        => optional($this->created_at)->format('M d, Y'),
-            'orderDate'        => optional(optional($this->order)->created_at)->format('M d, Y'),
+            // Store-local dates in the store's date format.
+            'createdAt'        => \App\Support\StoreFormat::date($this->created_at, $this->store_id),
+            'orderDate'        => \App\Support\StoreFormat::date(optional($this->order)->created_at, $this->store_id),
+            'dateShippedFormatted' => \App\Support\StoreFormat::calendarDate($this->date_shipped, $this->store_id),
             // ISO-8601 dates (additive): calendar date for the ship date,
             // timestamps with offset for the rest.
             'dateShippedIso'   => \App\Support\StorefrontOrderAccess::isoDate($this->date_shipped),

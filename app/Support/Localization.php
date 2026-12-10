@@ -54,11 +54,8 @@ class Localization
      */
     public function formatDate($date): string
     {
-        return Carbon::parse($date)
-            ->setTimezone($this->timezone())
-            ->format(
-                $this->settings()['date_timezone']['date_format'] ?? 'Y-m-d'
-            );
+        return (string) app(\App\Services\StoreLocalization::class)
+            ->formatDate($date, $this->storeId());
     }
 
     /**
@@ -66,12 +63,16 @@ class Localization
      */
     public function formatDateTime($date): string
     {
-        return Carbon::parse($date)
-            ->setTimezone($this->timezone())
-            ->format(
-                $this->settings()['date_timezone']['extended_date_time_format']
-                ?? 'Y-m-d H:i'
-            );
+        return (string) app(\App\Services\StoreLocalization::class)
+            ->formatDateTime($date, $this->storeId());
+    }
+
+    /** Current store ID (legacy_store_id), or null. */
+    private function storeId(): ?int
+    {
+        $storeId = current_store_id();
+
+        return is_numeric($storeId) && (int) $storeId > 0 ? (int) $storeId : null;
     }
 
     /**

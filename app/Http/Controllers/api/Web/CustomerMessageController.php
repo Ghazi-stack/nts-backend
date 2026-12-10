@@ -595,7 +595,7 @@ class CustomerMessageController extends Controller
             'isRead'      => $msg->is_read,
             'isFlagged' => $msg->is_flagged,
             'createdAt'   => $msg->created_at?->toDateTimeString(),
-            'createdAtFormatted' => $msg->created_at?->format('jS M Y @ g:i A'),
+            'createdAtFormatted' => \App\Support\StoreFormat::dateTime($msg->created_at, $msg->store_id ?? null),
         ];
     }
 
@@ -634,7 +634,7 @@ class CustomerMessageController extends Controller
                 'email'     => $msg->customer->email,
             ] : null,
             'createdAt'          => $msg->created_at?->toDateTimeString(),
-            'createdAtFormatted' => $msg->created_at?->format('jS M Y @ g:i A'),
+            'createdAtFormatted' => \App\Support\StoreFormat::dateTime($msg->created_at, $msg->store_id ?? null),
         ];
     }
 }

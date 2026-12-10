@@ -270,31 +270,39 @@ class OrderController extends Controller
                     });
                 };
 
+                // Days, months and years are the store's (localization
+                // timezone); the columns are UTC, so boundaries are
+                // converted before querying.
+                $localization = app(\App\Services\StoreLocalization::class);
+                $localNow = $localization->now((int) $storeId);
+                $applyLocal = function ($from, $to) use ($applyBetween, $query, $columns, $localization) {
+                    [$fromUtc, $toUtc] = $localization->utcRange($from, $to);
+                    $applyBetween($query, $columns, $fromUtc, $toUtc);
+                };
+
                 if (
                     in_array($dateRange, ['custom', 'customperiod'], true)
                     && $request->filled('dateFrom')
                     && $request->filled('dateTo')
                 ) {
-                    $applyBetween(
-                        $query,
-                        $columns,
-                        $request->input('dateFrom') . ' 00:00:00',
-                        $request->input('dateTo') . ' 23:59:59'
-                    );
+                    $range = $localization->daysRangeUtc($request->input('dateFrom'), $request->input('dateTo'), (int) $storeId);
+                    if ($range) {
+                        $applyBetween($query, $columns, $range[0], $range[1]);
+                    }
                 } elseif ($dateRange === 'today') {
-                    $applyDay($query, $columns, today()->toDateString());
+                    $applyLocal($localNow->copy()->startOfDay(), $localNow->copy()->endOfDay());
                 } elseif ($dateRange === 'yesterday') {
-                    $applyDay($query, $columns, today()->subDay()->toDateString());
+                    $applyLocal($localNow->copy()->subDay()->startOfDay(), $localNow->copy()->subDay()->endOfDay());
                 } elseif (in_array($dateRange, ['last24hours', 'last24hour'], true)) {
-                    $applyBetween($query, $columns, now()->subHours(24), now());
+                    $applyLocal($localNow->copy()->subHours(24), $localNow);
                 } elseif (in_array($dateRange, ['last7days', 'last7day'], true)) {
-                    $applyBetween($query, $columns, today()->subDays(6)->startOfDay(), now());
+                    $applyLocal($localNow->copy()->subDays(6)->startOfDay(), $localNow);
                 } elseif (in_array($dateRange, ['last30days', 'last30day'], true)) {
-                    $applyBetween($query, $columns, today()->subDays(29)->startOfDay(), now());
+                    $applyLocal($localNow->copy()->subDays(29)->startOfDay(), $localNow);
                 } elseif (in_array($dateRange, ['thismonth'], true)) {
-                    $applyBetween($query, $columns, now()->startOfMonth(), now());
+                    $applyLocal($localNow->copy()->startOfMonth(), $localNow);
                 } elseif (in_array($dateRange, ['thisyear'], true)) {
-                    $applyBetween($query, $columns, now()->startOfYear(), now());
+                    $applyLocal($localNow->copy()->startOfYear(), $localNow);
                 }
             }
 
@@ -1177,10 +1185,11 @@ class OrderController extends Controller
                     return [
                         'id'           => $order->public_id,
                         'orderNumber'  => $order->order_number,
-                        'createdAt'    => $order->created_at?->format('M d, Y'),
+                        // Store-local date in the store's date format.
+                        'createdAt'    => \App\Support\StoreFormat::date($order->created_at, $order->store_id),
                         'createdAtIso' => \App\Support\StorefrontOrderAccess::iso($order->created_at),
                         'totalAmount'  => $order->total_amount,
-                        'label'        => 'Order #' . $order->order_number . ' - Placed on ' . $order->created_at?->format('M d, Y') . ' for ' . \App\Services\TransactionalEmailContext::money($order->total_amount, $formats[$fmtKey]),
+                        'label'        => 'Order #' . $order->order_number . ' - Placed on ' . \App\Support\StoreFormat::date($order->created_at, $order->store_id) . ' for ' . \App\Services\TransactionalEmailContext::money($order->total_amount, $formats[$fmtKey]),
                     ];
                 });
 
@@ -6496,13 +6505,14 @@ class OrderController extends Controller
                         'logged_at'     => now(),
                         'log_data'      => [
                             'request' => [
-                                'date'        => now()->format('jS M Y @ h:i A'),
+                                'date'        => \App\Support\StoreFormat::dateTime(now(), (int) $storeId),
                                 'customer'    => $customerType === 'guest' ? 'guest' : trim(($customer->first_name ?? '') . ' ' . ($customer->last_name ?? '')),
                                 'email'       => $email,
                                 'destination' => $destination,
                                 'cart_items'  => $cartItemsForLog,
                                 'weight'      => $packageInfo['total_weight'] ?? null,
-                                'weight_unit' => 'LBS',
+                                // The package's own unit (store weight unit), not a fixed LBS.
+                                'weight_unit' => $packageInfo['weight_unit'] ?? \App\Services\Shipping\ShippingPackageBuilder::storeWeightUnit((int) $storeId),
                             ],
                             'carrier_quotes' => $rates,
                             'matched_rate'   => $matchedRate,
@@ -8741,7 +8751,7 @@ class OrderController extends Controller
                         'customerGroup'        => $customer->customer_group ?? null,
                         'storeCredit'          => $customer->store_credit ?? 0,
                         'totalOrders'          => $orders->count(),
-                        'joinDate'             => $customer->created_at?->format('M d, Y'),
+                        'joinDate'             => \App\Support\StoreFormat::date($customer->created_at, $customer->store_id ?? null),
                         'receiveReviewEmails'  => $customer->receive_review_emails ?? false,
                     ],
                     'currentOrders' => OrderResource::collection($currentOrders),
@@ -14772,43 +14782,39 @@ class OrderController extends Controller
 
                 $dateRange = $request->input('dateRange');
 
+                // Store-local days (localization timezone), as UTC ranges.
+                $localization = app(\App\Services\StoreLocalization::class);
+                $localStoreId = $localization->currentStoreId();
+                $localNow = $localization->now($localStoreId);
+                $range = null;
                 if ($dateRange === 'custom' && $request->filled('dateFrom') && $request->filled('dateTo')) {
-                    // Custom date range
-                    $query->where(function ($q) use ($columns, $request) {
+                    $range = $localization->daysRangeUtc($request->input('dateFrom'), $request->input('dateTo'), $localStoreId);
+                } else {
+                    $starts = [
+                        'Yesterday'  => $localNow->copy()->subDay()->startOfDay(),
+                        'Today'      => $localNow->copy()->startOfDay(),
+                        'Last7Days'  => $localNow->copy()->subDays(7)->startOfDay(),
+                        'Last30Days' => $localNow->copy()->subDays(30)->startOfDay(),
+                        'Last90Days' => $localNow->copy()->subDays(90)->startOfDay(),
+                        'Last365Days' => $localNow->copy()->subDays(365)->startOfDay(),
+                    ];
+                    if (isset($starts[$dateRange])) {
+                        $end = in_array($dateRange, ['Yesterday', 'Today'], true)
+                            ? $starts[$dateRange]->copy()->endOfDay()
+                            : $localNow->copy()->endOfDay();
+                        $range = $localization->utcRange($starts[$dateRange], $end);
+                    }
+                }
+
+                if ($range) {
+                    $query->where(function ($q) use ($columns, $range) {
                         foreach ($columns as $i => $col) {
                             $method = $i === 0 ? 'where' : 'orWhere';
-                            $q->$method(function ($sub) use ($col, $request) {
-                                $sub->whereDate($col, '>=', $request->input('dateFrom'))
-                                    ->whereDate($col, '<=', $request->input('dateTo'));
+                            $q->$method(function ($sub) use ($col, $range) {
+                                $sub->where($col, '>=', $range[0])->where($col, '<=', $range[1]);
                             });
                         }
                     });
-                } else {
-                    $dateMap = [
-                        'Yesterday'  => today()->subDay(),
-                        'Today'      => today(),
-                        'Last7Days'  => now()->subDays(7),
-                        'Last30Days' => now()->subDays(30),
-                        'Last90Days' => now()->subDays(90),
-                        'Last365Days' => now()->subDays(365),
-                    ];
-
-                    if (isset($dateMap[$dateRange])) {
-                        $query->where(function ($q) use ($columns, $dateRange, $dateMap) {
-                            foreach ($columns as $i => $col) {
-                                $method = $i === 0 ? 'where' : 'orWhere';
-                                if ($dateRange === 'Yesterday' || $dateRange === 'Today') {
-                                    $q->$method(function ($sub) use ($col, $dateMap, $dateRange) {
-                                        $sub->whereDate($col, $dateMap[$dateRange]);
-                                    });
-                                } else {
-                                    $q->$method(function ($sub) use ($col, $dateMap, $dateRange) {
-                                        $sub->whereDate($col, '>=', $dateMap[$dateRange]);
-                                    });
-                                }
-                            }
-                        });
-                    }
                 }
             }
 
@@ -15148,15 +15154,17 @@ class OrderController extends Controller
                 ->where('store_id', $storeId)
                 ->orderBy('created_at', 'asc')
                 ->get()
-                ->map(function ($event) {
+                ->map(function ($event) use ($storeId) {
                     return [
                         'id'         => $event->id,
                         'eventType'  => $event->event_type,
                         'title'      => $event->title,
                         'details'    => $event->details,
                         'icon'       => $event->icon,
-                        'date'       => $event->created_at->format('F d, Y'),
-                        'time'       => $event->created_at->format('g:i A'),
+                        // Store timezone; date in the store's date format.
+                        'date'       => \App\Support\StoreFormat::date($event->created_at, $storeId),
+                        'time'       => \App\Support\StoreFormat::local($event->created_at, 'g:i A', $storeId),
+                        'dateTimeFormatted' => \App\Support\StoreFormat::dateTime($event->created_at, $storeId),
                         'created_at' => $event->created_at,
                     ];
                 });

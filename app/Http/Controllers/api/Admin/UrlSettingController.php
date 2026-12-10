@@ -1264,7 +1264,7 @@ class UrlSettingController extends Controller
         $data = $logs->getCollection()->map(function ($log) {
             return [
                 'id'           => $log->id,
-                'dateFinished' => $log->created_at->format('m/d/Y, g:i:s A'),
+                'dateFinished' => \App\Support\StoreFormat::dateTime($log->created_at, $log->store_id ?? null),
                 'type'         => ucfirst($log->type),
                 'totalItems'   => $log->total_items,
                 'successful'   => $log->successful,
@@ -1308,7 +1308,7 @@ class UrlSettingController extends Controller
             'status' => true,
             'data'   => [
                 'id'           => $log->id,
-                'dateFinished' => $log->created_at->format('m/d/Y, g:i:s A'),
+                'dateFinished' => \App\Support\StoreFormat::dateTime($log->created_at, $log->store_id ?? null),
                 'type'         => ucfirst($log->type),
                 'totalItems'   => $log->total_items,
                 'successful'   => $log->successful,

@@ -108,7 +108,9 @@ class ShipmentController extends Controller
 
         if ($request->filled('orderDate')) {
             $query->whereHas('order', function ($q) use ($request) {
-                $q->whereDate('created_at', $request->orderDate);
+                // A store-local day (localization timezone) of the UTC order timestamp.
+                $range = app(\App\Services\StoreLocalization::class)->dayRangeUtc($request->orderDate, app(\App\Services\StoreLocalization::class)->currentStoreId());
+                $range ? $q->whereBetween('created_at', $range) : $q->whereRaw('1 = 0');
             });
         }
 
@@ -741,7 +743,9 @@ class ShipmentController extends Controller
                 if ($request->filled('orderDate')) {
                     $filtersApplied = true;
                     $mainQuery->whereHas('order', function ($q) use ($request) {
-                        $q->whereDate('created_at', $request->orderDate);
+                        // A store-local day (localization timezone) of the UTC order timestamp.
+                $range = app(\App\Services\StoreLocalization::class)->dayRangeUtc($request->orderDate, app(\App\Services\StoreLocalization::class)->currentStoreId());
+                $range ? $q->whereBetween('created_at', $range) : $q->whereRaw('1 = 0');
                     });
                 }
 

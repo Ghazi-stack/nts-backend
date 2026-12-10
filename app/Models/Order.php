@@ -18,7 +18,10 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 
 class Order extends Model
 {
-    use HasFactory, SoftDeletes;
+    use HasFactory, SoftDeletes, \App\Models\Concerns\FormatsStoreDates;
+
+    /** Store-local formatted copies in the JSON (FormatsStoreDates). */
+    protected array $storeLocalDateTimes = ['created_at', 'shipped_at'];
 
     protected $connection = 'tenant';
 

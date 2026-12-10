@@ -35,7 +35,7 @@ class CustomerExport
             $this->str($customer->notes ?? $customer->note ?? ''),
             $this->money($customer->store_credit ?? 0, $customer->store_id ?? null),
             $this->str($customer->customer_group ?? ''),
-            $this->formatDate($customer->created_at),
+            $this->formatDate($customer->created_at, $customer->store_id ?? null),
             $this->addresses($customer),
             $this->yn($customer->receive_review_emails),
             $this->str($customer->tax_exempt_code ?? $customer->tax_exempt_category ?? ''),
@@ -138,14 +138,15 @@ class CustomerExport
         return number_format((float) ($value ?: 0), $decimals, '.', '');
     }
 
-    private function formatDate($value): string
+    private function formatDate($value, $storeId = null): string
     {
         if (!$value) {
             return '';
         }
 
         try {
-            return \Carbon\Carbon::parse($value)->format('d/m/Y');
+            // Store-local day (localization timezone); column layout unchanged.
+            return \App\Support\StoreFormat::local($value, 'd/m/Y', \App\Support\StoreFormat::store($storeId)) ?? '';
         } catch (\Throwable $e) {
             return $this->str($value);
         }

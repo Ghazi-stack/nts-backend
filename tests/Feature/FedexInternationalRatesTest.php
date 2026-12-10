@@ -810,6 +810,22 @@ class FedexInternationalRatesTest extends TestCase
         );
     }
 
+    public function test_width_factoring_stacks_widths_with_quantities(): void
+    {
+        $this->units('kg', 'cm', 'product_width');
+        $this->zone('US', ['enabled_services' => ['FEDEX_GROUND']]);
+        $a = $this->product(['dimensions' => json_encode(['weight' => '1', 'width' => '10', 'height' => '5', 'depth' => '20'])]);
+        $b = $this->product(['dimensions' => json_encode(['weight' => '1', 'width' => '12', 'height' => '3', 'depth' => '4'])]);
+
+        $this->rates(self::LOS_ANGELES, [[$a, 2], [$b, 3]]);
+
+        // Width stacks: 10 x 2 + 12 x 3; depth (length) and height are maxima.
+        $this->assertSame(
+            ['length' => 20, 'width' => 56, 'height' => 5, 'units' => 'CM'],
+            $this->requests[0]['requestedShipment']['requestedPackageLineItems'][0]['dimensions']
+        );
+    }
+
     public function test_zero_or_missing_dimensions_send_no_dimensions(): void
     {
         $this->units('kg', 'cm');

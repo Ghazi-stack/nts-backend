@@ -79,7 +79,7 @@ class CouponDiscountCalculator
             return $this->fail(self::MSG_NOT_ENABLED);
         }
 
-        if (!empty($coupon->expiration) && strtotime((string) $coupon->expiration) < strtotime(date('Y-m-d'))) {
+        if (!empty($coupon->expiration) && strtotime((string) $coupon->expiration) < strtotime(app(\App\Services\StoreLocalization::class)->today(\App\Support\StoreFormat::store($coupon->store_id ?? null)))) {
             return $this->fail(self::MSG_EXPIRED);
         }
 
