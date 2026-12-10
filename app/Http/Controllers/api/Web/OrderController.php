@@ -7918,12 +7918,18 @@ class OrderController extends Controller
                 // amounts and final order placement always need a verified
                 // rate, so the client never supplies an authoritative fee.
                 $shippingCost = 0;
-            } elseif (!empty($validated['method_id']) || !empty($validated['destination'])) {
+            } elseif (!empty($validated['method_id'])) {
+                // A method needs an address to be quoted.
                 return response()->json([
                     'status' => false,
                     'message' => 'Both a shipping method and destination are required to quote shipping.',
                 ], 422);
             } elseif ((float) ($validated['shippingCost'] ?? 0) !== 0.0) {
+                // A destination without a method (address entered, no
+                // shipping method chosen yet) is calculated below with
+                // shipping 0, like no shipping at all. A non-zero shipping
+                // cost still needs a server-quoted method. place-order keeps
+                // requiring both, so an order is never placed without one.
                 return response()->json([
                     'status' => false,
                     'message' => 'A server-quoted shipping method and destination are required for non-zero shipping.',

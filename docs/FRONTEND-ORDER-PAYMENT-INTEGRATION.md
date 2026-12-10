@@ -2252,7 +2252,7 @@ Field meaning:
 | 422 | `Store default currency is not configured.` | Display-only currency selected, and the store has no enabled default currency. |
 | 422 | `The selected currency has no valid exchange rate.` | Charge currency has no usable rate. |
 | 404 | `Invalid coupon` | `coupon.id` + `couponCode` do not match an enabled coupon of this store. |
-| 422 | `Both a shipping method and destination are required to quote shipping.` | Only one of method / destination was sent (single address). |
+| 422 | `Both a shipping method and destination are required to quote shipping.` | A method (`methodId` / `method_id`) was sent without a `destination` (single address). A `destination` **without** a method is not an error: the address is entered but no shipping method is chosen yet, so the total is calculated with shipping `0` and `matchedRate` `null` (before this change it returned this 422). `place-order` still requires both. |
 | 422 | `A server-quoted shipping method and destination are required for non-zero shipping.` | `shippingCost` ≠ 0 without method + destination. |
 | 422 | `The selected shipping method is not available for this destination.` | No server rate matched the method (and service). |
 | 422 | `Shipping rates could not be converted to the selected currency.` | Rate conversion failed (single address). |

@@ -543,6 +543,47 @@ class CurrencyModuleTest extends TestCase
         $this->assertTrue($rates['isDisplayOnlyCurrency']);
     }
 
+    public function test_checkout_calculation_with_an_address_but_no_shipping_method_has_no_shipping(): void
+    {
+        $productId = $this->productsTable();
+        $gbp = $this->gbpDefault();
+
+        // Address entered, no shipping method chosen yet: products only,
+        // shipping 0 (was 422 "Both a shipping method and destination...").
+        $this->postJson('/api/web/orders/order-calculate', [
+            'isMultiAddress'   => false,
+            'selectedCurrency' => ['id' => $gbp->id, 'exchangeRate' => '1.000000'],
+            'destination'      => ['country_code' => 'PK', 'state' => 'SD'],
+            'coupon'           => null,
+            'manualDiscount'   => 0,
+            'products'         => [['product_id' => $productId, 'quantity' => 2]],
+        ], ['X-Store-Hash' => self::STORE_HASH])
+            ->assertOk()
+            ->assertJsonPath('data.amount', 20000)
+            ->assertJsonPath('data.shippingCost', 0)
+            ->assertJsonPath('data.matchedRate', null);
+
+        // A method without an address still cannot be quoted.
+        $this->postJson('/api/web/orders/order-calculate', [
+            'isMultiAddress'   => false,
+            'selectedCurrency' => ['id' => $gbp->id],
+            'methodId'         => 3,
+            'products'         => [['product_id' => $productId, 'quantity' => 2]],
+        ], ['X-Store-Hash' => self::STORE_HASH])
+            ->assertStatus(422);
+
+        // A non-zero shipping cost still needs a server-quoted method.
+        $this->postJson('/api/web/orders/order-calculate', [
+            'isMultiAddress'   => false,
+            'selectedCurrency' => ['id' => $gbp->id],
+            'destination'      => ['country_code' => 'PK'],
+            'shippingCost'     => 10,
+            'products'         => [['product_id' => $productId, 'quantity' => 2]],
+        ], ['X-Store-Hash' => self::STORE_HASH])
+            ->assertStatus(422)
+            ->assertJsonPath('message', 'A server-quoted shipping method and destination are required for non-zero shipping.');
+    }
+
     public function test_checkout_calculation_charges_transactional_currency_with_saved_rate(): void
     {
         $productId = $this->productsTable();
