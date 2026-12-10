@@ -444,9 +444,10 @@ Route::prefix('dashboard')->middleware([
     });
 
     // Orders — Shipments
-    // BigCommerce: Manage Orders includes viewing shipments; changing them is Edit Orders.
+    // Manage Orders (all_orders) can view shipments and create one from the
+    // order table; changing or deleting a shipment is Edit Orders.
     Route::prefix('shipments')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_orders'])->controller(ShipmentController::class)->group(function () {
-        Route::post('/add-shipment', 'store')->middleware('permission:edit_orders');
+        Route::post('/add-shipment', 'store');
         Route::put('/update-shipment/{id}', 'update')->middleware('permission:edit_orders');
         Route::delete('/destroy-shipment', 'destroy')->middleware('permission:edit_orders');
         Route::get('/packing-slip/{ids}', 'printPackingSlip');
