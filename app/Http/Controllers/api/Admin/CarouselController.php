@@ -74,6 +74,8 @@ class CarouselController extends Controller
                     'image_url' => $imageUrl,
                 ]);
 
+                $this->logSlideCreated($carousel);
+
                 $createdSlides[] = new CarouselResource($carousel);
             }
 
@@ -128,6 +130,8 @@ class CarouselController extends Controller
                 }
 
                 if($carousel){
+                    $logSlideBefore = $carousel->getAttributes();
+
                     $carousel->update([
                         'heading'=>$validated['heading'] ?? $carousel->heading,
                         'text'=>$validated['text'] ?? $carousel->text,
@@ -137,6 +141,18 @@ class CarouselController extends Controller
                         'image_url'=>$imageUrl ?? $carousel->image_url,
                         'order'=>$validated['order'] ?? $carousel->order
                     ]);
+
+                    // Staff action log only for slides that really changed (the form re-sends every slide).
+                    if (\App\Services\StoreLogService::diff($logSlideBefore, $carousel->getAttributes())) {
+                        \App\Services\StoreLogService::staffModelChange(
+                            'Home page carousel slide ' . $this->slideLogLabel($carousel) . ' updated',
+                            'carousel_update',
+                            'Carousel',
+                            $carousel->id,
+                            $logSlideBefore,
+                            $carousel->getAttributes()
+                        );
+                    }
                 } else {
                     $carousel = Carousel::create([
                         'store_id' => $storeId,
@@ -148,6 +164,8 @@ class CarouselController extends Controller
                         'order' => $validated['order'] ?? null,
                         'image_url' => $imageUrl,
                     ]);
+
+                    $this->logSlideCreated($carousel);
                 }
 
                 $updatedSlides[] = new CarouselResource($carousel);
@@ -168,6 +186,32 @@ class CarouselController extends Controller
         }
     }
 
+    /**
+     * Staff log text for a slide: its heading, or its position / ID when it has none.
+     */
+    private function slideLogLabel(Carousel $carousel): string
+    {
+        $heading = trim((string) $carousel->heading);
+
+        if ($heading !== '') {
+            return "'" . $heading . "'";
+        }
+
+        return $carousel->order !== null ? '#' . $carousel->order : '(ID: ' . $carousel->id . ')';
+    }
+
+    private function logSlideCreated(Carousel $carousel): void
+    {
+        \App\Services\StoreLogService::staffAction(
+            'Home page carousel slide ' . $this->slideLogLabel($carousel) . ' created',
+            'carousel_create',
+            'Carousel',
+            $carousel->id,
+            null,
+            ['heading' => $carousel->heading, 'order' => $carousel->order, 'imageUrl' => $carousel->image_url]
+        );
+    }
+
     // Delete slides
     public function destroy($ids)
     {
@@ -181,6 +225,14 @@ class CarouselController extends Controller
 
             foreach($carousels as $carousel){
                 $carousel->delete();
+
+                \App\Services\StoreLogService::staffAction(
+                    'Home page carousel slide ' . $this->slideLogLabel($carousel) . ' deleted',
+                    'carousel_delete',
+                    'Carousel',
+                    $carousel->id,
+                    ['heading' => $carousel->heading, 'order' => $carousel->order, 'imageUrl' => $carousel->image_url]
+                );
             }
 
             return response()->json(['status'=>true,'message'=>'Carousel items deleted successfully']);

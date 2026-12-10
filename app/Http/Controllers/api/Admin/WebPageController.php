@@ -211,6 +211,19 @@ class WebPageController extends Controller
 
             $page = WebPage::create($data);
 
+            \App\Services\StoreLogService::staffAction(
+                "Web page '" . $page->page_name . "' created",
+                'webpage_create',
+                'WebPage',
+                $page->id,
+                null,
+                [
+                    'pageName'         => $page->page_name,
+                    'isPageVisible'    => (bool) $page->is_page_visible,
+                    'showInNavigation' => (bool) $page->show_in_navigation,
+                ]
+            );
+
             return response()->json([
                 'status' => true,
                 'message' => 'Web page created successfully',
@@ -298,7 +311,24 @@ class WebPageController extends Controller
                 'rawHtml' => $validated['rawHtml'] ?? null,
             ];
 
+            $logPageBefore = $page->getAttributes();
+
             $page->update($data);
+
+            // Staff action log: what changed; enabling/disabling the page is named in the action.
+            $logVisibilityNote = '';
+            if ((bool) ($logPageBefore['is_page_visible'] ?? false) !== (bool) $page->is_page_visible) {
+                $logVisibilityNote = $page->is_page_visible ? ' (enabled)' : ' (disabled)';
+            }
+            \App\Services\StoreLogService::staffModelChange(
+                "Web page '" . $page->page_name . "' updated" . $logVisibilityNote,
+                'webpage_update',
+                'WebPage',
+                $page->id,
+                $logPageBefore,
+                $page->getAttributes(),
+                ['page_content', 'rawHtml']
+            );
 
             return response()->json([
                 'status' => true,
@@ -335,6 +365,9 @@ class WebPageController extends Controller
                 'isPageVisible'    => 'nullable|boolean',
             ]);
 
+            $logVisibleBefore    = (bool) $page->is_page_visible;
+            $logNavigationBefore = (bool) $page->show_in_navigation;
+
             $page->update([
                 'show_in_navigation' => array_key_exists('showInNavigation', $validated)
                     ? $validated['showInNavigation']
@@ -343,6 +376,28 @@ class WebPageController extends Controller
                     ? $validated['isPageVisible']
                     : $page->is_page_visible,
             ]);
+
+            // Staff action log: Enable/Disable and navigation toggles (only when they changed).
+            if ($logVisibleBefore !== (bool) $page->is_page_visible) {
+                \App\Services\StoreLogService::staffAction(
+                    "Web page '" . $page->page_name . "' " . ($page->is_page_visible ? 'enabled' : 'disabled'),
+                    $page->is_page_visible ? 'webpage_enable' : 'webpage_disable',
+                    'WebPage',
+                    $page->id,
+                    ['isPageVisible' => $logVisibleBefore],
+                    ['isPageVisible' => (bool) $page->is_page_visible]
+                );
+            }
+            if ($logNavigationBefore !== (bool) $page->show_in_navigation) {
+                \App\Services\StoreLogService::staffAction(
+                    "Web page '" . $page->page_name . "' " . ($page->show_in_navigation ? 'shown in navigation' : 'hidden from navigation'),
+                    'webpage_navigation',
+                    'WebPage',
+                    $page->id,
+                    ['showInNavigation' => $logNavigationBefore],
+                    ['showInNavigation' => (bool) $page->show_in_navigation]
+                );
+            }
 
             return response()->json([
                 'status' => true,
@@ -389,6 +444,14 @@ class WebPageController extends Controller
 
             foreach ($pages as $page) {
                 $page->delete();
+
+                \App\Services\StoreLogService::staffAction(
+                    "Web page '" . $page->page_name . "' deleted",
+                    'webpage_delete',
+                    'WebPage',
+                    $page->id,
+                    ['pageName' => $page->page_name]
+                );
             }
 
             return response()->json([

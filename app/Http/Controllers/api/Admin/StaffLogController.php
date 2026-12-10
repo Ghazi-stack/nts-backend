@@ -16,8 +16,6 @@ class StaffLogController extends Controller
         $store = current_store_registry();
         $storeId = $store->id ?? current_store_id();
 
-        $currentUser = auth('sanctum')->user();
-
         if (!$storeId) {
             return response()->json([
                 'status'  => false,
@@ -25,25 +23,8 @@ class StaffLogController extends Controller
             ], 400);
         }
 
-        // Direct DB query on central connection
-        $storeOwnerId = \DB::connection('central')
-            ->table('stores')
-            ->where('id', $storeId)
-            ->value('user_id');
-
-        $isOwner = ($storeOwnerId == $currentUser->id);
-
-        if (!$isOwner) {
-            return response()->json([
-                'status'  => false,
-                'message' => 'Only store owner can view staff logs.',
-                'debug'   => [
-                    'store_id' => $storeId,
-                    'user_id' => $currentUser->id,
-                    'store_owner_id' => $storeOwnerId,
-                ]
-            ], 403);
-        }
+        // Access: the route's "permission:store_log" middleware (BigCommerce "Store Logs"
+        // permission). The store owner passes it automatically; staff need the permission.
 
         // Staff logs ke liye legacy store id use karo (tenant DB mein wahi hai)
         $legacyStoreId = current_store_id();
@@ -91,7 +72,8 @@ class StaffLogController extends Controller
     /**
      * GET /dashboard/staff-logs/{id}
      * Detail of one staff action log entry, including what changed (old → new).
-     * New API: response keys are camelCase. Same owner-only rule as the list.
+     * New API: response keys are camelCase. Access: "permission:store_log" on the route,
+     * same as the list (store owner always allowed).
      */
     public function show($id)
     {
@@ -103,19 +85,6 @@ class StaffLogController extends Controller
                 'status'  => false,
                 'message' => 'Store not selected or token invalid.',
             ], 400);
-        }
-
-        $currentUser  = auth('sanctum')->user();
-        $storeOwnerId = \DB::connection('central')
-            ->table('stores')
-            ->where('id', $storeId)
-            ->value('user_id');
-
-        if (!$currentUser || $storeOwnerId != $currentUser->id) {
-            return response()->json([
-                'status'  => false,
-                'message' => 'Only store owner can view staff logs.',
-            ], 403);
         }
 
         // Tenant staff logs keep the legacy store ID (same as the list).

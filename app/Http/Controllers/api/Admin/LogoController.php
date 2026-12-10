@@ -140,6 +140,8 @@ class LogoController extends Controller
             ];
 
             // If logo exists -> update, else -> create new
+            $logLogoBefore = $logo ? $logo->getAttributes() : [];
+
             if ($logo) {
                 $logo->update($data);
                 $message = 'Logo updated successfully';
@@ -147,6 +149,8 @@ class LogoController extends Controller
                 $logo = Logo::create($data);
                 $message = 'Logo created successfully';
             }
+
+            $this->logLogoChange($logo, $logLogoBefore, empty($logLogoBefore));
 
             return response()->json([
                 'status' => true,
@@ -225,7 +229,11 @@ class LogoController extends Controller
                 $updateData['favicon_url'] = app(\App\Services\StoreScopedMedia::class)->url($path);
             }
 
+            $logLogoBefore = $logo->getAttributes();
+
             $logo->update($updateData);
+
+            $this->logLogoChange($logo, $logLogoBefore, false);
 
             return response()->json([
                 'status' => true,
@@ -242,6 +250,38 @@ class LogoController extends Controller
                 'error'   => $e->getMessage()
             ], 500);
         }
+    }
+
+    /**
+     * Staff action log for a logo / favicon save. The action names what changed:
+     * "Store logo updated", "Favicon updated" or "Store logo and favicon updated".
+     */
+    private function logLogoChange(Logo $logo, array $before, bool $created): void
+    {
+        $after = $logo->getAttributes();
+        $faviconChanged = ($before['favicon_url'] ?? null) !== ($after['favicon_url'] ?? null);
+        $logoChanged = (bool) array_diff_key(
+            \App\Services\StoreLogService::diff($before, $after),
+            ['favicon_url' => true, 'store_id' => true, 'id' => true]
+        );
+
+        if ($created) {
+            $subject = !empty($after['favicon_url']) ? 'Store logo and favicon' : 'Store logo';
+            $verb = 'created';
+        } else {
+            $subject = ($faviconChanged && !$logoChanged) ? 'Favicon'
+                : (($faviconChanged && $logoChanged) ? 'Store logo and favicon' : 'Store logo');
+            $verb = 'updated';
+        }
+
+        \App\Services\StoreLogService::staffModelChange(
+            $subject . ' ' . $verb,
+            $created ? 'logo_create' : 'logo_update',
+            'Logo',
+            $logo->id,
+            $before,
+            $after
+        );
     }
 
     /**
@@ -262,6 +302,14 @@ class LogoController extends Controller
 
             foreach ($logos as $logo) {
                 $logo->delete();
+
+                \App\Services\StoreLogService::staffAction(
+                    'Store logo and favicon deleted (ID: ' . $logo->id . ')',
+                    'logo_delete',
+                    'Logo',
+                    $logo->id,
+                    ['logoUrl' => $logo->logo_url, 'faviconUrl' => $logo->favicon_url, 'logoText' => $logo->logo_text]
+                );
             }
 
             return response()->json(['status' => true, 'message' => 'Logo(s) deleted successfully']);

@@ -165,6 +165,15 @@ class BlogPostController extends Controller
 
             ]);
 
+            \App\Services\StoreLogService::staffAction(
+                "Blog post '" . $this->blogLogTitle($post) . "' " . ($post->is_draft ? 'created as draft' : 'created and published'),
+                'blog_create',
+                'BlogPost',
+                $post->id,
+                null,
+                ['title' => $post->title, 'isDraft' => (bool) $post->is_draft]
+            );
+
             return response()->json([
                 'status' => true,
                 'message' => 'Blog post created successfully',
@@ -218,6 +227,8 @@ class BlogPostController extends Controller
                 $validated['thumbnail_image'] = $media->store($request->file('thumbnail'), 'blog_images', (int) $storeId);
             }
 
+            $logPostBefore = $post->getAttributes();
+
             $post->update([
                 'title' => $validated['title'] ?? $post->title,
                 'slug' => Str::slug($validated['title'] ?? $post->title) . '-' . uniqid(),
@@ -232,6 +243,26 @@ class BlogPostController extends Controller
                     : $post->is_draft,
             ]);
 
+            // Staff action log: Publish / Unpublish are named; otherwise "updated" with the changed fields.
+            $logWasDraft = (bool) ($logPostBefore['is_draft'] ?? false);
+            $logIsDraft  = (bool) $post->is_draft;
+            [$logVerb, $logType] = match (true) {
+                $logWasDraft && !$logIsDraft => ['published', 'blog_publish'],
+                !$logWasDraft && $logIsDraft => ['unpublished', 'blog_unpublish'],
+                default                      => ['updated', 'blog_update'],
+            };
+            \App\Services\StoreLogService::staffModelChange(
+                "Blog post '" . $this->blogLogTitle($post) . "' " . $logVerb,
+                $logType,
+                'BlogPost',
+                $post->id,
+                $logPostBefore,
+                $post->getAttributes(),
+                ['body'],
+                // The slug is regenerated on every save, so it is not a user change.
+                ['updated_at', 'created_at', 'slug']
+            );
+
             return response()->json([
                 'status' => true,
                 'message' => $post->is_draft ? 'Blog draft updated successfully' : 'Blog post updated successfully',
@@ -245,6 +276,16 @@ class BlogPostController extends Controller
                 'error' => $e->getMessage(),
             ], 500);
         }
+    }
+
+    /**
+     * Blog title for staff log text (the title is optional, so fall back to the ID).
+     */
+    private function blogLogTitle(BlogPost $post): string
+    {
+        $title = trim((string) $post->title);
+
+        return $title !== '' ? $title : 'ID: ' . $post->id;
     }
 
     public function drafts(Request $request)
@@ -317,6 +358,14 @@ class BlogPostController extends Controller
 
             foreach ($posts as $post) {
                 $post->delete();
+
+                \App\Services\StoreLogService::staffAction(
+                    "Blog post '" . $this->blogLogTitle($post) . "' deleted",
+                    'blog_delete',
+                    'BlogPost',
+                    $post->id,
+                    ['title' => $post->title, 'isDraft' => (bool) $post->is_draft]
+                );
             }
 
             return response()->json([

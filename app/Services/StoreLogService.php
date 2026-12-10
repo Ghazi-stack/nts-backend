@@ -284,6 +284,33 @@ class StoreLogService
     }
 
     /**
+     * Staff action log for an edit: stores only the fields that changed (old → new).
+     * Long text fields (HTML bodies) are not copied into the log, only marked as changed.
+     * Returns the diff so the caller can add a status log (enabled, published ...).
+     */
+    public static function staffModelChange(string $action, string $actionType, string $modelType, $modelId, array $before, array $after, array $longFields = [], array $ignore = ['updated_at', 'created_at']): array
+    {
+        $changes = self::diff($before, $after, $ignore);
+        $oldValues = [];
+        $newValues = [];
+
+        foreach ($changes as $field => $change) {
+            if (in_array($field, $longFields, true)) {
+                $oldValues[$field] = '(previous content)';
+                $newValues[$field] = '(content changed)';
+                continue;
+            }
+
+            $oldValues[$field] = $change['old'];
+            $newValues[$field] = $change['new'];
+        }
+
+        self::staffAction($action, $actionType, $modelType, $modelId, $oldValues ?: null, $newValues ?: null);
+
+        return $changes;
+    }
+
+    /**
      * Returns only the keys whose values changed between two attribute snapshots.
      * Timestamps are ignored. Result: ['field' => ['old' => .., 'new' => ..]]
      */
