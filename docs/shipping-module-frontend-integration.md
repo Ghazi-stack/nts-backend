@@ -16,14 +16,18 @@ requests may still send the old snake_case keys (`zone_type`, `display_name`,
 wins if both are sent. Their responses contain camelCase keys only and their
 validation errors are keyed by the camelCase field (`displayName`).
 
-**Checkout shipping rates** (`/web/checkout/get-shipping-rates` and
-`/dashboard/checkout/get-shipping-rates`, section 3) also return **camelCase
-keys only** (`totalCharge`, `methodId`, `displayName`, `totalWeight`, ...).
-**Breaking change:** the snake_case duplicates they used to return next to the
-camelCase keys (`total_charge`, `method_id`, `display_name`, `total_weight`,
-`weight_unit`, `item_count`, `origin.postal_code`, ...) were removed. Their
-requests still accept both spellings, and their validation error keys stay
-snake_case (`destination.country_code`).
+**Checkout shipping rates** (section 3):
+
+- `/dashboard/checkout/get-shipping-rates` returns **camelCase keys only**
+  (`totalCharge`, `methodId`, `displayName`, `totalWeight`, ...).
+- `/web/checkout/get-shipping-rates` (storefront) keeps its **established
+  response**: the snake_case keys (`total_charge`, `method_id`,
+  `display_name`, `total_weight`, `origin.postal_code`, ...) with a camelCase
+  alias next to each one (`totalCharge`, `methodId`, ...), plus the camelCase
+  `shippingCharge`, `handlingFee` and `showHandlingFeeSeparately` split.
+
+Both accept both request spellings, and their validation error keys stay
+snake_case (`destination.country_code`). The amounts are the same on both.
 
 Enum **values** are unchanged (`flat_rate`, `per_order`, `rest_of_world`,
 `zip_range`, FedEx codes such as `FEDEX_GROUND`).
@@ -530,7 +534,7 @@ through `php artisan app:migrate-all-tenants` or `php artisan localization-setti
 
 ### 3.2 Success: `200`
 
-The response uses **camelCase keys only** (no snake_case duplicates). Values are unchanged (`flat_rate`, `FEDEX_GROUND`, `rest_of_world`).
+The example is the dashboard response (**camelCase keys only**). The storefront endpoint `/web/checkout/get-shipping-rates` returns the same values in its established shape: every snake_case key (`method_id`, `total_charge`, `origin.postal_code`, `package.total_weight`, ...) with a camelCase alias appended next to it (`methodId`, `totalCharge`, `postalCode`, `totalWeight`, ...); `shippingCharge`, `handlingFee` and `showHandlingFeeSeparately` are camelCase only. Values are unchanged (`flat_rate`, `FEDEX_GROUND`, `rest_of_world`).
 
 ```json
 {

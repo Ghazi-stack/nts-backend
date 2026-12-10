@@ -684,8 +684,8 @@ class ShippingZonesModuleTest extends TestCase
         ], $this->headers() + ['X-Session-ID' => 'guest-1'])
             ->assertOk()
             ->assertJsonPath('data.rates.zone.name', 'California')
-            ->assertJsonPath('data.rates.rates.0.displayName', 'California Standard')
-            ->assertJsonPath('data.package.itemCount', 2);
+            ->assertJsonPath('data.rates.rates.0.display_name', 'California Standard')
+            ->assertJsonPath('data.package.item_count', 2);
     }
 
     public function test_shipping_rate_service_used_by_order_creation_matches_zone(): void
