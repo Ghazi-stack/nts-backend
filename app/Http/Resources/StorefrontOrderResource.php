@@ -22,7 +22,7 @@ class StorefrontOrderResource extends OrderResource
     private const HIDDEN_ORDER_KEYS = ['ipAddress'];
 
     /** Payment keys the storefront never receives. */
-    private const HIDDEN_PAYMENT_KEYS = ['id', 'payment_intent_id', 'risk_score', 'risk_level'];
+    private const HIDDEN_PAYMENT_KEYS = ['id', 'payment_intent_id', 'risk_score', 'risk_level', 'paymentMethod', 'description'];
 
     /** Billing-information keys the storefront never receives (internal ids). */
     private const HIDDEN_BILLING_KEYS = ['id', 'storeId', 'customerId', 'userId'];

@@ -73,6 +73,11 @@ class OrderResource extends JsonResource
                     'discountAmount'     => $this->payment->discountAmount,
                     'risk_score'         => $this->payment->risk_score,
                     'risk_level'         => $this->payment->risk_level,
+                    // New: method code of a non-gateway payment
+                    // (manual_payment) and its staff description; null for
+                    // Stripe payments.
+                    'paymentMethod'      => $this->payment->payment_method,
+                    'description'        => $this->payment->description,
                 ];
             }),
 

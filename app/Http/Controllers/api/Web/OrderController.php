@@ -7224,6 +7224,195 @@ class OrderController extends Controller
                     || $paymentSettings->getEffectiveSettings($method, $currencyCode)['isCurrencySpecific']));
     }
 
+    /** Dashboard "Manual payment": recorded by staff, no payment gateway. */
+    public const DASHBOARD_MANUAL_PAYMENT = 'manual_payment';
+
+    /** Whether a dashboard order's paymentMethod.method is Manual payment. */
+    private static function isDashboardManualPayment(string $rawMethod): bool
+    {
+        return in_array(strtolower(trim($rawMethod)), [self::DASHBOARD_MANUAL_PAYMENT, 'manual payment'], true);
+    }
+
+    /**
+     * The offline catalog method (bank_deposit, cash_on_delivery, ...) a
+     * dashboard order names: by method code, catalog name or the store's
+     * display name (the label the dashboard lists). Null otherwise.
+     */
+    private function dashboardOfflineMethodCode(int $storeId, string $rawMethod): ?string
+    {
+        $normalized = strtolower(trim($rawMethod));
+        if ($normalized === '') {
+            return null;
+        }
+        if ($code = $this->offlineCheckoutMethodCode($normalized)) {
+            return $code;
+        }
+
+        $settings = app(\App\Services\PaymentSettingsService::class);
+        foreach ($settings->getMethods($storeId) as $method) {
+            $catalog = $settings->getCatalogMethod($method->method_code) ?? [];
+            if (($catalog['category'] ?? null) !== 'offline') {
+                continue;
+            }
+            foreach ([$method->display_name, $catalog['displayName'] ?? null] as $label) {
+                if (is_string($label) && strtolower(trim($label)) === $normalized) {
+                    return $method->method_code;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Checks the payment method of a placed (non-draft) dashboard order
+     * against the store's payment settings for the charge currency, with
+     * the storefront's rules:
+     *  - Stripe (card): refused when Stripe is switched off or not set up for
+     *    the currency (StripePaymentSettingsResolver, as place-order); the
+     *    Stripe account itself is resolved later by the card flow;
+     *  - offline methods: enabled, configured and offered for the currency
+     *    (offlineMethodAvailable, as place-order);
+     *  - manual_payment: always available to staff (no gateway).
+     * Other methods (wallets, PayPal, unknown names) cannot be taken from
+     * the dashboard.
+     *
+     * @return array{kind: string, code: string}|\Illuminate\Http\JsonResponse
+     *         kind: card | manual | offline
+     */
+    private function dashboardPaymentChoice(int $storeId, string $rawMethod, bool $isCard, ?\App\Models\Currency $currency, string $currencyCode)
+    {
+        $currencyCode = strtoupper(trim($currencyCode));
+
+        if ($isCard) {
+            $stripeSettings = app(\App\Services\StripePaymentSettingsResolver::class)->resolve($storeId, $currencyCode);
+            if (($stripeSettings['reason'] ?? null) === 'stripe_not_enabled_or_configured') {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Stripe is not enabled for this currency.',
+                ], 422);
+            }
+
+            return ['kind' => 'card', 'code' => 'stripe'];
+        }
+
+        if (self::isDashboardManualPayment($rawMethod)) {
+            return ['kind' => 'manual', 'code' => self::DASHBOARD_MANUAL_PAYMENT];
+        }
+
+        $offlineCode = $this->dashboardOfflineMethodCode($storeId, $rawMethod);
+        if ($offlineCode !== null) {
+            // The charge currency as a store currency (selected currency,
+            // else the code sent, else the store default).
+            $chargeCurrency = $currency
+                ?? \App\Models\Currency::where('store_id', $storeId)->where('code', $currencyCode)->first()
+                ?? \App\Models\Currency::where('store_id', $storeId)->where('is_default', true)->first()
+                ?? (new \App\Models\Currency())->forceFill(['code' => $currencyCode, 'is_default' => true]);
+
+            if (!$this->offlineMethodAvailable($storeId, $offlineCode, $chargeCurrency)) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'The selected payment method is not available for this store or currency.',
+                ], 422);
+            }
+
+            return ['kind' => 'offline', 'code' => $offlineCode];
+        }
+
+        return response()->json([
+            'status'  => false,
+            'message' => 'The selected payment method is not available for dashboard orders.',
+        ], 422);
+    }
+
+    /**
+     * The answer to a repeated dashboard order paid without a gateway: the
+     * order(s) the first request placed, in the endpoint's existing response
+     * shape (existing-customer: one OrderResource; new-customer: a
+     * collection). Nothing is created and no email is sent again. 409 while
+     * the first request is still running, or when the Idempotency-Key was
+     * used for a different order.
+     */
+    private function dashboardOrderReplay(int $storeId, ?object $claim, string $requestHash, bool $collection): \Illuminate\Http\JsonResponse
+    {
+        $inProgress = response()->json([
+            'status'  => false,
+            'message' => 'This order is already being processed. Wait a moment and retry with the same Idempotency-Key.',
+            'reason'  => 'order_in_progress',
+        ], 409);
+
+        if ($claim === null) {
+            return $inProgress;
+        }
+        if ($claim->kind === \App\Services\OfflineCheckoutIdempotency::KIND_CLIENT && !hash_equals((string) $claim->request_hash, $requestHash)) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'This Idempotency-Key was already used for a different order. Use a new key for a new order.',
+                'reason'  => 'idempotency_key_reused',
+            ], 409);
+        }
+
+        $orderIds = json_decode((string) $claim->order_ids, true) ?: [];
+        $orders = Order::with('items.product.images', 'billingInformation', 'customer')
+            ->where('store_id', $storeId)
+            ->whereIn('id', $orderIds)
+            ->orderBy('id')
+            ->get();
+        if ($orders->isEmpty()) {
+            return $inProgress;
+        }
+
+        return response()->json([
+            'status'  => true,
+            'message' => 'Order already placed successfully.',
+            'data'    => $collection ? OrderResource::collection($orders) : new OrderResource($orders->first()),
+        ]);
+    }
+
+    /**
+     * The manual payment of a placed dashboard order: recorded as completed
+     * (no gateway, no PaymentIntent), with the staff description when one
+     * was given (null otherwise), a timeline event and a store log.
+     */
+    private function recordDashboardManualPayment(Order $order, int $storeId, float $amount, $discountAmount, ?string $description, string $currencySymbol, array $logContext): Payment
+    {
+        $description = $description !== null && trim($description) !== '' ? trim($description) : null;
+
+        $payment = Payment::create([
+            'order_id'          => $order->id,
+            'stripe_session_id' => null,
+            'payment_method'    => self::DASHBOARD_MANUAL_PAYMENT,
+            'description'       => $description,
+            'amount'            => $amount,
+            'discountAmount'    => $discountAmount ?? 0,
+            'payment_status'    => 'completed',
+        ]);
+
+        OrderTimeline::addEvent($order->id, $storeId, 'payment_received', 'Manual payment recorded', array_filter([
+            'source'      => 'Manual payment',
+            'amount'      => $currencySymbol . app(\App\Services\CurrencyPrecision::class)->number($order->total_amount, $order->store_id, $order->currency_code),
+            'description' => $description,
+        ], fn ($value) => $value !== null), 'payment');
+
+        \App\Services\StoreLogService::payment(
+            $order,
+            'success',
+            'Manual payment has been recorded for Order ID: ' . \App\Services\StoreLogService::orderNumber($order),
+            [
+                'status'         => 'completed',
+                'amount'         => $amount,
+                'currency'       => $order->currency_code,
+                'payment_method' => self::DASHBOARD_MANUAL_PAYMENT,
+                'channel'        => 'admin-panel',
+                'message'        => $description ?? 'Manual payment recorded',
+            ],
+            // Not a card payment: the log module names the manual payment.
+            array_merge($logContext, ['module' => 'Manual payment'])
+        );
+
+        return $payment;
+    }
+
 
     /**
      * Cart lines for CouponDiscountCalculator: product id, quantity and unit
@@ -10156,6 +10345,8 @@ class OrderController extends Controller
                 'paymentMethod.expirationYear'   => 'nullable|string',
                 'paymentMethod.cardType'         => 'nullable|string',
                 'paymentMethod.emailInvoice'     => 'nullable|boolean',
+                // Manual payment: optional staff description.
+                'paymentMethod.description'      => 'nullable|string|max:1000',
 
                 'products'              => 'required|array|min:1',
                 'products.*.productId'  => 'required_without:products.*.product_id|integer|exists:products,id',
@@ -10247,6 +10438,21 @@ class OrderController extends Controller
             // Coupon currency check: only a currency the request names; else
             // the store default currency (CouponDiscountCalculator).
             $couponCurrencyCode = ($currencyId || $request->filled('selectedCurrency.code')) ? $currencyCode : null;
+
+            // Payment method of a placed order: offered by this store for
+            // this currency (drafts take no payment and are not checked).
+            $paymentChoice = null;
+            if (!$isDraft) {
+                $paymentChoice = $this->dashboardPaymentChoice((int) $storeId, (string) ($validated['paymentMethod']['method'] ?? ''), $isCard, $currency ?? null, (string) $currencyCode);
+                if ($paymentChoice instanceof \Illuminate\Http\JsonResponse) {
+                    DB::rollBack();
+                    return $paymentChoice;
+                }
+            }
+            $isManualPayment = ($paymentChoice['kind'] ?? null) === 'manual';
+            // paymentMethod.emailInvoice (the payment step), else the
+            // top-level emailInvoice, else on.
+            $emailInvoice = (bool) ($validated['paymentMethod']['emailInvoice'] ?? $validated['emailInvoice'] ?? true);
 
             // Coupon
             $discount = 0;
@@ -10450,7 +10656,34 @@ class OrderController extends Controller
                 }
             }
 
-            $displayPaymentMethod = $isCard ? 'Credit Card (Via Stripe)' : ($validated['paymentMethod']['method'] ?? 'N/A');
+            $displayPaymentMethod = $isCard ? 'Credit Card (Via Stripe)' : ($isManualPayment ? 'Manual payment' : ($validated['paymentMethod']['method'] ?? 'N/A'));
+
+            // A placed order paid without a gateway (manual, bank deposit,
+            // cash on delivery, ...) has no PaymentIntent to deduplicate on:
+            // a retried or double-submitted request returns the order already
+            // placed (and sends no second invoice). Card orders are
+            // deduplicated by their PaymentIntent below.
+            $offlineIdempotency = null;
+            $offlineScope = null;
+            $offlineRequestHash = null;
+            if (!$isDraft && !$isCard && $user) {
+                $offlineIdempotency = app(\App\Services\OfflineCheckoutIdempotency::class);
+                $offlineRequestHash = \App\Services\OfflineCheckoutIdempotency::requestHash([
+                    'endpoint' => 'existing-customer',
+                    'customerId' => (int) $customer->id,
+                    'amount' => round((float) $totalAmount, $lineDecimals),
+                    'currency' => strtoupper((string) $currencyCode),
+                    'method' => $paymentChoice['code'] ?? null,
+                    'products' => collect($validated['products'])->map(fn ($p) => [(int) ($p['productId'] ?? $p['product_id'] ?? 0), (int) $p['quantity'], $p['price'] ?? null])->all(),
+                    'shipping' => [$validated['method_id'] ?? null, $validated['service_type'] ?? null],
+                ]);
+                $offlineScope = $offlineIdempotency->dashboardScope($request, (int) $user->id, $offlineRequestHash);
+                $offlineIdempotency->releaseExpired((int) $storeId, $offlineScope);
+                if (!$offlineIdempotency->claim((int) $storeId, $offlineScope, $offlineRequestHash)) {
+                    DB::rollBack();
+                    return $this->dashboardOrderReplay((int) $storeId, $offlineIdempotency->existing((int) $storeId, $offlineScope), $offlineRequestHash, false);
+                }
+            }
 
             $intent = null;
             $riskData = ['risk_score' => null, 'risk_level' => null];
@@ -10628,14 +10861,16 @@ class OrderController extends Controller
                 // NULL until OrderNumberGenerator assigns it; an empty string
                 // collides with orders_store_order_number_unique.
                 'order_number'                 => null,
-                'status'                       => 'Awaiting Payment',
+                // Manual payment is taken by staff: the order is paid.
+                'status'                       => ($isManualPayment && !$isDraft) ? 'Awaiting Fulfillment' : 'Awaiting Payment',
                 'is_draft'                     => $isDraft,
                 'isdrafturl'                   => null,
                 'device_type'                  => $validated['deviceType'] ?? 'desktop',
                 'channel'                      => 'admin-panel',
                 'ip_address'                   => $validated['ipAddress'] ?? null,
                 'order_place_country'          => $validated['orderPlaceCountry'] ?? null,
-                'email_invoice'                => $validated['emailInvoice'] ?? true,
+                // Drafts keep their existing value (read when the draft is placed).
+                'email_invoice'                => $isDraft ? ($validated['emailInvoice'] ?? true) : $emailInvoice,
                 'billing_same'                 => $validated['billingSame'] ?? true,
                 'is_save_address_for_billing'  => $saveBilling,
                 'is_save_address_for_shipping' => $saveShipping,
@@ -10855,6 +11090,17 @@ class OrderController extends Controller
                     'payment_intent' => $intent->id,
                 ], 'payment');
             }
+            if ($isManualPayment && !$isDraft) {
+                $this->recordDashboardManualPayment(
+                    $order,
+                    (int) $storeId,
+                    (float) $totalAmount,
+                    $convertedDiscount,
+                    $validated['paymentMethod']['description'] ?? null,
+                    (string) $currencySymbol,
+                    ['user_id' => $user?->id, 'customer_type' => 'registered', 'email' => $billingAddressJson['email'] ?? $customer->email]
+                );
+            }
 
             // ===================== STORE LOGS (manual order from dashboard) =====================
             $logEmail   = $billingAddressJson['email'] ?? $customer->email;
@@ -10899,7 +11145,6 @@ class OrderController extends Controller
             // ===================== STORE LOGS END =====================
 
             $order->load('items.product.images', 'items.product.brand', 'billingInformation', 'customer');
-            $emailInvoice = (bool) ($validated['emailInvoice'] ?? true);
             // A draft is not a placed order: no confirmation until it is placed.
             if ($emailInvoice && !$isDraft) {
                 app(\App\Services\DashboardOrderEmail::class)->sendOrderPlaced(
@@ -10910,6 +11155,11 @@ class OrderController extends Controller
                     $logContext,
                     'DASHBOARD ORDER EMAIL FAILED'
                 );
+            }
+
+            // The no-gateway claim points at the order, committed with it.
+            if ($offlineScope !== null) {
+                $offlineIdempotency->complete((int) $storeId, $offlineScope, [$order->id], $order->order_number);
             }
 
             DB::commit();
@@ -13290,6 +13540,8 @@ class OrderController extends Controller
                 'paymentMethod.method'               => 'required_unless:isDraft,true,1|string',
                 'paymentMethod.paymentMethodId'      => 'nullable|string',
                 'paymentMethod.emailInvoice'         => 'nullable|boolean',
+                // Manual payment: optional staff description.
+                'paymentMethod.description'          => 'nullable|string|max:1000',
                 'paymentMethod.cardholderName'       => 'nullable|string',
                 'paymentMethod.creditCardNo'         => 'nullable|string',
                 'paymentMethod.ccv2Value'            => 'nullable|string',
@@ -13396,6 +13648,49 @@ class OrderController extends Controller
             // Coupon currency check: the selected currency; without one, the
             // store default currency (CouponDiscountCalculator).
             $couponCurrencyCode = $currencyId ? $currencyCode : null;
+
+            // Payment method of placed orders: offered by this store for
+            // this currency (drafts take no payment and are not checked).
+            $paymentChoice = null;
+            if (!$isDraft) {
+                $paymentChoice = $this->dashboardPaymentChoice((int) $storeId, (string) ($validated['paymentMethod']['method'] ?? ''), $isCard, $currency ?? null, (string) $currencyCode);
+                if ($paymentChoice instanceof \Illuminate\Http\JsonResponse) {
+                    DB::rollBack();
+                    return $paymentChoice;
+                }
+            }
+            $isManualPayment = ($paymentChoice['kind'] ?? null) === 'manual';
+            // paymentMethod.emailInvoice (the payment step), else the
+            // top-level emailInvoice, else on.
+            $emailInvoice = (bool) ($validated['paymentMethod']['emailInvoice'] ?? $validated['emailInvoice'] ?? true);
+
+            // Placed orders paid without a gateway (manual, bank deposit,
+            // cash on delivery, ...) have no PaymentIntent to deduplicate on:
+            // a retried or double-submitted request returns the orders
+            // already placed (no second customer, invoice or welcome email).
+            $offlineIdempotency = null;
+            $offlineScope = null;
+            $offlineRequestHash = null;
+            if (!$isDraft && !$isCard && $user) {
+                $offlineIdempotency = app(\App\Services\OfflineCheckoutIdempotency::class);
+                $offlineRequestHash = \App\Services\OfflineCheckoutIdempotency::requestHash([
+                    'endpoint' => 'new-customer',
+                    'email' => strtolower(trim((string) $request->input('email', ''))),
+                    'currency' => strtoupper((string) $currencyCode),
+                    'method' => $paymentChoice['code'] ?? null,
+                    'products' => collect($validated['products'])->map(fn ($p) => [(int) ($p['productId'] ?? $p['product_id'] ?? 0), (int) $p['quantity'], $p['price'] ?? null])->all(),
+                    'destinations' => $request->input('shippingDestinations'),
+                    'shipping' => [$validated['method_id'] ?? null, $validated['service_type'] ?? null],
+                    'coupon' => $validated['coupon']['id'] ?? null,
+                    'amount' => $request->input('amount'),
+                ]);
+                $offlineScope = $offlineIdempotency->dashboardScope($request, (int) $user->id, $offlineRequestHash);
+                $offlineIdempotency->releaseExpired((int) $storeId, $offlineScope);
+                if (!$offlineIdempotency->claim((int) $storeId, $offlineScope, $offlineRequestHash)) {
+                    DB::rollBack();
+                    return $this->dashboardOrderReplay((int) $storeId, $offlineIdempotency->existing((int) $storeId, $offlineScope), $offlineRequestHash, true);
+                }
+            }
 
             // ===== COUPON =====
             $discount = 0;
@@ -13588,7 +13883,7 @@ class OrderController extends Controller
 
             $displayPaymentMethod = $isCard
                 ? 'Credit Card (Via Stripe)'
-                : ($validated['paymentMethod']['method'] ?? 'N/A');
+                : ($isManualPayment ? 'Manual payment' : ($validated['paymentMethod']['method'] ?? 'N/A'));
 
             $orders = [];
             $requiresAction = null;
@@ -13862,14 +14157,16 @@ class OrderController extends Controller
                     'customer_id'                  => $customer->id,
                     'user_id'                      => $storeUser->id,
                     'billing_information_id'       => $billing->id,
-                    'status'                       => $isDraft ? 'Incomplete' : 'Awaiting Payment',
+                    // Manual payment is taken by staff: the order is paid.
+                    'status'                       => $isDraft ? 'Incomplete' : ($isManualPayment ? 'Awaiting Fulfillment' : 'Awaiting Payment'),
                     'is_draft'                     => $isDraft,
                     'isdrafturl'                   => null,
                     'device_type'                  => $validated['deviceType'] ?? null,
                     'channel'                      => 'admin-panel',
                     'ip_address'                   => $validated['ipAddress'] ?? null,
                     'order_place_country'          => $validated['orderPlaceCountry'] ?? null,
-                    'email_invoice'                => $validated['emailInvoice'] ?? true,
+                    // Drafts keep their existing value (read when the draft is placed).
+                    'email_invoice'                => $isDraft ? ($validated['emailInvoice'] ?? true) : $emailInvoice,
                     'billing_same'                 => $validated['billingSame'] ?? empty($validated['shippingDestinations']),
                     'is_save_address_for_billing'  => (bool) ($formAddress['saveToAddressBook'] ?? $validated['isSaveAddressForBilling'] ?? false),
                     'is_save_address_for_shipping' => (bool) ($billingInput['saveToAddressBook'] ?? $validated['isSaveAddressForShipping'] ?? false),
@@ -14258,6 +14555,17 @@ class OrderController extends Controller
                         'payment_intent' => $intent->id,
                     ], 'payment');
                 }
+                if ($isManualPayment && !$isDraft) {
+                    $this->recordDashboardManualPayment(
+                        $order,
+                        (int) $storeId,
+                        (float) $totalAmount,
+                        $convertedDiscount,
+                        $validated['paymentMethod']['description'] ?? null,
+                        (string) $currencySymbol,
+                        ['user_id' => $user?->id, 'customer_type' => 'registered', 'email' => $billingAddressJson['email'] ?? $customer->email]
+                    );
+                }
 
                 // ===== STORE LOGS (manual order from dashboard) =====
                 $logEmail   = $billingAddressJson['email'] ?? $customer->email;
@@ -14304,7 +14612,6 @@ class OrderController extends Controller
                 $order->load('items.product.images', 'items.product.brand', 'billingInformation', 'customer');
 
                 // ===== EMAIL =====
-                $emailInvoice = (bool) ($validated['emailInvoice'] ?? true);
 
                 // A draft is not a placed order: no confirmation until it is placed.
                 if ($emailInvoice && !$isDraft) {
@@ -14323,6 +14630,11 @@ class OrderController extends Controller
 
             foreach ($orders as $ord) {
                 $ord->refresh();
+            }
+
+            // The no-gateway claim points at the orders, committed with them.
+            if ($offlineScope !== null) {
+                $offlineIdempotency->complete((int) $storeId, $offlineScope, collect($orders)->pluck('id')->all(), $orders[0]->order_number ?? null);
             }
 
             DB::commit();

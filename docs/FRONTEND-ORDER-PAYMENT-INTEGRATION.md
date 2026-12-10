@@ -2290,6 +2290,31 @@ X-Store-Hash: store-abcdefghijkl
 ```
 → `data.amount` 4250 (2 × 20.00 + 12.50 shipping − 10.00), `data.items[0].convertedPrice` 20.
 
+**Dashboard order creation: payment methods** (`POST /api/dashboard/orders/existing-customer`, `POST /api/dashboard/orders/new-customer`)
+
+`paymentMethod.method` of a placed (non-draft) order is checked against the store's payment settings for the charge currency, with the storefront's rules. Drafts take no payment and are not checked; draft creation, saving and placement are unchanged.
+
+| `paymentMethod.method` | Accepted when | Order status | Payment record |
+|---|---|---|---|
+| `stripe`, `credit_card`, `card`, `credit card`, `Credit Card (Via Stripe)` | Stripe is not switched off for the currency (as place-order: 422 `Stripe is not enabled for this currency.`) | `Awaiting Payment` (authorized, captured later), unchanged | Stripe PaymentIntent `authorized`, unchanged. 3D Secure: `status: "requires_action"`, resubmit with `paymentIntentId` (unchanged) |
+| An offline method: `bank_deposit`, `cash_on_delivery`, `check`, `money_order`, `pay_in_store`, or its display name (`Cash on delivery`, the store's own label) | The store offers it for the currency (enabled, configured, currency accepted; as the storefront payment list). Otherwise 422 `The selected payment method is not available for this store or currency.` | `Awaiting Payment`, unchanged | none, unchanged (recorded when the merchant receives the money) |
+| `manual_payment` (new) | Always (staff records the payment) | **`Awaiting Fulfillment`** | `payment_status: "completed"`, no PaymentIntent, `paymentMethod: "manual_payment"`, `description` |
+| anything else (`paypal`, `apple_pay`, `google_pay`, unknown names) | Never: 422 `The selected payment method is not available for dashboard orders.` | | |
+
+Manual payment:
+
+```json
+"paymentMethod": { "method": "manual_payment", "description": "Paid by bank transfer, ref 42", "emailInvoice": true }
+```
+
+- `description` is optional (string, max 1000). It is trimmed and stored on the payment; empty or omitted is stored as `null`. Stripe card fields (`paymentMethodId`, card number, ...) are not needed and are ignored.
+- The order shows `paymentMethod: "Manual payment"` (billing information). The order detail (`GET /api/dashboard/orders/show-order/{id}`) `payment` object has `payment_status: "completed"`, `payment_intent_id: null`, and the new keys `paymentMethod` (`manual_payment`, null for Stripe payments) and `description`. Storefront order responses do not include these two keys.
+- The timeline gets a `payment_received` event ("Manual payment recorded").
+
+Invoice email (`emailInvoice`): `paymentMethod.emailInvoice` when sent, else the top-level `emailInvoice`, else `true`. When true, the existing order email (the store's order email template, plus the admin copy) is sent once the order is created; when false, nothing is sent. Drafts never send it (unchanged). A mail failure is logged and never fails the order.
+
+Repeated requests: a placed order paid without Stripe (manual payment and offline methods) is deduplicated per staff user like storefront offline checkout. With the same `Idempotency-Key` header (recommended: one key per "Create order" click), or without a key for an identical request within 2 minutes, the response is `200 "Order already placed successfully."` with the first order(s). No second order, payment or email is created. Reusing a key for a different order returns 409 `reason: idempotency_key_reused`. Card orders are deduplicated by their PaymentIntent, as before.
+
 **Dashboard endpoint: manual discount sessions**
 
 Used by dashboard order creation (existing-customer and new-customer drafts). Only on `POST /api/dashboard/orders/order-calculate`. A step-by-step Postman guide is in `docs/MANUAL-DISCOUNT-API-TESTING.md`.
@@ -4182,3 +4207,4 @@ Status values:
 Two tenant migrations; run them on every tenant (`php artisan` tenant migration command / `TenantMigrationRunner`) before deploying the code:
 - `2026_12_05_000001_create_checkout_idempotency_keys_table`
 - `2026_12_05_000101_add_payment_release_to_stripe_checkout_sessions_table`
+- `2026_12_10_000001_add_manual_payment_fields_to_payments_table` (dashboard manual payment: `payments.payment_method`, `payments.description`, `payments.stripe_session_id` nullable). Required before dashboard orders can use `manual_payment`.

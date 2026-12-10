@@ -54,6 +54,26 @@ class OfflineCheckoutIdempotency
         return ['kind' => self::KIND_FINGERPRINT, 'scopeKey' => hash('sha256', 'fingerprint|' . $owner . '|' . $requestHash)];
     }
 
+    /**
+     * Scope of a dashboard order paid without a gateway (manual payment,
+     * bank deposit, cash on delivery, ...): the staff user plus the
+     * Idempotency-Key header, or else the order content for a short window.
+     * Separate from storefront scopes (different owner prefix).
+     *
+     * @return array{kind: string, scopeKey: string}
+     */
+    public function dashboardScope(Request $request, int $staffUserId, string $requestHash): array
+    {
+        $owner = 'dashboard|u' . $staffUserId;
+        $clientKey = trim((string) $request->header('Idempotency-Key'));
+
+        if ($clientKey !== '') {
+            return ['kind' => self::KIND_CLIENT, 'scopeKey' => hash('sha256', 'client|' . $owner . '|' . $clientKey)];
+        }
+
+        return ['kind' => self::KIND_FINGERPRINT, 'scopeKey' => hash('sha256', 'fingerprint|' . $owner . '|' . $requestHash)];
+    }
+
     /** Forget an expired no-key claim so the same cart can be ordered again. */
     public function releaseExpired(int $storeId, array $scope): void
     {

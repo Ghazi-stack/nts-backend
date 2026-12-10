@@ -24,6 +24,10 @@ class Payment extends Model
         'stripe_checkout_session_id',
         'presentment_currency',
         'presentment_amount',
+        // Non-gateway payments (dashboard manual payment): method code and
+        // the staff description. Null for Stripe payments.
+        'payment_method',
+        'description',
     ];
 
     public function order()

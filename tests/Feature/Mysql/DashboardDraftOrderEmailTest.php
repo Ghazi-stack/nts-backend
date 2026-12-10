@@ -182,6 +182,7 @@ class DashboardDraftOrderEmailTest extends MysqlIntegrationTestCase
     // 5. Placed dashboard orders keep their confirmation.
     public function test_placed_dashboard_order_for_an_existing_customer_is_confirmed(): void
     {
+        $this->offerCashOnDelivery();
         $customerId = $this->existingCustomer();
 
         $response = $this->dashboard('storeFromDashboard', $this->existingCustomerPayload($customerId));
@@ -194,6 +195,7 @@ class DashboardDraftOrderEmailTest extends MysqlIntegrationTestCase
 
     public function test_placed_dashboard_order_for_a_new_customer_is_confirmed_and_welcomed(): void
     {
+        $this->offerCashOnDelivery();
         $response = $this->dashboard('storeNewCustomerOrder', $this->newCustomerPayload());
 
         $this->assertSame(200, $response->status(), $response->getContent());
@@ -205,6 +207,7 @@ class DashboardDraftOrderEmailTest extends MysqlIntegrationTestCase
 
     public function test_placed_dashboard_order_with_email_invoice_off_sends_no_confirmation(): void
     {
+        $this->offerCashOnDelivery();
         $customerId = $this->existingCustomer();
 
         $response = $this->dashboard('storeFromDashboard', $this->existingCustomerPayload($customerId, ['emailInvoice' => false]));
@@ -256,7 +259,117 @@ class DashboardDraftOrderEmailTest extends MysqlIntegrationTestCase
         $this->assertNotNull($mailer->to('existing@example.test')->send(new OrderPlacedMail($placed, $placed->customer, self::STORE_ID)));
     }
 
+    // 7. Dashboard payment methods.
+    public function test_manual_payment_for_an_existing_customer_is_paid_described_and_invoiced(): void
+    {
+        $customerId = $this->existingCustomer();
+
+        $response = $this->dashboard('storeFromDashboard', $this->existingCustomerPayload($customerId, [
+            'paymentMethod' => ['method' => 'manual_payment', 'description' => '  Paid by phone, ref 42  ', 'emailInvoice' => true],
+        ]));
+
+        $this->assertSame(200, $response->status(), $response->getContent());
+        $order = DB::table('orders')->first();
+        $this->assertSame('Awaiting Fulfillment', $order->status);
+        $this->assertSame('1001', (string) $order->order_number);
+        $this->assertSame('Manual payment', DB::table('billing_information')->where('id', $order->billing_information_id)->value('payment_method'));
+
+        $payment = DB::table('payments')->where('order_id', $order->id)->first();
+        $this->assertNotNull($payment);
+        $this->assertNull($payment->stripe_session_id);
+        $this->assertSame('manual_payment', $payment->payment_method);
+        $this->assertSame('Paid by phone, ref 42', $payment->description);
+        $this->assertSame('completed', $payment->payment_status);
+        $this->assertEquals(25.0, (float) $payment->amount);
+        // Order detail (OrderResource with its payment, as show-order renders it).
+        $detail = (new \App\Http\Resources\OrderResource(Order::with('payment')->findOrFail($order->id)))->resolve();
+        $this->assertSame('completed', $detail['payment']['payment_status']);
+        $this->assertSame('manual_payment', $detail['payment']['paymentMethod']);
+        $this->assertSame('Paid by phone, ref 42', $detail['payment']['description']);
+
+        Mail::assertSent(OrderPlacedMail::class, fn ($mail) => $mail->hasTo('existing@example.test'));
+        $this->assertSame(1, DB::table('order_timelines')->where('order_id', $order->id)->where('event_type', 'payment_received')->count());
+    }
+
+    public function test_manual_payment_for_a_new_customer_needs_no_description_and_respects_email_invoice_off(): void
+    {
+        $response = $this->dashboard('storeNewCustomerOrder', $this->newCustomerPayload([
+            'paymentMethod' => ['method' => 'manual_payment', 'emailInvoice' => false],
+        ]));
+
+        $this->assertSame(200, $response->status(), $response->getContent());
+        $order = DB::table('orders')->first();
+        $this->assertSame('Awaiting Fulfillment', $order->status);
+        $this->assertSame(0, (int) $order->email_invoice);
+        $payment = DB::table('payments')->where('order_id', $order->id)->first();
+        $this->assertSame('manual_payment', $payment->payment_method);
+        $this->assertNull($payment->description);
+        $this->assertSame('completed', $payment->payment_status);
+
+        Mail::assertNotSent(OrderPlacedMail::class);
+    }
+
+    public function test_offline_methods_must_be_offered_for_the_currency_and_keep_their_status(): void
+    {
+        $customerId = $this->existingCustomer();
+
+        // Not offered by the store: refused, nothing is created.
+        $refused = $this->dashboard('storeFromDashboard', $this->existingCustomerPayload($customerId));
+        $this->assertSame(422, $refused->status(), $refused->getContent());
+        $this->assertSame(0, DB::table('orders')->count());
+
+        // Offered: placed as before (Awaiting Payment, no payment record).
+        $this->offerCashOnDelivery();
+        $placed = $this->dashboard('storeFromDashboard', $this->existingCustomerPayload($customerId, [
+            'paymentMethod' => ['method' => 'cash_on_delivery'],
+        ]));
+        $this->assertSame(200, $placed->status(), $placed->getContent());
+        $this->assertSame('Awaiting Payment', DB::table('orders')->value('status'));
+        $this->assertSame(0, DB::table('payments')->count());
+
+        // Wallets, PayPal and unknown names cannot be taken from the dashboard.
+        foreach (['paypal', 'apple_pay', 'gift card'] as $method) {
+            $response = $this->dashboard('storeFromDashboard', $this->existingCustomerPayload($customerId, ['paymentMethod' => ['method' => $method]]));
+            $this->assertSame(422, $response->status(), $method);
+        }
+        $this->assertSame(1, DB::table('orders')->count());
+    }
+
+    public function test_a_repeated_manual_payment_request_returns_the_first_order_and_sends_one_invoice(): void
+    {
+        $customerId = $this->existingCustomer();
+        $staffId = DB::table('users')->insertGetId([
+            'store_id' => self::STORE_ID, 'name' => 'Staff', 'email' => 'staff@example.test',
+            'password' => bcrypt('secret123'), 'userRole' => 1, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $staff = \App\Models\User::findOrFail($staffId);
+        \Laravel\Sanctum\Sanctum::actingAs($staff);
+        $payload = $this->existingCustomerPayload($customerId, ['paymentMethod' => ['method' => 'manual_payment', 'emailInvoice' => true]]);
+
+        $first = $this->dashboard('storeFromDashboard', $payload);
+        $retry = $this->dashboard('storeFromDashboard', $payload);
+
+        $this->assertSame(200, $first->status(), $first->getContent());
+        $this->assertSame(200, $retry->status(), $retry->getContent());
+        $this->assertSame('Order already placed successfully.', $retry->getData(true)['message']);
+        $this->assertSame($first->getData(true)['data']['id'], $retry->getData(true)['data']['id']);
+        $this->assertSame(1, DB::table('orders')->count());
+        $this->assertSame(1, DB::table('payments')->count());
+        Mail::assertSent(OrderPlacedMail::class, fn ($mail) => $mail->hasTo('existing@example.test'));
+        Mail::assertSent(OrderPlacedMail::class, 2); // one customer copy + one admin copy
+    }
+
     // ---------------------------------------------------------------
+
+    private function offerCashOnDelivery(): void
+    {
+        DB::table('store_payment_methods')->insert([
+            'store_id' => self::STORE_ID, 'method_code' => 'cash_on_delivery', 'category' => 'offline',
+            'display_name' => 'Cash on delivery', 'is_enabled' => true, 'is_configured' => true,
+            'available_currencies' => json_encode(['*']), 'configuration' => json_encode(['delivery_information' => 'Pay the courier.']),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+    }
 
     private function dashboard(string $action, array $payload)
     {
