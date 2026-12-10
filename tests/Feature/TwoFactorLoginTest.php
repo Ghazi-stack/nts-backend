@@ -182,6 +182,59 @@ class TwoFactorLoginTest extends TestCase
             ->assertStatus(401);
     }
 
+    public function test_staff_user_logs_in_with_the_authenticator_app_code(): void
+    {
+        $google2fa = new \PragmaRX\Google2FA\Google2FA();
+        $secret = $google2fa->generateSecretKey();
+        $this->staff->forceFill([
+            'two_factor_type' => 'authenticator',
+            'two_factor_secret' => encrypt($secret),
+            'two_factor_confirmed' => true,
+        ])->save();
+
+        $response = $this->postJson('/api/user/login', ['email' => 'staff@example.com', 'password' => 'secret123'])
+            ->assertOk()
+            ->assertJsonPath('two_factor_required', true)
+            ->assertJsonPath('two_factor_type', 'authenticator');
+
+        // No email for the authenticator app.
+        Mail::assertNotSent(TwoFactorOtpMail::class);
+
+        $this->postJson('/api/2fa/verify', [
+            'pending_token' => $response->json('pending_token'),
+            'code' => $google2fa->getCurrentOtp($secret),
+        ])
+            ->assertOk()
+            ->assertJsonPath('isOwner', false)
+            ->assertJsonPath('stores.0.id', 101);
+    }
+
+    public function test_a_server_error_does_not_end_the_pending_login(): void
+    {
+        $google2fa = new \PragmaRX\Google2FA\Google2FA();
+        $secret = $google2fa->generateSecretKey();
+        $this->staff->forceFill([
+            'two_factor_type' => 'authenticator',
+            'two_factor_secret' => encrypt($secret),
+            'two_factor_confirmed' => true,
+        ])->save();
+
+        $pendingToken = (string) $this->postJson('/api/user/login', ['email' => 'staff@example.com', 'password' => 'secret123'])
+            ->json('pending_token');
+
+        $failing = \Mockery::mock(\App\Services\Auth\DashboardLoginResponder::class);
+        $failing->shouldReceive('respond')->once()->andThrow(new \RuntimeException('temporary failure'));
+        $this->app->instance(\App\Services\Auth\DashboardLoginResponder::class, $failing);
+
+        $this->postJson('/api/2fa/verify', ['pending_token' => $pendingToken, 'code' => $google2fa->getCurrentOtp($secret)])
+            ->assertStatus(500);
+
+        // The retry still finds the pending login.
+        $this->app->forgetInstance(\App\Services\Auth\DashboardLoginResponder::class);
+        $this->postJson('/api/2fa/verify', ['pending_token' => $pendingToken, 'code' => $google2fa->getCurrentOtp($secret)])
+            ->assertOk();
+    }
+
     public function test_inactive_staff_user_is_still_denied_after_the_code(): void
     {
         StoreUserStatus::set($this->staff->id, self::STORE_ID, false);

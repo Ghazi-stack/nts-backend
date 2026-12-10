@@ -185,17 +185,24 @@ class TwoFactorController extends Controller
             ], 422);
         }
 
-        // ✅ Valid → pending token delete, real token do
-        $this->twoFactorService->clearPendingToken($request->pending_token);
-
         // Dashboard users (store owner = 1, staff = 3 to 6): the same
         // stores, permissions, token and response as POST /api/user/login.
         // Only the store owner was handled here before; staff fell through
         // to the customer response below and got a server error.
         if ((int) $user->userRole !== 2) {
-            return app(\App\Services\Auth\DashboardLoginResponder::class)
+            $response = app(\App\Services\Auth\DashboardLoginResponder::class)
                 ->respond($user, (string) $request->ip(), 'Two-factor authentication successful.');
+
+            // The pending login is used up only once the response is built:
+            // it was deleted first, so after a server error every retry
+            // answered "Session expired or invalid token".
+            $this->twoFactorService->clearPendingToken($request->pending_token);
+
+            return $response;
         }
+
+        // ✅ Valid → pending token delete, real token do
+        $this->twoFactorService->clearPendingToken($request->pending_token);
 
         // Token create + 24hr expiry (same as your existing login)
         $tokenResult = $user->createToken('customerToken');
