@@ -50,7 +50,7 @@ class GuestAccountMail extends StoreMailable
         })) {
             return $this;
         }
-        $storeName = $this->store?->name ?? 'Store';
+        $storeName = $this->store?->name ?? platform_name();
 
         return $this->setStoreSender($this->store)->subject('Create Your Account - ' . $storeName)
             ->view('emails.guest-account')

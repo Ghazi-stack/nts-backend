@@ -352,9 +352,9 @@
                                                 <th style="text-align: center;">
                                                     <a href="{{ $storePath }}" target="_blank">
                                                         @if($logoUrl)
-                                                        <img src="{{ $logoUrl }}" alt="{{ $store?->name ?? 'Store' }} Logo" width="300" height="150" style="display: block; margin: 0 auto; max-width: 300px; max-height: 150px; width: auto; height: auto;">
+                                                        <img src="{{ $logoUrl }}" alt="{{ $store?->name ?: platform_name() }} Logo" width="300" height="150" style="display: block; margin: 0 auto; max-width: 300px; max-height: 150px; width: auto; height: auto;">
                                                         @else
-                                                        <span>{{ $store?->name ?? 'Our Store' }}</span>
+                                                        <span>{{ $store?->name ?: platform_name() }}</span>
                                                         @endif
                                                     </a>
                                                 </th>
@@ -582,7 +582,7 @@
                                         <table class="store">
                                             <tr>
                                                 <th>
-                                                    <p><strong>{{ $store?->name ?? 'Our Store' }}</strong></p>
+                                                    <p><strong>{{ $store?->name ?: platform_name() }}</strong></p>
                                                     <p>
                                                         <a href="{{ $storePath }}" target="_blank">
                                                             {{ str_replace(['https://', 'http://'], '', $storePath) }}
@@ -624,7 +624,7 @@
                                                     <div>
                                                         <p style="text-align: center; color: #777; font-size: 12px;">
                                                             You're receiving this email because you have items in your cart at
-                                                            <a href="{{ $storePath }}">{{ $store?->name ?? 'Our Store' }}</a>.
+                                                            <a href="{{ $storePath }}">{{ $store?->name ?: platform_name() }}</a>.
                                                         </p>
                                                     </div>
                                                 </th>

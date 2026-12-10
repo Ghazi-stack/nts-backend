@@ -83,9 +83,9 @@
         <div class="logo">
             <a href="{{ $storePath }}" target="_blank">
                 @if($logoUrl)
-                <img src="{{ $logoUrl }}" alt="{{ $store?->name ?? 'Store' }} Logo">
+                <img src="{{ $logoUrl }}" alt="{{ $store?->name ?: platform_name() }} Logo">
                 @else
-                <span>{{ $store?->name ?? 'Our Store' }}</span>
+                <span>{{ $store?->name ?: platform_name() }}</span>
                 @endif
             </a>
         </div>
@@ -111,7 +111,7 @@
         <hr>
 
         <div class="footer">
-            <p><strong>{{ $store?->name ?? 'Our Store' }}</strong></p>
+            <p><strong>{{ $store?->name ?: platform_name() }}</strong></p>
             <p><a href="{{ $storePath }}">{{ str_replace(['https://', 'http://'], '', $storePath) }}</a></p>
         </div>
     </div>

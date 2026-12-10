@@ -79,7 +79,7 @@ class OrderStatusUpdatedMail extends StoreMailable
         $orderNumber = $this->order->order_number ?? '';
 
         return $this->setStoreSender($this->store)->subject(
-            'Order #' . $orderNumber . ' Status Updated to ' . $this->newStatus . ' - ' . ($this->store?->name ?? 'Store')
+            'Order #' . $orderNumber . ' Status Updated to ' . $this->newStatus . ' - ' . ($this->store?->name ?? platform_name())
         )
             ->view('emails.order-status-updated')
             ->with([

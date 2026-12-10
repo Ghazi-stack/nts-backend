@@ -42,7 +42,7 @@ class StoreAccessMail extends StoreMailable
                 : null;
         }
 
-        $this->storeName = $this->store?->name ?? 'Store';
+        $this->storeName = $this->store?->name ?? platform_name();
 
         // Do not query tenant logos until the correct tenant database
         // connection has been configured.

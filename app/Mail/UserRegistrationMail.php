@@ -55,7 +55,7 @@ class UserRegistrationMail extends StoreMailable
             })) {
             return $this;
         }
-        return $this->setStoreSender($this->store)->subject('Thanks for registering at ' . ($this->store?->name ?? 'Our Store'))
+        return $this->setStoreSender($this->store)->subject('Thanks for registering at ' . ($this->store?->name ?? platform_name()))
             ->view('emails.user_registration')
             ->with([
                 'user'      => $this->user,

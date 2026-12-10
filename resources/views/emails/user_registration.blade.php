@@ -352,9 +352,9 @@
                         <th style="text-align: center;">
                           <a href="{{ $storePath }}" target="_blank">
                             @if($logoUrl)
-                            <img src="{{ $logoUrl }}" alt="{{ $store?->name ?? 'Store' }} Logo" width="300" height="150" style="display: block; margin: 0 auto; max-width: 300px; max-height: 150px; width: auto; height: auto;">
+                            <img src="{{ $logoUrl }}" alt="{{ $store?->name ?: platform_name() }} Logo" width="300" height="150" style="display: block; margin: 0 auto; max-width: 300px; max-height: 150px; width: auto; height: auto;">
                             @else
-                            <span>{{ $store?->name ?? 'Our Store' }}</span>
+                            <span>{{ $store?->name ?: platform_name() }}</span>
                             @endif
                           </a>
                         </th>
@@ -416,12 +416,12 @@
                     <table>
                       <tr>
                         <th>
-                          <h1>Thanks for registering at {{ $store?->name ?? 'Our Store' }}</h1>
+                          <h1>Thanks for registering at {{ $store?->name ?: platform_name() }}</h1>
                           <br><br>
                           <p>
                             Hello {{ $user->name }},
                             <br />
-                            Thank you for creating your account at {{ $store?->name ?? 'Our Store' }}.
+                            Thank you for creating your account at {{ $store?->name ?: platform_name() }}.
                           </p>
                         </th>
 
@@ -588,7 +588,7 @@
                       <tr>
                         <th>
                           <p>
-                            <strong>{{ $store?->name ?? 'Our Store' }}</strong>
+                            <strong>{{ $store?->name ?: platform_name() }}</strong>
                           </p>
 
                           <p>

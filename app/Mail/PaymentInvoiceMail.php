@@ -42,7 +42,7 @@ class PaymentInvoiceMail extends StoreMailable
 
     public function build()
     {
-        $storeName = $this->store?->name ?? 'Store';
+        $storeName = $this->store?->name ?? platform_name();
 
         return $this->setStoreSender($this->store)->subject('Your Payment Invoice from ' . $storeName)
             ->view('emails.payment_invoice')

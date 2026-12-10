@@ -18,9 +18,9 @@
                         <td align="center" style="padding:8px 0 24px;">
                             <a href="{{ $storePath }}" target="_blank" style="text-decoration:none;color:#333333;">
                                 @if($logoUrl)
-                                    <img src="{{ $logoUrl }}" alt="{{ $store?->name ?? 'Store' }} logo" width="300" style="display:block;border:0;outline:none;text-decoration:none;width:auto;max-width:300px;max-height:150px;height:auto;margin:0 auto;">
+                                    <img src="{{ $logoUrl }}" alt="{{ $store?->name ?: platform_name() }} logo" width="300" style="display:block;border:0;outline:none;text-decoration:none;width:auto;max-width:300px;max-height:150px;height:auto;margin:0 auto;">
                                 @else
-                                    <span style="font-size:28px;font-weight:bold;color:#333333;">{{ $store?->name ?? 'Our Store' }}</span>
+                                    <span style="font-size:28px;font-weight:bold;color:#333333;">{{ $store?->name ?: platform_name() }}</span>
                                 @endif
                             </a>
                         </td>
@@ -96,7 +96,7 @@
                             <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;">
                                 <tr>
                                     <td valign="middle" style="font-size:12px;line-height:1.6;color:#444444;">
-                                        <strong style="font-size:13px;color:#333333;">{{ $store?->name ?? 'Our Store' }}</strong><br>
+                                        <strong style="font-size:13px;color:#333333;">{{ $store?->name ?: platform_name() }}</strong><br>
                                         <a href="{{ $storePath }}" target="_blank" style="font-size:10px;color:#888888;text-decoration:none;">{{ preg_replace('#^https?://#', '', $storePath) }}</a>
                                     </td>
                                     <td align="right" valign="middle" style="padding-left:12px;">

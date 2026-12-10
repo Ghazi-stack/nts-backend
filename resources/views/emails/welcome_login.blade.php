@@ -308,9 +308,9 @@
                                                 <th style="text-align: center;">
                                                     <a href="{{ $storePath }}" target="_blank">
                                                         @if($logoUrl)
-                                                        <img src="{{ $logoUrl }}" alt="{{ $store?->name ?? 'Store' }} Logo" width="300" height="150" style="display: block; margin: 0 auto; max-width: 300px; max-height: 150px; width: auto; height: auto;">
+                                                        <img src="{{ $logoUrl }}" alt="{{ $store?->name ?: platform_name() }} Logo" width="300" height="150" style="display: block; margin: 0 auto; max-width: 300px; max-height: 150px; width: auto; height: auto;">
                                                         @else
-                                                        <span>{{ $store?->name ?? 'Our Store' }}</span>
+                                                        <span>{{ $store?->name ?: platform_name() }}</span>
                                                         @endif
                                                     </a>
                                                 </th>
@@ -367,7 +367,7 @@
                                         <table>
                                             <tr>
                                                 <th>
-                                                    <h1>Welcome to {{ $store?->name ?? 'Our Store' }}!</h1>
+                                                    <h1>Welcome to {{ $store?->name ?: platform_name() }}!</h1>
 
                                                     <p>
                                                         Hello {{ $userName }},
@@ -528,7 +528,7 @@
                                         <table class="store">
                                             <tr>
                                                 <th>
-                                                    <p><strong>{{ $store?->name ?? 'Our Store' }}</strong></p>
+                                                    <p><strong>{{ $store?->name ?: platform_name() }}</strong></p>
                                                     <p><a href="{{ $storePath }}" target="_blank">{{ str_replace(['https://', 'http://'], '', $storePath) }}</a></p>
                                                 </th>
                                                 <th class="expander"></th>

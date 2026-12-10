@@ -246,15 +246,18 @@ class TwoFactorLoginTest extends TestCase
 
         // The store open in the dashboard.
         $this->assertSame('NTS', $this->authenticatorIssuer($this->staff, 'store-abc123def456'));
-        // No header: the user's own store, else their first store.
-        $this->assertSame('NTS', $this->authenticatorIssuer($this->staff, null));
+        // No header: the platform name, never a guessed store.
+        $this->assertSame('XLCommerce', $this->authenticatorIssuer($this->staff, null));
         // A store the user does not belong to is never used.
-        $this->assertSame('NTS', $this->authenticatorIssuer($this->staff, 'store-other0000001'));
+        $this->assertSame('XLCommerce', $this->authenticatorIssuer($this->staff, 'store-other0000001'));
         // The owner sees the store open in the dashboard.
         $this->assertSame('Other Shop', $this->authenticatorIssuer($this->owner, 'store-other0000001'));
-        // No store at all: APP_NAME.
+        // No store at all: the platform name, never APP_NAME ("Laravel").
         config(['app.name' => 'Laravel']);
-        $this->assertSame('Laravel', $this->authenticatorIssuer(CentralUser::on('central')->where('email', 'nostore@example.com')->first(), null));
+        $this->assertSame('XLCommerce', $this->authenticatorIssuer(CentralUser::on('central')->where('email', 'nostore@example.com')->first(), null));
+        // PLATFORM_NAME changes it.
+        config(['app.platform_name' => 'My Platform']);
+        $this->assertSame('My Platform', $this->authenticatorIssuer($this->staff, null));
     }
 
     public function test_inactive_staff_user_is_still_denied_after_the_code(): void
@@ -269,7 +272,8 @@ class TwoFactorLoginTest extends TestCase
 
     public function test_code_email_is_sent_as_the_store(): void
     {
-        $this->login('staff@example.com');
+        $this->postJson('/api/user/login', ['email' => 'staff@example.com', 'password' => 'secret123'], ['X-Store-Hash' => 'store-abc123def456'])
+            ->assertOk();
 
         Mail::assertSent(TwoFactorOtpMail::class, function (TwoFactorOtpMail $mail) {
             $mail->build();
@@ -277,6 +281,19 @@ class TwoFactorLoginTest extends TestCase
             return $mail->hasTo('staff@example.com')
                 && $mail->from === [['name' => 'NTS', 'address' => 'no-reply@example.com']]
                 && $mail->store?->name === 'NTS';
+        });
+    }
+
+    public function test_login_without_a_store_sends_the_code_as_the_platform(): void
+    {
+        $this->login('staff@example.com');
+
+        Mail::assertSent(TwoFactorOtpMail::class, function (TwoFactorOtpMail $mail) {
+            $mail->build();
+
+            return $mail->hasTo('staff@example.com')
+                && $mail->from === [['name' => 'XLCommerce', 'address' => 'no-reply@example.com']]
+                && $mail->store === null;
         });
     }
 
@@ -308,15 +325,16 @@ class TwoFactorLoginTest extends TestCase
         $this->postJson('/api/user/login', ['email' => 'owner@example.com', 'password' => 'secret123', 'storeHash' => 'store-abc123def456'])->assertOk();
         $this->assertSame(['NTS'], $this->sentStoreNames('owner@example.com'));
 
-        // No store in the request: the user's first store.
+        // No store in the request: the platform, never the first store
+        // ("Qist Bazar") of a user with several stores.
         Mail::fake();
         $this->postJson('/api/user/login', ['email' => 'owner@example.com', 'password' => 'secret123'])->assertOk();
-        $this->assertSame(['Qist Bazar'], $this->sentStoreNames('owner@example.com'));
+        $this->assertSame(['XLCommerce'], $this->sentStoreNames('owner@example.com'));
 
         // A store the user does not belong to is never used.
         Mail::fake();
         $this->postJson('/api/user/login', ['email' => 'owner@example.com', 'password' => 'secret123'], ['X-Store-Hash' => 'store-notmine00001'])->assertOk();
-        $this->assertSame(['Qist Bazar'], $this->sentStoreNames('owner@example.com'));
+        $this->assertSame(['XLCommerce'], $this->sentStoreNames('owner@example.com'));
     }
 
     public function test_code_email_uses_the_store_header_and_footer(): void
@@ -335,11 +353,21 @@ class TwoFactorLoginTest extends TestCase
         $mail = new TwoFactorOtpMail('482913', 'Grace', 101);
         $this->assertSame('NTS', $mail->store?->name);
 
-        // Without a store: the default sender, and no store link.
+        // Without a store: sent and branded as the platform (XLCommerce),
+        // never MAIL_FROM_NAME; the footer links to the dashboard.
+        config(['app.dashboard_url' => 'https://dashboard.example.com/']);
         $mail = new TwoFactorOtpMail('482913', 'Grace');
         $mail->build();
-        $this->assertSame([['name' => 'Server Blink', 'address' => 'no-reply@example.com']], $mail->from);
-        $this->assertStringContainsString('482913 is your verification code.', $mail->render());
+        $this->assertSame([['name' => 'XLCommerce', 'address' => 'no-reply@example.com']], $mail->from);
+        $html = $mail->render();
+        $this->assertStringContainsString('482913 is your verification code.', $html);
+        $this->assertStringContainsString('<span>XLCommerce</span>', $html);
+        $this->assertStringContainsString('<strong>XLCommerce</strong>', $html);
+        $this->assertStringContainsString('href="https://dashboard.example.com"', $html);
+        $this->assertStringContainsString('Go to dashboard', $html);
+        $this->assertStringNotContainsString('Go shopping', $html);
+        $this->assertStringNotContainsString('Our Store', $html);
+        $this->assertSame('Your Login Verification Code - XLCommerce', $mail->envelope()->subject);
     }
 
     /**

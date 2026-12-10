@@ -51,7 +51,7 @@ class MagicLinkMail extends StoreMailable
             return $this;
         }
         return $this->setStoreSender($this->store)
-            ->subject('Your sign-in link for ' . ($this->store?->name ?? 'Our Store'))
+            ->subject('Your sign-in link for ' . ($this->store?->name ?? platform_name()))
             ->view('emails.magic_link')
             ->with([
                 'user' => $this->user,

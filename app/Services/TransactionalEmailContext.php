@@ -76,7 +76,7 @@ class TransactionalEmailContext
     public static function store($store, ?string $logoUrl = null): array
     {
         $url = rtrim((string) ($store->base_url ?? ''), '/');
-        $name = (string) ($store->name ?? 'Our Store');
+        $name = (string) (($store->name ?? '') ?: platform_name());
 
         return [
             // "{{store}}" in legacy templates prints the store name.

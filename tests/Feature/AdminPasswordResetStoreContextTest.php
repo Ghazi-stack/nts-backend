@@ -540,7 +540,8 @@ class AdminPasswordResetStoreContextTest extends TestCase
 
         $this->forgot($this->noStore, null)->assertOk();
         $this->assertNull($this->onlyForgotMail()->store);
-        $this->assertSame('Our Store', $this->onlyForgotMail()->storeName);
+        // Without a store the platform name (XLCommerce), as in every email.
+        $this->assertSame('XLCommerce', $this->onlyForgotMail()->storeName);
         $this->reset($this->noStore, $this->tokenFrom($this->onlyForgotMail()), null)->assertOk();
 
         $this->assertTrue(Hash::check('new-password-1', $this->noStore->fresh()->password));

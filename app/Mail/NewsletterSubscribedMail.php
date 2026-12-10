@@ -42,8 +42,8 @@ class NewsletterSubscribedMail extends StoreMailable
     public function build()
     {
         $subject = $this->isAdmin
-            ? 'New Newsletter Subscription - ' . ($this->store?->name ?? 'Store')
-            : 'Thank You For Subscribing to ' . ($this->store?->name ?? 'Our Store');
+            ? 'New Newsletter Subscription - ' . ($this->store?->name ?? platform_name())
+            : 'Thank You For Subscribing to ' . ($this->store?->name ?? platform_name());
 
         return $this->setStoreSender($this->store)->subject($subject)
             ->view('emails.newsletter-subscribed')

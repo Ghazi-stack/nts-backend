@@ -204,14 +204,15 @@ class TwoFactorService
     }
 
     /**
-     * The store the verification email is sent as (sender name, logo,
-     * footer). Login has no store selected, so it is the user's first own
-     * store, else the first store they are an active member of. Null when
-     * the user has no store: the email then uses the default sender.
+     * The store the verification email is sent as (sender name, header,
+     * footer): the store the login is for ($storeHash), when the user owns
+     * it or is an active member of it. Null when the login names no store
+     * (or one the user does not belong to): the email is then sent as the
+     * platform (config app.platform_name, "XLCommerce"), as BigCommerce
+     * sends its login codes as "BigCommerce". A user with several stores
+     * never gets the code under another store's name.
      *
      * $legacyStoreId (optional) picks a specific store by its legacy ID.
-     * $storeHash (optional) is the store the login is for; used only when
-     * the user owns it or is an active member of it.
      */
     private function emailStore(CentralUser $user, ?int $legacyStoreId = null, ?string $storeHash = null): ?Store
     {
@@ -233,13 +234,17 @@ class TwoFactorService
     }
 
     /**
-     * The user's store: the one of $storeHash (the store open in the
-     * dashboard) when the user owns it or is an active member of it, else
-     * the user's first own store, else the first store they are an active
-     * member of. Null when the user has no store.
+     * The store of $storeHash (the store the login is for, or the store open
+     * in the dashboard) when the user owns it or is an active member of it.
+     * Null when no store is named or the user does not belong to it; the
+     * caller then uses the platform name.
      */
     private function userStore(CentralUser $user, ?string $storeHash = null): ?Store
     {
+        if ($storeHash === null || trim($storeHash) === '') {
+            return null;
+        }
+
         $central = DB::connection('central');
 
         $ownedIds = $central->table('stores')
@@ -262,21 +267,18 @@ class TwoFactorService
             ->sort()
             ->values();
 
-        if ($storeHash !== null && $storeHash !== '') {
-            $store = Store::on('central')->where('store_hash', $storeHash)->first();
-            if ($store && ($ownedIds->contains((int) $store->id) || $memberIds->contains((int) $store->id))) {
-                return $store;
-            }
+        $store = Store::on('central')->where('store_hash', trim($storeHash))->first();
+        if ($store && ($ownedIds->contains((int) $store->id) || $memberIds->contains((int) $store->id))) {
+            return $store;
         }
 
-        $storeId = $ownedIds->first() ?? $memberIds->first();
-
-        return $storeId ? Store::on('central')->find($storeId) : null;
+        return null;
     }
 
     /**
      * The name shown for this account in the authenticator app
-     * ("NTS : user@example.com"): the store name, else APP_NAME.
+     * ("New Town Spares : user@example.com"): the store the setup is done
+     * from, else the platform name (XLCommerce).
      * A colon separates issuer and account, so it is removed from the name.
      */
     private function authenticatorIssuer(CentralUser $user, ?string $storeHash): string
@@ -290,7 +292,11 @@ class TwoFactorService
 
         $name = trim(str_replace(':', ' ', $name));
 
-        return $name !== '' ? $name : (string) config('app.name');
+        if ($name === '') {
+            $name = trim(str_replace(':', ' ', platform_name()));
+        }
+
+        return $name !== '' ? $name : 'XLCommerce';
     }
 
     public function verifyEmailOtp(

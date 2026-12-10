@@ -288,9 +288,9 @@
                         <th style="text-align: center;">
                           <a href="{{ $storePath }}" target="_blank">
                             @if($logoUrl)
-                            <img src="{{ $logoUrl }}" alt="{{ $store?->name ?? 'Store' }} Logo" width="300" height="150" style="display: block; margin: 0 auto; max-width: 300px; max-height: 150px; width: auto; height: auto;">
+                            <img src="{{ $logoUrl }}" alt="{{ $store?->name ?: platform_name() }} Logo" width="300" height="150" style="display: block; margin: 0 auto; max-width: 300px; max-height: 150px; width: auto; height: auto;">
                             @else
-                            <span>{{ $store?->name ?? 'Our Store' }}</span>
+                            <span>{{ $brandName }}</span>
                             @endif
                           </a>
                         </th>
@@ -428,7 +428,7 @@
                     <table class="store">
                       <tr>
                         <th>
-                          <p><strong>{{ $store?->name ?? 'Our Store' }}</strong></p>
+                          <p><strong>{{ $brandName }}</strong></p>
                           <p><a href="{{ $storePath }}" target="_blank">{{ str_replace(['https://', 'http://'], '', $storePath) }}</a></p>
                         </th>
                         <th class="expander"></th>
@@ -440,7 +440,7 @@
                     <table class="store-button">
                       <tr>
                         <th>
-                          <a href="{{ $storePath }}"><strong>Go shopping</strong></a>
+                          <a href="{{ $storePath }}"><strong>{{ $isPlatform ? 'Go to dashboard' : 'Go shopping' }}</strong></a>
                         </th>
                         <th class="expander"></th>
                       </tr>

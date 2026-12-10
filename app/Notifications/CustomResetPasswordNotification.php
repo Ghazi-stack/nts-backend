@@ -79,7 +79,7 @@ class CustomResetPasswordNotification extends Notification
         return (new MailMessage)
             ->from(
                 config('mail.from.address'),
-                $store->name ?: config('mail.from.name')
+                $store->name ?: platform_name()
             )
             ->subject('Change your password for ' . $store->name)
             ->view('emails.reset_password', [

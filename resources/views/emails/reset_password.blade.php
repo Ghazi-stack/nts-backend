@@ -282,9 +282,9 @@
                         <th style="text-align: center;">
                           <a href="{{ $storePath }}" target="_blank">
                             @if($logoUrl)
-                            <img src="{{ $logoUrl }}" alt="{{ $store?->name ?? 'Store' }} Logo" width="300" height="150" style="display: block; margin: 0 auto; max-width: 300px; max-height: 150px; width: auto; height: auto;">
+                            <img src="{{ $logoUrl }}" alt="{{ $store?->name ?: platform_name() }} Logo" width="300" height="150" style="display: block; margin: 0 auto; max-width: 300px; max-height: 150px; width: auto; height: auto;">
                             @else
-                            <span>{{ $store?->name ?? 'Our Store' }}</span>
+                            <span>{{ $store?->name ?: platform_name() }}</span>
                             @endif
                           </a>
                         </th>
@@ -341,11 +341,11 @@
                     <table>
                       <tr>
                         <th>
-                          <h1>Change your password for {{ $store?->name ?? 'Our Store' }}</h1>
+                          <h1>Change your password for {{ $store?->name ?: platform_name() }}</h1>
 <br>
 <br>
                           <p>
-                            To change your customer account password at {{ $store?->name ?? 'Our Store' }} please click this link or copy and paste it into your browser:
+                            To change your customer account password at {{ $store?->name ?: platform_name() }} please click this link or copy and paste it into your browser:
                             <br />
                             <br />
                             <a href="{{ $resetUrl }}" target="_blank">{{ $resetUrl }}</a>
@@ -410,7 +410,7 @@
                     <table class="store">
                       <tr>
                         <th>
-                          <p><strong>{{ $store?->name ?? 'Our Store' }}</strong></p>
+                          <p><strong>{{ $store?->name ?: platform_name() }}</strong></p>
                           <p><a href="{{ $storePath }}" target="_blank">{{ str_replace(['https://', 'http://'], '', $storePath) }}</a></p>
                         </th>
                         <th class="expander"></th>

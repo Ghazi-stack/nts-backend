@@ -61,6 +61,11 @@ return [
     'frontend_url' => env('FRONTEND_URL'),
     'dashboard_url' => env('DASHBOARD_URL', 'https://xlcommerce.wexldigital.com'),
 
+    // The platform's own name (as BigCommerce emails say "BigCommerce"):
+    // dashboard emails that belong to no store, such as the login code when
+    // the login names no store, are sent and branded with it.
+    'platform_name' => env('PLATFORM_NAME', 'XLCommerce'),
+
     'asset_url' => env('ASSET_URL'),
 
     /*

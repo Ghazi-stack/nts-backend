@@ -12,7 +12,7 @@ abstract class StoreMailable extends Mailable
     {
         return $this->from(
             config('mail.from.address'),
-            $store?->name ?: config('mail.from.name')
+            $store?->name ?: platform_name()
         );
     }
 
@@ -68,7 +68,7 @@ abstract class StoreMailable extends Mailable
 
         $this->from(
             $fromEmail !== '' ? $fromEmail : config('mail.from.address'),
-            $fromName !== '' ? $fromName : ($store?->name ?: config('mail.from.name'))
+            $fromName !== '' ? $fromName : ($store?->name ?: platform_name())
         );
 
         if ($rendered['subject'] !== '') {

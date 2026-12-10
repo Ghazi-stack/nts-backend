@@ -57,7 +57,7 @@ class TransactionalTemplatedMail extends StoreMailable
 
         $fromName = $providedFromName !== ''
             ? $providedFromName
-            : ($store?->name ?: config('mail.from.name'));
+            : ($store?->name ?: platform_name());
 
         $mail = $this->subject($this->subjectLine)
             ->html($this->htmlBody);

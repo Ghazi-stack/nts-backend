@@ -12,10 +12,13 @@ use Illuminate\Queue\SerializesModels;
 /**
  * Two-factor login code (Dashboard > two-factor authentication, email type).
  *
- * Sent as the user's store (sender name = store name, e.g. "NTS"), with the
+ * With a store (the store the login is for): sent as that store, with the
  * same design as the other store emails: the store logo (or name) in the
- * header, and the store name, URL and "Go shopping" in the footer. Without
- * a store the default sender (MAIL_FROM_NAME) is used.
+ * header, and the store name, URL and "Go shopping" in the footer.
+ *
+ * Without a store: sent and branded as the platform (config
+ * app.platform_name, "XLCommerce"), as BigCommerce sends its login codes as
+ * "BigCommerce"; the footer links to the dashboard.
  */
 class TwoFactorOtpMail extends StoreMailable
 {
@@ -23,6 +26,8 @@ class TwoFactorOtpMail extends StoreMailable
 
     public ?string $logoUrl = null;
     public string $storePath = '#';
+    public string $brandName;
+    public bool $isPlatform;
 
     public ?Store $store = null;
 
@@ -39,6 +44,20 @@ class TwoFactorOtpMail extends StoreMailable
             $store = Store::on('central')->where('legacy_store_id', $store)->first();
         }
         $this->store = $store;
+
+        $storeName = trim((string) ($store?->name ?? ''));
+        $this->isPlatform = $storeName === '';
+        $this->brandName = $this->isPlatform ? self::platformName() : $storeName;
+
+        if ($this->isPlatform) {
+            // Platform email: the footer links to the dashboard.
+            $dashboardUrl = rtrim(trim((string) config('app.dashboard_url', '')), '/');
+            if ($dashboardUrl !== '') {
+                $this->storePath = preg_match('#^https?://#i', $dashboardUrl) ? $dashboardUrl : 'https://' . $dashboardUrl;
+            }
+
+            return;
+        }
 
         $storeUrl = $this->storeUrl($store);
         if ($storeUrl !== null) {
@@ -58,14 +77,15 @@ class TwoFactorOtpMail extends StoreMailable
         }
     }
 
+    public static function platformName(): string
+    {
+        return platform_name();
+    }
+
     public function envelope(): Envelope
     {
-        $storeName = $this->store?->name;
-
         return new Envelope(
-            subject: $storeName
-                ? 'Your Login Verification Code - ' . $storeName
-                : 'Your Login Verification Code'
+            subject: 'Your Login Verification Code - ' . $this->brandName
         );
     }
 
@@ -74,18 +94,24 @@ class TwoFactorOtpMail extends StoreMailable
         return new Content(
             view: 'emails.two-factor-otp',
             with: [
-                'otp'       => $this->otp,
-                'userName'  => $this->userName,
-                'userEmail' => $this->userEmail,
-                'store'     => $this->store,
-                'logoUrl'   => $this->logoUrl,
-                'storePath' => $this->storePath,
+                'otp'        => $this->otp,
+                'userName'   => $this->userName,
+                'userEmail'  => $this->userEmail,
+                'store'      => $this->store,
+                'logoUrl'    => $this->logoUrl,
+                'storePath'  => $this->storePath,
+                'brandName'  => $this->brandName,
+                'isPlatform' => $this->isPlatform,
             ]
         );
     }
 
     public function build()
     {
+        if ($this->isPlatform) {
+            return $this->from(config('mail.from.address'), $this->brandName);
+        }
+
         return $this->setStoreSender($this->store);
     }
 }

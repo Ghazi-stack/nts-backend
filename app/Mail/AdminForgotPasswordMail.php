@@ -47,7 +47,7 @@ class AdminForgotPasswordMail extends StoreMailable
 
         // Same fallback as the other store emails (never the framework's
         // APP_NAME, which showed "Laravel" in unbranded emails).
-        $this->storeName = $this->store?->name ?: 'Our Store';
+        $this->storeName = $this->store?->name ?: platform_name();
 
         $this->logoUrl = $this->resolveLogoUrl($this->store);
 

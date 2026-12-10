@@ -72,7 +72,7 @@ class OrderPlacedMail extends StoreMailable
         }
         $orderNumber = is_array($this->order) ? ($this->order['orderNumber'] ?? $this->order['order_number'] ?? '') : ($this->order->order_number ?? '');
 
-        return $this->setStoreSender($this->store)->subject('Your ' . ($this->store?->name ?? 'Store') . ' Order Confirmation (' . $orderNumber . ')')
+        return $this->setStoreSender($this->store)->subject('Your ' . ($this->store?->name ?? platform_name()) . ' Order Confirmation (' . $orderNumber . ')')
             ->view('emails.order_placed')
             ->with([
                 'order'     => $this->order,

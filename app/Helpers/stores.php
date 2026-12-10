@@ -86,3 +86,18 @@ if (!function_exists('store_frontend_url')) {
         return preg_match('#^https?://#i', $url) ? $url : 'https://' . $url;
     }
 }
+
+if (!function_exists('platform_name')) {
+    /**
+     * The platform's own name (config app.platform_name, "XLCommerce"):
+     * the default in every email when the store's name (or logo) is not
+     * found, as BigCommerce emails say "BigCommerce". Never APP_NAME
+     * ("Laravel") or MAIL_FROM_NAME.
+     */
+    function platform_name(): string
+    {
+        $name = trim((string) config('app.platform_name', 'XLCommerce'));
+
+        return $name !== '' ? $name : 'XLCommerce';
+    }
+}

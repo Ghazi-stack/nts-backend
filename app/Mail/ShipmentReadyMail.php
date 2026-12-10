@@ -39,7 +39,7 @@ class ShipmentReadyMail extends StoreMailable
 
     public function build()
     {
-        $storeName = $this->store?->name ?? 'Store';
+        $storeName = $this->store?->name ?? platform_name();
 
         return $this->setStoreSender($this->store)->subject('Your ' . $storeName . ' Order is Ready to Ship')
             ->view('emails.shipment-ready')
