@@ -28,12 +28,35 @@ class ReturnRequestResource extends JsonResource
             'createdAt'    => $this->created_at?->format('Y-m-d H:i:s'),
             'createdAtFormatted' => \App\Support\StoreFormat::dateTime($this->created_at, $this->store_id ?? null),
 
+            // Currency the order was charged in (transactional currency).
+            // order_items.price is stored in this currency.
+            'currencyCode'   => $this->order?->currency_code,
+            'currencySymbol' => $this->order?->currency_symbol,
+            'exchangeRate'   => $this->order?->exchange_rate,
+
+            // `price` stays the catalog price (default currency). The order
+            // line values (transactional currency) are added next to it.
             'product' => $this->order
                 ? $this->order->items
                 ->filter(fn($item) => $item->product !== null)
-                ->map(fn($item) => new ProductResource($item->product))
+                ->map(fn($item) => $this->withOrderLine((new ProductResource($item->product))->resolve($request), $item))
                 ->values()
                 : [],
         ];
+    }
+
+    private function withOrderLine(array $product, $item): array
+    {
+        $orderPrice = $item->price !== null ? (float) $item->price : null;
+        $quantity = (int) $item->quantity;
+
+        $product['orderItemId']    = $item->id;
+        $product['orderPrice']     = $orderPrice;
+        $product['orderQuantity']  = $quantity;
+        $product['orderLineTotal'] = $orderPrice !== null ? round($orderPrice * $quantity, 6) : null;
+        $product['currencyCode']   = $this->order?->currency_code;
+        $product['currencySymbol'] = $this->order?->currency_symbol;
+
+        return $product;
     }
 }

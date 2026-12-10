@@ -654,6 +654,42 @@ class CurrencyModuleTest extends TestCase
             ->assertJsonPath('data.displayTotalAmount', 200);
     }
 
+    public function test_return_request_shows_order_price_in_transactional_currency(): void
+    {
+        $productId = $this->productsTable();   // catalog price 100 (default GBP)
+        $product = \App\Models\Product::find($productId);
+        // Only the products table exists here: preset ProductResource relations.
+        foreach (['categories', 'images', 'reviews', 'faq', 'custom_fields', 'bulk_pricing_tiers'] as $many) {
+            $product->setRelation($many, collect());
+        }
+        foreach (['brand', 'content', 'seo', 'identifiers'] as $one) {
+            $product->setRelation($one, null);
+        }
+
+        $order = new \App\Models\Order(['currency_code' => 'PKR', 'currency_symbol' => 'Rs', 'exchange_rate' => 364.874523]);
+        $item = new \App\Models\OrderItem(['product_id' => $productId, 'quantity' => 2, 'price' => 36487.45]);
+        $item->id = 7;
+        $item->setRelation('product', $product);
+        $order->setRelation('items', collect([$item]));
+        $order->setRelation('customer', null);
+
+        $returnRequest = new \App\Models\ReturnRequest(['status' => 'Pending']);
+        $returnRequest->setRelation('order', $order);
+        $returnRequest->setRelation('user', null);
+
+        $data = (new \App\Http\Resources\ReturnRequestResource($returnRequest))->resolve(request());
+        $line = $data['product'][0];
+
+        $this->assertSame('PKR', $data['currencyCode']);
+        $this->assertSame('Rs', $data['currencySymbol']);
+        $this->assertSame(36487.45, $line['orderPrice']);
+        $this->assertSame(2, $line['orderQuantity']);
+        $this->assertSame(72974.9, $line['orderLineTotal']);
+        $this->assertSame('PKR', $line['currencyCode']);
+        $this->assertSame(7, $line['orderItemId']);
+        $this->assertEquals(100, $line['price']);              // catalog price unchanged
+    }
+
     // ----------------------------------------------------------- storefront
 
     public function test_storefront_lists_only_enabled_currencies(): void

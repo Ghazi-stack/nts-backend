@@ -498,6 +498,21 @@ Currency default: when `currency` is omitted, rates are quoted in the store's **
 - The order saves `currency_code`, `currency_symbol` and `exchange_rate` for the **charged** currency, and `display_currency_code`, `display_currency_symbol` and `display_exchange_rate` for the **selected** currency.
 - Order resources return the new keys `displayCurrencyCode`, `displayCurrencySymbol` and `displayExchangeRate`. Older orders fall back to the charged currency.
 
+### C.7b Return requests (dashboard `GET /api/dashboard/orders/admin-return-requests`, storefront `/return-order` and `/customer-return-requests`)
+
+The existing keys are unchanged: `product[].price` is still the catalog price in the default currency. New keys carry the order's **transactional** (charged) currency:
+
+| Key | Example | Meaning |
+|---|---|---|
+| `currencyCode` / `currencySymbol` / `exchangeRate` | `"PKR"` / `"Rs"` / `"364.874523"` | Currency the order was charged in |
+| `product[].orderPrice` | `36487.45` | Unit price paid, in `currencyCode` |
+| `product[].orderQuantity` | `2` | Quantity ordered |
+| `product[].orderLineTotal` | `72974.9` | `orderPrice × orderQuantity` |
+| `product[].orderItemId` | `7` | Order line id |
+| `product[].currencyCode` / `currencySymbol` | `"PKR"` / `"Rs"` | Same as the top-level keys |
+
+On the return detail screen, show `currencySymbol` + `orderPrice` instead of `price`.
+
 ### C.8 Cart
 
 The cart has no currency of its own. Cart rows store product and quantity only, and prices are read live from the catalog in the default currency.
