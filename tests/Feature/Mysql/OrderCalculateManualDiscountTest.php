@@ -739,6 +739,77 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
     // ------------------------------------------------------------ helpers
 
     /** POST order-calculate; $token is sent as a Bearer token (central or tenant). */
+    /**
+     * The dashboard sends the shipping selection in camelCase (methodId,
+     * serviceType, destination.countryCode / postalCode), as order-calculate
+     * accepts it. Both order endpoints must quote the same rate and accept
+     * the calculated amount; a wrong amount is still refused.
+     */
+    public function test_dashboard_orders_charge_the_order_calculate_amount_with_camel_case_shipping_keys(): void
+    {
+        // Ship by weight: default 5.00 + range (0 up to 10) 2.00 + fixed
+        // method handling fee 1.50 = 8.50 USD.
+        $zone = (int) DB::table('shipping_methods')->where('id', self::FLAT)->value('shipping_zone_id');
+        DB::table('shipping_zones')->where('id', $zone)->update(['handling_fee_type' => 'per_method']);
+        DB::table('shipping_methods')->insert($this->method(46, $zone, 'flat_rate_weight', 'Freight', [
+            'charge_shipping_by' => 'by_weight', 'default_shipping_cost' => 5.00,
+            'ranges' => json_encode([['from' => 0, 'up_to' => 10, 'cost' => 2.00]]),
+            'handling_fee_amount' => 1.50, 'handling_fee_amount_type' => 'fixed',
+        ]));
+        $this->shopperToken(); // the customer's account
+        // Placed orders are numbered from the store settings.
+        DB::table('store_settings')->insert([
+            'store_id' => self::STORE_ID, 'miscellaneous' => json_encode(['startingOrderNumber' => '1001']),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $token = $this->staffToken();
+        $shipping = [
+            'methodId' => 46, 'serviceType' => 'flat_rate_weight',
+            'destination' => ['countryCode' => 'US', 'state' => 'CA', 'city' => 'Los Angeles', 'postalCode' => '90001'],
+        ];
+        $order = $shipping + [
+            'isMultiAddress' => false,
+            'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '0.900000'],
+            'coupon' => null,
+            'products' => [['product_id' => self::LAMP, 'quantity' => 1]],
+        ];
+        $billing = [
+            'firstName' => 'Ada', 'lastName' => 'Lovelace', 'email' => 'ada@example.test',
+            'addressLine1' => '1 Main Street', 'city' => 'Los Angeles', 'state' => 'CA', 'zip' => '90001', 'country' => 'US',
+        ];
+
+        foreach (['existing-customer', 'new-customer'] as $endpoint) {
+            $calculated = $this->dashboard('POST', '/api/dashboard/orders/order-calculate', $order + ['manualDiscount' => 10], $token);
+            $this->assertSame(200, $calculated->status(), $calculated->getContent());
+            // EUR: 68.05 + shipping 7.65 (8.50 USD, handling once) - manual 10.00 (order currency).
+            $this->assertEquals(7.65, $calculated->json('data.shippingCost'), $endpoint);
+            $this->assertSame(6570, $calculated->json('data.amount'), $endpoint);
+
+            $body = $order + [
+                'sessionToken' => $calculated->json('data.sessionToken'),
+                'paymentMethod' => ['method' => 'manual_payment', 'emailInvoice' => false],
+                'billingInformation' => $billing,
+            ] + ($endpoint === 'existing-customer'
+                ? ['customerId' => $this->customerId]
+                : ['email' => 'grace@example.test', 'password' => 'secret123', 'password_confirmation' => 'secret123',
+                    'firstName' => 'Grace', 'lastName' => 'Hopper']);
+
+            // A wrong amount is still refused (the server recalculates).
+            $wrong = $this->dashboard('POST', "/api/dashboard/orders/{$endpoint}", $body + ['amount' => 6570 - 765], $token);
+            $this->assertSame(422, $wrong->status(), $wrong->getContent());
+            $this->assertSame('Amount mismatch. Order cannot be placed.', $wrong->json('message'));
+            $this->assertSame(6570, $wrong->json('calculated'), $endpoint);
+
+            $placed = $this->dashboard('POST', "/api/dashboard/orders/{$endpoint}", $body + ['amount' => 6570], $token);
+            $this->assertSame(200, $placed->status(), $placed->getContent());
+            $row = DB::table('orders')->where('is_draft', 0)->orderByDesc('id')->first();
+            $this->assertEquals(65.70, (float) $row->total_amount, $endpoint);
+            $this->assertEquals(7.65, (float) $row->shipping_cost, $endpoint);
+            $this->assertEquals(10.00, (float) $row->manual_discount, $endpoint);
+            $this->assertSame('EUR', $row->currency_code);
+        }
+    }
+
     private function calculate(array $extra = [], ?string $token = null)
     {
         // Each call authenticates afresh, as separate HTTP requests do.

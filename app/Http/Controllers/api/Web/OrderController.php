@@ -10299,12 +10299,16 @@ class OrderController extends Controller
                 'selectedCurrency.exchangeRate' => 'nullable|numeric',
 
                 'method_id'    => 'nullable|integer',
+                'methodId'     => 'nullable|integer|min:1',
                 'service_type' => 'nullable|string',
+                'serviceType'  => 'nullable|string|max:255',
                 'destination'  => 'nullable|array',
                 'destination.country_code' => 'nullable|string|size:2',
+                'destination.countryCode'  => 'nullable|string|size:2',
                 'destination.state'        => 'nullable|string',
                 'destination.city'         => 'nullable|string',
                 'destination.postal_code'  => 'nullable|string',
+                'destination.postalCode'   => 'nullable|string|max:50',
 
                 'billingAddress' => 'nullable|array',
                 'billingAddress.firstName'    => 'nullable|string',
@@ -10361,6 +10365,17 @@ class OrderController extends Controller
                 'shippingMethod.cost'     => 'nullable',
                 'shippingMethod.data'     => 'nullable',
             ]);
+
+            // Same shipping inputs as order-calculate: methodId / serviceType
+            // and a camelCase destination (countryCode, postalCode) are
+            // accepted next to the snake_case keys and normalized, so the
+            // order quotes the same server rate the calculation did (without
+            // this a camelCase request was quoted with no shipping).
+            $validated['method_id'] = $validated['method_id'] ?? $validated['methodId'] ?? null;
+            $validated['service_type'] = $validated['service_type'] ?? $validated['serviceType'] ?? null;
+            if (isset($validated['destination']) && is_array($validated['destination'])) {
+                $validated['destination'] = \App\Support\CheckoutDestination::normalize($validated['destination']);
+            }
 
             $isDraft = (bool) ($validated['isDraft'] ?? false);
             $rawMethod = strtolower((string) ($validated['paymentMethod']['method'] ?? ''));
@@ -13494,12 +13509,16 @@ class OrderController extends Controller
                 'selectedCurrency.exchangeRate' => 'nullable|numeric',
 
                 'method_id'    => 'nullable|integer',
+                'methodId'     => 'nullable|integer|min:1',
                 'service_type' => 'nullable|string',
+                'serviceType'  => 'nullable|string|max:255',
                 'destination'  => 'nullable|array',
                 'destination.country_code' => 'nullable|string|size:2',
+                'destination.countryCode'  => 'nullable|string|size:2',
                 'destination.state'        => 'nullable|string',
                 'destination.city'         => 'nullable|string',
                 'destination.postal_code'  => 'nullable|string',
+                'destination.postalCode'   => 'nullable|string|max:50',
 
                 'coupon'       => 'nullable|array',
                 'coupon.id'    => 'required_with:coupon|integer',
@@ -13565,6 +13584,17 @@ class OrderController extends Controller
                 'shippingMethod.method'   => 'nullable',
                 'shippingMethod.data'     => 'nullable|string',
             ]);
+
+            // Same shipping inputs as order-calculate: methodId / serviceType
+            // and a camelCase destination (countryCode, postalCode) are
+            // accepted next to the snake_case keys and normalized, so the
+            // order quotes the same server rate the calculation did (without
+            // this a camelCase request was quoted with no shipping).
+            $validated['method_id'] = $validated['method_id'] ?? $validated['methodId'] ?? null;
+            $validated['service_type'] = $validated['service_type'] ?? $validated['serviceType'] ?? null;
+            if (isset($validated['destination']) && is_array($validated['destination'])) {
+                $validated['destination'] = \App\Support\CheckoutDestination::normalize($validated['destination']);
+            }
 
             $isDraft = (bool) ($validated['isDraft'] ?? false);
 
