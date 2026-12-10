@@ -4,7 +4,9 @@ namespace App\Services;
 
 use App\Models\CentralUser;
 use App\Mail\TwoFactorOtpMail;
+use App\Models\Store;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use PragmaRX\Google2FA\Google2FA;
@@ -187,11 +189,64 @@ class TwoFactorService
             new TwoFactorOtpMail(
                 $otp,
                 $user->name,
-                $storeId
+                $this->emailStore($user, $storeId),
+                $user->email
             )
         );
 
         return true;
+    }
+
+    /**
+     * The store the verification email is sent as (sender name, logo,
+     * footer). Login has no store selected, so it is the user's first own
+     * store, else the first store they are an active member of. Null when
+     * the user has no store: the email then uses the default sender.
+     *
+     * $legacyStoreId (optional) picks a specific store by its legacy ID.
+     */
+    private function emailStore(CentralUser $user, ?int $legacyStoreId = null): ?Store
+    {
+        try {
+            if ($legacyStoreId) {
+                $store = Store::on('central')->where('legacy_store_id', $legacyStoreId)->first();
+                if ($store) {
+                    return $store;
+                }
+            }
+
+            $owned = Store::on('central')
+                ->where('user_id', $user->id)
+                ->orderBy('id')
+                ->first();
+            if ($owned) {
+                return $owned;
+            }
+
+            $central = DB::connection('central');
+            $memberStoreIds = $central->table('store_user')
+                ->where('user_id', $user->id)
+                ->pluck('store_id')
+                ->merge(
+                    $central->table('user_permissions')
+                        ->where('user_id', $user->id)
+                        ->pluck('store_id')
+                )
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->diff(StoreUserStatus::inactiveStoreIds((int) $user->id))
+                ->values()
+                ->all();
+
+            return $memberStoreIds
+                ? Store::on('central')->whereIn('id', $memberStoreIds)->orderBy('id')->first()
+                : null;
+        } catch (\Throwable $e) {
+            // The code must still be sent; only the store branding is lost.
+            report($e);
+
+            return null;
+        }
     }
 
     public function verifyEmailOtp(

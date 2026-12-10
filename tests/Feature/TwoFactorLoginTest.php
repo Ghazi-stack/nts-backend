@@ -1,0 +1,264 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Mail\TwoFactorOtpMail;
+use App\Models\CentralUser;
+use App\Services\StoreUserStatus;
+use Database\Seeders\PermissionSeeder;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Schema;
+use Tests\TestCase;
+
+/**
+ * Dashboard login with an emailed two-factor code:
+ * POST /api/user/login, then POST /api/2fa/verify.
+ *
+ * sqlite in-memory databases only. No real database or mail is touched.
+ */
+class TwoFactorLoginTest extends TestCase
+{
+    private const STORE_ID = 1;
+
+    private CentralUser $owner;
+    private CentralUser $staff;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        config([
+            'database.connections.central' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
+            'database.connections.tenant'  => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
+            'database.default'             => 'central',
+            'cache.default'                => 'array',
+            'mail.from.address'            => 'no-reply@example.com',
+            'mail.from.name'               => 'Server Blink',
+        ]);
+        DB::purge('central');
+        DB::purge('tenant');
+        StoreUserStatus::flush();
+        Mail::fake();
+
+        $schema = Schema::connection('central');
+
+        $schema->create('users', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('email')->unique();
+            $table->string('phone_number')->nullable();
+            $table->integer('userRole')->default(3);
+            $table->boolean('two_factor_enabled')->default(false);
+            $table->string('two_factor_type')->nullable();
+            $table->text('two_factor_secret')->nullable();
+            $table->string('two_factor_otp')->nullable();
+            $table->timestamp('two_factor_otp_expires_at')->nullable();
+            $table->boolean('two_factor_confirmed')->default(false);
+            $table->string('password');
+            $table->rememberToken();
+            $table->timestamps();
+        });
+
+        $schema->create('roles', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('slug');
+            $table->unsignedBigInteger('user_role_id');
+            $table->timestamps();
+        });
+
+        $schema->create('personal_access_tokens', function (Blueprint $table) {
+            $table->id();
+            $table->morphs('tokenable');
+            $table->string('name');
+            $table->string('token', 64)->unique();
+            $table->text('abilities')->nullable();
+            $table->timestamp('last_used_at')->nullable();
+            $table->timestamp('expires_at')->nullable();
+            $table->timestamps();
+        });
+
+        $schema->create('stores', function (Blueprint $table) {
+            $table->id();
+            $table->string('name')->nullable();
+            $table->unsignedBigInteger('user_id');
+            $table->string('store_hash');
+            $table->string('base_url')->nullable();
+            $table->unsignedBigInteger('legacy_store_id')->nullable();
+            $table->string('provisioning_status')->default('active');
+            $table->timestamps();
+        });
+
+        $schema->create('store_user', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('user_id');
+            $table->unsignedBigInteger('store_id');
+            $table->boolean('is_active')->default(true);
+            $table->timestamps();
+        });
+
+        $schema->create('permissions', function (Blueprint $table) {
+            $table->id();
+            $table->string('group');
+            $table->string('name');
+            $table->string('label');
+            $table->string('slug')->unique();
+            $table->integer('sort_order')->default(0);
+            $table->timestamps();
+        });
+
+        $schema->create('user_permissions', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('user_id');
+            $table->unsignedBigInteger('permission_id');
+            $table->unsignedBigInteger('store_id');
+            $table->timestamps();
+        });
+
+        (new PermissionSeeder())->run();
+
+        foreach ([1 => 'store_owner', 2 => 'customer', 3 => 'sales_staff', 4 => 'sales_manager', 5 => 'store_administrator', 6 => 'custom'] as $id => $slug) {
+            DB::connection('central')->table('roles')->insert(['name' => $slug, 'slug' => $slug, 'user_role_id' => $id]);
+        }
+
+        $this->owner = $this->user('owner@example.com', 1);
+        $this->staff = $this->user('staff@example.com', 5);
+
+        DB::connection('central')->table('stores')->insert([
+            'id' => self::STORE_ID,
+            'name' => 'NTS',
+            'user_id' => $this->owner->id,
+            'store_hash' => 'store-abc123def456',
+            'base_url' => 'shop.example.com',
+            'legacy_store_id' => 101,
+            'provisioning_status' => 'active',
+        ]);
+        DB::connection('central')->table('store_user')->insert(['user_id' => $this->staff->id, 'store_id' => self::STORE_ID]);
+    }
+
+    public function test_staff_user_logs_in_with_the_emailed_code(): void
+    {
+        $pendingToken = $this->login('staff@example.com');
+
+        $this->postJson('/api/2fa/verify', ['pending_token' => $pendingToken, 'code' => $this->sentCode('staff@example.com')])
+            ->assertOk()
+            ->assertJsonPath('status', true)
+            ->assertJsonPath('message', 'Two-factor authentication successful.')
+            ->assertJsonPath('isOwner', false)
+            ->assertJsonStructure(['token', 'expireAt', 'user', 'stores', 'permissions'])
+            // The store the staff user belongs to (legacy store ID).
+            ->assertJsonPath('stores.0.id', 101);
+    }
+
+    public function test_store_owner_gets_the_same_response_as_a_normal_login(): void
+    {
+        $pendingToken = $this->login('owner@example.com');
+
+        $response = $this->postJson('/api/2fa/verify', ['pending_token' => $pendingToken, 'code' => $this->sentCode('owner@example.com')])
+            ->assertOk()
+            ->assertJsonPath('isOwner', true)
+            ->assertJsonPath('stores.0.id', 101);
+
+        $this->assertNotEmpty($response->json('permissions'));
+        $this->assertNotEmpty($response->json('token'));
+    }
+
+    public function test_wrong_code_is_rejected_and_the_code_works_once(): void
+    {
+        $pendingToken = $this->login('staff@example.com');
+        $code = $this->sentCode('staff@example.com');
+        $wrongCode = $code === '000000' ? '111111' : '000000';
+
+        $this->postJson('/api/2fa/verify', ['pending_token' => $pendingToken, 'code' => $wrongCode])
+            ->assertStatus(422);
+
+        $this->postJson('/api/2fa/verify', ['pending_token' => $pendingToken, 'code' => $code])
+            ->assertOk();
+
+        // The pending login is used up.
+        $this->postJson('/api/2fa/verify', ['pending_token' => $pendingToken, 'code' => $code])
+            ->assertStatus(401);
+    }
+
+    public function test_inactive_staff_user_is_still_denied_after_the_code(): void
+    {
+        StoreUserStatus::set($this->staff->id, self::STORE_ID, false);
+
+        $pendingToken = $this->login('staff@example.com');
+
+        $this->postJson('/api/2fa/verify', ['pending_token' => $pendingToken, 'code' => $this->sentCode('staff@example.com')])
+            ->assertStatus(403);
+    }
+
+    public function test_code_email_is_sent_as_the_store(): void
+    {
+        $this->login('staff@example.com');
+
+        Mail::assertSent(TwoFactorOtpMail::class, function (TwoFactorOtpMail $mail) {
+            $mail->build();
+
+            return $mail->hasTo('staff@example.com')
+                && $mail->from === [['name' => 'NTS', 'address' => 'no-reply@example.com']]
+                && $mail->store?->name === 'NTS';
+        });
+    }
+
+    public function test_code_email_uses_the_store_header_and_footer(): void
+    {
+        $store = \App\Models\Store::on('central')->find(self::STORE_ID);
+        $html = (new TwoFactorOtpMail('482913', 'Grace', $store, 'grace@example.com'))->render();
+
+        $this->assertStringContainsString('482913 is your verification code.', $html);
+        $this->assertStringContainsString('Hello Grace', $html);
+        $this->assertStringContainsString('use the code below to complete your login', $html);
+        $this->assertStringContainsString('NTS', $html);
+        $this->assertStringContainsString('href="https://shop.example.com"', $html);
+        $this->assertStringContainsString('Go shopping', $html);
+
+        // Older callers pass the legacy store ID.
+        $mail = new TwoFactorOtpMail('482913', 'Grace', 101);
+        $this->assertSame('NTS', $mail->store?->name);
+
+        // Without a store: the default sender, and no store link.
+        $mail = new TwoFactorOtpMail('482913', 'Grace');
+        $mail->build();
+        $this->assertSame([['name' => 'Server Blink', 'address' => 'no-reply@example.com']], $mail->from);
+        $this->assertStringContainsString('482913 is your verification code.', $mail->render());
+    }
+
+    private function login(string $email): string
+    {
+        return (string) $this->postJson('/api/user/login', ['email' => $email, 'password' => 'secret123'])
+            ->assertOk()
+            ->assertJsonPath('two_factor_required', true)
+            ->json('pending_token');
+    }
+
+    private function sentCode(string $email): string
+    {
+        $code = null;
+        Mail::assertSent(TwoFactorOtpMail::class, function (TwoFactorOtpMail $mail) use ($email, &$code) {
+            if ($mail->hasTo($email)) {
+                $code = $mail->otp;
+            }
+
+            return $mail->hasTo($email);
+        });
+
+        return (string) $code;
+    }
+
+    private function user(string $email, int $role): CentralUser
+    {
+        return CentralUser::on('central')->create([
+            'name' => $email,
+            'email' => $email,
+            'password' => 'secret123',
+            'userRole' => $role,
+            'two_factor_enabled' => true,
+            'two_factor_type' => 'email',
+        ]);
+    }
+}

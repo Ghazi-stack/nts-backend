@@ -188,9 +188,17 @@ class TwoFactorController extends Controller
         // ✅ Valid → pending token delete, real token do
         $this->twoFactorService->clearPendingToken($request->pending_token);
 
+        // Dashboard users (store owner = 1, staff = 3 to 6): the same
+        // stores, permissions, token and response as POST /api/user/login.
+        // Only the store owner was handled here before; staff fell through
+        // to the customer response below and got a server error.
+        if ((int) $user->userRole !== 2) {
+            return app(\App\Services\Auth\DashboardLoginResponder::class)
+                ->respond($user, (string) $request->ip(), 'Two-factor authentication successful.');
+        }
+
         // Token create + 24hr expiry (same as your existing login)
-        $tokenName   = $user->userRole === 1 ? 'adminToken' : 'customerToken';
-        $tokenResult = $user->createToken($tokenName);
+        $tokenResult = $user->createToken('customerToken');
         $plainText   = $tokenResult->plainTextToken;
 
         $expireAt    = now()->addHours(24);
@@ -198,23 +206,6 @@ class TwoFactorController extends Controller
         if ($accessToken) {
             $accessToken->expires_at = $expireAt;
             $accessToken->save();
-        }
-
-        // Admin response
-        if ($user->userRole === 1) {
-            // Staff Action Log: "(Successfully logged in)" in every store this user can access.
-            \App\Services\StoreLogService::staffLogin((int) $user->id, $user->email, $request->ip());
-
-            $stores = Store::where('user_id', $user->id)->get();
-
-            return response()->json([
-                'status'   => true,
-                'message'  => 'Two-factor authentication successful.',
-                'token'    => $plainText,
-                'expireAt' => $expireAt->toDateTimeString(),
-                'user'     => new UserResource($user),
-                'stores'   => StoreResource::collection($stores),
-            ]);
         }
 
         // Customer response

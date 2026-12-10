@@ -1,208 +1,465 @@
-<!DOCTYPE html>
-<html lang="en">
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en">
 
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Verify Your Login</title>
+  <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+  <meta name="viewport" content="width=device-width">
+
+  <style type="text/css">
+    @media only screen {
+      html {
+        background: #fff;
+        min-height: 100%;
+      }
+    }
+
+    body,
+    table,
+    tr,
+    td,
+    th,
+    div,
+    h1,
+    p,
+    img {
+      Margin: 0;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      box-sizing: border-box;
+      min-width: 100%;
+      width: 100%;
+    }
+
+    table {
+      border-collapse: collapse;
+      border-spacing: 0;
+      width: 100%;
+    }
+
+    td,
+    th {
+      border-collapse: collapse;
+    }
+
+    h1,
+    p,
+    a,
+    span,
+    img {
+      color: #333;
+      font-family: Montserrat, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+      font-size: 14px;
+      font-weight: 400;
+      line-height: 1.57143;
+      word-wrap: break-word;
+    }
+
+    h1 {
+      font-size: 28px;
+      font-weight: 500;
+      line-height: 1.21429;
+    }
+
+    h1:not(:last-child),
+    p:not(:last-child) {
+      Margin: 0 0 32px;
+      margin: 0 0 32px;
+    }
+
+    a {
+      color: #2199e8;
+      display: inline-block;
+      text-decoration: none;
+    }
+
+    strong {
+      font-weight: 600;
+    }
+
+    img {
+      border: none;
+      display: block;
+      outline: 0;
+      text-align: center;
+      max-width: 100%;
+      max-height: 100%;
+    }
+
+    hr {
+      border: none;
+      border-bottom: 1px solid #d0d0d0;
+    }
+
+    .body {
+      background: #fff;
+      height: 100%;
+    }
+
+    .body>tr>td {
+      text-align: center;
+    }
+
+    .container,
+    .column {
+      Margin: 0 auto;
+      margin: 0 auto;
+      width: 544px;
+    }
+
+    .column td,
+    .column th {
+      text-align: left;
+      vertical-align: top;
+    }
+
+    .column--md-9 {
+      width: 75%;
+    }
+
+    .column--md-3 {
+      width: 25%;
+    }
+
+    .expander {
+      padding: 0 !important;
+      visibility: hidden;
+      width: 0;
+    }
+
+    .spacer--16 td {
+      font-size: 16px;
+      height: 16px;
+      line-height: 16px;
+    }
+
+    .spacer--24 td {
+      font-size: 24px;
+      height: 24px;
+      line-height: 24px;
+    }
+
+    .spacer--32 td {
+      font-size: 32px;
+      height: 32px;
+      line-height: 32px;
+    }
+
+    .spacer--40 td {
+      font-size: 40px;
+      height: 40px;
+      line-height: 40px;
+    }
+
+    .delimiter th {
+      vertical-align: middle;
+    }
+
+    .delimiter__image,
+    .delimiter__image-block {
+      width: 48px;
+    }
+
+    .logo td {
+      padding: 24px 0;
+    }
+
+    .logo a {
+      color: #333;
+      display: block;
+      text-align: center;
+    }
+
+    .logo img {
+      color: #333;
+      text-decoration: none;
+      margin: 0 auto;
+    }
+
+    .logo span {
+      color: #333;
+      font-size: 36px;
+      font-weight: 600;
+    }
+
+    .sigh-in {
+      border: 1px solid #999;
+      border-radius: 4px;
+      box-sizing: border-box;
+      color: #777;
+      display: inline-block;
+      font-weight: 600;
+      padding: 4px 15px;
+      text-align: center;
+      white-space: nowrap;
+    }
+
+    .otp-code {
+      background: #f3f4f6;
+      border: 1px solid #e1e3e8;
+      color: #333;
+      font-family: Montserrat, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+      font-size: 28px;
+      line-height: 36px;
+      padding: 44px 0;
+      text-align: center !important;
+    }
+
+    .store p {
+      Margin: 0;
+      margin: 0;
+    }
+
+    .store a {
+      color: #777;
+      font-size: 12px;
+    }
+
+    .store-button a {
+      border: 1px solid #999;
+      border-radius: 4px;
+      box-sizing: border-box;
+      color: #777;
+      padding: 3px 15px;
+      text-align: center;
+      white-space: nowrap;
+      width: 100%;
+    }
+
+    @media only screen and (max-width: 599px) {
+      img {
+        height: auto !important;
+        width: auto !important;
+      }
+
+      .container {
+        width: 100% !important;
+      }
+
+      .column {
+        box-sizing: border-box;
+        height: auto !important;
+        padding-left: 15px !important;
+        padding-right: 15px !important;
+      }
+
+      .column--xs-12 {
+        display: inline-block !important;
+        width: 100% !important;
+      }
+
+      .store th {
+        padding-bottom: 16px !important;
+      }
+
+      .store p {
+        text-align: center !important;
+      }
+
+      .store-button a {
+        margin-left: auto !important;
+        margin-right: auto !important;
+      }
+    }
+  </style>
 </head>
 
-<body style="margin:0;padding:0;background:linear-gradient(135deg,#f0f4ff 0%,#faf5ff 50%,#f0f4ff 100%);font-family:'Segoe UI',Arial,sans-serif;">
+<body>
+  <table class="body">
+    <tr>
+      <td>
+        <table class="spacer spacer--16">
+          <tr>
+            <td>&nbsp;</td>
+          </tr>
+        </table>
 
-    <table width="100%" cellpadding="0" cellspacing="0" style="background:linear-gradient(135deg,#f0f4ff 0%,#faf5ff 50%,#f0f4ff 100%);padding:40px 0;">
-        <tr>
-            <td align="center">
-                <table width="520" cellpadding="0" cellspacing="0" style="max-width:520px;width:100%;">
+        <!-- Logo + Delimiter -->
+        <table class="container">
+          <tr>
+            <td>
+              <table class="row">
+                <tr>
+                  <th class="column">
+                    <table class="logo">
+                      <tr>
+                        <th style="text-align: center;">
+                          <a href="{{ $storePath }}" target="_blank">
+                            @if($logoUrl)
+                            <img src="{{ $logoUrl }}" alt="{{ $store?->name ?? 'Store' }} Logo" width="300" height="150" style="display: block; margin: 0 auto; max-width: 300px; max-height: 150px; width: auto; height: auto;">
+                            @else
+                            <span>{{ $store?->name ?? 'Our Store' }}</span>
+                            @endif
+                          </a>
+                        </th>
+                        <th class="expander"></th>
+                      </tr>
+                    </table>
+                  </th>
+                </tr>
+              </table>
 
-                    {{-- ── LOGO ── --}}
-                    <tr>
-                        <td align="center" style="padding-bottom:24px;">
-                            <table cellpadding="0" cellspacing="0">
-                                <tr>
-                                    <td style="background:linear-gradient(135deg,#6366f1,#8b5cf6);border-radius:12px;padding:11px 22px;">
-                                        <table cellpadding="0" cellspacing="0">
-                                            <tr>
-                                                <td style="font-size:18px;vertical-align:middle;padding-right:8px;">🔐</td>
-                                                <td style="color:#ffffff;font-size:17px;font-weight:800;letter-spacing:-0.3px;vertical-align:middle;">{{ config('app.name') }}</td>
-                                            </tr>
-                                        </table>
-                                    </td>
-                                </tr>
-                            </table>
-                        </td>
-                    </tr>
-
-                    {{-- ── MAIN CARD ── --}}
-                    <tr>
-                        <td style="background:#ffffff;border-radius:24px;overflow:hidden;box-shadow:0 20px 60px rgba(99,102,241,0.12),0 4px 16px rgba(0,0,0,0.06);">
-
-                            {{-- Top gradient line --}}
-                            <table width="100%" cellpadding="0" cellspacing="0">
-                                <tr>
-                                    <td style="background:linear-gradient(90deg,#6366f1,#8b5cf6,#a855f7,#ec4899);height:4px;font-size:0;line-height:0;">&nbsp;</td>
-                                </tr>
-                            </table>
-
-                            {{-- Header --}}
-                            <table width="100%" cellpadding="0" cellspacing="0">
-                                <tr>
-                                    <td style="padding:36px 40px 24px;text-align:center;background:linear-gradient(180deg,#fafaff 0%,#ffffff 100%);">
-
-                                        {{-- Shield icon --}}
-                                        <table cellpadding="0" cellspacing="0" align="center" style="margin-bottom:20px;">
-                                            <tr>
-                                                <td style="background:linear-gradient(135deg,#eef2ff,#f5f3ff);border:2px solid #e0e7ff;border-radius:50%;width:80px;height:80px;text-align:center;vertical-align:middle;font-size:36px;">
-                                                    🛡️
-                                                </td>
-                                            </tr>
-                                        </table>
-
-                                        <h1 style="margin:0 0 8px;color:#111827;font-size:26px;font-weight:800;letter-spacing:-0.5px;">Verify Your Login</h1>
-                                        <p style="margin:0;color:#6b7280;font-size:14px;line-height:1.5;">Two-step verification code requested</p>
-                                    </td>
-                                </tr>
-                            </table>
-
-                            {{-- Body --}}
-                            <table width="100%" cellpadding="0" cellspacing="0">
-                                <tr>
-                                    <td style="padding:4px 40px 32px;">
-
-                                        <p style="margin:0 0 6px;color:#374151;font-size:15px;">
-                                            Hey <strong style="color:#111827;">{{ $userName }}</strong> 👋
-                                        </p>
-                                        <p style="margin:0 0 28px;color:#6b7280;font-size:14px;line-height:1.7;">
-                                            A login was requested for your account. Enter the code below to complete verification. This code is valid for <strong style="color:#6366f1;">10 minutes</strong>.
-                                        </p>
-
-                                        {{-- OTP BOX --}}
-                                        <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:24px;">
-                                            <tr>
-                                                <td style="background:linear-gradient(135deg,#f5f3ff,#eef2ff);border:1.5px solid #c4b5fd;border-radius:20px;padding:28px 24px;text-align:center;">
-
-                                                    <p style="margin:0 0 16px;font-size:11px;font-weight:700;color:#7c3aed;letter-spacing:3px;text-transform:uppercase;">
-                                                        Your One-Time Code
-                                                    </p>
-
-                                                    {{-- Digit boxes --}}
-                                                    @php $digits = str_split($otp); @endphp
-                                                    <table cellpadding="0" cellspacing="0" align="center" style="margin-bottom:20px;">
-                                                        <tr>
-                                                            @foreach($digits as $index => $digit)
-                                                            @if($index == 3)
-                                                            <td style="padding:0 6px;color:#c4b5fd;font-size:22px;font-weight:300;vertical-align:middle;">&mdash;</td>
-                                                            @endif
-                                                            <td style="padding:0 3px;">
-                                                                <span style="display:inline-block;background:#ffffff;border:1.5px solid #c4b5fd;border-radius:12px;width:50px;height:62px;line-height:62px;text-align:center;font-size:30px;font-weight:900;color:#4f46e5;box-shadow:0 4px 12px rgba(99,102,241,0.15);">{{ $digit }}</span>
-                                                            </td>
-                                                            @endforeach
-                                                        </tr>
-                                                    </table>
-
-                                                    {{-- Progress bar --}}
-                                                    <table width="70%" cellpadding="0" cellspacing="0" align="center" style="margin-bottom:10px;">
-                                                        <tr>
-                                                            <td style="background:#e0e7ff;border-radius:100px;height:5px;overflow:hidden;">
-                                                                <table width="75%" cellpadding="0" cellspacing="0">
-                                                                    <tr>
-                                                                        <td style="background:linear-gradient(90deg,#6366f1,#a855f7);height:5px;border-radius:100px;font-size:0;">&nbsp;</td>
-                                                                    </tr>
-                                                                </table>
-                                                            </td>
-                                                        </tr>
-                                                    </table>
-                                                    <p style="margin:0;font-size:12px;color:#7c3aed;">⏱ Expires in <strong>10 minutes</strong></p>
-
-                                                </td>
-                                            </tr>
-                                        </table>
-
-                                        {{-- 3 Info pills --}}
-                                        <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:20px;">
-                                            <tr>
-                                                <td width="31%" valign="top" style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:12px;padding:14px 10px;text-align:center;">
-                                                    <p style="margin:0 0 5px;font-size:20px;">✅</p>
-                                                    <p style="margin:0 0 3px;font-size:11px;font-weight:700;color:#15803d;">Use once</p>
-                                                    <p style="margin:0;font-size:11px;color:#6b7280;">Single use only</p>
-                                                </td>
-                                                <td width="3%">&nbsp;</td>
-                                                <td width="31%" valign="top" style="background:#fff7ed;border:1px solid #fed7aa;border-radius:12px;padding:14px 10px;text-align:center;">
-                                                    <p style="margin:0 0 5px;font-size:20px;">⏰</p>
-                                                    <p style="margin:0 0 3px;font-size:11px;font-weight:700;color:#c2410c;">10 Minutes</p>
-                                                    <p style="margin:0;font-size:11px;color:#6b7280;">Then it expires</p>
-                                                </td>
-                                                <td width="3%">&nbsp;</td>
-                                                <td width="31%" valign="top" style="background:#fef2f2;border:1px solid #fecaca;border-radius:12px;padding:14px 10px;text-align:center;">
-                                                    <p style="margin:0 0 5px;font-size:20px;">🚫</p>
-                                                    <p style="margin:0 0 3px;font-size:11px;font-weight:700;color:#b91c1c;">Don't share</p>
-                                                    <p style="margin:0;font-size:11px;color:#6b7280;">Keep it secret</p>
-                                                </td>
-                                            </tr>
-                                        </table>
-
-                                        {{-- Warning box --}}
-                                        <table width="100%" cellpadding="0" cellspacing="0">
-                                            <tr>
-                                                <td style="background:linear-gradient(135deg,#fffbeb,#fef9c3);border:1px solid #fde68a;border-radius:14px;padding:16px 18px;">
-                                                    <table cellpadding="0" cellspacing="0" width="100%">
-                                                        <tr>
-                                                            <td width="30" valign="top" style="font-size:20px;padding-right:12px;padding-top:1px;">⚠️</td>
-                                                            <td>
-                                                                <p style="margin:0 0 3px;font-size:13px;font-weight:700;color:#92400e;">Didn&rsquo;t try to log in?</p>
-                                                                <p style="margin:0;font-size:13px;color:#78350f;line-height:1.5;">Simply ignore this email &mdash; your account remains fully secure and no action is required.</p>
-                                                            </td>
-                                                        </tr>
-                                                    </table>
-                                                </td>
-                                            </tr>
-                                        </table>
-
-                                    </td>
-                                </tr>
-                            </table>
-
-                            {{-- Divider --}}
-                            <table width="100%" cellpadding="0" cellspacing="0">
-                                <tr>
-                                    <td style="padding:0 40px;">
-                                        <table width="100%" cellpadding="0" cellspacing="0">
-                                            <tr>
-                                                <td style="background:linear-gradient(90deg,transparent,#e5e7eb,transparent);height:1px;font-size:0;line-height:0;">&nbsp;</td>
-                                            </tr>
-                                        </table>
-                                    </td>
-                                </tr>
-                            </table>
-
-                            {{-- Card Footer --}}
-                            <table width="100%" cellpadding="0" cellspacing="0">
-                                <tr>
-                                    <td style="padding:20px 40px 28px;text-align:center;">
-                                        <p style="margin:0;font-size:12px;color:#9ca3af;line-height:1.7;">
-                                            Automated security email from <strong style="color:#6b7280;">{{ config('app.name') }}</strong> &middot; Please do not reply<br>
-                                            &copy; {{ date('Y') }} {{ config('app.name') }} &middot; All rights reserved
-                                        </p>
-                                    </td>
-                                </tr>
-                            </table>
-
-                        </td>
-                    </tr>
-
-                    {{-- Bottom note --}}
-                    <tr>
-                        <td align="center" style="padding:20px 0 4px;">
-                            <p style="margin:0;font-size:11px;color:#9ca3af;">
-                                You&rsquo;re receiving this because a login was attempted on your account.
-                            </p>
-                        </td>
-                    </tr>
-
-                </table>
+              <table class="row">
+                <tr>
+                  <th class="column">
+                    <table>
+                      <tr>
+                        <th>
+                          <table class="delimiter">
+                            <tr>
+                              <th>
+                                <hr>
+                              </th>
+                              <th class="delimiter__image-block">
+                                <img src="https://cdn11.bigcommerce.com/s-4jpol1blth/img/emails/cart.png" alt="Cart" class="delimiter__image">
+                              </th>
+                              <th>
+                                <hr>
+                              </th>
+                            </tr>
+                          </table>
+                        </th>
+                        <th class="expander"></th>
+                      </tr>
+                    </table>
+                  </th>
+                </tr>
+              </table>
             </td>
-        </tr>
-    </table>
+          </tr>
+        </table>
 
+        <table class="spacer spacer--40">
+          <tr>
+            <td>&nbsp;</td>
+          </tr>
+        </table>
+
+        <!-- Main Content -->
+        <!-- Inline styles: email clients drop the <style> margins, so spacing is set on each element. -->
+        <table class="container">
+          <tr>
+            <td>
+              <table class="row">
+                <tr>
+                  <th class="column" style="text-align:left;">
+                    <table>
+                      <tr>
+                        <th style="text-align:left;font-weight:400;">
+                          <h1 style="margin:0 0 28px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:32px;font-weight:400;line-height:40px;color:#333;text-align:left;">{{ $otp }} is your verification code.</h1>
+
+                          <p style="margin:0 0 14px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:13px;line-height:22px;color:#333;text-align:left;font-weight:400;">Hello {{ $userName ?: $userEmail }}</p>
+
+                          <p style="margin:0 0 14px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:13px;line-height:22px;color:#333;text-align:left;font-weight:400;margin-bottom:32px;">Someone is attempting to log in to your account. This code is valid for 10 minutes and can be used once. If this wasn&rsquo;t you, ignore this email and do not share the code.</p>
+
+                          <p style="margin:0 0 20px;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:18px;line-height:26px;font-weight:700;color:#333;text-align:left;">If this is you, use the code below to complete your login:</p>
+                        </th>
+                        <th class="expander"></th>
+                      </tr>
+                    </table>
+                  </th>
+                </tr>
+              </table>
+
+              <!-- Code box -->
+              <table class="row">
+                <tr>
+                  <th class="column" style="text-align:left;">
+                    <table width="300" style="width:300px;max-width:100%;" align="left">
+                      <tr>
+                        <td class="otp-code" style="background:#f3f4f6;border:1px solid #e1e3e8;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;font-size:28px;font-weight:400;line-height:36px;color:#333;padding:44px 0;text-align:center;">{{ $otp }}</td>
+                      </tr>
+                    </table>
+                  </th>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+
+        <table class="spacer spacer--40">
+          <tr>
+            <td>&nbsp;</td>
+          </tr>
+        </table>
+
+        <!-- Footer -->
+        <table class="container">
+          <tr>
+            <td>
+              <table class="row">
+                <tr>
+                  <th class="column">
+                    <table>
+                      <tr>
+                        <th>
+                          <table class="delimiter">
+                            <tr>
+                              <th>
+                                <hr>
+                              </th>
+                              <th class="delimiter__image-block">
+                                <img src="https://cdn11.bigcommerce.com/s-4jpol1blth/img/emails/shop.png" alt="Shop" class="delimiter__image">
+                              </th>
+                              <th>
+                                <hr>
+                              </th>
+                            </tr>
+                          </table>
+                        </th>
+                        <th class="expander"></th>
+                      </tr>
+                    </table>
+                  </th>
+                </tr>
+              </table>
+
+              <table class="spacer spacer--24">
+                <tr>
+                  <td>&nbsp;</td>
+                </tr>
+              </table>
+
+              <table class="row">
+                <tr>
+                  <th class="column column--md-9 column--xs-12">
+                    <table class="store">
+                      <tr>
+                        <th>
+                          <p><strong>{{ $store?->name ?? 'Our Store' }}</strong></p>
+                          <p><a href="{{ $storePath }}" target="_blank">{{ str_replace(['https://', 'http://'], '', $storePath) }}</a></p>
+                        </th>
+                        <th class="expander"></th>
+                      </tr>
+                    </table>
+                  </th>
+
+                  <th class="column column--md-3 column--xs-12">
+                    <table class="store-button">
+                      <tr>
+                        <th>
+                          <a href="{{ $storePath }}"><strong>Go shopping</strong></a>
+                        </th>
+                        <th class="expander"></th>
+                      </tr>
+                    </table>
+                  </th>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+
+        <table class="spacer spacer--16">
+          <tr>
+            <td>&nbsp;</td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
 </body>
 
 </html>
