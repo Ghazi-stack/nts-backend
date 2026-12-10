@@ -181,15 +181,15 @@ class LocalizationSettingsEnhancementTest extends TestCase
         $this->settings(['date_format' => 'd/m/y', 'extended_date_time_format' => 'd.m.Y G:i']);
         $dateTimezone = $this->readSettings()->json('data.dateTimezone');
 
-        $this->assertSame(['type' => 'predefined', 'id' => 'dd_mm_yy_slash', 'value' => 'd/m/y', 'displayValue' => '24/07/20'], $dateTimezone['dateFormatSelection']);
-        $this->assertSame(['type' => 'predefined', 'id' => 'dd_mm_yyyy_dot_time24', 'value' => 'd.m.Y G:i', 'displayValue' => '24.07.2020 3:49'], $dateTimezone['extendedDateTimeFormatSelection']);
+        $this->assertSame(['type' => 'predefined', 'id' => 'dd_mm_yy_slash', 'value' => 'd/m/y', 'displayValue' => '24/07/20', 'label' => '24/07/20'], $dateTimezone['dateFormatSelection']);
+        $this->assertSame(['type' => 'predefined', 'id' => 'dd_mm_yyyy_dot_time24', 'value' => 'd.m.Y G:i', 'displayValue' => '24.07.2020 3:49', 'label' => '24.07.2020 3:49'], $dateTimezone['extendedDateTimeFormatSelection']);
         $this->assertSame('dd_mm_yy_slash', $dateTimezone['dateFormatId']);
         $this->assertNull($dateTimezone['customDateFormat']);
 
         // The default (not a listed option) reads as a custom format.
         $this->settings();
         $dateTimezone = $this->readSettings()->json('data.dateTimezone');
-        $this->assertSame(['type' => 'custom', 'id' => 'custom', 'value' => 'n/j/y', 'displayValue' => '7/24/20'], $dateTimezone['dateFormatSelection']);
+        $this->assertSame(['type' => 'custom', 'id' => 'custom', 'value' => 'n/j/y', 'displayValue' => '7/24/20', 'label' => 'Custom format'], $dateTimezone['dateFormatSelection']);
         $this->assertSame('n/j/y', $dateTimezone['customDateFormat']);
         // The stored default escapes a space before " @", as it always rendered.
         $this->assertSame('7/24/20  @ 3:49 AM', $dateTimezone['extendedDateTimeFormatSelection']['displayValue']);
@@ -222,7 +222,7 @@ class LocalizationSettingsEnhancementTest extends TestCase
             'dateFormat' => 'custom', 'customDateFormat' => 'D, d M Y',
             'extendedDateTimeFormat' => 'custom', 'customExtendedDateTimeFormat' => 'Y/m/d H:i:s',
         ])->assertOk()
-            ->assertJsonPath('data.dateTimezone.dateFormatSelection', ['type' => 'custom', 'id' => 'custom', 'value' => 'D, d M Y', 'displayValue' => 'Fri, 24 Jul 2020'])
+            ->assertJsonPath('data.dateTimezone.dateFormatSelection', ['type' => 'custom', 'id' => 'custom', 'value' => 'D, d M Y', 'displayValue' => 'Fri, 24 Jul 2020', 'label' => 'Custom format'])
             ->assertJsonPath('data.dateTimezone.extendedDateTimeFormatSelection.displayValue', '2020/07/24 03:49:00')
             ->assertJsonPath('data.dateTimezone.customDateFormat', 'D, d M Y')
             ->assertJsonPath('data.dateTimezone.customExtendedDateTimeFormat', 'Y/m/d H:i:s');

@@ -154,6 +154,88 @@ class LocalizationOptions
         return null;
     }
 
+    /**
+     * Readable selection of a timezone: the dropdown label when the zone is
+     * listed, else the IANA name with its standard GMT offset (the same
+     * style as the listed labels). The value is always the IANA zone.
+     *
+     * @return array{label: ?string, value: ?string, listed: bool}
+     */
+    public static function timezoneSelection(?string $timezone): array
+    {
+        $label = self::timezoneLabel($timezone);
+        if ($label === null && is_string($timezone) && $timezone !== '') {
+            try {
+                $zone = new \DateTimeZone($timezone);
+                $year = (int) gmdate('Y');
+                $standard = min(
+                    $zone->getOffset(new \DateTimeImmutable("{$year}-01-01 12:00:00", new \DateTimeZone('UTC'))),
+                    $zone->getOffset(new \DateTimeImmutable("{$year}-07-01 12:00:00", new \DateTimeZone('UTC')))
+                );
+                $offset = $standard === 0 ? '' : sprintf(' %s%d:%02d', $standard < 0 ? '-' : '+', intdiv(abs($standard), 3600), intdiv(abs($standard) % 3600, 60));
+                $label = "{$timezone} (GMT{$offset})";
+            } catch (\Throwable) {
+                $label = null;
+            }
+        }
+
+        return ['label' => $label, 'value' => $timezone, 'listed' => self::timezoneLabel($timezone) !== null];
+    }
+
+    /**
+     * Readable selections of stored physical dimensions (dropdown fields).
+     * An unknown stored value keeps its value with a null label.
+     *
+     * @return array<string, array{label: ?string, value: mixed}>
+     */
+    public static function physicalSelections(array $physical): array
+    {
+        $pick = fn (array $options, $value) => [
+            'label' => is_string($value) || is_int($value) ? ($options[$value] ?? null) : null,
+            'value' => $value,
+        ];
+        $places = $physical['decimal_places'] ?? null;
+        $places = is_numeric($places) ? (int) $places : $places;
+
+        return [
+            'weightUnitSelection' => $pick(self::WEIGHT_UNITS, $physical['weight_unit'] ?? null),
+            'lengthUnitSelection' => $pick(self::LENGTH_UNITS, $physical['length_unit'] ?? null),
+            'decimalPlacesSelection' => [
+                'label' => is_int($places) && in_array($places, self::DECIMAL_PLACES, true) ? (string) $places : null,
+                'value' => $places,
+            ],
+            'factoringDimensionSelection' => $pick(self::FACTORING_DIMENSIONS, $physical['factoring_dimension'] ?? null),
+        ];
+    }
+
+    /**
+     * The machine value of a dropdown input that was sent as its label
+     * (e.g. "Pounds (LBS)" => "lbs"); any other input is returned as is.
+     *
+     * @param string $group weight, length, factoring, timezone, date or extended
+     */
+    public static function valueForLabel(string $group, mixed $input): mixed
+    {
+        if (!is_string($input) || $input === '') {
+            return $input;
+        }
+
+        $options = match ($group) {
+            'weight' => self::WEIGHT_UNITS,
+            'length' => self::LENGTH_UNITS,
+            'factoring' => self::FACTORING_DIMENSIONS,
+            'timezone' => array_column(self::TIMEZONES, 0, 1),
+            'date', 'extended' => array_map(fn (string $format) => self::example($format), self::catalog($group)) + [self::CUSTOM => 'Custom format'],
+            default => [],
+        };
+        if (array_key_exists($input, $options)) {
+            return $input;
+        }
+        $value = array_search($input, $options, true);
+
+        return $value === false ? $input : $value;
+    }
+
     /** The example of a PHP format at the reference moment (UTC). */
     public static function example(string $format): string
     {
@@ -170,7 +252,7 @@ class LocalizationOptions
      * The selected option of a stored date_timezone category.
      *
      * @param string $kind 'date' or 'extended'
-     * @return array{type: string, id: string, format: string, displayValue: string, customFormat: ?string}
+     * @return array{type: string, id: string, format: string, displayValue: string, customFormat: ?string, label: string}
      */
     public static function selection(string $kind, array $dateTimezone): array
     {
@@ -206,6 +288,8 @@ class LocalizationOptions
             'format' => $format,
             'displayValue' => $format === '' ? '' : self::example($format),
             'customFormat' => $custom,
+            // The selected dropdown option's label.
+            'label' => $id === self::CUSTOM ? 'Custom format' : self::example($catalog[$id]),
         ];
     }
 
@@ -231,6 +315,12 @@ class LocalizationOptions
         if ($customInput !== null && ($error = self::customFormatError($customInput, $max)) !== null) {
             return $fail($customField, $error);
         }
+        // A display label is not a format (it would render the wrong date).
+        if ($customInput !== null && self::isOptionLabel($kind, $customInput)) {
+            return $fail($customField, 'Send a PHP date format (for example d/m/Y), not a display label.');
+        }
+        // A dropdown label sent instead of its value selects that option.
+        $selected = (string) self::valueForLabel($kind, $selected);
         $custom = $customInput ?? $storedCustom;
 
         if (isset($catalog[$selected])) {
@@ -255,6 +345,12 @@ class LocalizationOptions
         }
 
         return ['format' => $selected, 'id' => self::CUSTOM, 'customFormat' => $customInput ?? $selected, 'error' => null];
+    }
+
+    /** Whether text is one of a format dropdown's labels (examples or "Custom format"). */
+    private static function isOptionLabel(string $kind, string $text): bool
+    {
+        return self::valueForLabel($kind, $text) !== $text;
     }
 
     /** Why a custom PHP date format is invalid, or null when it is valid. */

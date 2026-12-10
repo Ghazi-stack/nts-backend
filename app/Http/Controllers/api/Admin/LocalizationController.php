@@ -61,7 +61,7 @@ class LocalizationController extends Controller
     
     public function update(Request $request)
     {
-        $validator = Validator::make($request->all(), [
+        $validator = Validator::make($this->dropdownValues($request->all()), [
             'country' => 'required|array:defaultCountry,countryCode',
             'country.defaultCountry' => 'required|string|max:100',
             'country.countryCode' => 'required|string|size:2|alpha',
@@ -69,7 +69,8 @@ class LocalizationController extends Controller
             // dropdownOptions (and the other read-only keys of the GET
             // response) are accepted so a client can send back what it
             // read; they are ignored.
-            'physicalDimensions' => 'required|array:weightUnit,lengthUnit,thousandsToken,decimalToken,decimalPlaces,factoringDimension,dropdownOptions',
+            'physicalDimensions' => 'required|array:weightUnit,lengthUnit,thousandsToken,decimalToken,decimalPlaces,factoringDimension,dropdownOptions,'
+                . 'weightUnitSelection,lengthUnitSelection,decimalPlacesSelection,factoringDimensionSelection',
             'physicalDimensions.weightUnit' => 'required|in:oz,lbs,g,kg,tonnes',
             'physicalDimensions.lengthUnit' => 'required|in:in,cm',
             'physicalDimensions.thousandsToken' => 'required|string|size:1',
@@ -78,7 +79,7 @@ class LocalizationController extends Controller
             'physicalDimensions.factoringDimension' => 'required|in:product_depth,product_width,product_height',
 
             'dateTimezone' => 'required|array:timezone,dstEnabled,dateFormat,extendedDateTimeFormat,customDateFormat,customExtendedDateTimeFormat,'
-                . 'dropdownOptions,timezoneLabel,dateFormatId,extendedDateTimeFormatId,dateFormatSelection,extendedDateTimeFormatSelection',
+                . 'dropdownOptions,timezoneLabel,timezoneSelection,dateFormatId,extendedDateTimeFormatId,dateFormatSelection,extendedDateTimeFormatSelection',
             'dateTimezone.timezone' => 'required|timezone',
             'dateTimezone.dstEnabled' => 'required|boolean',
             // A format identifier (dropdownOptions value), "custom", or -
@@ -199,7 +200,7 @@ class LocalizationController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Standard physical dimensions retrieved successfully.',
-                'data' => $this->toCamelCase($data),
+                'data' => $this->physicalPayload($data),
             ]);
         } catch (Throwable $e) {
             return $this->errorResponse($e);
@@ -230,7 +231,7 @@ class LocalizationController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Standard date and timezone formats retrieved successfully.',
-                'data' => $this->toCamelCase($data),
+                'data' => $this->dateTimezonePayload($data),
             ]);
         } catch (Throwable $e) {
             return $this->errorResponse($e);
@@ -253,14 +254,37 @@ class LocalizationController extends Controller
 
     /**
      * The saved settings (unchanged keys) plus, per section, the dropdown
-     * options and the readable selection of each date format.
+     * options and the readable selections.
      */
     private function settingsPayload(LocalizationSetting $settings): array
     {
-        $physical = $this->toCamelCase($settings->physical_dimensions ?? []);
+        return [
+            'country' => $this->toCamelCase($settings->country ?? []),
+            'physicalDimensions' => $this->physicalPayload($settings->physical_dimensions ?? []),
+            'dateTimezone' => $this->dateTimezonePayload($settings->date_timezone ?? []),
+        ];
+    }
+
+    /**
+     * Physical dimensions (saved or a country's standard ones): the values
+     * as stored, their readable selections and the dropdown options.
+     */
+    private function physicalPayload(array $stored): array
+    {
+        $physical = $this->toCamelCase($stored);
+        $physical += LocalizationOptions::physicalSelections($stored);
         $physical['dropdownOptions'] = LocalizationOptions::physicalDimensionOptions();
 
-        $stored = $settings->date_timezone ?? [];
+        return $physical;
+    }
+
+    /**
+     * Date and timezone settings (saved or a country's standard ones): the
+     * PHP formats and IANA zone as stored, the selected options (a format
+     * matching no option is "custom") and the dropdown options.
+     */
+    private function dateTimezonePayload(array $stored): array
+    {
         $dateTimezone = $this->toCamelCase($stored);
         $selections = [
             'date' => LocalizationOptions::selection('date', $stored),
@@ -271,9 +295,11 @@ class LocalizationController extends Controller
             'id' => $selection['id'],
             'value' => $selection['format'],
             'displayValue' => $selection['displayValue'],
+            'label' => $selection['label'],
         ];
 
         $dateTimezone['timezoneLabel'] = LocalizationOptions::timezoneLabel($stored['timezone'] ?? null);
+        $dateTimezone['timezoneSelection'] = LocalizationOptions::timezoneSelection($stored['timezone'] ?? null);
         $dateTimezone['dateFormatId'] = $selections['date']['id'];
         $dateTimezone['dateFormatSelection'] = $describe($selections['date']);
         $dateTimezone['customDateFormat'] = $selections['date']['customFormat'];
@@ -282,11 +308,29 @@ class LocalizationController extends Controller
         $dateTimezone['customExtendedDateTimeFormat'] = $selections['extended']['customFormat'];
         $dateTimezone['dropdownOptions'] = LocalizationOptions::dateTimezoneOptions();
 
-        return [
-            'country' => $this->toCamelCase($settings->country ?? []),
-            'physicalDimensions' => $physical,
-            'dateTimezone' => $dateTimezone,
+        return $dateTimezone;
+    }
+
+    /**
+     * PUT input with dropdown fields sent as their labels (for example
+     * "Pounds (LBS)" or "Hawaii (GMT -10:00)") mapped to their values, so
+     * only machine values are validated and saved.
+     */
+    private function dropdownValues(array $input): array
+    {
+        $map = [
+            'physicalDimensions.weightUnit' => 'weight',
+            'physicalDimensions.lengthUnit' => 'length',
+            'physicalDimensions.factoringDimension' => 'factoring',
+            'dateTimezone.timezone' => 'timezone',
         ];
+        foreach ($map as $key => $group) {
+            if (\Illuminate\Support\Arr::has($input, $key)) {
+                \Illuminate\Support\Arr::set($input, $key, LocalizationOptions::valueForLabel($group, \Illuminate\Support\Arr::get($input, $key)));
+            }
+        }
+
+        return $input;
     }
 
     /**

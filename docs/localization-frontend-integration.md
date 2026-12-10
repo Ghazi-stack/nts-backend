@@ -4,6 +4,8 @@ Endpoints (dashboard, `permission:settings`):
 
 - `GET /api/dashboard/settings/localization`
 - `PUT /api/dashboard/settings/localization`
+- `GET /api/dashboard/settings/localization/standard-date-timezone?country=US`
+- `GET /api/dashboard/settings/localization/standard-physical-dimensions?country=US`
 
 All existing response fields are unchanged. The fields below are **additions**.
 
@@ -49,10 +51,16 @@ All existing response fields are unchanged. The fields below are **additions**.
 Notes:
 
 - `dateFormat` / `extendedDateTimeFormat` are still the PHP formats in use (kept for compatibility). **Do not show them in the dropdown.** Bind the dropdowns to `dateFormatId` / `extendedDateTimeFormatId`; their values match the `dropdownOptions` `value`s.
-- `…Selection.displayValue` is the readable example of the selected format (also for custom formats).
+- `…Selection.displayValue` is the readable example of the selected format (also for custom formats). `…Selection.label` is the selected option's dropdown label: the example for a listed format, `"Custom format"` otherwise.
+- `timezoneSelection` is `{ "label", "value", "listed" }`. `value` is the IANA zone. For a zone that is not one of the 29 options, `label` is the zone with its standard offset (for example `"America/Aruba (GMT -4:00)"`) and `listed` is `false`.
+- `physicalDimensions` also has `weightUnitSelection`, `lengthUnitSelection`, `decimalPlacesSelection` and `factoringDimensionSelection`, each `{ "label", "value" }`. For example, `lbs` has the label `"Pounds (LBS)"`, `in` has `"Inches"` and `product_depth` has `"Product depth"`. The label is `null` for a value that is not in the options.
 - Show the custom text input under a dropdown only when its `…Id` is `custom`. Fill it with `customDateFormat` / `customExtendedDateTimeFormat`. These values are kept while a predefined option is selected.
 - `timezoneLabel` is `null` when the saved timezone is a valid IANA zone that is not one of the 29 listed options (e.g. set from a country's standard settings).
 - Stores saved before this change: a format matching a listed option is reported as that option; any other format is reported as `custom` with the format in the custom field.
+
+## Standard (country) defaults
+
+`standard-date-timezone` and `standard-physical-dimensions` return a country's preset in the same shape as the matching section of the GET response. The raw keys are unchanged and still come first. The response also includes the selections, the custom formats and `dropdownOptions`. Most country presets use date formats that match no option, for example US `n/j/y`. Those are reported as `custom`, with the format in `customDateFormat` / `customExtendedDateTimeFormat`. To apply a preset, send these values back in the PUT body. An unknown country returns `422`.
 
 ## PUT request
 
@@ -68,6 +76,9 @@ Same body as before. In `dateTimezone`:
 - Sending a predefined option without a custom value keeps the saved custom value.
 - Older clients may still send a PHP format string as `dateFormat`; it maps to the matching option, otherwise to `custom`.
 - The read-only keys of the GET response (`dropdownOptions`, `…Selection`, `…Id`, `timezoneLabel`) may be sent back; they are ignored.
+- Send the options' `value`s. A dropdown label is mapped to its value before validation and saving, so only machine values are stored. For example, `"Pounds (LBS)"` is saved as `lbs`, `"Hawaii (GMT -10:00)"` as `Pacific/Honolulu`, `"24/07/20"` as `dd_mm_yy_slash`, and `"Custom format"` as `custom`.
+- A custom format that is a display label (for example `"July 24, 2020"`) is rejected with `422`, because it would render the wrong date.
+- The response is the same shape as the GET response.
 - Invalid custom formats return `422` with errors under `dateTimezone.customDateFormat`, `dateTimezone.customExtendedDateTimeFormat` or `dateTimezone.dateFormat`. Rejected: empty, too long (100 / 150), control characters or `<` `>`, or no PHP date format character. Nothing is replaced with a default.
 
 ## Where the settings apply
