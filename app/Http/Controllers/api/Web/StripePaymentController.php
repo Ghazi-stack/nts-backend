@@ -542,6 +542,79 @@ class StripePaymentController extends Controller
         }
     }
 
+    /**
+     * Order status email after a capture moved the order to Awaiting
+     * Fulfillment: the same email, template toggle, admin copy, timeline
+     * entry and store log as a manual status change
+     * (OrderController status update). A mail failure is logged and never
+     * fails the capture, which Stripe has already completed.
+     */
+    private function sendCaptureStatusEmail(Order $order, int $storeId): void
+    {
+        $newStatus = 'Awaiting Fulfillment';
+        $customerEmail = null;
+        $sendCustomerEmail = false;
+        $customerEmailSent = false;
+
+        try {
+            $order->load('billingInformation', 'customer');
+
+            $customerEmail = $order->billingInformation->email
+                ?? $order->customer->email
+                ?? null;
+
+            if (!$customerEmail) {
+                return;
+            }
+
+            // Customer copy follows the store's "Order Status Update" toggle; admin copy always sent.
+            $sendCustomerEmail = app(\App\Services\TransactionalEmailService::class)
+                ->isEnabled($storeId, \App\Mail\OrderStatusUpdatedMail::templateKeyFor($newStatus));
+
+            if ($sendCustomerEmail) {
+                \Illuminate\Support\Facades\Mail::to($customerEmail)
+                    ->send(new \App\Mail\OrderStatusUpdatedMail($order, $newStatus, $storeId));
+                $customerEmailSent = true;
+
+                \App\Services\StoreLogService::orderEmail($order, 'Order status update email (' . $newStatus . ')', $customerEmail, null, [
+                    'user_id' => auth('sanctum')->id(),
+                ]);
+            }
+
+            // Admin copy goes to the configured address (MAIL_FROM_SB_ADMIN); skipped when unset.
+            $adminEmail = config('mail.admin_notification_address');
+            if ($adminEmail) {
+                \Illuminate\Support\Facades\Mail::to($adminEmail)
+                    ->send(new \App\Mail\OrderStatusUpdatedMail($order, $newStatus, $storeId));
+            }
+
+            if ($sendCustomerEmail) {
+                OrderTimeline::addEvent($order->id, $storeId, 'email_sent', 'Status update email sent', [
+                    'email'  => $customerEmail,
+                    'status' => $newStatus,
+                ], 'email');
+            }
+        } catch (\Throwable $mailError) {
+            Log::error('ORDER STATUS EMAIL FAILED', [
+                'error'  => $mailError->getMessage(),
+                'order'  => $order->order_number,
+                'status' => $newStatus,
+                'email'  => $customerEmail,
+                'source' => 'payment_capture',
+            ]);
+
+            if ($sendCustomerEmail && !$customerEmailSent) {
+                try {
+                    \App\Services\StoreLogService::orderEmail($order, 'Order status update email (' . $newStatus . ')', $customerEmail, $mailError->getMessage(), [
+                        'user_id' => auth('sanctum')->id(),
+                    ]);
+                } catch (\Throwable $logError) {
+                    Log::warning('Capture status email store log failed', ['error' => $logError->getMessage()]);
+                }
+            }
+        }
+    }
+
     public function capturePayment(Request $request)
     {
         $request->validate([
@@ -724,6 +797,9 @@ class StripePaymentController extends Controller
                             ],
                             'dot'
                         );
+
+                        // Same customer email as a manual change to Awaiting Fulfillment.
+                        $this->sendCaptureStatusEmail($order, (int) $storeId);
                     }
 
                     // ===================== STORE LOGS (payment captured from dashboard) =====================
