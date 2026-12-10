@@ -235,6 +235,28 @@ class TwoFactorLoginTest extends TestCase
             ->assertOk();
     }
 
+    public function test_authenticator_app_shows_the_store_name_and_email(): void
+    {
+        // Another store the staff user does not belong to.
+        DB::connection('central')->table('stores')->insert([
+            'id' => 2, 'name' => 'Other Shop', 'user_id' => $this->owner->id,
+            'store_hash' => 'store-other0000001', 'legacy_store_id' => 102, 'provisioning_status' => 'active',
+        ]);
+        $this->user('nostore@example.com', 5);
+
+        // The store open in the dashboard.
+        $this->assertSame('NTS', $this->authenticatorIssuer($this->staff, 'store-abc123def456'));
+        // No header: the user's own store, else their first store.
+        $this->assertSame('NTS', $this->authenticatorIssuer($this->staff, null));
+        // A store the user does not belong to is never used.
+        $this->assertSame('NTS', $this->authenticatorIssuer($this->staff, 'store-other0000001'));
+        // The owner sees the store open in the dashboard.
+        $this->assertSame('Other Shop', $this->authenticatorIssuer($this->owner, 'store-other0000001'));
+        // No store at all: APP_NAME.
+        config(['app.name' => 'Laravel']);
+        $this->assertSame('Laravel', $this->authenticatorIssuer(CentralUser::on('central')->where('email', 'nostore@example.com')->first(), null));
+    }
+
     public function test_inactive_staff_user_is_still_denied_after_the_code(): void
     {
         StoreUserStatus::set($this->staff->id, self::STORE_ID, false);
@@ -279,6 +301,26 @@ class TwoFactorLoginTest extends TestCase
         $mail->build();
         $this->assertSame([['name' => 'Server Blink', 'address' => 'no-reply@example.com']], $mail->from);
         $this->assertStringContainsString('482913 is your verification code.', $mail->render());
+    }
+
+    /**
+     * POST /api/2fa/setup/authenticator; returns the issuer of the QR code
+     * (the name the authenticator app shows) and checks the account label.
+     */
+    private function authenticatorIssuer(CentralUser $user, ?string $storeHash): string
+    {
+        \Laravel\Sanctum\Sanctum::actingAs($user, ['*'], 'sanctum');
+
+        $url = (string) $this->postJson('/api/2fa/setup/authenticator', [], $storeHash ? ['X-Store-Hash' => $storeHash] : [])
+            ->assertOk()
+            ->json('qr_code_url');
+
+        parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
+        $label = rawurldecode(ltrim((string) parse_url($url, PHP_URL_PATH), '/'));
+
+        $this->assertSame($query['issuer'] . ':' . $user->email, $label);
+
+        return (string) $query['issuer'];
     }
 
     private function login(string $email): string

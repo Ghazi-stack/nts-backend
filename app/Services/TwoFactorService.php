@@ -215,38 +215,74 @@ class TwoFactorService
                 }
             }
 
-            $owned = Store::on('central')
-                ->where('user_id', $user->id)
-                ->orderBy('id')
-                ->first();
-            if ($owned) {
-                return $owned;
-            }
-
-            $central = DB::connection('central');
-            $memberStoreIds = $central->table('store_user')
-                ->where('user_id', $user->id)
-                ->pluck('store_id')
-                ->merge(
-                    $central->table('user_permissions')
-                        ->where('user_id', $user->id)
-                        ->pluck('store_id')
-                )
-                ->map(fn ($id) => (int) $id)
-                ->unique()
-                ->diff(StoreUserStatus::inactiveStoreIds((int) $user->id))
-                ->values()
-                ->all();
-
-            return $memberStoreIds
-                ? Store::on('central')->whereIn('id', $memberStoreIds)->orderBy('id')->first()
-                : null;
+            return $this->userStore($user);
         } catch (\Throwable $e) {
             // The code must still be sent; only the store branding is lost.
             report($e);
 
             return null;
         }
+    }
+
+    /**
+     * The user's store: the one of $storeHash (the store open in the
+     * dashboard) when the user owns it or is an active member of it, else
+     * the user's first own store, else the first store they are an active
+     * member of. Null when the user has no store.
+     */
+    private function userStore(CentralUser $user, ?string $storeHash = null): ?Store
+    {
+        $central = DB::connection('central');
+
+        $ownedIds = $central->table('stores')
+            ->where('user_id', $user->id)
+            ->orderBy('id')
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id);
+
+        $memberIds = $central->table('store_user')
+            ->where('user_id', $user->id)
+            ->pluck('store_id')
+            ->merge(
+                $central->table('user_permissions')
+                    ->where('user_id', $user->id)
+                    ->pluck('store_id')
+            )
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->diff(StoreUserStatus::inactiveStoreIds((int) $user->id))
+            ->sort()
+            ->values();
+
+        if ($storeHash !== null && $storeHash !== '') {
+            $store = Store::on('central')->where('store_hash', $storeHash)->first();
+            if ($store && ($ownedIds->contains((int) $store->id) || $memberIds->contains((int) $store->id))) {
+                return $store;
+            }
+        }
+
+        $storeId = $ownedIds->first() ?? $memberIds->first();
+
+        return $storeId ? Store::on('central')->find($storeId) : null;
+    }
+
+    /**
+     * The name shown for this account in the authenticator app
+     * ("NTS : user@example.com"): the store name, else APP_NAME.
+     * A colon separates issuer and account, so it is removed from the name.
+     */
+    private function authenticatorIssuer(CentralUser $user, ?string $storeHash): string
+    {
+        try {
+            $name = trim((string) ($this->userStore($user, $storeHash)?->name ?? ''));
+        } catch (\Throwable $e) {
+            report($e);
+            $name = '';
+        }
+
+        $name = trim(str_replace(':', ' ', $name));
+
+        return $name !== '' ? $name : (string) config('app.name');
     }
 
     public function verifyEmailOtp(
@@ -277,8 +313,13 @@ class TwoFactorService
 
     // AUTHENTICATOR APP (Google Authenticator / Authy)
 
+    /**
+     * $storeHash: the store open in the dashboard (X-Store-Hash), used for
+     * the name shown in the authenticator app when the user belongs to it.
+     */
     public function generateAuthenticatorSecret(
-        CentralUser $user
+        CentralUser $user,
+        ?string $storeHash = null
     ): array {
         $secret = $this->google2fa->generateSecretKey();
 
@@ -287,8 +328,9 @@ class TwoFactorService
             'two_factor_confirmed' => false,
         ]);
 
+        // Shown in the app as "<store name> : <email>" (was "Laravel : <email>").
         $qrCodeUrl = $this->google2fa->getQRCodeUrl(
-            config('app.name'),
+            $this->authenticatorIssuer($user, $storeHash),
             $user->email,
             $secret
         );

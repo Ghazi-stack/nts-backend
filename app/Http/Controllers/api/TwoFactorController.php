@@ -73,7 +73,7 @@ class TwoFactorController extends Controller
     public function setupAuthenticator(Request $request): JsonResponse
     {
         $user = $request->user();
-        $data = $this->twoFactorService->generateAuthenticatorSecret($user);
+        $data = $this->twoFactorService->generateAuthenticatorSecret($user, $request->header('X-Store-Hash'));
 
         return response()->json([
             'status'      => true,
