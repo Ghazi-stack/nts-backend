@@ -73,6 +73,45 @@ class UrlSettingController extends Controller
         $baseUrl = rtrim(trim($baseUrl), '/');
         return preg_match('#^https?://#i', $baseUrl) ? $baseUrl : 'https://' . $baseUrl;
     }
+
+    /**
+     * Old URL, and the New URL of a manual redirect, must be a path on the
+     * store that starts with one forward slash ("/old-url"). A full URL
+     * pasted from the browser ("https://store.com/abc") or "//store.com/abc"
+     * is rejected: the dashboard shows the store domain in front of it, so a
+     * full URL doubled the domain. A dynamic redirect builds its New URL from
+     * the selected item, so that is not checked.
+     * Returns a 422 response, or null when the URLs are valid.
+     */
+    private function validateRedirectPaths(array $validated, ?string $redirectType): ?\Illuminate\Http\JsonResponse
+    {
+        $errors = [];
+        $labels = ['oldUrl' => 'an Old URL'];
+        if ($redirectType !== 'dynamic') {
+            $labels['newUrl'] = 'a New URL';
+        }
+
+        foreach ($labels as $key => $label) {
+            if (!isset($validated[$key]) || trim((string) $validated[$key]) === '') {
+                continue;
+            }
+
+            $url = trim((string) $validated[$key]);
+            if (!str_starts_with($url, '/') || str_starts_with($url, '//')) {
+                $errors[$key] = ["You must prefix {$label} with a forward slash (/)."];
+            }
+        }
+
+        if (!$errors) {
+            return null;
+        }
+
+        return response()->json([
+            'status'  => false,
+            'message' => reset($errors)[0],
+            'errors'  => $errors,
+        ], 422);
+    }
     /**
      * ===================== PRODUCT URL SETTINGS =====================
      */
@@ -518,6 +557,10 @@ class UrlSettingController extends Controller
                 'isActive'     => 'sometimes|boolean',
             ]);
 
+            if ($urlError = $this->validateRedirectPaths($validated, $validated['redirectType'])) {
+                return $urlError;
+            }
+
             if (Redirect::where('store_id', $storeId)->where('old_url', $validated['oldUrl'])->exists()) {
                 return response()->json([
                     'status'  => false,
@@ -688,6 +731,10 @@ class UrlSettingController extends Controller
                 'entityId'     => 'nullable|integer',
                 'isActive'     => 'sometimes|boolean',
             ]);
+
+            if ($urlError = $this->validateRedirectPaths($validated, $validated['redirectType'] ?? $redirect->redirect_type)) {
+                return $urlError;
+            }
 
             if (isset($validated['oldUrl']) && $validated['oldUrl'] !== $redirect->old_url) {
                 $exists = Redirect::where('store_id', $storeId)
