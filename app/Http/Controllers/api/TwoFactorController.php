@@ -255,7 +255,14 @@ class TwoFactorController extends Controller
             ], 422);
         }
 
-        $this->twoFactorService->sendEmailOtp($user);
+        // Same store as the login (kept with the pending login), unless the
+        // resend request names one.
+        $storeHash = trim((string) ($request->header('X-Store-Hash') ?: $request->input('storeHash', '')));
+        $this->twoFactorService->sendEmailOtp(
+            $user,
+            null,
+            $storeHash !== '' ? $storeHash : $this->twoFactorService->getPendingStoreHash($request->pending_token)
+        );
 
         return response()->json([
             'status'  => true,

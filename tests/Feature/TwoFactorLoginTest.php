@@ -280,6 +280,45 @@ class TwoFactorLoginTest extends TestCase
         });
     }
 
+    public function test_code_email_is_sent_as_the_store_the_login_is_for(): void
+    {
+        // The owner's first store is another one ("Qist Bazar").
+        DB::connection('central')->table('stores')->where('id', self::STORE_ID)->update(['id' => 5]);
+        DB::connection('central')->table('stores')->insert([
+            'id' => 2, 'name' => 'Qist Bazar', 'user_id' => $this->owner->id,
+            'store_hash' => 'store-qistbazar0001', 'legacy_store_id' => 102, 'provisioning_status' => 'active',
+        ]);
+        DB::connection('central')->table('stores')->insert([
+            'id' => 3, 'name' => 'Someone Else', 'user_id' => $this->staff->id + 100,
+            'store_hash' => 'store-notmine00001', 'legacy_store_id' => 103, 'provisioning_status' => 'active',
+        ]);
+
+        // Login through NTS (X-Store-Hash): the code comes from NTS.
+        $pendingToken = (string) $this->postJson('/api/user/login', ['email' => 'owner@example.com', 'password' => 'secret123'], ['X-Store-Hash' => 'store-abc123def456'])
+            ->assertOk()->json('pending_token');
+        $this->assertSame(['NTS'], $this->sentStoreNames('owner@example.com'));
+
+        // "Resend OTP" keeps the store of the login.
+        Mail::fake();
+        $this->postJson('/api/2fa/resend-otp', ['pending_token' => $pendingToken])->assertOk();
+        $this->assertSame(['NTS'], $this->sentStoreNames('owner@example.com'));
+
+        // storeHash in the body works too.
+        Mail::fake();
+        $this->postJson('/api/user/login', ['email' => 'owner@example.com', 'password' => 'secret123', 'storeHash' => 'store-abc123def456'])->assertOk();
+        $this->assertSame(['NTS'], $this->sentStoreNames('owner@example.com'));
+
+        // No store in the request: the user's first store.
+        Mail::fake();
+        $this->postJson('/api/user/login', ['email' => 'owner@example.com', 'password' => 'secret123'])->assertOk();
+        $this->assertSame(['Qist Bazar'], $this->sentStoreNames('owner@example.com'));
+
+        // A store the user does not belong to is never used.
+        Mail::fake();
+        $this->postJson('/api/user/login', ['email' => 'owner@example.com', 'password' => 'secret123'], ['X-Store-Hash' => 'store-notmine00001'])->assertOk();
+        $this->assertSame(['Qist Bazar'], $this->sentStoreNames('owner@example.com'));
+    }
+
     public function test_code_email_uses_the_store_header_and_footer(): void
     {
         $store = \App\Models\Store::on('central')->find(self::STORE_ID);
@@ -321,6 +360,19 @@ class TwoFactorLoginTest extends TestCase
         $this->assertSame($query['issuer'] . ':' . $user->email, $label);
 
         return (string) $query['issuer'];
+    }
+
+    /** Names of the stores the code emails to $email were sent as. */
+    private function sentStoreNames(string $email): array
+    {
+        return Mail::sent(TwoFactorOtpMail::class, fn (TwoFactorOtpMail $mail) => $mail->hasTo($email))
+            ->map(function (TwoFactorOtpMail $mail) {
+                $mail->build();
+
+                return $mail->from[0]['name'] ?? null;
+            })
+            ->values()
+            ->all();
     }
 
     private function login(string $email): string

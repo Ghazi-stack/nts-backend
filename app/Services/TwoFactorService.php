@@ -169,9 +169,15 @@ class TwoFactorService
     //     Cache::forget('2fa_pending_' . $token);
     // }
 
+     /**
+     * $storeHash: the store the login is for (X-Store-Hash / storeHash of
+     * the login request, as for the forgot-password email). The email is
+     * sent as that store when the user owns it or is an active member of it.
+     */
     public function sendEmailOtp(
         CentralUser $user,
-        ?int $storeId = null
+        ?int $storeId = null,
+        ?string $storeHash = null
     ): bool {
         $otp = str_pad(
             (string) random_int(0, 999999),
@@ -189,7 +195,7 @@ class TwoFactorService
             new TwoFactorOtpMail(
                 $otp,
                 $user->name,
-                $this->emailStore($user, $storeId),
+                $this->emailStore($user, $storeId, $storeHash),
                 $user->email
             )
         );
@@ -204,8 +210,10 @@ class TwoFactorService
      * the user has no store: the email then uses the default sender.
      *
      * $legacyStoreId (optional) picks a specific store by its legacy ID.
+     * $storeHash (optional) is the store the login is for; used only when
+     * the user owns it or is an active member of it.
      */
-    private function emailStore(CentralUser $user, ?int $legacyStoreId = null): ?Store
+    private function emailStore(CentralUser $user, ?int $legacyStoreId = null, ?string $storeHash = null): ?Store
     {
         try {
             if ($legacyStoreId) {
@@ -215,7 +223,7 @@ class TwoFactorService
                 }
             }
 
-            return $this->userStore($user);
+            return $this->userStore($user, $storeHash);
         } catch (\Throwable $e) {
             // The code must still be sent; only the store branding is lost.
             report($e);
@@ -386,18 +394,32 @@ class TwoFactorService
 
     // PENDING LOGIN TOKEN (Cache)
 
+    /**
+     * $storeHash: the store the login is for, kept so "Resend OTP" sends
+     * the code as the same store.
+     */
     public function storePendingLogin(
-        CentralUser $user
+        CentralUser $user,
+        ?string $storeHash = null
     ): string {
         $token = Str::uuid()->toString();
 
         Cache::put(
             '2fa_pending_' . $token,
-            ['user_id' => $user->id],
+            ['user_id' => $user->id, 'store_hash' => $storeHash],
             now()->addMinutes(15)
         );
 
         return $token;
+    }
+
+    /** The store hash the pending login was made for, or null. */
+    public function getPendingStoreHash(
+        string $token
+    ): ?string {
+        $storeHash = Cache::get('2fa_pending_' . $token)['store_hash'] ?? null;
+
+        return is_string($storeHash) && $storeHash !== '' ? $storeHash : null;
     }
 
     public function getUserFromPendingToken(

@@ -2602,11 +2602,16 @@ class AuthController extends Controller
             */
 
             if ($admin->two_factor_enabled) {
+                // The store the login is for (X-Store-Hash, or storeHash in
+                // the body), as for the forgot-password email: the code is
+                // sent as that store when the user belongs to it.
+                $loginStoreHash = $this->requestStoreHash($request) ?: null;
+
                 if ($admin->two_factor_type === 'email') {
-                    $this->twoFactorService->sendEmailOtp($admin);
+                    $this->twoFactorService->sendEmailOtp($admin, null, $loginStoreHash);
                 }
 
-                $pendingToken = $this->twoFactorService->storePendingLogin($admin);
+                $pendingToken = $this->twoFactorService->storePendingLogin($admin, $loginStoreHash);
 
                 return response()->json([
                     'status'              => true,
