@@ -53,6 +53,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
     private int $customerId;
     private CentralUser $staff;
     private ?string $failingService = null;   // FedEx service the fake rejects
+    private string $fedexCurrency = 'USD';     // currency of the fake FedEx rates
     private ?User $shopper = null;
 
     protected function setUp(): void
@@ -810,6 +811,121 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         }
     }
 
+    /**
+     * The reported case: snake_case shipping keys, a manual discount session
+     * larger than the merchandise, an offline method. The zone also has a
+     * FedEx method whose rates cannot be converted (an account currency the
+     * store does not have): quoting every method fails, quoting the selected
+     * one does not. Order creation quotes the selected method as
+     * order-calculate does, so both endpoints accept its amount.
+     */
+    public function test_dashboard_orders_accept_the_order_calculate_amount_when_another_method_cannot_be_quoted(): void
+    {
+        $this->fedexCurrency = 'CAD'; // not a store currency: conversion fails
+        DB::table('store_settings')->insert([
+            'store_id' => self::STORE_ID, 'miscellaneous' => json_encode(['startingOrderNumber' => '1001']),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        foreach (['bank_deposit' => 'Bank deposit', 'cash_on_delivery' => 'Cash on delivery'] as $code => $name) {
+            DB::table('store_payment_methods')->insert([
+                'store_id' => self::STORE_ID, 'method_code' => $code, 'category' => 'offline', 'display_name' => $name,
+                'is_enabled' => true, 'is_configured' => true, 'available_currencies' => json_encode(['*']),
+                'configuration' => json_encode(['account_information' => 'Bank 1', 'delivery_information' => 'Pay the courier.']),
+                'created_at' => now(), 'updated_at' => now(),
+            ]);
+        }
+        $this->shopperToken(); // the customer's account
+        $token = $this->staffToken();
+        $order = [
+            'isDraft' => false,
+            'isMultiAddress' => false,
+            'selectedCurrency' => ['id' => $this->usd, 'exchangeRate' => '1.000000'],
+            'method_id' => self::FLAT, 'service_type' => 'flat_rate',
+            'destination' => ['country_code' => 'US', 'state' => 'TX', 'city' => 'test', 'postal_code' => '78232'],
+            'coupon' => null,
+            'products' => [['product_id' => self::LAMP, 'quantity' => 1]],
+        ];
+        $billing = [
+            'firstName' => 'Ada', 'lastName' => 'Lovelace', 'email' => 'ada@example.test',
+            'addressLine1' => '1 Main Street', 'city' => 'San Antonio', 'state' => 'TX', 'zip' => '78232', 'country' => 'US',
+        ];
+
+        foreach (['existing-customer' => 'bank_deposit', 'new-customer' => 'cash_on_delivery'] as $endpoint => $method) {
+            $calculated = $this->dashboard('POST', '/api/dashboard/orders/order-calculate', $order + ['manualDiscount' => 250], $token);
+            $this->assertSame(200, $calculated->status(), $calculated->getContent());
+            // 75.61 + shipping 12.50 - manual 250 capped to the merchandise (75.61).
+            $this->assertSame(1250, $calculated->json('data.amount'), $endpoint);
+
+            $body = $order + [
+                'manualDiscount' => 250,
+                'sessionToken' => $calculated->json('data.sessionToken'),
+                'paymentMethod' => ['method' => $method, 'description' => '', 'emailInvoice' => true],
+                'billingInformation' => $billing,
+            ] + ($endpoint === 'existing-customer'
+                ? ['customerId' => $this->customerId]
+                : ['email' => 'grace@example.test', 'password' => 'secret123', 'password_confirmation' => 'secret123',
+                    'firstName' => 'Grace', 'lastName' => 'Hopper']);
+
+            $wrong = $this->dashboard('POST', "/api/dashboard/orders/{$endpoint}", $body + ['amount' => 2500], $token);
+            $this->assertSame(422, $wrong->status(), $wrong->getContent());
+            $this->assertSame('Amount mismatch. Order cannot be placed.', $wrong->json('message'));
+            $this->assertSame(1250, $wrong->json('calculated'), $endpoint);
+
+            $placed = $this->dashboard('POST', "/api/dashboard/orders/{$endpoint}", $body + ['amount' => 1250], $token);
+            $this->assertSame(200, $placed->status(), $placed->getContent());
+            $row = DB::table('orders')->where('is_draft', 0)->orderByDesc('id')->first();
+            $this->assertEquals(12.50, (float) $row->total_amount, $endpoint);
+            $this->assertEquals(12.50, (float) $row->shipping_cost, $endpoint);
+            $this->assertSame('Awaiting Payment', $row->status, $endpoint);
+        }
+    }
+
+    /**
+     * Dashboard get-shipping-rates with the order's products quotes the
+     * server-side package of the storefront and order-calculate (product
+     * shipping rules included), so it returns the rate order-calculate
+     * charges.
+     */
+    public function test_dashboard_shipping_rates_from_products_match_order_calculate(): void
+    {
+        // A fixed product shipping cost: only a server-side package applies it.
+        DB::table('products')->where('id', $this->mug)->update(['fixed_shipping_cost' => 3.00]);
+        $zone = (int) DB::table('shipping_methods')->where('id', self::FLAT)->value('shipping_zone_id');
+        DB::table('shipping_zones')->where('id', $zone)->update(['handling_fee_type' => 'per_method']);
+        DB::table('shipping_methods')->insert($this->method(46, $zone, 'flat_rate_weight', 'Freight', [
+            'charge_shipping_by' => 'by_weight', 'default_shipping_cost' => 5.00,
+            'ranges' => json_encode([['from' => 0, 'up_to' => 2, 'cost' => 2.00], ['from' => 2, 'up_to' => 10, 'cost' => 4.00]]),
+            'handling_fee_amount' => 10, 'handling_fee_amount_type' => 'percentage',
+        ]));
+        $token = $this->staffToken();
+        $products = [['product_id' => self::LAMP, 'quantity' => 1], ['product_id' => $this->mug, 'quantity' => 1]];
+
+        $rates = $this->dashboard('POST', '/api/dashboard/checkout/get-shipping-rates', [
+            'destination' => self::US, 'currency' => 'EUR', 'products' => $products,
+        ], $token);
+        $this->assertSame(200, $rates->status(), $rates->getContent());
+        $byMethod = collect($rates->json('data.rates.rates'))->keyBy('method_id');
+        // Established response shape kept (snake_case keys with aliases).
+        $this->assertSame($byMethod[self::FLAT]['total_charge'], $byMethod[self::FLAT]['totalCharge']);
+
+        foreach ([self::FLAT => 'flat_rate', 46 => 'flat_rate_weight'] as $methodId => $serviceType) {
+            $calculated = $this->dashboard('POST', '/api/dashboard/orders/order-calculate', [
+                'isMultiAddress' => false, 'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '0.900000'], 'coupon' => null,
+                'method_id' => $methodId, 'service_type' => $serviceType, 'destination' => self::US, 'products' => $products,
+                'manualDiscount' => 0,
+            ], $token);
+            $this->assertSame(200, $calculated->status(), $calculated->getContent());
+            $this->assertEquals($calculated->json('data.matchedRate.totalCharge'), $byMethod[$methodId]['total_charge'], "method {$methodId}");
+        }
+        // Flat 12.50 + fixed 3.00 = 15.50 USD = 13.95 EUR.
+        $this->assertEquals(13.95, $byMethod[self::FLAT]['total_charge']);
+        // The fixed-cost mug is not weighed: weight 1 -> default 5.00 + range
+        // [0, 2) 2.00 = 7.00, handling 10% = 0.70, fixed 3.00: 10.70 USD =
+        // 9.63 EUR, the fee once.
+        $this->assertEquals(9.63, $byMethod[46]['total_charge']);
+        $this->assertEquals(0.63, $byMethod[46]['handlingFee']);
+    }
+
     private function calculate(array $extra = [], ?string $token = null)
     {
         // Each call authenticates afresh, as separate HTTP requests do.
@@ -991,7 +1107,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
                 return Http::response(['output' => ['rateReplyDetails' => [[
                     'serviceType' => $service,
                     'serviceName' => $service,
-                    'ratedShipmentDetails' => [['rateType' => 'ACCOUNT', 'currency' => 'USD', 'totalNetCharge' => $charges[$service] ?? 0]],
+                    'ratedShipmentDetails' => [['rateType' => 'ACCOUNT', 'currency' => $this->fedexCurrency, 'totalNetCharge' => $charges[$service] ?? 0]],
                 ]]]]);
             },
         ]);

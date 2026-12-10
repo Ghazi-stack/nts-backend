@@ -10442,7 +10442,26 @@ class OrderController extends Controller
                     DB::rollBack();
                     return response()->json(['status' => false, 'message' => 'Currency not found'], 404);
                 }
-                $exchangeRate   = (float) $currency->exchange_rate;
+                // A placed order is priced as order-calculate prices it: a
+                // display-only selection is charged in the store default
+                // currency, at the store's authoritative rate (the default
+                // currency is always 1). Drafts are unchanged.
+                if (!$isDraft) {
+                    $chargeCurrency = $this->resolveChargeCurrency($storeId, $currency);
+                    if ($chargeCurrency instanceof \Illuminate\Http\JsonResponse) {
+                        DB::rollBack();
+                        return $chargeCurrency;
+                    }
+                    $currency = $chargeCurrency;
+                    try {
+                        $exchangeRate = (float) app(\App\Services\CurrencyConverter::class)->rate($currency);
+                    } catch (\InvalidArgumentException $invalidRate) {
+                        DB::rollBack();
+                        return response()->json(['status' => false, 'message' => 'The selected currency has no valid exchange rate.'], 422);
+                    }
+                } else {
+                    $exchangeRate = (float) $currency->exchange_rate;
+                }
                 $currencyCode   = $currency->code;
                 $currencySymbol = $currency->symbol;
             } else {
@@ -10598,7 +10617,12 @@ class OrderController extends Controller
                     $packageInfo,
                     $storeId,
                     null,
-                    $currencyCode
+                    $currencyCode,
+                    // Only the selected method (and FedEx service), as
+                    // order-calculate quotes it: another method's failure
+                    // can never remove this one's rate.
+                    (int) $validated['method_id'],
+                    !empty($validated['service_type']) ? (string) $validated['service_type'] : null
                 );
                 $rates = $ratesResponse['rates'] ?? [];
                 $matchedRate = null;
@@ -10614,6 +10638,17 @@ class OrderController extends Controller
                     $shippingCost = (float) $matchedRate['total_charge'];
                     $shippingProvider = $matchedRate['service_type'] ?? null;
                     $shippingData = $matchedRate['display_name'] ?? $shippingProvider;
+                } elseif (!$isDraft) {
+                    // A placed order is never charged without its selected
+                    // shipping (as order-calculate refuses it); a missing rate
+                    // used to become shipping 0 and an amount mismatch.
+                    DB::rollBack();
+                    return response()->json([
+                        'status'  => false,
+                        'message' => ($ratesResponse['code'] ?? null) === 'SHIPPING_CURRENCY_CONVERSION_FAILED'
+                            ? 'Shipping rates could not be converted to the selected currency.'
+                            : 'The selected shipping method is not available for this destination.',
+                    ], 422);
                 }
             }
 
@@ -13667,7 +13702,26 @@ class OrderController extends Controller
                     DB::rollBack();
                     return response()->json(['status' => false, 'message' => 'Currency not found'], 404);
                 }
-                $exchangeRate   = (float) $currency->exchange_rate;
+                // A placed order is priced as order-calculate prices it: a
+                // display-only selection is charged in the store default
+                // currency, at the store's authoritative rate (the default
+                // currency is always 1). Drafts are unchanged.
+                if (!$isDraft) {
+                    $chargeCurrency = $this->resolveChargeCurrency($storeId, $currency);
+                    if ($chargeCurrency instanceof \Illuminate\Http\JsonResponse) {
+                        DB::rollBack();
+                        return $chargeCurrency;
+                    }
+                    $currency = $chargeCurrency;
+                    try {
+                        $exchangeRate = (float) app(\App\Services\CurrencyConverter::class)->rate($currency);
+                    } catch (\InvalidArgumentException $invalidRate) {
+                        DB::rollBack();
+                        return response()->json(['status' => false, 'message' => 'The selected currency has no valid exchange rate.'], 422);
+                    }
+                } else {
+                    $exchangeRate = (float) $currency->exchange_rate;
+                }
                 $currencyCode   = $currency->code;
                 $currencySymbol = $currency->symbol;
             } else {
@@ -13835,7 +13889,12 @@ class OrderController extends Controller
                     $packageInfo,
                     $storeId,
                     null,
-                    $currencyCode
+                    $currencyCode,
+                    // Only the selected method (and FedEx service), as
+                    // order-calculate quotes it: another method's failure
+                    // can never remove this one's rate.
+                    (int) $validated['method_id'],
+                    !empty($validated['service_type']) ? (string) $validated['service_type'] : null
                 );
 
                 $rates = $ratesResponse['rates'] ?? [];
@@ -13853,6 +13912,17 @@ class OrderController extends Controller
                     $shippingCost = (float) $matchedRate['total_charge'];
                     $shippingProvider = $matchedRate['service_type'] ?? null;
                     $shippingData = $matchedRate['display_name'] ?? $shippingProvider;
+                } elseif (!$isDraft) {
+                    // A placed order is never charged without its selected
+                    // shipping (as order-calculate refuses it); a missing rate
+                    // used to become shipping 0 and an amount mismatch.
+                    DB::rollBack();
+                    return response()->json([
+                        'status'  => false,
+                        'message' => ($ratesResponse['code'] ?? null) === 'SHIPPING_CURRENCY_CONVERSION_FAILED'
+                            ? 'Shipping rates could not be converted to the selected currency.'
+                            : 'The selected shipping method is not available for this destination.',
+                    ], 422);
                 }
             }
 

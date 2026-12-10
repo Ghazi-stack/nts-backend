@@ -2290,6 +2290,15 @@ X-Store-Hash: store-abcdefghijkl
 ```
 → `data.amount` 4250 (2 × 20.00 + 12.50 shipping − 10.00), `data.items[0].convertedPrice` 20.
 
+**Dashboard order creation: amount and shipping** (`POST /api/dashboard/orders/existing-customer`, `POST /api/dashboard/orders/new-customer`)
+
+A placed (non-draft) order is priced exactly as `POST /api/dashboard/orders/order-calculate` prices it, whatever the payment method (Stripe, manual or offline). Send the same order inputs and the `data.amount` order-calculate returned as `amount`.
+
+- Shipping: the selected method (`method_id` / `methodId`, `service_type` / `serviceType`, `destination` in either spelling) is quoted on its own, as order-calculate quotes it. When that method has no rate for the destination the request fails with 422 `The selected shipping method is not available for this destination.` (or `Shipping rates could not be converted to the selected currency.`); it is no longer placed with shipping 0 (which used to surface as `Amount mismatch` with `calculated` missing the shipping).
+- Currency: a display-only `selectedCurrency` is charged in the store default currency, at the store's own exchange rate (the default currency always 1), as order-calculate and place-order do.
+- `amount` is still verified: a different amount returns 422 `Amount mismatch. Order cannot be placed.` with the server's `calculated` amount.
+- Drafts (`isDraft: true`) are unchanged.
+
 **Dashboard order creation: payment methods** (`POST /api/dashboard/orders/existing-customer`, `POST /api/dashboard/orders/new-customer`)
 
 `paymentMethod.method` of a placed (non-draft) order is checked against the store's payment settings for the charge currency, with the storefront's rules. Drafts take no payment and are not checked; draft creation, saving and placement are unchanged.

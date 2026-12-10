@@ -824,6 +824,17 @@ class CheckoutShippingController extends Controller
                 'package.order_total'   => 'nullable|numeric|min:0',
                 'package.item_count'    => 'nullable|integer|min:1',
                 'package.package_value' => 'nullable|numeric|min:0',
+
+                /*
+                * Dashboard: the order's products (and optionally the staff's
+                * manual discount session). The package is then built on the
+                * server exactly as for the storefront cart and order placement.
+                */
+                'products'              => 'nullable|array|min:1',
+                'products.*.product_id' => 'nullable|integer|min:1',
+                'products.*.productId'  => 'nullable|integer|min:1',
+                'products.*.quantity'   => 'required_with:products|integer|min:1',
+                'sessionToken'          => 'nullable|string|max:128',
             ])->validate();
 
             $destination = array_intersect_key($validated['destination'], array_flip(self::DESTINATION_FIELDS));
@@ -888,7 +899,29 @@ class CheckoutShippingController extends Controller
             | This avoids trying to find a customer/session cart.
             |
             */
-            if ($hasPackageFromRequest) {
+            // Dashboard with products: the server-side package of the
+            // storefront and order placement (store products, product
+            // shipping rules, discounts), so the rates are those
+            // order-calculate and order creation charge.
+            $dashboardLines = $this->dashboardProductLines($request, $validated);
+
+            if ($dashboardLines !== null) {
+                $packageBuilder = app(ShippingPackageBuilder::class);
+                try {
+                    $packageInfo = $packageBuilder->build(
+                        (int) $storeId,
+                        $dashboardLines,
+                        $packageBuilder->estimateCouponItemDiscount((int) $storeId, $validated['couponCode'] ?? null, $dashboardLines, null)
+                            + $this->dashboardSessionDiscountBase((int) $storeId, $validated['sessionToken'] ?? null, $user, $currency)
+                    );
+                } catch (\RuntimeException $e) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => $e->getMessage(),
+                        'data'    => ['rates' => []],
+                    ], 422);
+                }
+            } elseif ($hasPackageFromRequest) {
 
                 $packageInfo = [
                     'total_weight'  => round(
@@ -1500,6 +1533,57 @@ class CheckoutShippingController extends Controller
             'weight_unit'  => $packageInfo['weight_unit'],
             'item_count'   => $packageInfo['item_count'],
         ]);
+    }
+
+    /**
+     * The dashboard request's products as package lines
+     * ([product_id, quantity]), or null when this is not the dashboard
+     * endpoint or no products were sent (then the existing package / cart
+     * paths apply). The storefront always quotes its cart.
+     */
+    private function dashboardProductLines(Request $request, array $validated): ?array
+    {
+        if (!$request->is('api/dashboard/*') || empty($validated['products'])) {
+            return null;
+        }
+
+        return array_values(array_map(fn (array $line) => [
+            'product_id' => (int) ($line['product_id'] ?? $line['productId'] ?? 0),
+            'quantity'   => (int) $line['quantity'],
+        ], $validated['products']));
+    }
+
+    /**
+     * The staff's manual discount session (order-calculate's sessionToken)
+     * in the store default currency, as the shipping package needs it for
+     * methods that use the discounted subtotal. 0 without a valid session:
+     * an estimate never fails on it.
+     */
+    private function dashboardSessionDiscountBase(int $storeId, ?string $sessionToken, ?object $staffUser, string $currencyCode): float
+    {
+        if (!$sessionToken || !$staffUser) {
+            return 0.0;
+        }
+
+        try {
+            $session = \App\Models\PendingManualDiscount::findForStaff($sessionToken, $storeId, (int) $staffUser->id);
+            $currency = \App\Models\Currency::where('store_id', $storeId)->where('code', strtoupper($currencyCode))->first();
+            if (!$session || $session->isExpired() || !$currency) {
+                return 0.0;
+            }
+
+            return (float) app(\App\Services\CheckoutPricing::class)->savedManualDiscount(
+                (float) $session->discount_amount,
+                $session->currency_code,
+                (float) $session->exchange_rate,
+                $storeId,
+                $currency
+            )['base'];
+        } catch (\Throwable $e) {
+            Log::warning('Dashboard shipping estimate: manual discount session not applied.', ['store_id' => $storeId, 'error' => $e->getMessage()]);
+
+            return 0.0;
+        }
     }
 
     /** The store's enabled default currency code; USD when the store has none. */
