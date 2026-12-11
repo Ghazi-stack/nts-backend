@@ -112,6 +112,37 @@ class ShippingPackageBuilder
     }
 
     /**
+     * Dashboard order lines (get-shipping-rates, order-calculate,
+     * existing-customer, new-customer) as build() items: product_id and
+     * quantity, plus the optional staff-set selling price `price` (in the
+     * charge currency, $chargeRate units per store default currency unit)
+     * as unit_price in the store default currency. A line without `price`
+     * keeps the catalog price. The price only moves price-based shipping
+     * conditions (order-total ranges, free-shipping minimums) and the
+     * declared value; weight, dimensions, fixed shipping costs and free
+     * shipping always come from the product record.
+     *
+     * @return array<int, array{product_id: int, quantity: int, unit_price?: float}>
+     */
+    public static function dashboardLines(array $products, float $chargeRate): array
+    {
+        $lines = [];
+        foreach (array_values($products) as $product) {
+            $line = [
+                'product_id' => (int) ($product['product_id'] ?? $product['productId'] ?? 0),
+                'quantity'   => (int) ($product['quantity'] ?? 0),
+            ];
+            $price = $product['price'] ?? null;
+            if ($price !== null && $price !== '' && is_numeric($price)) {
+                $line['unit_price'] = max(0.0, (float) $price) / ($chargeRate > 0 ? $chargeRate : 1.0);
+            }
+            $lines[] = $line;
+        }
+
+        return $lines;
+    }
+
+    /**
      * Base-currency item discount of an enabled coupon of this store for
      * these items, for shipping estimates (rates, saved cart rate). Never
      * the coupon's shipping discount. 0 for a missing, unknown, disabled or

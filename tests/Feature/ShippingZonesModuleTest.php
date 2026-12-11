@@ -522,13 +522,31 @@ class ShippingZonesModuleTest extends TestCase
         return app(ShippingZoneMatcher::class);
     }
 
+    /**
+     * Dashboard rates for one product of the store (weight 2), sent as the
+     * dashboard sends its order lines: $package['orderTotal'] is the line's
+     * staff price (the order total the methods evaluate).
+     */
     private function rates(array $destination, int $storeId = self::STORE_ID, array $package = [])
     {
+        $package = array_merge(['totalWeight' => 2, 'orderTotal' => 50], $package);
+
         return $this->dashboard()->postJson('/api/dashboard/checkout/get-shipping-rates', [
             'destination' => $destination,
             'currency'    => 'USD',
-            'package'     => array_merge(['totalWeight' => 2, 'itemCount' => 1, 'orderTotal' => 50], $package),
+            'products'    => [['product_id' => $this->rateProduct($storeId, (float) $package['totalWeight']), 'quantity' => 1, 'price' => $package['orderTotal']]],
         ], $this->headers($storeId));
+    }
+
+    /** A product of the store with this weight (catalog price 50), reused. */
+    private function rateProduct(int $storeId, float $weight): int
+    {
+        $existing = DB::connection('tenant')->table('products')->where('store_id', $storeId)->where('name', 'Rate test item')->where('weight', $weight)->value('id');
+
+        return (int) ($existing ?? DB::connection('tenant')->table('products')->insertGetId([
+            'store_id' => $storeId, 'name' => 'Rate test item', 'price' => 50, 'weight' => $weight,
+            'created_at' => now(), 'updated_at' => now(),
+        ]));
     }
 
     // ---------------------------------------------------------- matching
@@ -1111,9 +1129,9 @@ class ShippingZonesModuleTest extends TestCase
 
         foreach ([
             'snake_case request' => ['destination' => ['country_code' => 'US', 'state' => 'CA', 'postal_code' => '90210'],
-                'package' => ['total_weight' => 2, 'item_count' => 1, 'order_total' => 50]],
+                'products' => [['product_id' => $this->rateProduct(self::STORE_ID, 2), 'quantity' => 1]]],
             'camelCase request' => ['destination' => ['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'],
-                'package' => ['totalWeight' => 2, 'itemCount' => 1, 'orderTotal' => 50]],
+                'products' => [['product_id' => $this->rateProduct(self::STORE_ID, 2), 'quantity' => 1, 'price' => 50]]],
         ] as $label => $payload) {
             $json = $this->dashboard()->postJson('/api/dashboard/checkout/get-shipping-rates', $payload + ['currency' => 'USD'], $this->headers())
                 ->assertOk()->json();

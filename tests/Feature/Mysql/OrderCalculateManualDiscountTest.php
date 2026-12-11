@@ -737,6 +737,199 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $this->assertEqualsCanonicalizing(['FEDEX_2_DAY', 'STANDARD_OVERNIGHT'], array_column($rates['rates'], 'service_type'));
     }
 
+    /**
+     * Dashboard get-shipping-rates with the order's products follows the
+     * storefront rules exactly (same zone, methods, product shipping rules,
+     * FedEx), and every rate it lists is accepted by order-calculate and
+     * both order endpoints at the listed amount:
+     *  - a regular product: FedEx services (FEDEX_2_DAY 22.00);
+     *  - regular + fixed-cost product: FedEx ships the regular product, the
+     *    fixed cost is added once (22.00 + 3.00);
+     *  - fixed-cost products only: one option carrying the fixed costs
+     *    (2 x 3.00) and no FedEx, as on the storefront (a browser-calculated
+     *    package, which listed FedEx there, is refused: products are required).
+     * An unavailable service or method is still refused.
+     */
+    public function test_dashboard_rates_follow_storefront_rules_and_listed_rates_are_accepted(): void
+    {
+        DB::table('store_settings')->insert([
+            'store_id' => self::STORE_ID, 'miscellaneous' => json_encode(['startingOrderNumber' => '1001']),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('products')->where('id', $this->mug)->update(['fixed_shipping_cost' => 3.00]);
+        $this->shopperToken(); // the customer's account
+        $token = $this->staffToken();
+        $destination = ['country_code' => 'US', 'state' => 'CA', 'city' => 'Karachi', 'postal_code' => '93313'];
+        $order = [
+            'isMultiAddress' => false, 'selectedCurrency' => ['id' => $this->usd, 'exchangeRate' => '1.000000'],
+            'coupon' => null, 'destination' => $destination, 'type' => 'dashboard', 'manualDiscount' => 0,
+        ];
+        $billing = [
+            'firstName' => 'Ada', 'lastName' => 'Lovelace', 'email' => 'ada@example.test',
+            'addressLine1' => '1 Main Street', 'city' => 'Bakersfield', 'state' => 'CA', 'zip' => '93313', 'country' => 'US',
+        ];
+        $dashboardRates = fn (array $body) => collect($this->dashboard('POST', '/api/dashboard/checkout/get-shipping-rates', $body + [
+            'destination' => $destination, 'currency' => 'USD',
+        ], $token)->assertOk()->json('data.rates.rates'))
+            ->map(fn ($rate) => [$rate['method_id'], $rate['service_type'], (float) $rate['total_charge']])->values()->all();
+
+        foreach ([
+            'regular' => [[['product_id' => self::LAMP, 'quantity' => 1]], [self::FEDEX, 'FEDEX_2_DAY', 22.00]],
+            'regular + fixed' => [[['product_id' => self::LAMP, 'quantity' => 1], ['product_id' => $this->mug, 'quantity' => 1]], [self::FEDEX, 'FEDEX_2_DAY', 25.00]],
+            'fixed only' => [[['product_id' => $this->mug, 'quantity' => 2]], [self::FLAT, 'flat_rate', 6.00]],
+        ] as $label => [$products, [$methodId, $serviceType, $charge]]) {
+            $listed = $dashboardRates(['products' => $products]);
+
+            // Identical to the storefront endpoint quoting the same items
+            // from a cart (same zone, methods and product rules).
+            DB::table('carts')->delete();
+            foreach ($products as $line) {
+                DB::table('carts')->insert(['store_id' => self::STORE_ID, 'session_id' => 'parity-guest', 'product_id' => $line['product_id'],
+                    'quantity' => $line['quantity'], 'isdraftcart' => 0, 'created_at' => now(), 'updated_at' => now()]);
+            }
+            $this->app['auth']->forgetGuards();
+            $storefront = collect($this->postJson('/api/web/checkout/get-shipping-rates', ['destination' => $destination, 'currency' => 'USD'],
+                ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'parity-guest'])->assertOk()->json('data.rates.rates'))
+                ->map(fn ($rate) => [$rate['method_id'], $rate['service_type'], (float) $rate['total_charge']])->values()->all();
+            $this->assertSame($storefront, $listed, "{$label}: dashboard and storefront rates differ");
+            $this->assertContains([$methodId, $serviceType, $charge], $listed, $label);
+
+            $select = ['method_id' => $methodId, 'service_type' => $serviceType, 'products' => $products];
+            $calculated = $this->dashboard('POST', '/api/dashboard/orders/order-calculate', $order + $select, $token);
+            $this->assertSame(200, $calculated->status(), "{$label}: " . $calculated->getContent());
+            $this->assertEquals($charge, $calculated->json('data.shippingCost'), $label);
+
+            foreach (['existing-customer', 'new-customer'] as $endpoint) {
+                $session = $this->dashboard('POST', '/api/dashboard/orders/order-calculate', $order + $select, $token);
+                $body = $order + $select + [
+                    'sessionToken' => $session->json('data.sessionToken'),
+                    'amount' => $session->json('data.amount'),
+                    'paymentMethod' => ['method' => 'manual_payment', 'emailInvoice' => false],
+                    'billingInformation' => $billing,
+                ] + ($endpoint === 'existing-customer'
+                    ? ['customerId' => $this->customerId]
+                    : ['email' => str_replace([' ', '+'], '', $label) . ".{$endpoint}@example.test", 'password' => 'secret123', 'password_confirmation' => 'secret123',
+                        'firstName' => 'Grace', 'lastName' => 'Hopper']);
+                $placed = $this->dashboard('POST', "/api/dashboard/orders/{$endpoint}", $body, $token);
+                $this->assertSame(200, $placed->status(), "{$label} {$endpoint}: " . $placed->getContent());
+                $this->assertEquals($charge, (float) DB::table('orders')->where('is_draft', 0)->orderByDesc('id')->value('shipping_cost'), "{$label} {$endpoint}");
+            }
+        }
+
+        // Fixed-cost products only: no FedEx, as on the storefront. A
+        // browser-calculated package (which used to list FedEx here) is no
+        // longer accepted: the dashboard sends its products.
+        $fixedOnly = [['product_id' => $this->mug, 'quantity' => 2]];
+        $this->assertNotContains(self::FEDEX, array_column($dashboardRates(['products' => $fixedOnly]), 0));
+        $this->dashboard('POST', '/api/dashboard/checkout/get-shipping-rates', [
+            'destination' => $destination, 'currency' => 'USD', 'package' => ['total_weight' => 2, 'item_count' => 2, 'order_total' => 40],
+        ], $token)->assertStatus(422)->assertJsonValidationErrors(['products']);
+
+        // Still refused: FedEx for fixed-cost products only, a service FedEx
+        // does not offer, an unknown method, a method with another's service.
+        $this->failingService = 'FEDEX_GROUND';
+        $lamp = [['product_id' => self::LAMP, 'quantity' => 1]];
+        foreach ([
+            ['method_id' => self::FEDEX, 'service_type' => 'FEDEX_2_DAY', 'products' => $fixedOnly],
+            ['method_id' => self::FEDEX, 'service_type' => 'FEDEX_GROUND', 'products' => $lamp],
+            ['method_id' => 999, 'service_type' => 'flat_rate', 'products' => $lamp],
+            ['method_id' => self::FLAT, 'service_type' => 'FEDEX_2_DAY', 'products' => $lamp],
+        ] as $invalid) {
+            $response = $this->dashboard('POST', '/api/dashboard/orders/order-calculate', $order + $invalid, $token);
+            $this->assertSame(422, $response->status(), json_encode($invalid) . ' ' . $response->getContent());
+        }
+    }
+
+    /**
+     * The dashboard's optional staff `price` (order-calculate's format) is
+     * interpreted the same way by get-shipping-rates, order-calculate and
+     * order creation: it moves price-based shipping (order-total ranges, the
+     * free-shipping minimum), never the product's weight, fixed shipping
+     * cost or FedEx eligibility. Checked with and without `price: 2600`.
+     */
+    public function test_a_dashboard_custom_price_drives_price_based_shipping_consistently(): void
+    {
+        DB::table('store_settings')->insert([
+            'store_id' => self::STORE_ID, 'miscellaneous' => json_encode(['startingOrderNumber' => '1001']),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('products')->where('id', $this->mug)->update(['fixed_shipping_cost' => 3.00]);
+        $zone = (int) DB::table('shipping_methods')->where('id', self::FLAT)->value('shipping_zone_id');
+        DB::table('shipping_methods')->insert([
+            $this->method(46, $zone, 'flat_rate_weight', 'By weight', [
+                'charge_shipping_by' => 'by_weight', 'default_shipping_cost' => 5.00,
+                'ranges' => json_encode([['from' => 0, 'up_to' => 10, 'cost' => 2.00]]),
+            ]),
+            $this->method(47, $zone, 'flat_rate_weight', 'By order total', [
+                'charge_shipping_by' => 'by_order_total', 'default_shipping_cost' => null,
+                'ranges' => json_encode([['from' => 0, 'up_to' => 100, 'cost' => 10.00], ['from' => 100, 'up_to' => 1000000, 'cost' => 4.00]]),
+            ]),
+        ]);
+        $this->shopperToken(); // the customer's account
+        $token = $this->staffToken();
+        $destination = ['country_code' => 'US', 'state' => 'CA', 'city' => 'Karachi', 'postal_code' => '93313'];
+        $order = [
+            'isMultiAddress' => false, 'selectedCurrency' => ['id' => $this->usd, 'exchangeRate' => '1.000000'],
+            'coupon' => null, 'destination' => $destination, 'type' => 'dashboard', 'manualDiscount' => 0,
+        ];
+        $billing = [
+            'firstName' => 'Ada', 'lastName' => 'Lovelace', 'email' => 'ada@example.test',
+            'addressLine1' => '1 Main Street', 'city' => 'Bakersfield', 'state' => 'CA', 'zip' => '93313', 'country' => 'US',
+        ];
+
+        foreach ([
+            // Catalog price 75.61: under the free-shipping minimum (80), first range.
+            'lamp, catalog price' => [[['product_id' => self::LAMP, 'quantity' => 1]],
+                [[self::FLAT, 'flat_rate', 12.50], [46, 'flat_rate_weight', 7.00], [47, 'flat_rate_weight', 10.00], [self::FEDEX, 'FEDEX_2_DAY', 22.00]], [self::FREE]],
+            // Staff price 2600: free shipping applies, second order-total range;
+            // weight and FedEx unchanged.
+            'lamp, price 2600' => [[['product_id' => self::LAMP, 'quantity' => 1, 'price' => 2600]],
+                [[self::FREE, 'free_shipping', 0.00], [self::FLAT, 'flat_rate', 12.50], [46, 'flat_rate_weight', 7.00], [47, 'flat_rate_weight', 4.00], [self::FEDEX, 'FEDEX_2_DAY', 22.00]], []],
+            // Fixed-cost product, catalog price 20: one option with its 3.00.
+            'mug, catalog price' => [[['product_id' => $this->mug, 'quantity' => 1]],
+                [[self::FLAT, 'flat_rate', 3.00]], [self::FEDEX, self::FREE]],
+            // Fixed-cost product, price 2600: the free-shipping method carries
+            // it (its fixed cost ships free there, as on the storefront).
+            'mug, price 2600' => [[['product_id' => $this->mug, 'quantity' => 1, 'price' => 2600]],
+                [[self::FREE, 'free_shipping', 0.00]], [self::FEDEX]],
+        ] as $label => [$products, $expected, $absent]) {
+            $listed = collect($this->dashboard('POST', '/api/dashboard/checkout/get-shipping-rates', [
+                'destination' => $destination, 'currency' => 'USD', 'products' => $products,
+            ], $token)->assertOk()->json('data.rates.rates'))
+                ->map(fn ($rate) => [$rate['method_id'], $rate['service_type'], (float) $rate['total_charge']])->values()->all();
+
+            foreach ($expected as $rate) {
+                $this->assertContains($rate, $listed, $label);
+            }
+            foreach ($absent as $methodId) {
+                $this->assertNotContains($methodId, array_column($listed, 0), $label);
+            }
+
+            // Every listed rate is the one order-calculate charges.
+            foreach ($listed as [$methodId, $serviceType, $charge]) {
+                $calculated = $this->dashboard('POST', '/api/dashboard/orders/order-calculate', $order + [
+                    'method_id' => $methodId, 'service_type' => $serviceType, 'products' => $products,
+                ], $token);
+                $this->assertSame(200, $calculated->status(), "{$label} {$methodId}/{$serviceType}: " . $calculated->getContent());
+                $this->assertEquals($charge, $calculated->json('data.shippingCost'), "{$label} {$methodId}/{$serviceType}");
+            }
+
+            // Order creation accepts it (the price-dependent method).
+            [$methodId, $serviceType, $charge] = collect($expected)->firstWhere(0, 47) ?? $expected[0];
+            $session = $this->dashboard('POST', '/api/dashboard/orders/order-calculate', $order + [
+                'method_id' => $methodId, 'service_type' => $serviceType, 'products' => $products,
+            ], $token);
+            $placed = $this->dashboard('POST', '/api/dashboard/orders/existing-customer', $order + [
+                'method_id' => $methodId, 'service_type' => $serviceType, 'products' => $products,
+                'sessionToken' => $session->json('data.sessionToken'), 'amount' => $session->json('data.amount'),
+                'customerId' => $this->customerId, 'billingInformation' => $billing,
+                'paymentMethod' => ['method' => 'manual_payment', 'emailInvoice' => false],
+            ], $token);
+            $this->assertSame(200, $placed->status(), "{$label}: " . $placed->getContent());
+            $this->assertEquals($charge, (float) DB::table('orders')->where('is_draft', 0)->orderByDesc('id')->value('shipping_cost'), $label);
+        }
+    }
+
     // ------------------------------------------------------------ helpers
 
     /** POST order-calculate; $token is sent as a Bearer token (central or tenant). */

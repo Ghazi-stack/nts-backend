@@ -8156,9 +8156,12 @@ class OrderController extends Controller
                     // Server-side package (store products, product shipping rules,
                     // merchandise discount for use_discounted_subtotal methods).
                     try {
+                        // Dashboard lines: an optional staff `price` moves the
+                        // price-based shipping conditions, as in get-shipping-rates
+                        // and order creation (storefront lines never have one).
                         $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
                             (int) $storeId,
-                            $validated['products'],
+                            \App\Services\Shipping\ShippingPackageBuilder::dashboardLines($validated['products'], (float) $exchangeRate),
                             $this->shippingMerchandiseDiscount($coupon ?? null, $this->couponItems($items), ['exchangeRate' => $exchangeRate, 'currencyCode' => $currency->code, 'decimals' => $decimalPlaces, 'manualDiscount' => $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase)
                         );
                     } catch (\RuntimeException $e) {
@@ -10591,13 +10594,14 @@ class OrderController extends Controller
             $shippingData = null;
 
             if (!empty($validated['method_id']) && !empty($validated['destination'])) {
-                // Server-side package with the product shipping rules; the dashboard
-                // quotes on the list price, as before. The merchandise discount is the
-                // coupon item discount plus the manual discount (order currency).
+                // Server-side package with the product shipping rules, priced as
+                // order-calculate and get-shipping-rates price it (an optional
+                // staff `price`, else the catalog price). The merchandise discount
+                // is the coupon item discount plus the manual discount (order currency).
                 try {
                     $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
                         (int) $storeId,
-                        $products,
+                        \App\Services\Shipping\ShippingPackageBuilder::dashboardLines($validated['products'], (float) $exchangeRate),
                         $this->shippingMerchandiseDiscount(
                             $coupon ?? null,
                             $this->couponItems($products),
@@ -13862,13 +13866,14 @@ class OrderController extends Controller
             $shippingData = null;
 
             if (!empty($validated['method_id']) && !empty($validated['destination'])) {
-                // Server-side package with the product shipping rules; the dashboard
-                // quotes on the list price, as before. The merchandise discount is the
-                // coupon item discount plus the manual discount (order currency).
+                // Server-side package with the product shipping rules, priced as
+                // order-calculate and get-shipping-rates price it (an optional
+                // staff `price`, else the catalog price). The merchandise discount
+                // is the coupon item discount plus the manual discount (order currency).
                 try {
                     $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
                         (int) $storeId,
-                        $validated['products'],
+                        \App\Services\Shipping\ShippingPackageBuilder::dashboardLines($validated['products'], (float) $exchangeRate),
                         $this->shippingMerchandiseDiscount(
                             $coupon ?? null,
                             $this->couponLinesFor((int) $storeId, $validated['products'], (float) $exchangeRate, 2),

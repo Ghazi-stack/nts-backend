@@ -2274,7 +2274,7 @@ A separate endpoint for dashboard order creation, next to `orders/existing-custo
 - Same calculation, request body and response as `web/orders/order-calculate`, plus the dashboard parts below; `type` is not needed. Sessions (`manualDiscount` / `sessionToken`), `orderId`, coupon, shipping, currency and multi-address all work the same.
 - **Extra: `products[].price`** (and `destinations[].products[].price`): optional, numeric ≥ 0. The unit price staff set in "Customize > Manually set the price for this item", in the charge currency (the same value sent as `products[].price` to `existing-customer` / `new-customer`). The line is priced at it (rounded to the currency's decimals); the coupon applies to it. A line without `price` uses the catalog price. The product's own price is not changed.
 - The response shape is unchanged: `items[].convertedPrice` is the custom price and `items[].lineTotal` = price × quantity (`basePrice` stays the catalog price).
-- Shipping quotes still use the catalog prices (as `existing-customer` / `new-customer` do), so a price-based free-shipping minimum is not affected by a custom price.
+- Shipping quotes use the same line prices: a custom `price` counts for price-based shipping conditions (order-total ranges, free-shipping minimums), in order-calculate, `existing-customer` / `new-customer` and `GET /api/dashboard/checkout/get-shipping-rates` alike. It never changes a product's weight, dimensions, fixed shipping cost or free shipping.
 - Send the same `products` (with the same `price`) to `existing-customer` / `new-customer` together with `data.amount`. The order items, order list, order detail, invoice and order email then show the custom price.
 
 ```json

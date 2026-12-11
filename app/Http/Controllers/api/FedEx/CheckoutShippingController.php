@@ -825,17 +825,24 @@ class CheckoutShippingController extends Controller
                 'package.item_count'    => 'nullable|integer|min:1',
                 'package.package_value' => 'nullable|numeric|min:0',
 
-                /*
-                * Dashboard: the order's products (and optionally the staff's
-                * manual discount session). The package is then built on the
-                * server exactly as for the storefront cart and order placement.
-                */
-                'products'              => 'nullable|array|min:1',
-                'products.*.product_id' => 'nullable|integer|min:1',
-                'products.*.productId'  => 'nullable|integer|min:1',
-                'products.*.quantity'   => 'required_with:products|integer|min:1',
                 'sessionToken'          => 'nullable|string|max:128',
-            ])->validate();
+            ] + ($request->is('api/dashboard/*')
+                /*
+                * Dashboard: the order's products, required, in the
+                * order-calculate format (product_id, quantity and an optional
+                * staff-set price in the charge currency). The package is built
+                * on the server exactly as for the storefront cart, order-calculate
+                * and order placement; a browser-calculated package is not used.
+                */
+                ? [
+                    'products'              => 'required|array|min:1',
+                    // Must be one of this store's products: checked by the
+                    // package builder below (422), on the store's tenant data.
+                    'products.*.product_id' => 'required|integer|min:1',
+                    'products.*.quantity'   => 'required|integer|min:1',
+                    'products.*.price'      => 'nullable|numeric|min:0',
+                ]
+                : []))->validate();
 
             $destination = array_intersect_key($validated['destination'], array_flip(self::DESTINATION_FIELDS));
             // Without a currency: the store's enabled default currency, as
@@ -903,7 +910,7 @@ class CheckoutShippingController extends Controller
             // storefront and order placement (store products, product
             // shipping rules, discounts), so the rates are those
             // order-calculate and order creation charge.
-            $dashboardLines = $this->dashboardProductLines($request, $validated);
+            $dashboardLines = $this->dashboardProductLines($request, $validated, (int) $storeId, (string) $rateCurrency);
 
             if ($dashboardLines !== null) {
                 $packageBuilder = app(ShippingPackageBuilder::class);
@@ -1536,21 +1543,34 @@ class CheckoutShippingController extends Controller
     }
 
     /**
-     * The dashboard request's products as package lines
-     * ([product_id, quantity]), or null when this is not the dashboard
-     * endpoint or no products were sent (then the existing package / cart
-     * paths apply). The storefront always quotes its cart.
+     * The dashboard request's products as package lines, as order-calculate
+     * and order creation build them (ShippingPackageBuilder::dashboardLines:
+     * an optional staff `price`, in the charge currency, moves the
+     * price-based shipping conditions). Null on the storefront endpoint,
+     * which always quotes its cart.
      */
-    private function dashboardProductLines(Request $request, array $validated): ?array
+    private function dashboardProductLines(Request $request, array $validated, int $storeId, string $chargeCurrencyCode): ?array
     {
         if (!$request->is('api/dashboard/*') || empty($validated['products'])) {
             return null;
         }
 
-        return array_values(array_map(fn (array $line) => [
-            'product_id' => (int) ($line['product_id'] ?? $line['productId'] ?? 0),
-            'quantity'   => (int) $line['quantity'],
-        ], $validated['products']));
+        // The charge currency's store rate (the default currency is 1), as
+        // order-calculate converts a staff price.
+        // A currency lookup never blocks shipping rates (as
+        // ShippingDisplayCurrency): without one, the price is used as is.
+        $chargeRate = 1.0;
+        try {
+            $chargeCurrency = \App\Models\Currency::where('store_id', $storeId)->where('code', strtoupper($chargeCurrencyCode))->first();
+            if ($chargeCurrency) {
+                $chargeRate = (float) app(\App\Services\CurrencyConverter::class)->rate($chargeCurrency);
+            }
+        } catch (\Throwable $e) {
+            Log::warning('Dashboard shipping estimate: charge currency rate unavailable.', ['store_id' => $storeId, 'currency' => $chargeCurrencyCode, 'error' => $e->getMessage()]);
+            $chargeRate = 1.0;
+        }
+
+        return ShippingPackageBuilder::dashboardLines($validated['products'], $chargeRate);
     }
 
     /**
