@@ -4,7 +4,6 @@ namespace App\Services;
 
 use App\Models\Store;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
 use RuntimeException;
 
 class StoreRegistryService
@@ -82,16 +81,10 @@ class StoreRegistryService
                 'updated_at' => now(),
             ];
 
+            // Store::create() sets the hash on insert; this covers rows
+            // created without one.
             if (empty($existing->store_hash)) {
-                $storeHash = 'store-' . Str::lower(Str::random(12));
-
-                while ($connection->table('stores')
-                    ->where('store_hash', $storeHash)
-                    ->exists()) {
-                    $storeHash = 'store-' . Str::lower(Str::random(12));
-                }
-
-                $updates['store_hash'] = $storeHash;
+                $updates['store_hash'] = Store::generateUniqueHash();
             }
 
             if (
