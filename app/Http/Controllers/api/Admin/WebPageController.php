@@ -165,7 +165,7 @@ class WebPageController extends Controller
                     }),
                 ],
 
-                'slugWithUrl' => 'nullable|string|max:500',
+                'slugWithUrl' => 'required|string|max:500',
 
                 'pageTitle' => 'nullable|string|max:255',
                 'pageContent' => 'nullable|string',
@@ -266,7 +266,7 @@ class WebPageController extends Controller
                         ->ignore($page->id),
                 ],
 
-                'slugWithUrl' => 'nullable|string|max:500',
+                'slugWithUrl' => 'required|string|max:500',
 
                 'pageTitle' => 'nullable|string|max:255',
                 'pageContent' => 'nullable|string',
