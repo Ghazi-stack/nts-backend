@@ -221,19 +221,8 @@ class CustomerAddressController extends Controller
 
         $user = auth('sanctum')->user() ?? auth()->user();
 
-        $validated = $request->validate([
-            'firstName'    => 'required|string|max:100',
-            'lastName'     => 'required|string|max:100',
-            'companyName'  => 'nullable|string|max:255',
-            'phoneNumber'  => 'nullable|string|max:30',
-            'addressLine1' => 'required|string|max:255',
-            'addressLine2' => 'nullable|string|max:255',
-            'city'         => 'required|string|max:100',
-            'state'        => 'nullable|string|max:100',
-            'zip'          => 'nullable|string|max:30',
-            'country'      => 'required|string|max:100',
-            'isDefault'    => 'nullable|boolean',
-            'type'         => 'nullable|in:Residential,Commercial',
+        // The address rules shared with dashboard order creation.
+        $validated = $request->validate(\App\Services\CustomerAddressBook::RULES + [
             'customerId'   => 'nullable|integer',
         ]);
 
@@ -248,106 +237,17 @@ class CustomerAddressController extends Controller
             $customerId = $validated['customerId'] ?? null;
         }
 
-        /*
-    |--------------------------------------------------------------------------
-    | Normalize values for duplicate checking
-    |--------------------------------------------------------------------------
-    */
-        $firstName    = strtolower(trim($validated['firstName']));
-        $lastName     = strtolower(trim($validated['lastName']));
-        $companyName  = strtolower(trim($validated['companyName'] ?? ''));
-        $phoneNumber  = strtolower(trim($validated['phoneNumber'] ?? ''));
-        $addressLine1 = strtolower(trim($validated['addressLine1']));
-        $addressLine2 = strtolower(trim($validated['addressLine2'] ?? ''));
-        $city         = strtolower(trim($validated['city']));
-        $state        = strtolower(trim($validated['state'] ?? ''));
-        $zip          = strtolower(trim($validated['zip'] ?? ''));
-        $country      = strtolower(trim($validated['country']));
-        $type         = strtolower(trim($validated['type'] ?? 'Residential'));
-
-        /*
-    |--------------------------------------------------------------------------
-    | Check for duplicate address
-    |--------------------------------------------------------------------------
-    */
-        $duplicateAddress = CustomerAddress::query()
-            ->where('store_id', $storeId)
-            ->where('customer_id', $customerId)
-            ->whereRaw('LOWER(TRIM(COALESCE(first_name, ""))) = ?', [$firstName])
-            ->whereRaw('LOWER(TRIM(COALESCE(last_name, ""))) = ?', [$lastName])
-            ->whereRaw('LOWER(TRIM(COALESCE(company_name, ""))) = ?', [$companyName])
-            ->whereRaw('LOWER(TRIM(COALESCE(phone_number, ""))) = ?', [$phoneNumber])
-            ->whereRaw('LOWER(TRIM(COALESCE(address_line_1, ""))) = ?', [$addressLine1])
-            ->whereRaw('LOWER(TRIM(COALESCE(address_line_2, ""))) = ?', [$addressLine2])
-            ->whereRaw('LOWER(TRIM(COALESCE(city, ""))) = ?', [$city])
-            ->whereRaw('LOWER(TRIM(COALESCE(state, ""))) = ?', [$state])
-            ->whereRaw('LOWER(TRIM(COALESCE(zip, ""))) = ?', [$zip])
-            ->whereRaw('LOWER(TRIM(COALESCE(country, ""))) = ?', [$country])
-            ->whereRaw('LOWER(TRIM(COALESCE(type, ""))) = ?', [$type])
-            ->first();
-
-        /*
-    |--------------------------------------------------------------------------
-    | Duplicate found
-    |--------------------------------------------------------------------------
-    */
-        if ($duplicateAddress) {
-            if (!empty($validated['isDefault'])) {
-                CustomerAddress::where('customer_id', $customerId)
-                    ->where('store_id', $storeId)
-                    ->where('id', '!=', $duplicateAddress->id)
-                    ->update(['is_default' => false]);
-
-                if (!$duplicateAddress->is_default) {
-                    $duplicateAddress->update(['is_default' => true]);
-                }
-            }
-
-            return response()->json([
-                'status'  => true,
-                'message' => 'This address already exists.',
-                'data'    => $this->formatAddress($duplicateAddress->fresh())
-            ]);
-        }
-
-        /*
-    |--------------------------------------------------------------------------
-    | Default address handle for NEW address
-    |--------------------------------------------------------------------------
-    */
-        if (!empty($validated['isDefault'])) {
-            CustomerAddress::where('customer_id', $customerId)
-                ->where('store_id', $storeId)
-                ->update(['is_default' => false]);
-        }
-
-        /*
-    |--------------------------------------------------------------------------
-    | Create new address
-    |--------------------------------------------------------------------------
-    */
-        $data = [
-            'store_id'       => $storeId,
-            'customer_id'    => $customerId,
-            'first_name'     => $validated['firstName'],
-            'last_name'      => $validated['lastName'],
-            'company_name'   => $validated['companyName'] ?? null,
-            'phone_number'   => $validated['phoneNumber'] ?? null,
-            'address_line_1' => $validated['addressLine1'],
-            'address_line_2' => $validated['addressLine2'] ?? null,
-            'city'           => $validated['city'],
-            'state'          => $validated['state'] ?? null,
-            'zip'            => $validated['zip'] ?? null,
-            'country'        => $validated['country'],
-            'is_default'     => $validated['isDefault'] ?? false,
-            'type'           => $validated['type'] ?? 'Residential',
-        ];
-
-        $address = CustomerAddress::create($data);
+        // Duplicate check, default handling and creation: shared with
+        // dashboard order creation (CustomerAddressBook).
+        [$address, $created] = app(\App\Services\CustomerAddressBook::class)->save(
+            (int) $storeId,
+            $customerId !== null ? (int) $customerId : null,
+            $validated
+        );
 
         return response()->json([
             'status'  => true,
-            'message' => 'Address created successfully.',
+            'message' => $created ? 'Address created successfully.' : 'This address already exists.',
             'data'    => $this->formatAddress($address)
         ]);
     }

@@ -91,11 +91,19 @@ class OrderController extends Controller
                                         'images',
                                         'brand',
                                         'categories:id',
+                                        // Read by OrderResource for every product
+                                        // (description, seo, identifiers): loaded once
+                                        // instead of three queries per product.
+                                        'content',
+                                        'seo',
+                                        'identifiers',
                                     ]);
                                 }
                             ]);
                     },
-                    'customer',
+                    // CustomerResource totalOrders: counted in this query
+                    // instead of one count query per order.
+                    'customer' => fn ($c) => $c->withCount(['orders as total_orders' => fn ($o) => $o->where('is_draft', 0)]),
                     'billingInformation',
                     'notes:id,order_id,note',
                     'payment',
@@ -175,8 +183,11 @@ class OrderController extends Controller
                 });
 
             if ($request->filled('paymentMethod')) {
-                $query->whereHas('billingInformation', function ($b) use ($request) {
-                    $b->where('payment_method', $request->input('paymentMethod'));
+                // An offline method matches by its code and by its names
+                // (orders store the configured name since it is displayed).
+                $paymentValues = app(\App\Services\PaymentMethodLabels::class)->storedValues((int) $storeId, (string) $request->input('paymentMethod'));
+                $query->whereHas('billingInformation', function ($b) use ($paymentValues) {
+                    $b->whereIn('payment_method', $paymentValues);
                 });
             }
 
@@ -315,10 +326,13 @@ class OrderController extends Controller
                 }
             }
 
+            // The order id is the order number (OrderResource "id"): orders
+            // are sorted by it, not by the internal orders.id.
             $sortMap = [
-                'id'           => 'id',
-                'orderId'      => 'id',
-                'order_id'     => 'id',
+                'id'           => 'order_number',
+                'orderid'      => 'order_number',
+                'order_id'     => 'order_number',
+                'ordernumber'  => 'order_number',
                 'order_number' => 'order_number',
                 'total'        => 'total_amount',
                 'Total'        => 'total_amount',
@@ -336,7 +350,7 @@ class OrderController extends Controller
 
             $sortByInput   = strtolower((string) $request->input('sortBy', 'id'));
             $sortDirection = strtoupper((string) $request->input('sortDirection', 'DESC')) === 'ASC' ? 'ASC' : 'DESC';
-            $sortColumn    = $sortMap[$sortByInput] ?? 'id';
+            $sortColumn    = $sortMap[$sortByInput] ?? 'order_number';
 
             if ($sortColumn === 'customer') {
                 $query->orderByRaw("
@@ -356,6 +370,13 @@ class OrderController extends Controller
                         ''
                     ))) {$sortDirection}
                 ")->orderBy('orders.id', 'desc');
+            } elseif ($sortColumn === 'order_number') {
+                // Order numbers are digit strings that can grow in length
+                // ("999", "1000"): compared as numbers, then as text (leading
+                // zeros), then by the internal id for a stable page order.
+                $query->orderByRaw("CAST(orders.order_number AS UNSIGNED) {$sortDirection}")
+                    ->orderBy('orders.order_number', $sortDirection)
+                    ->orderBy('orders.id', $sortDirection);
             } else {
                 $query->orderBy($sortColumn, $sortDirection);
             }
@@ -4973,9 +4994,9 @@ class OrderController extends Controller
                     ], 422);
                 }
 
-                // Paid outside the store: the order waits for the merchant to
-                // record the payment (as dashboard orders without a card do).
-                $localOrderStatus = 'Awaiting Payment';
+                // Paid outside the store (bank deposit, check, cash on
+                // delivery, ...): a placed offline order awaits fulfillment.
+                $localOrderStatus = 'Awaiting Fulfillment';
             } else {
             $stripeSettings = app(\App\Services\StripePaymentSettingsResolver::class)
                 ->resolve((int) $storeId, $currencyCode);
@@ -5759,6 +5780,12 @@ class OrderController extends Controller
             $orders = [];
             $totalOrderAmount = 0;
 
+            // Saved payment method: an offline method's configured name (not
+            // its code); the shopper-facing label otherwise, as before.
+            $storedPaymentMethod = $isOfflinePayment
+                ? (app(\App\Services\PaymentMethodLabels::class)->offlineName((int) $storeId, $offlineMethodCode) ?? $validated['paymentMethod'])
+                : $validated['paymentMethod'];
+
             $commonOrderFields = [
                 // Existing drafts keep their original context. New authenticated
                 // orders stay unassociated with a guest session.
@@ -5792,7 +5819,7 @@ class OrderController extends Controller
                     'state'           => $validated['state'] ?? null,
                     'zip'             => $validated['zip'] ?? null,
                     'country'         => $validated['country'] ?? null,
-                    'payment_method'  => $validated['paymentMethod'],
+                    'payment_method'  => $storedPaymentMethod,
                     'shipping_method' => $shippingMethod,
                     'shipping_data'   => $shippingDataToSave,
                 ]);
@@ -5884,7 +5911,7 @@ class OrderController extends Controller
                         'state'           => $dest['state'],
                         'zip'             => $dest['zip'],
                         'country'         => $dest['country'],
-                        'payment_method'  => $validated['paymentMethod'],
+                        'payment_method'  => $storedPaymentMethod,
                         'shipping_method' => $dest['shippingMethod'],
                         'shipping_data'   => $dest['shippingData'] ?? null,
                     ]);
@@ -7226,6 +7253,75 @@ class OrderController extends Controller
                     || $paymentSettings->getEffectiveSettings($method, $currencyCode)['isCurrencySpecific']));
     }
 
+    /** Dashboard shipping option "Custom": a staff-entered name and cost. */
+    public const DASHBOARD_SHIPPING_CUSTOM = 'custom';
+    /** Dashboard shipping option "None": the order uses no shipping method. */
+    public const DASHBOARD_SHIPPING_NONE = 'none';
+    /** billing_information.shipping_data label of a "None" order. */
+    public const DASHBOARD_SHIPPING_NONE_LABEL = 'No Shipping Method';
+
+    /**
+     * The dashboard shipping option that is not a configured shipping
+     * method, from shippingMethod.method (or shippingMethod.type):
+     *  - "custom": staff-entered shippingMethod.name and shippingMethod.cost
+     *    (order currency, 0 or more, required), saved with the order and
+     *    never looked up in the shipping methods;
+     *  - "none": no shipping method and no shipping cost.
+     * Null for anything else (a configured method keeps its existing flow).
+     *
+     * @return array{type: string, name: string, cost: float}|\Illuminate\Http\JsonResponse|null
+     */
+    private function dashboardShippingOption(mixed $shippingMethod)
+    {
+        if (!is_array($shippingMethod)) {
+            return null;
+        }
+        $type = $shippingMethod['method'] ?? $shippingMethod['type'] ?? null;
+        $type = is_string($type) ? strtolower(trim($type)) : '';
+
+        if ($type === self::DASHBOARD_SHIPPING_NONE) {
+            return ['type' => self::DASHBOARD_SHIPPING_NONE, 'name' => self::DASHBOARD_SHIPPING_NONE_LABEL, 'cost' => 0.0];
+        }
+        if ($type !== self::DASHBOARD_SHIPPING_CUSTOM) {
+            return null;
+        }
+
+        $cost = $shippingMethod['cost'] ?? null;
+        if (!is_numeric($cost) || (float) $cost < 0) {
+            $message = 'A custom shipping cost of 0 or more is required.';
+
+            return response()->json([
+                'status'  => false,
+                'message' => $message,
+                'errors'  => ['shippingMethod.cost' => [$message]],
+            ], 422);
+        }
+
+        // The staff-entered method name; "Custom" when none was entered.
+        $name = 'Custom';
+        foreach (['name', 'displayName', 'display_name', 'data', 'provider'] as $key) {
+            $value = $shippingMethod[$key] ?? null;
+            if (is_string($value) && trim($value) !== '' && strtolower(trim($value)) !== self::DASHBOARD_SHIPPING_CUSTOM) {
+                $name = mb_substr(trim($value), 0, 255);
+                break;
+            }
+        }
+
+        return ['type' => self::DASHBOARD_SHIPPING_CUSTOM, 'name' => $name, 'cost' => (float) $cost];
+    }
+
+    /** billing_information.shipping_data of a custom or "None" dashboard shipping option. */
+    private static function dashboardShippingOptionData(array $option, float $cost): array
+    {
+        return [
+            'display_name' => $option['name'],
+            'label'        => $option['name'],
+            'data'         => $option['name'],
+            'method_type'  => $option['type'],
+            'total_charge' => $cost,
+        ];
+    }
+
     /** Dashboard "Manual payment": recorded by staff, no payment gateway. */
     public const DASHBOARD_MANUAL_PAYMENT = 'manual_payment';
 
@@ -7898,6 +7994,22 @@ class OrderController extends Controller
                 }
             }
 
+            // Dashboard "Custom" (staff name and cost) or "None" shipping
+            // (single address), as the dashboard order endpoints charge it: no
+            // configured method is quoted. Never on the storefront endpoint.
+            $dashboardShippingOption = null;
+            if ($isDashboard && $staffUser && !$validated['isMultiAddress']) {
+                $dashboardShippingOption = $this->dashboardShippingOption($request->input('shippingMethod'));
+                if ($dashboardShippingOption instanceof \Illuminate\Http\JsonResponse) {
+                    return $dashboardShippingOption;
+                }
+                if ($dashboardShippingOption) {
+                    $validated['method_id'] = null;
+                    $validated['service_type'] = null;
+                    $validated['shippingCost'] = 0;
+                }
+            }
+
             $timer->mark('validate');
 
             // Every requested product of this store, loaded once and reused
@@ -8127,6 +8239,10 @@ class OrderController extends Controller
                 ], 422);
             } else {
                 $shippingCost = 0;
+            }
+            if ($dashboardShippingOption) {
+                // Custom: the staff-entered cost, in the charge currency; None: 0.
+                $shippingCost = round($dashboardShippingOption['cost'], $decimalPlaces);
             }
 
             // ===== SINGLE ADDRESS =====
@@ -10369,6 +10485,10 @@ class OrderController extends Controller
                 'shippingMethod.method'   => 'nullable',
                 'shippingMethod.cost'     => 'nullable',
                 'shippingMethod.data'     => 'nullable',
+                // Custom shipping (shippingMethod.method "custom"): the
+                // staff-entered method name.
+                'shippingMethod.name'     => 'nullable|string|max:255',
+                'shippingMethod.type'     => 'nullable|string|max:50',
             ]);
 
             // Same shipping inputs as order-calculate: methodId / serviceType
@@ -10380,6 +10500,13 @@ class OrderController extends Controller
             $validated['service_type'] = $validated['service_type'] ?? $validated['serviceType'] ?? null;
             if (isset($validated['destination']) && is_array($validated['destination'])) {
                 $validated['destination'] = \App\Support\CheckoutDestination::normalize($validated['destination']);
+            }
+
+            // "Custom" (staff name and cost) or "None" shipping: no
+            // configured method is quoted.
+            $shippingOption = $this->dashboardShippingOption($validated['shippingMethod'] ?? null);
+            if ($shippingOption instanceof \Illuminate\Http\JsonResponse) {
+                return $shippingOption;
             }
 
             $isDraft = (bool) ($validated['isDraft'] ?? false);
@@ -10489,6 +10616,9 @@ class OrderController extends Controller
                 }
             }
             $isManualPayment = ($paymentChoice['kind'] ?? null) === 'manual';
+            // Offline methods (bank deposit, check, cash on delivery, ...):
+            // placed orders await fulfillment, as manual payments do.
+            $isOfflinePayment = ($paymentChoice['kind'] ?? null) === 'offline';
             // paymentMethod.emailInvoice (the payment step), else the
             // top-level emailInvoice, else on.
             $emailInvoice = (bool) ($validated['paymentMethod']['emailInvoice'] ?? $validated['emailInvoice'] ?? true);
@@ -10595,7 +10725,7 @@ class OrderController extends Controller
             $shippingProvider = null;
             $shippingData = null;
 
-            if (!empty($validated['method_id']) && !empty($validated['destination'])) {
+            if (!$shippingOption && !empty($validated['method_id']) && !empty($validated['destination'])) {
                 // Server-side package with the product shipping rules, priced as
                 // order-calculate and get-shipping-rates price it (an optional
                 // staff `price`, else the catalog price). The merchandise discount
@@ -10658,9 +10788,15 @@ class OrderController extends Controller
                 }
             }
 
-            // The client's shippingMethod cost is used only when no server rate
-            // was matched; a matched free (0) quote is kept.
-            if (empty($matchedRate) && $shippingCost == 0) {
+            // Custom shipping: the staff-entered cost (once, in the order
+            // currency); None: no shipping. The client's shippingMethod cost is
+            // otherwise used only when no server rate was matched; a matched
+            // free (0) quote is kept.
+            if ($shippingOption) {
+                $shippingCost = round($shippingOption['cost'], $lineDecimals);
+                $shippingProvider = $shippingOption['type'];
+                $shippingData = $shippingOption['name'];
+            } elseif (empty($matchedRate) && $shippingCost == 0) {
                 $shippingCost = (float) ($shippingMethod['cost'] ?? $shippingMethod['total_charge'] ?? 0);
                 $shippingProvider = $shippingMethod['provider'] ?? $shippingMethod['method'] ?? $shippingMethod['display_name'] ?? null;
                 $shippingData = $shippingMethod['data'] ?? $shippingMethod['display_name'] ?? $shippingMethod['method'] ?? $shippingProvider;
@@ -10713,6 +10849,10 @@ class OrderController extends Controller
             }
 
             $displayPaymentMethod = $isCard ? 'Credit Card (Via Stripe)' : ($isManualPayment ? 'Manual payment' : ($validated['paymentMethod']['method'] ?? 'N/A'));
+            if ($isOfflinePayment) {
+                // The store's configured name of the offline method, not its code.
+                $displayPaymentMethod = app(\App\Services\PaymentMethodLabels::class)->offlineName((int) $storeId, $paymentChoice['code']) ?? $displayPaymentMethod;
+            }
 
             // A placed order paid without a gateway (manual, bank deposit,
             // cash on delivery, ...) has no PaymentIntent to deduplicate on:
@@ -10880,7 +11020,9 @@ class OrderController extends Controller
                 'country'         => $shippingInfo['country'],
                 'payment_method'  => $displayPaymentMethod,
                 'shipping_method' => $shippingProvider,
-                'shipping_data'   => !empty($matchedRate)
+                'shipping_data'   => $shippingOption
+                    ? self::dashboardShippingOptionData($shippingOption, (float) $shippingCost)
+                    : (!empty($matchedRate)
                     ? $this->shippingRateSnapshot($matchedRate, [
                         'display_name' => $shippingMethod['display_name'] ?? $shippingData,
                         'label'        => $shippingData,
@@ -10890,7 +11032,7 @@ class OrderController extends Controller
                         'display_name' => $shippingMethod['display_name'] ?? $shippingData,
                         'label'        => $shippingData,
                         'data'         => $shippingMethod['data'] ?? $shippingData,
-                    ],
+                    ]),
             ]);
 
             $addressName = $billingInfo['name'] ?? trim(($billingInfo['firstName'] ?? '') . ' ' . ($billingInfo['lastName'] ?? ''));
@@ -10917,8 +11059,9 @@ class OrderController extends Controller
                 // NULL until OrderNumberGenerator assigns it; an empty string
                 // collides with orders_store_order_number_unique.
                 'order_number'                 => null,
-                // Manual payment is taken by staff: the order is paid.
-                'status'                       => ($isManualPayment && !$isDraft) ? 'Awaiting Fulfillment' : 'Awaiting Payment',
+                // Manual payment is taken by staff: the order is paid. Offline
+                // methods are paid outside the store: ready for fulfillment.
+                'status'                       => (($isManualPayment || $isOfflinePayment) && !$isDraft) ? 'Awaiting Fulfillment' : 'Awaiting Payment',
                 'is_draft'                     => $isDraft,
                 'isdrafturl'                   => null,
                 'device_type'                  => $validated['deviceType'] ?? 'desktop',
@@ -10975,6 +11118,17 @@ class OrderController extends Controller
                     'billing_address'   => $saveBilling ? $billingAddressJson : null,
                     'shipping_address'  => $saveShipping ? $shippingAddressJson : null,
                 ]);
+
+                // The customer's address book (customer-address/store rules:
+                // an identical address is not saved twice). Billing and
+                // shipping follow their own flags.
+                $addressBook = app(\App\Services\CustomerAddressBook::class);
+                if ($saveBilling) {
+                    $addressBook->saveFromOrder((int) $storeId, (int) $customer->id, $billingInfo);
+                }
+                if ($saveShipping) {
+                    $addressBook->saveFromOrder((int) $storeId, (int) $customer->id, $shippingInfo);
+                }
             }
 
             foreach ($products as $item) {
@@ -13624,6 +13778,10 @@ class OrderController extends Controller
                 'shippingMethod.cost'     => 'nullable',
                 'shippingMethod.method'   => 'nullable',
                 'shippingMethod.data'     => 'nullable|string',
+                // Custom shipping (shippingMethod.method "custom"): the
+                // staff-entered method name.
+                'shippingMethod.name'     => 'nullable|string|max:255',
+                'shippingMethod.type'     => 'nullable|string|max:50',
             ]);
 
             // Same shipping inputs as order-calculate: methodId / serviceType
@@ -13635,6 +13793,13 @@ class OrderController extends Controller
             $validated['service_type'] = $validated['service_type'] ?? $validated['serviceType'] ?? null;
             if (isset($validated['destination']) && is_array($validated['destination'])) {
                 $validated['destination'] = \App\Support\CheckoutDestination::normalize($validated['destination']);
+            }
+
+            // "Custom" (staff name and cost) or "None" shipping: no
+            // configured method is quoted.
+            $shippingOption = $this->dashboardShippingOption($validated['shippingMethod'] ?? null);
+            if ($shippingOption instanceof \Illuminate\Http\JsonResponse) {
+                return $shippingOption;
             }
 
             $isDraft = (bool) ($validated['isDraft'] ?? false);
@@ -13750,6 +13915,9 @@ class OrderController extends Controller
                 }
             }
             $isManualPayment = ($paymentChoice['kind'] ?? null) === 'manual';
+            // Offline methods (bank deposit, check, cash on delivery, ...):
+            // placed orders await fulfillment, as manual payments do.
+            $isOfflinePayment = ($paymentChoice['kind'] ?? null) === 'offline';
             // paymentMethod.emailInvoice (the payment step), else the
             // top-level emailInvoice, else on.
             $emailInvoice = (bool) ($validated['paymentMethod']['emailInvoice'] ?? $validated['emailInvoice'] ?? true);
@@ -13867,7 +14035,7 @@ class OrderController extends Controller
             $shippingProvider = null;
             $shippingData = null;
 
-            if (!empty($validated['method_id']) && !empty($validated['destination'])) {
+            if (!$shippingOption && !empty($validated['method_id']) && !empty($validated['destination'])) {
                 // Server-side package with the product shipping rules, priced as
                 // order-calculate and get-shipping-rates price it (an optional
                 // staff `price`, else the catalog price). The merchandise discount
@@ -13933,9 +14101,15 @@ class OrderController extends Controller
                 }
             }
 
-            // Fallback to old shippingMethod, only when no server rate was
-            // matched; a matched free (0) quote is kept.
-            if (empty($matchedRate) && $shippingCost == 0) {
+            // Custom shipping: the staff-entered cost (once, in the order
+            // currency); None: no shipping. Otherwise the old shippingMethod
+            // is the fallback, only when no server rate was matched; a matched
+            // free (0) quote is kept.
+            if ($shippingOption) {
+                $shippingCost = round($shippingOption['cost'], app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $currencyCode));
+                $shippingProvider = $shippingOption['type'];
+                $shippingData = $shippingOption['name'];
+            } elseif (empty($matchedRate) && $shippingCost == 0) {
                 $shippingCost = (float) (
                     $shippingMethod['cost']
                     ?? $shippingMethod['total_charge']
@@ -13991,6 +14165,10 @@ class OrderController extends Controller
             $displayPaymentMethod = $isCard
                 ? 'Credit Card (Via Stripe)'
                 : ($isManualPayment ? 'Manual payment' : ($validated['paymentMethod']['method'] ?? 'N/A'));
+            if ($isOfflinePayment) {
+                // The store's configured name of the offline method, not its code.
+                $displayPaymentMethod = app(\App\Services\PaymentMethodLabels::class)->offlineName((int) $storeId, $paymentChoice['code']) ?? $displayPaymentMethod;
+            }
 
             $orders = [];
             $requiresAction = null;
@@ -14073,10 +14251,12 @@ class OrderController extends Controller
                     }
                 }
 
-                $shippingLabel = $shippingMethod['display_name']
+                $shippingLabel = $shippingOption
+                    ? $shippingOption['name']
+                    : ($shippingMethod['display_name']
                     ?? $shippingMethod['data']
                     ?? $shippingMethod['method']
-                    ?? $shippingProvider;
+                    ?? $shippingProvider);
 
                 $billing = BillingInformation::create([
                     'store_id'        => $storeId,
@@ -14095,7 +14275,9 @@ class OrderController extends Controller
                     'country'         => $shippingAddress['country'] ?? null,
                     'payment_method'  => $displayPaymentMethod,
                     'shipping_method' => $shippingProvider ?? $shippingAddress['shippingMethod'] ?? null,
-                    'shipping_data'   => !empty($matchedRate)
+                    'shipping_data'   => $shippingOption
+                        ? self::dashboardShippingOptionData($shippingOption, (float) $shippingCost)
+                        : (!empty($matchedRate)
                         ? $this->shippingRateSnapshot($matchedRate, [
                             'display_name' => $shippingLabel,
                             'label'        => $shippingLabel,
@@ -14105,7 +14287,7 @@ class OrderController extends Controller
                             'display_name' => $shippingLabel,
                             'label'        => $shippingLabel,
                             'data'         => $shippingMethod['data'] ?? $shippingLabel,
-                        ],
+                        ]),
                 ]);
 
                 $billFirst = $formAddress['firstName'] ?? $validated['firstName'] ?? $customer->first_name;
@@ -14265,7 +14447,8 @@ class OrderController extends Controller
                     'user_id'                      => $storeUser->id,
                     'billing_information_id'       => $billing->id,
                     // Manual payment is taken by staff: the order is paid.
-                    'status'                       => $isDraft ? 'Incomplete' : ($isManualPayment ? 'Awaiting Fulfillment' : 'Awaiting Payment'),
+                    // Offline methods are paid outside the store: ready for fulfillment.
+                    'status'                       => $isDraft ? 'Incomplete' : (($isManualPayment || $isOfflinePayment) ? 'Awaiting Fulfillment' : 'Awaiting Payment'),
                     'is_draft'                     => $isDraft,
                     'isdrafturl'                   => null,
                     'device_type'                  => $validated['deviceType'] ?? null,
@@ -14320,19 +14503,6 @@ class OrderController extends Controller
                     'country'      => $shippingAddress['country'] ?? null,
                 ];
 
-                $normalizeAddress = function (array $address): array {
-                    return [
-                        'firstName'   => strtolower(trim((string) ($address['firstName'] ?? ''))),
-                        'lastName'    => strtolower(trim((string) ($address['lastName'] ?? ''))),
-                        'companyName' => strtolower(trim((string) ($address['companyName'] ?? ''))),
-                        'addressLine1' => strtolower(trim((string) ($address['addressLine1'] ?? ''))),
-                        'city'        => strtolower(trim((string) ($address['city'] ?? ''))),
-                        'state'       => strtolower(trim((string) ($address['state'] ?? ''))),
-                        'zip'         => strtolower(trim((string) ($address['zip'] ?? ''))),
-                        'country'     => strtolower(trim((string) ($address['country'] ?? ''))),
-                    ];
-                };
-
                 $billingBookAddress = [
                     'firstName'    => $formAddress['firstName'] ?? $validated['firstName'] ?? $customer->first_name,
                     'lastName'     => $formAddress['lastName'] ?? $validated['lastName'] ?? $customer->last_name,
@@ -14346,64 +14516,16 @@ class OrderController extends Controller
                     'country'      => $formAddress['country'] ?? null,
                 ];
 
-                $normBilling = $normalizeAddress($billingBookAddress);
-                $normShipping = $normalizeAddress($shippingAddressForBook);
-                $addressesAreSame = $normBilling === $normShipping;
-
-                if ($saveBilling && $saveShipping && $addressesAreSame) {
-                    CustomerAddress::create([
-                        'store_id'       => $storeId,
-                        'customer_id'    => $customer->id,
-                        'first_name'     => $billingBookAddress['firstName'],
-                        'last_name'      => $billingBookAddress['lastName'],
-                        'company_name'   => $billingBookAddress['companyName'],
-                        'phone_number'   => $billingBookAddress['phone'],
-                        'address_line_1' => $billingBookAddress['addressLine1'],
-                        'address_line_2' => $billingBookAddress['addressLine2'],
-                        'city'           => $billingBookAddress['city'],
-                        'state'          => $billingBookAddress['state'],
-                        'zip'            => $billingBookAddress['zip'],
-                        'country'        => $billingBookAddress['country'],
-                        'is_default'     => true,
-                        'type'           => 'billing',
-                    ]);
-                } else {
-                    if ($saveBilling) {
-                        CustomerAddress::create([
-                            'store_id'       => $storeId,
-                            'customer_id'    => $customer->id,
-                            'first_name'     => $billingBookAddress['firstName'],
-                            'last_name'      => $billingBookAddress['lastName'],
-                            'company_name'   => $billingBookAddress['companyName'],
-                            'phone_number'   => $billingBookAddress['phone'],
-                            'address_line_1' => $billingBookAddress['addressLine1'],
-                            'address_line_2' => $billingBookAddress['addressLine2'],
-                            'city'           => $billingBookAddress['city'],
-                            'state'          => $billingBookAddress['state'],
-                            'zip'            => $billingBookAddress['zip'],
-                            'country'        => $billingBookAddress['country'],
-                            'is_default'     => true,
-                            'type'           => 'billing',
-                        ]);
-                    }
-                    if ($saveShipping) {
-                        CustomerAddress::create([
-                            'store_id'       => $storeId,
-                            'customer_id'    => $customer->id,
-                            'first_name'     => $shippingAddressForBook['firstName'],
-                            'last_name'      => $shippingAddressForBook['lastName'],
-                            'company_name'   => $shippingAddressForBook['companyName'],
-                            'phone_number'   => $shippingAddressForBook['phone'],
-                            'address_line_1' => $shippingAddressForBook['addressLine1'],
-                            'address_line_2' => $shippingAddressForBook['addressLine2'],
-                            'city'           => $shippingAddressForBook['city'],
-                            'state'          => $shippingAddressForBook['state'],
-                            'zip'            => $shippingAddressForBook['zip'],
-                            'country'        => $shippingAddressForBook['country'],
-                            'is_default'     => true,
-                            'type'           => 'shipping',
-                        ]);
-                    }
+                // The customer's address book, with the customer-address/store
+                // rules (CustomerAddressBook): an identical address is never
+                // saved twice, so billing and shipping with the same address
+                // make one entry. Billing and shipping follow their own flags.
+                $addressBook = app(\App\Services\CustomerAddressBook::class);
+                if ($saveBilling) {
+                    $addressBook->saveFromOrder((int) $storeId, (int) $customer->id, $billingBookAddress);
+                }
+                if ($saveShipping) {
+                    $addressBook->saveFromOrder((int) $storeId, (int) $customer->id, $shippingAddressForBook);
                 }
 
                 if ($saveBilling || $saveShipping) {
@@ -15181,8 +15303,11 @@ class OrderController extends Controller
 
             // ✅ Payment Method
             if ($request->filled('paymentMethod')) {
-                $query->whereHas('billingInformation', function ($b) use ($request) {
-                    $b->where('payment_method', $request->input('paymentMethod'));
+                // An offline method matches by its code and by its names
+                // (orders store the configured name since it is displayed).
+                $paymentValues = app(\App\Services\PaymentMethodLabels::class)->storedValues((int) $storeId, (string) $request->input('paymentMethod'));
+                $query->whereHas('billingInformation', function ($b) use ($paymentValues) {
+                    $b->whereIn('payment_method', $paymentValues);
                 });
             }
 

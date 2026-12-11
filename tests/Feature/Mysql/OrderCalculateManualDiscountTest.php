@@ -1119,6 +1119,38 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $this->assertEquals(0.63, $byMethod[46]['handlingFee']);
     }
 
+    /**
+     * Dashboard "Custom" shipping: the staff cost is the shipping, once, and
+     * no configured method is quoted; "None": no shipping. The storefront
+     * endpoint ignores both.
+     */
+    public function test_dashboard_custom_and_none_shipping_are_calculated_without_a_configured_method(): void
+    {
+        $token = $this->staffToken();
+        $custom = ['method' => 'custom', 'name' => 'Courier', 'cost' => 250];
+
+        $response = $this->dashboardCalculate(['manualDiscount' => 0, 'shippingMethod' => $custom], $token);
+        $this->assertSame(200, $response->status(), $response->getContent());
+        $this->assertEquals(250, $response->json('data.shippingCost'));
+        $this->assertSame(32561, $response->json('data.amount'), 'Lamp 75.61 + custom shipping 250.');
+        $this->assertNull($response->json('data.matchedRate'));
+
+        $none = $this->dashboardCalculate(['manualDiscount' => 0, 'shippingMethod' => ['method' => 'none']], $token);
+        $this->assertSame(200, $none->status(), $none->getContent());
+        $this->assertEquals(0, $none->json('data.shippingCost'));
+        $this->assertSame(7561, $none->json('data.amount'));
+
+        $invalid = $this->dashboardCalculate(['manualDiscount' => 0, 'shippingMethod' => ['method' => 'custom']], $token);
+        $this->assertSame(422, $invalid->status(), $invalid->getContent());
+
+        // The configured method is still quoted without a custom option, and
+        // the storefront never applies one.
+        $this->assertEquals(12.5, $this->dashboardCalculate(['manualDiscount' => 0], $token)->json('data.shippingCost'));
+        $storefront = $this->calculate(['shippingMethod' => $custom]);
+        $storefront->assertOk();
+        $this->assertSame(8811, $storefront->json('data.amount'));
+    }
+
     private function calculate(array $extra = [], ?string $token = null)
     {
         // Each call authenticates afresh, as separate HTTP requests do.

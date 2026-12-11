@@ -721,7 +721,7 @@ What the order keeps (historical record):
 
 The snapshot is written once, at placement. Later changes to shipping settings, product shipping fields or FedEx rates do not change it, and no order path recalculates shipping from current settings; only an explicit dashboard edit of the shipping amount changes `shipping_cost`. Order API responses are unchanged: `billingInformation.shippingData` is still the display label string.
 
-Dashboard order creation: when a method is selected and the server quotes it, the server quote is charged, including a free (0) quote. The `shippingMethod.cost` sent by the dashboard is used only when no server rate matches (custom shipping).
+Dashboard order creation: when a method is selected and the server quotes it, the server quote is charged, including a free (0) quote. The `shippingMethod.cost` sent by the dashboard is used only when no server rate matches (custom shipping). Explicit dashboard options: `shippingMethod: {"method": "custom", "name": "...", "cost": 250}` charges that cost without quoting any method (saved as `shippingMethod: "custom"`, `shippingData`: the name), and `shippingMethod: {"method": "none"}` places the order without shipping (`shippingMethod: "none"`, `shippingData: "No Shipping Method"`). See `FRONTEND-ORDER-PAYMENT-INTEGRATION.md`.
 
 ---
 

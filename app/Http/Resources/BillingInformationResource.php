@@ -34,7 +34,12 @@ class BillingInformationResource extends JsonResource
             'state'           => $this->state,
             'zip'             => $this->zip,
             'country'         => $this->country,
-            'paymentMethod'   => $this->payment_method,
+            // An offline method code (bank_deposit, check, ...) is shown as
+            // the store's configured name; other values are unchanged.
+            'paymentMethod'   => app(\App\Services\PaymentMethodLabels::class)->forDisplay(
+                is_numeric($this->store_id) ? (int) $this->store_id : null,
+                $this->payment_method
+            ),
             'shippingMethod'  => $this->shipping_method,
             'shippingData'    => $shippingData,
             'createdAt'       => $this->created_at,

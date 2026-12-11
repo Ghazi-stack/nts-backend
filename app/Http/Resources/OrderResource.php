@@ -93,16 +93,16 @@ class OrderResource extends JsonResource
             }),
 
             // ====================== OPTIMIZED PRODUCTS (NO ProductResource) ======================
-            'products' => $this->whenLoaded('items', function () {
+            'products' => $this->whenLoaded('items', function () use ($request) {
                 return $this->items
                     ->filter(fn($item) => $item->product)
-                    ->map(function ($item) {
+                    ->map(function ($item) use ($request) {
                         $product = $item->product;
 
                         $price = $product->price ?? 0;
                         $msrp  = $product->msrp ?? 0;
                         // Catalog prices: the store default currency's precision.
-                        $retailPrice = ($msrp > $price) ? round($msrp - $price, app(\App\Services\CurrencyPrecision::class)->defaultDecimals($product->store_id)) : 0;
+                        $retailPrice = ($msrp > $price) ? round($msrp - $price, self::defaultDecimals($request, $product->store_id)) : 0;
 
                         $dimensions = [];
                         if (is_array($product->dimensions)) {
@@ -236,6 +236,22 @@ class OrderResource extends JsonResource
                 ? $this->storeLocalization()->formatCalendarDate($this->shipment->date_shipped, $this->storeIdForDates())
                 : $this->storeLocalization()->formatDateTime($this->shipped_at, $this->storeIdForDates()),
         ];
+    }
+
+    /**
+     * The store default currency's decimals, looked up once per request and
+     * store (an order list renders many products of the same store).
+     */
+    private static function defaultDecimals(Request $request, $storeId): int
+    {
+        $memo = $request->attributes->get('orderResource.defaultDecimals', []);
+        $key = (string) $storeId;
+        if (!array_key_exists($key, $memo)) {
+            $memo[$key] = app(\App\Services\CurrencyPrecision::class)->defaultDecimals($storeId);
+            $request->attributes->set('orderResource.defaultDecimals', $memo);
+        }
+
+        return $memo[$key];
     }
 
     private function storeLocalization(): \App\Services\StoreLocalization

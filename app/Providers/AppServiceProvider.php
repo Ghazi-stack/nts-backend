@@ -19,6 +19,8 @@ class AppServiceProvider extends ServiceProvider
         // Settings > Miscellaneous (admin email, SMTP, purchasing, reviews):
         // same per-request / per-job cache.
         $this->app->scoped(\App\Services\StoreMiscellaneousSettings::class);
+        // Offline payment method names: read once per store per request.
+        $this->app->scoped(\App\Services\PaymentMethodLabels::class);
     }
 
     /**

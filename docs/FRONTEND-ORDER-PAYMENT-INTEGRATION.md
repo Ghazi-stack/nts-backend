@@ -292,10 +292,11 @@ sequenceDiagram
   B->>API: POST /orders/order-calculate
   API-->>B: data.amount
   B->>API: POST /orders/place-order (Idempotency-Key) {paymentMethodCode:"cash_on_delivery", paymentMethod:"Cash on delivery", amount, ...} (no paymentMethodId)
-  API-->>B: 200 {status:true, order_number, payment_intent_id:null, data:[{status:"Awaiting Payment"}]}
+  API-->>B: 200 {status:true, order_number, payment_intent_id:null, data:[{status:"Awaiting Fulfillment"}]}
   B->>B: show paymentInstructions + order_number
 ```
 - Stripe is never called, and offline checkout works even with no Stripe configuration.
+- The placed order's status is `Awaiting Fulfillment` (before: `Awaiting Payment`). Its `billingInformation.paymentMethod` is the store's configured name of the method (`store_payment_methods.display_name`, else the catalog name), not the code. Orders saved earlier with a code (`bank_deposit`, `check`, ...) are also returned with the name.
 - The method must be offered for the **charge** currency, otherwise 422 `The selected payment method is not available for this store or currency.`
 - Idempotent: send an `Idempotency-Key` and reuse it on retries (§2.7).
 
@@ -550,7 +551,7 @@ flowchart TD
   P --> V{re-price<br/>|server−amount| ≤ 1?}
   V -- no --> E422[422 Amount mismatch]
   V -- yes --> PAY{payment}
-  PAY -- offline --> O1[order: Awaiting Payment]
+  PAY -- offline --> O1[order: Awaiting Fulfillment]
   PAY -- Stripe PI --> S1[PaymentIntent server total] --> R{status}
   R -- requires_action --> TDS[200 requires_action<br/>nothing saved]
   R -- succeeded / requires_capture --> O2[orders, items, stock, payments,<br/>timeline, order_calculations]
@@ -2306,7 +2307,7 @@ A placed (non-draft) order is priced exactly as `POST /api/dashboard/orders/orde
 | `paymentMethod.method` | Accepted when | Order status | Payment record |
 |---|---|---|---|
 | `stripe`, `credit_card`, `card`, `credit card`, `Credit Card (Via Stripe)` | Stripe is not switched off for the currency (as place-order: 422 `Stripe is not enabled for this currency.`) | `Awaiting Payment` (authorized, captured later), unchanged | Stripe PaymentIntent `authorized`, unchanged. 3D Secure: `status: "requires_action"`, resubmit with `paymentIntentId` (unchanged) |
-| An offline method: `bank_deposit`, `cash_on_delivery`, `check`, `money_order`, `pay_in_store`, or its display name (`Cash on delivery`, the store's own label) | The store offers it for the currency (enabled, configured, currency accepted; as the storefront payment list). Otherwise 422 `The selected payment method is not available for this store or currency.` | `Awaiting Payment`, unchanged | none, unchanged (recorded when the merchant receives the money) |
+| An offline method: `bank_deposit`, `cash_on_delivery`, `check`, `money_order`, `pay_in_store`, or its display name (`Cash on delivery`, the store's own label) | The store offers it for the currency (enabled, configured, currency accepted; as the storefront payment list). Otherwise 422 `The selected payment method is not available for this store or currency.` | **`Awaiting Fulfillment`** (before: `Awaiting Payment`). `billingInformation.paymentMethod` is the store's configured name of the method (e.g. `Bank deposit` or the merchant's own label), not the code | none, unchanged (recorded when the merchant receives the money) |
 | `manual_payment` (new) | Always (staff records the payment) | **`Awaiting Fulfillment`** | `payment_status: "completed"`, no PaymentIntent, `paymentMethod: "manual_payment"`, `description` |
 | anything else (`paypal`, `apple_pay`, `google_pay`, unknown names) | Never: 422 `The selected payment method is not available for dashboard orders.` | | |
 
@@ -2323,6 +2324,29 @@ Manual payment:
 Invoice email (`emailInvoice`): `paymentMethod.emailInvoice` when sent, else the top-level `emailInvoice`, else `true`. When true, the existing order email (the store's order email template, plus the admin copy) is sent once the order is created; when false, nothing is sent. Drafts never send it (unchanged). A mail failure is logged and never fails the order.
 
 Repeated requests: a placed order paid without Stripe (manual payment and offline methods) is deduplicated per staff user like storefront offline checkout. With the same `Idempotency-Key` header (recommended: one key per "Create order" click), or without a key for an identical request within 2 minutes, the response is `200 "Order already placed successfully."` with the first order(s). No second order, payment or email is created. Reusing a key for a different order returns 409 `reason: idempotency_key_reused`. Card orders are deduplicated by their PaymentIntent, as before.
+
+**Dashboard order creation: custom shipping and "None"** (`POST /api/dashboard/orders/existing-customer`, `POST /api/dashboard/orders/new-customer`, and `POST /api/dashboard/orders/order-calculate` for the total)
+
+Sent in the existing `shippingMethod` object. A configured method keeps working as before (`methodId` / `serviceType` / `destination`).
+
+```json
+"shippingMethod": { "method": "custom", "name": "Same-day courier", "cost": 250 }
+"shippingMethod": { "method": "none" }
+```
+
+| Option | Charged shipping | Saved and returned (`billingInformation`) |
+|---|---|---|
+| `method: "custom"` | `cost` (required, number ≥ 0, in the order currency), added to the total once. Missing or negative: 422 with `errors["shippingMethod.cost"]`. | `shippingMethod: "custom"`, `shippingData`: `name` (string ≤ 255; `"Custom"` when empty) |
+| `method: "none"` | 0 | `shippingMethod: "none"`, `shippingData: "No Shipping Method"` |
+
+- No configured shipping method is looked up or quoted for either option, even when `methodId` is also sent. `shippingCost` is the custom cost (or 0).
+- `order-calculate` (dashboard endpoint only, single address) applies the same option, so its `data.amount` is the `amount` to send when creating the order. Amount verification, payment checks and every other validation are unchanged.
+- `list-orders`, the order detail and the creation responses return the same `shippingCost`, `billingInformation.shippingMethod` and `billingInformation.shippingData`. Drafts save the option too.
+- The storefront ignores both options.
+
+**Dashboard order creation: saving addresses** (`isSaveAddressForBilling`, `isSaveAddressForShipping`)
+
+Each flag saves its address to the customer's addresses (`customer_addresses`, what `customer-address/list` returns) with the rules of `POST /api/dashboard/customer-address/store`: billing = `billingAddress`, shipping = `billingInformation`. An identical address (every field, ignoring case and surrounding spaces) is not saved again, so billing and shipping with the same address make one entry. `type` is `Residential`. The address becomes the default only when the customer has no address yet; existing addresses are never changed. An address without the fields `customer-address/store` requires (first and last name, address line 1, city, country) is not saved, and the order is still placed. A false or omitted flag saves nothing for that address.
 
 **Dashboard endpoint: manual discount sessions**
 
@@ -2539,7 +2563,7 @@ Alias summary: `methodId`→`method_id`, `serviceType`→`service_type`, `destin
 3. The offline method is detected from `paymentMethodCode`.
 4. Validation.
 5. Store check, then the currency is resolved. A display-only currency is switched to the **charge currency** (the store default). Then the store's exchange rate is read.
-6. **Offline:** the method must be offered by the store for the charge currency. It must be enabled and configured under the same rules as the storefront payment list, and for a non-default transactional currency it must be configured specifically for that currency. Otherwise 422. The order status becomes `Awaiting Payment`.
+6. **Offline:** the method must be offered by the store for the charge currency. It must be enabled and configured under the same rules as the storefront payment list, and for a non-default transactional currency it must be configured specifically for that currency. Otherwise 422. The order status becomes `Awaiting Fulfillment`, and the method's configured name is saved as the payment method.
    **Stripe:**
    - Stripe settings for the currency are resolved and the Stripe account context (platform or connected account) is resolved.
    - The PaymentMethod `paymentMethodId` is looked up **on that account**.
@@ -2693,7 +2717,7 @@ Notes on the shape:
 - Top-level keys are **snake_case** (`payment_intent_id`, `payment_status`, `capture_method`, `risk_score`, `risk_level`, `order_number`). The `data[]` entries are camelCase `OrderResource`.
 - `order_number` is a **string** (e.g. `"1001"`, possibly zero-padded). It is the order number of the first order. `data[].id` is the public id, which equals `orderNumber` for placed orders.
 - `data` is **always an array**. It has one element for single-address orders and one per destination for multi-address orders.
-- Offline orders: `payment_intent_id`, `payment_status`, `capture_method`, `risk_score`, `risk_level` are all `null`. `data[].status` is `"Awaiting Payment"`. No `payments` row is written.
+- Offline orders: `payment_intent_id`, `payment_status`, `capture_method`, `risk_score`, `risk_level` are all `null`. `data[].status` is `"Awaiting Fulfillment"`. No `payments` row is written.
 - Stripe: `payment_status` is the PaymentIntent status (`succeeded` for automatic capture, `requires_capture` for manual). `risk_level` is Stripe's outcome value, or `null` when there is no charge outcome (the stored payment row defaults to `normal`).
 - `billingAddress` comes from Stripe's card billing details when present (the `name` is filled, `firstName`/`lastName` are null), otherwise from the billing information.
 - In `products[]` the key `price` is the **order item price** (the later key overrides the catalog `price` in the resource). For a merchant draft it can be the draft's line price.
@@ -3825,7 +3849,7 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
 | `page` | int | no | Laravel paginator page |
 | `keyword` | string | no | LIKE on order number, status, total, customer/billing name/email/phone, payment/shipping method, product name/SKU |
 | `status` | string | no | Exact status. `Incomplete` maps to `Pending`. `High Risk` filters by payment risk. |
-| `sortBy` | string | no | Lower-cased before lookup. Usable values: `id` (default), `order_id`, `order_number`, `total`, `total_amount`, `date`, `created_at`, `updated_at`, `status`, `shipped_at`, `customer`. |
+| `sortBy` | string | no | Lower-cased before lookup. Usable values: `id` (default), `order_id`, `order_number`, `total`, `total_amount`, `date`, `created_at`, `updated_at`, `status`, `shipped_at`, `customer`. `id`, `orderid`, `order_id`, `ordernumber` and `order_number` sort by the order number (compared as a number: `1000` after `999`), not by the internal id. |
 | `sortDirection` | `ASC`/`DESC` | no | Default `DESC` |
 | `dateRange`, `dateType`, `dateFrom`, `dateTo`, `orderIdFrom`, `orderIdTo` (order-number range), `orderTotalFrom`, `orderTotalTo`, `paymentMethod`, `shippingMethod`, `shippingProvider`, `coupon`, `productId`, `customerId`, `fulfillmentSource`, `guest`, `preorderYes`, `preorderNo`, `deletedOrder` | various | no | Dashboard filters. They work, but are not needed on the storefront. |
 
