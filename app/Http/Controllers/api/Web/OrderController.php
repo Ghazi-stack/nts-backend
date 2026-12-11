@@ -12521,7 +12521,41 @@ class OrderController extends Controller
 
             'shippingDestinations' => 'nullable|array',
             'shippingMethod' => 'nullable|array',
+            'shippingMethod.name' => 'nullable|string|max:255',
+            'shippingMethod.type' => 'nullable|string|max:50',
+
+            // Recalculation as in add order (all optional; see
+            // docs/order-edit-frontend-integration.md).
+            'coupon'            => 'nullable|array',
+            'coupon.id'         => 'required_with:coupon|integer',
+            'coupon.couponCode' => 'required_with:coupon|string',
+            'manualDiscount'    => 'nullable|numeric|min:0',
+            'methodId'          => 'nullable|integer|min:1',
+            'method_id'         => 'nullable|integer|min:1',
+            'serviceType'       => 'nullable|string|max:255',
+            'service_type'      => 'nullable|string|max:255',
+            'destination'       => 'nullable|array',
+            'destination.country_code' => 'nullable|string|size:2',
+            'destination.countryCode'  => 'nullable|string|size:2',
+            'destination.state'        => 'nullable|string|max:255',
+            'destination.city'         => 'nullable|string|max:255',
+            'destination.postal_code'  => 'nullable|string|max:50',
+            'destination.postalCode'   => 'nullable|string|max:50',
+            'preview'           => 'nullable|boolean',
         ]);
+
+        // Shipping inputs as add order / order-calculate take them.
+        $quoteMethodId    = $validated['methodId'] ?? $validated['method_id'] ?? null;
+        $quoteServiceType = $validated['serviceType'] ?? $validated['service_type'] ?? null;
+        $quoteDestination = isset($validated['destination']) && is_array($validated['destination'])
+            ? \App\Support\CheckoutDestination::normalize($validated['destination'])
+            : null;
+        // "Custom" (staff name and cost) or "None" shipping.
+        $shippingOption = $this->dashboardShippingOption($validated['shippingMethod'] ?? null);
+        if ($shippingOption instanceof \Illuminate\Http\JsonResponse) {
+            return $shippingOption;
+        }
+        $isPreview = (bool) ($validated['preview'] ?? false);
 
         try {
             DB::beginTransaction();
@@ -12544,6 +12578,11 @@ class OrderController extends Controller
 
             $wasDraft = (bool) $order->is_draft;
             $isDraft  = $request->exists('isDraft') ? (bool) $validated['isDraft'] : $wasDraft;
+
+            // Amounts stay in the currency the order was placed in.
+            $orderExchangeRate = (float) ($order->exchange_rate ?: 1) ?: 1.0;
+            $orderCurrencyCode = strtoupper((string) ($order->currency_code ?: 'USD'));
+            $lineDecimals      = app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $orderCurrencyCode);
 
             $customerId = $validated['customerId'] ?? $order->customer_id;
             $customer   = Customer::where('store_id', $storeId)->findOrFail($customerId);
@@ -12623,14 +12662,31 @@ class OrderController extends Controller
             $itemsTotal = (float) $order->items()->sum(\DB::raw('price * quantity'));
 
             if (!empty($validated['products'])) {
+                // Quantities and unit prices before the edit: a line sent
+                // without a price keeps the price the order was placed with.
+                $oldItems    = $order->items()->get(['product_id', 'quantity', 'price']);
+                $oldQuantity = $oldItems->groupBy('product_id')->map(fn ($rows) => (int) $rows->sum('quantity'));
+                $oldPrice    = $oldItems->keyBy('product_id')->map(fn ($row) => (float) $row->price);
+
                 $order->items()->delete();
                 $itemsTotal = 0;
+
+                // A placed order holds its stock (reserved at checkout);
+                // a draft holds none. Only the difference is applied.
+                $holdsStock  = !$wasDraft && !$isDraft;
+                $newQuantity = [];
 
                 foreach ($validated['products'] as $item) {
                     $productId = $item['productId'] ?? $item['product_id'];
                     $product   = Product::where('store_id', $storeId)->findOrFail($productId);
                     $qty       = (int) $item['quantity'];
-                    $price     = isset($item['price']) ? (float) $item['price'] : (float) $product->price;
+                    $price     = isset($item['price'])
+                        ? round((float) $item['price'], $lineDecimals)
+                        : ($oldPrice[$product->id] ?? round(
+                            \App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product) * $orderExchangeRate,
+                            $lineDecimals
+                        ));
+                    $newQuantity[$product->id] = ($newQuantity[$product->id] ?? 0) + $qty;
 
                     OrderItem::create([
                         'order_id'   => $order->id,
@@ -12648,6 +12704,39 @@ class OrderController extends Controller
                         'price'      => $price,
                     ];
                 }
+
+                if ($holdsStock) {
+                    $stockProductIds = array_unique(array_merge(
+                        array_keys($newQuantity),
+                        $oldQuantity->keys()->map(fn ($id) => (int) $id)->all()
+                    ));
+                    foreach ($stockProductIds as $stockProductId) {
+                        $delta = ($newQuantity[$stockProductId] ?? 0) - (int) ($oldQuantity[$stockProductId] ?? 0);
+                        if ($delta === 0) {
+                            continue;
+                        }
+                        $stockProduct = Product::where('store_id', $storeId)->find($stockProductId);
+                        if (!$stockProduct) {
+                            continue;
+                        }
+                        if ($delta > 0) {
+                            if (!$this->reserveCheckoutStock($stockProduct, $delta)) {
+                                DB::rollBack();
+                                return response()->json([
+                                    'status'    => false,
+                                    'message'   => "Insufficient stock for {$stockProduct->name}.",
+                                    'productId' => (int) $stockProduct->id,
+                                ], 422);
+                            }
+                        } else {
+                            // Removed or reduced lines return their stock.
+                            Product::query()->whereKey($stockProduct->id)
+                                ->where('store_id', $storeId)
+                                ->increment('current_stock', -$delta);
+                            \App\Services\ProductCache::bump($storeId);
+                        }
+                    }
+                }
             } else {
                 $products = $order->items->map(fn($i) => [
                     'product_id' => $i->product_id,
@@ -12656,11 +12745,198 @@ class OrderController extends Controller
                 ])->all();
             }
 
-            $discount = $request->exists('discountAmount')
+            // ===================== RECALCULATION (as add order) =====================
+            $productsEdited = !empty($validated['products']);
+            $orderBilling   = $order->billingInformation()->first();
+            $savedRate      = $orderBilling?->shipping_data;
+            if (is_string($savedRate)) {
+                $savedRate = json_decode($savedRate, true);
+            }
+            $savedRate = is_array($savedRate) ? $savedRate : [];
+
+            $manualDiscount = $request->exists('manualDiscount')
+                ? round((float) ($validated['manualDiscount'] ?? 0), $lineDecimals)
+                : (float) ($order->manual_discount ?? 0);
+
+            // Coupon: `coupon` applies (or replaces) one, validated as add
+            // order does; `coupon: null` removes it. When products or
+            // shipping change, the order's own coupon is recalculated.
+            // couponCode / discountAmount without `coupon` keep their old
+            // meaning (stored as sent).
+            $originalCouponCode = $order->coupon_code;
+            $couponMode  = 'keep';
+            $couponModel = null;
+            if ($request->exists('coupon')) {
+                if (empty($validated['coupon'])) {
+                    $couponMode = 'remove';
+                } else {
+                    $couponModel = \App\Models\CouponCode::where('store_id', $storeId)
+                        ->where('id', $validated['coupon']['id'])
+                        ->where('couponCode', $validated['coupon']['couponCode'])
+                        ->where('enabled', true)
+                        ->first();
+                    if (!$couponModel) {
+                        DB::rollBack();
+                        return response()->json(['status' => false, 'message' => 'Invalid coupon'], 404);
+                    }
+                    $couponMode = 'apply';
+                }
+            } elseif ($request->exists('couponCode') || $request->exists('discountAmount')) {
+                $couponMode = 'legacy';
+            }
+
+            // Shipping: "custom" / "none", a server quote for methodId +
+            // destination (as add order), or the cost sent (as before).
+            $shippingEdited   = false;
+            $shippingSnapshot = null;
+            if ($shippingOption) {
+                $shippingCost     = round($shippingOption['cost'], $lineDecimals);
+                $shippingProvider = $shippingOption['type'];
+                $shippingSnapshot = self::dashboardShippingOptionData($shippingOption, (float) $shippingCost);
+                $shippingEdited   = true;
+            } elseif ($quoteMethodId && !empty($quoteDestination)) {
+                $quoteCoupon = $couponModel
+                    ?? ($couponMode === 'keep' && $originalCouponCode
+                        ? \App\Models\CouponCode::where('store_id', $storeId)->where('couponCode', $originalCouponCode)->where('enabled', true)->first()
+                        : null);
+                try {
+                    $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
+                        (int) $storeId,
+                        \App\Services\Shipping\ShippingPackageBuilder::dashboardLines($products, $orderExchangeRate),
+                        $this->shippingMerchandiseDiscount(
+                            $quoteCoupon,
+                            $this->couponItems($products),
+                            ['exchangeRate' => $orderExchangeRate, 'currencyCode' => $orderCurrencyCode, 'manualDiscount' => $manualDiscount, 'userId' => $customer->user_id, 'countryCode' => $quoteDestination['country_code'] ?? null, 'state' => $quoteDestination['state'] ?? null, 'postalCode' => $quoteDestination['postal_code'] ?? null, 'shippingMethodId' => $quoteMethodId],
+                            $orderExchangeRate,
+                            $manualDiscount / $orderExchangeRate
+                        ),
+                        true
+                    );
+                } catch (\RuntimeException $e) {
+                    DB::rollBack();
+                    return response()->json(['status' => false, 'message' => $e->getMessage()], 422);
+                }
+                $ratesResponse = app(\App\Services\FedEx\ShippingRateService::class)->getCheckoutShippingRates(
+                    $quoteDestination,
+                    $packageInfo,
+                    $storeId,
+                    null,
+                    $orderCurrencyCode,
+                    (int) $quoteMethodId,
+                    !empty($quoteServiceType) ? (string) $quoteServiceType : null
+                );
+                $matchedRate = null;
+                foreach ($ratesResponse['rates'] ?? [] as $rate) {
+                    if ((int) ($rate['method_id'] ?? 0) === (int) $quoteMethodId
+                        && (empty($quoteServiceType) || ($rate['service_type'] ?? '') === $quoteServiceType)) {
+                        $matchedRate = $rate;
+                        break;
+                    }
+                }
+                if (!$matchedRate) {
+                    DB::rollBack();
+                    return response()->json([
+                        'status'  => false,
+                        'message' => ($ratesResponse['code'] ?? null) === 'SHIPPING_CURRENCY_CONVERSION_FAILED'
+                            ? 'Shipping rates could not be converted to the selected currency.'
+                            : 'The selected shipping method is not available for this destination.',
+                    ], 422);
+                }
+                $shippingCost     = (float) $matchedRate['total_charge'];
+                $shippingProvider = $matchedRate['service_type'] ?? $shippingProvider;
+                $shippingMethodId = (int) $quoteMethodId;
+                $rateName         = $matchedRate['display_name'] ?? $shippingProvider;
+                $shippingSnapshot = $this->shippingRateSnapshot($matchedRate, [
+                    'display_name' => $rateName,
+                    'label'        => $rateName,
+                    'data'         => $rateName,
+                ]);
+                $shippingEdited   = true;
+            } elseif (isset($shippingMethod['cost']) || isset($shippingMethod['total_charge'])) {
+                $shippingEdited = true;
+            }
+
+            // The order's own coupon is recalculated when products or shipping change.
+            if ($couponMode === 'keep' && ($productsEdited || $shippingEdited) && $originalCouponCode) {
+                $couponModel = \App\Models\CouponCode::where('store_id', $storeId)
+                    ->where('couponCode', $originalCouponCode)
+                    ->where('enabled', true)
+                    ->first();
+                if ($couponModel) {
+                    $couponMode = 'reapply';
+                }
+            }
+
+            $discount = $couponMode === 'legacy' && $request->exists('discountAmount')
                 ? (float) $validated['discountAmount']
                 : (float) ($order->discountAmount ?? 0);
+            $couponCodeToSave = $couponMode === 'legacy' && $request->exists('couponCode')
+                ? ($validated['couponCode'] ?? null)
+                : $originalCouponCode;
+            $couponItemDiscount = $discount;
+            $couponWarning = null;
+
+            if ($couponMode === 'remove') {
+                $discount = 0.0;
+                $couponItemDiscount = 0.0;
+                $couponCodeToSave = null;
+            } elseif ($couponMode === 'apply' || $couponMode === 'reapply') {
+                // This order's own use of the coupon must not count against
+                // its usage limits: it is cleared inside this transaction.
+                if ($originalCouponCode !== null) {
+                    $order->coupon_code = null;
+                    $order->saveQuietly();
+                }
+                $shippingTo = $orderBilling;
+                $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($couponModel, $this->couponItems($products), [
+                    'shippingCost'     => (float) $shippingCost,
+                    'exchangeRate'     => $orderExchangeRate,
+                    'currencyCode'     => $orderCurrencyCode,
+                    'manualDiscount'   => $manualDiscount,
+                    'userId'           => $customer->user_id,
+                    'email'            => data_get($order->billing_address, 'email') ?? $shippingTo?->email ?? $customer->email,
+                    'countryCode'      => $quoteDestination['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($shippingTo?->country),
+                    'state'            => $quoteDestination['state'] ?? $shippingTo?->state,
+                    'postalCode'       => $quoteDestination['postal_code'] ?? $shippingTo?->zip,
+                    'shippingMethodId' => $quoteMethodId ?? ($savedRate['method_id'] ?? null),
+                ]);
+                if ($couponResult['valid']) {
+                    $discount = (float) $couponResult['discount'];
+                    $couponItemDiscount = (float) $couponResult['itemDiscount'];
+                    $couponCodeToSave = $couponModel->couponCode;
+                } elseif ($couponMode === 'apply') {
+                    DB::rollBack();
+                    return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
+                } else {
+                    // The order's coupon no longer applies (expired, minimum
+                    // not met, ...): its discount is kept as placed.
+                    $couponWarning = $couponResult['message'];
+                }
+            }
 
             $staffNotes = $validated['staffNotes'] ?? $validated['staff_notes'] ?? $order->staff_notes;
+
+            // The total is recalculated only when an amount was edited
+            // (products, shipping, coupon / discount or manual discount); any
+            // other edit keeps the total the order was placed with. Same
+            // formula as add order: items + shipping - coupon discount -
+            // manual discount (at most the items after the coupon), never < 0.
+            $amountsEdited = $productsEdited || $shippingEdited
+                || $couponMode !== 'keep'
+                || $request->exists('manualDiscount');
+            $appliedManualDiscount = $amountsEdited
+                ? round(min(max(0.0, $manualDiscount), max(0.0, $itemsTotal - $couponItemDiscount)), $lineDecimals)
+                : (float) ($order->manual_discount ?? 0);
+            $totalAmount = $amountsEdited
+                ? max(0, round($itemsTotal + $shippingCost - $discount - $appliedManualDiscount, $lineDecimals))
+                : (float) $order->total_amount;
+
+            if ($shippingSnapshot !== null && $orderBilling) {
+                $orderBilling->update([
+                    'shipping_method' => $shippingProvider,
+                    'shipping_data'   => $shippingSnapshot,
+                ]);
+            }
 
             $order->update([
                 'customer_id'       => $customer->id,
@@ -12672,15 +12948,45 @@ class OrderController extends Controller
                 'newsletter'        => $request->exists('newsletter') ? $validated['newsletter'] : $order->newsletter,
                 'device_type'       => $validated['deviceType'] ?? $order->device_type,
                 'user_type'         => $validated['userType'] ?? $order->user_type,
-                'coupon_code'       => $request->exists('couponCode') ? ($validated['couponCode'] ?? null) : $order->coupon_code,
+                'coupon_code'       => $couponCodeToSave,
                 'discountAmount'    => $discount,
+                'manual_discount'   => $appliedManualDiscount,
                 'shipping_cost'     => $shippingCost,
                 'shipping_provider' => $shippingProvider,
                 'shipping_method'   => $shippingMethodId,
-                'total_amount'      => $itemsTotal + $shippingCost - $discount,
+                'total_amount'      => $totalAmount,
                 'is_draft'          => $isDraft,
                 'isdrafturl'        => $isDraft ? $order->isdrafturl : null,
             ]);
+
+            // preview: the recalculated amounts, nothing saved (as
+            // order-calculate is to add order).
+            if ($isPreview) {
+                DB::rollBack();
+                return response()->json([
+                    'status'  => true,
+                    'message' => 'Order edit preview. Nothing was saved.',
+                    'data'    => [
+                        'currencyCode'   => $orderCurrencyCode,
+                        'currencySymbol' => $order->currency_symbol,
+                        'products'       => array_map(fn ($line) => [
+                            'productId' => (int) $line['product_id'],
+                            'quantity'  => (int) $line['quantity'],
+                            'price'     => (float) $line['price'],
+                            'lineTotal' => round((float) $line['price'] * (int) $line['quantity'], $lineDecimals),
+                        ], $products),
+                        'subtotal'       => round($itemsTotal, $lineDecimals),
+                        'shippingCost'   => round((float) $shippingCost, $lineDecimals),
+                        'shippingMethod' => $shippingSnapshot['display_name'] ?? $shippingProvider,
+                        'couponCode'     => $couponCodeToSave,
+                        'discountAmount' => round($discount, $lineDecimals),
+                        'manualDiscount' => $appliedManualDiscount,
+                        'totalAmount'    => round((float) $totalAmount, $lineDecimals),
+                        'previousTotal'  => round((float) ($logOrderBefore['total_amount'] ?? 0), $lineDecimals),
+                        'couponWarning'  => $couponWarning,
+                    ],
+                ]);
+            }
 
             // A draft placed from the dashboard becomes a placed order and is
             // identified by its order number from now on, as orders created
@@ -12763,7 +13069,7 @@ class OrderController extends Controller
                         'store_id'     => $storeId,
                         'user_id'      => $formUserId,
                         'session_id'   => $sessionId,
-                        'quote_token' => $quoteToken,
+                        'quote_token' => $quoteToken ?? null,
                         'cart_ids'     => $cartIds,
                         // The selected shipping method (order-calculate's method_id).
                         'shipping_method_id' => \App\Models\ShippingMethod::idForStore(
@@ -12783,13 +13089,21 @@ class OrderController extends Controller
 
             DB::commit();
 
-            $order->refresh()->load(['items.product.images', 'items.product.brand', 'billingInformation', 'customer']);
+            // The full order, as show-order returns it.
+            $order->refresh()->load([
+                'items.product.images', 'items.product.brand', 'items.product.categories:id',
+                'billingInformation', 'customer',
+                'notes:id,order_id,note',
+                'payment',
+                'shipment:id,order_id,tracking_number,tracking_carrie,date_shipped,shipping_method,shipped_by,packing_slip_note',
+                'manualDiscounts:id,order_id,discount_amount',
+            ])->loadCount('messages');
 
             // ===================== STAFF LOG: ORDER EDITED =====================
             try {
                 $logFields = [
                     'customer_id', 'comments', 'staff_notes', 'billing_same', 'newsletter', 'device_type',
-                    'user_type', 'coupon_code', 'discountAmount', 'shipping_cost', 'shipping_provider',
+                    'user_type', 'coupon_code', 'discountAmount', 'manual_discount', 'shipping_cost', 'shipping_provider',
                     'shipping_method', 'total_amount', 'is_draft', 'billing_address',
                 ];
                 $logChanges = \App\Services\StoreLogService::diff(
@@ -12844,7 +13158,7 @@ class OrderController extends Controller
                 'status'  => true,
                 'message' => 'Order updated successfully.',
                 'data'    => new OrderResource($order),
-            ]);
+            ] + ($couponWarning !== null ? ['couponWarning' => $couponWarning] : []));
         } catch (\Exception $e) {
             DB::rollBack();
             return response()->json([

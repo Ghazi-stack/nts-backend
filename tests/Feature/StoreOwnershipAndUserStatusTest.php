@@ -299,6 +299,62 @@ class StoreOwnershipAndUserStatusTest extends TestCase
         $this->assertSame($this->admin->id, $this->storeOwnerId());
     }
 
+    /**
+     * Issue: after Ghazi -> Shehrose, editing Ghazi's role stayed "Custom".
+     * A live database still has the hidden permission rows, but the
+     * dashboard only sends the permissions it shows.
+     */
+    public function test_role_is_detected_when_hidden_permissions_still_exist_in_the_database(): void
+    {
+        $central = DB::connection('central');
+        $hiddenId = $central->table('permissions')->insertGetId([
+            'group' => 'sales_manager', 'name' => 'real_time', 'label' => 'Real Time Report',
+            'slug' => '/manage/analytics/real-time', 'sort_order' => 43,
+        ]);
+        // The old owner held every permission, the hidden one too.
+        $central->table('user_permissions')->insert([
+            'user_id' => $this->owner->id, 'permission_id' => $hiddenId, 'store_id' => self::STORE_ID,
+        ]);
+
+        $this->transfer($this->admin);
+
+        Sanctum::actingAs($this->admin->fresh(), ['*'], 'sanctum');
+        $url = '/api/dashboard/admin-users/' . $this->owner->id;
+
+        $this->dashboard()->getJson($url, $this->headers())
+            ->assertOk()
+            ->assertJsonPath('role', 'store_administrator');
+        $this->assertNotContains($hiddenId, $this->permissionIds($this->owner));
+
+        // What the dashboard sends: the ticked permissions it shows.
+        $visible = fn (array $groups) => \App\Models\Permission::whereIn('group', $groups)
+            ->whereNotIn('name', \App\Models\Permission::HIDDEN_FROM_LIST)
+            ->pluck('id')->map(fn ($id) => (int) $id)->all();
+
+        $this->dashboard()->putJson($url, ['permissions' => $visible(['sales_staff', 'sales_manager'])], $this->headers())
+            ->assertOk()
+            ->assertJsonPath('role', 'sales_manager')
+            ->assertJsonPath('data.userRole', 4);
+
+        $this->dashboard()->getJson($url, $this->headers())
+            ->assertOk()
+            ->assertJsonPath('role', 'sales_manager')
+            ->assertJsonPath('data.userRole', 4);
+
+        // A user who still holds a hidden permission keeps the preset role.
+        $central->table('user_permissions')->insert([
+            'user_id' => $this->owner->id, 'permission_id' => $hiddenId, 'store_id' => self::STORE_ID,
+        ]);
+        $this->dashboard()->getJson($url, $this->headers())
+            ->assertOk()
+            ->assertJsonPath('role', 'sales_manager');
+
+        $this->dashboard()->putJson($url, ['permissions' => $visible(['sales_staff', 'sales_manager', 'system_admin'])], $this->headers())
+            ->assertOk()
+            ->assertJsonPath('role', 'store_administrator')
+            ->assertJsonPath('data.userRole', 5);
+    }
+
     public function test_owner_who_owns_another_store_keeps_the_owner_role(): void
     {
         $this->store(2, 'store-second000001', $this->owner);

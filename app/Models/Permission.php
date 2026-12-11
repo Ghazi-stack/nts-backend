@@ -31,7 +31,11 @@ class Permission extends Model
 
     public const ROLES = ['sales_staff', 'sales_manager', 'store_administrator', 'custom'];
 
-    /** Permission IDs of a preset role, or null for "custom". */
+    /**
+     * Permission IDs of a preset role, or null for "custom". Hidden
+     * permissions (HIDDEN_FROM_LIST) are not part of any preset: the
+     * dashboard never shows them, so it can never send them back.
+     */
     public static function idsForRole(?string $role): ?array
     {
         if (!$role || !isset(self::ROLE_GROUPS[$role])) {
@@ -39,6 +43,7 @@ class Permission extends Model
         }
 
         return static::whereIn('group', self::ROLE_GROUPS[$role])
+            ->whereNotIn('name', self::HIDDEN_FROM_LIST)
             ->orderBy('id')
             ->pluck('id')
             ->map(fn ($id) => (int) $id)
@@ -142,10 +147,19 @@ class Permission extends Model
         return self::ROLE_NUMBERS[$role] ?? null;
     }
 
-    /** The preset role that exactly matches these permission IDs, else "custom". */
+    /**
+     * The preset role that exactly matches these permission IDs, else
+     * "custom". Hidden permissions a user still holds (older assignments)
+     * are ignored, so they do not turn a preset role into "custom".
+     */
     public static function roleForIds(array $ids): string
     {
-        $ids = array_map('intval', $ids);
+        $hiddenIds = static::whereIn('name', self::HIDDEN_FROM_LIST)
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        $ids = array_values(array_unique(array_diff(array_map('intval', $ids), $hiddenIds)));
         sort($ids);
 
         foreach (array_keys(self::ROLE_GROUPS) as $role) {
