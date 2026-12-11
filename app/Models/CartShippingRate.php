@@ -26,6 +26,10 @@ class CartShippingRate extends Model
         'currency',
         'charge_total',  // quoted amount in `charge_currency`
         'charge_currency',
+        // Zone handling fee included in total_charge (in `currency`) and the
+        // zone's "show separately" setting, from the server quote.
+        'handling_fee',
+        'show_handling_fee_separately',
     ];
 
     protected $casts = [
@@ -33,5 +37,7 @@ class CartShippingRate extends Model
         'shipping_method_id' => 'integer',
         'total_charge' => 'float',
         'charge_total' => 'float',
+        'handling_fee' => 'float',
+        'show_handling_fee_separately' => 'boolean',
     ];
 }

@@ -240,8 +240,8 @@ class DashboardDraftOrderEmailTest extends MysqlIntegrationTestCase
 
         Mail::assertSent(OrderPlacedMail::class, fn ($mail) => $mail->hasTo('ada@example.test'));
         Mail::assertSent(OrderPlacedMail::class, fn ($mail) => $mail->hasTo(self::ADMIN_EMAIL));
-        // A placed offline order awaits fulfillment, with the configured method name.
-        $this->assertSame('Awaiting Fulfillment', DB::table('orders')->value('status'));
+        // A placed offline order awaits payment (only manual_payment awaits fulfillment), with the configured method name.
+        $this->assertSame('Awaiting Payment', DB::table('orders')->value('status'));
         $this->assertSame('Cash on delivery', DB::table('billing_information')->value('payment_method'));
     }
 
@@ -274,6 +274,7 @@ class DashboardDraftOrderEmailTest extends MysqlIntegrationTestCase
         $this->assertSame(200, $response->status(), $response->getContent());
         $order = DB::table('orders')->first();
         $this->assertSame('Awaiting Fulfillment', $order->status);
+        $this->assertSame('Awaiting Fulfillment', $response->getData(true)['data']['status'], 'The response matches the saved status.');
         $this->assertSame('1001', (string) $order->order_number);
         $this->assertSame('Manual payment', DB::table('billing_information')->where('id', $order->billing_information_id)->value('payment_method'));
 
@@ -303,6 +304,7 @@ class DashboardDraftOrderEmailTest extends MysqlIntegrationTestCase
         $this->assertSame(200, $response->status(), $response->getContent());
         $order = DB::table('orders')->first();
         $this->assertSame('Awaiting Fulfillment', $order->status);
+        $this->assertSame('Awaiting Fulfillment', $response->getData(true)['data'][0]['status'], 'The response matches the saved status.');
         $this->assertSame(0, (int) $order->email_invoice);
         $payment = DB::table('payments')->where('order_id', $order->id)->first();
         $this->assertSame('manual_payment', $payment->payment_method);
@@ -312,7 +314,7 @@ class DashboardDraftOrderEmailTest extends MysqlIntegrationTestCase
         Mail::assertNotSent(OrderPlacedMail::class);
     }
 
-    public function test_offline_methods_must_be_offered_for_the_currency_and_await_fulfillment(): void
+    public function test_offline_methods_must_be_offered_for_the_currency_and_await_payment(): void
     {
         $customerId = $this->existingCustomer();
 
@@ -321,14 +323,14 @@ class DashboardDraftOrderEmailTest extends MysqlIntegrationTestCase
         $this->assertSame(422, $refused->status(), $refused->getContent());
         $this->assertSame(0, DB::table('orders')->count());
 
-        // Offered: placed, awaiting fulfillment, no payment record, saved
-        // with the method's configured name.
+        // Offered: placed, awaiting payment (only manual_payment awaits
+        // fulfillment), no payment record, saved with the method's configured name.
         $this->offerCashOnDelivery();
         $placed = $this->dashboard('storeFromDashboard', $this->existingCustomerPayload($customerId, [
             'paymentMethod' => ['method' => 'cash_on_delivery'],
         ]));
         $this->assertSame(200, $placed->status(), $placed->getContent());
-        $this->assertSame('Awaiting Fulfillment', DB::table('orders')->value('status'));
+        $this->assertSame('Awaiting Payment', DB::table('orders')->value('status'));
         $this->assertSame('Cash on delivery', DB::table('billing_information')->value('payment_method'));
         $this->assertSame('Cash on delivery', $placed->getData(true)['data']['billingInformation']['paymentMethod']);
         $this->assertSame(0, DB::table('payments')->count());
@@ -365,9 +367,10 @@ class DashboardDraftOrderEmailTest extends MysqlIntegrationTestCase
         Mail::assertSent(OrderPlacedMail::class, 2); // one customer copy + one admin copy
     }
 
-    // Every offline method: awaiting fulfillment, saved and shown with the
-    // store's own name (the catalog name when the store has none).
-    public function test_every_offline_method_awaits_fulfillment_with_its_configured_name(): void
+    // Every offline method: awaiting payment (only manual_payment awaits
+    // fulfillment), saved and shown with the store's own name (the catalog
+    // name when the store has none).
+    public function test_every_offline_method_awaits_payment_with_its_configured_name(): void
     {
         $names = [
             'bank_deposit' => 'Wire transfer', 'cash_on_delivery' => 'Cash on delivery', 'check' => 'Cheque',
@@ -383,14 +386,16 @@ class DashboardDraftOrderEmailTest extends MysqlIntegrationTestCase
             $response = $this->dashboard('storeFromDashboard', $this->existingCustomerPayload($customerId, ['paymentMethod' => ['method' => $code]]));
             $this->assertSame(200, $response->status(), $code . ': ' . $response->getContent());
             $order = DB::table('orders')->orderByDesc('id')->first();
-            $this->assertSame('Awaiting Fulfillment', $order->status, $code);
+            $this->assertSame('Awaiting Payment', $order->status, $code);
+            $this->assertSame('Awaiting Payment', $response->getData(true)['data']['status'], $code . ': the response matches the saved status');
             $this->assertSame($name, DB::table('billing_information')->where('id', $order->billing_information_id)->value('payment_method'), $code);
             $this->assertSame($name, $response->getData(true)['data']['billingInformation']['paymentMethod'], $code);
         }
 
         $new = $this->dashboard('storeNewCustomerOrder', $this->newCustomerPayload(['paymentMethod' => ['method' => 'Wire transfer']]));
         $this->assertSame(200, $new->status(), $new->getContent());
-        $this->assertSame('Awaiting Fulfillment', DB::table('orders')->orderByDesc('id')->value('status'));
+        $this->assertSame('Awaiting Payment', DB::table('orders')->orderByDesc('id')->value('status'));
+        $this->assertSame('Awaiting Payment', $new->getData(true)['data'][0]['status']);
         $this->assertSame('Wire transfer', $new->getData(true)['data'][0]['billingInformation']['paymentMethod']);
 
         // Orders saved with a method code are shown with the configured name;

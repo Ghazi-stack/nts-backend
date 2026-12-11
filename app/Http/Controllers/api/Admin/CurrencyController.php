@@ -95,6 +95,22 @@ class CurrencyController extends Controller
         }
     }
 
+    /**
+     * Whether the storefront offers this enabled currency: the default
+     * currency and display-only currencies (charged in the default) always;
+     * a transactional currency only while an enabled, configured payment
+     * method accepts it (the checkout payment-method rules,
+     * PaymentSettingsService::getStorefrontMethods).
+     */
+    private function storefrontAvailable(Currency $currency): bool
+    {
+        if ($currency->is_default || !$currency->is_transactional) {
+            return true;
+        }
+
+        return $this->paymentMethodsFor($currency->store_id, (string) $currency->code) !== [];
+    }
+
     private function paymentAvailability(Currency $currency): array
     {
         // A display-only currency is charged in the default currency, so its
@@ -254,12 +270,15 @@ class CurrencyController extends Controller
     {
         $storeId = $this->getStoreId();
 
-        // Storefront: only currencies the merchant enabled (BigCommerce).
+        // Storefront: only currencies the merchant enabled (BigCommerce) and
+        // the shopper can pay in (a transactional currency needs an enabled
+        // payment method that accepts it).
         $currencies = Currency::where('store_id', $storeId)
             ->where('enabled', true)
             ->orderBy('is_default', 'desc')
             ->orderBy('code')
-            ->get();
+            ->get()
+            ->filter(fn (Currency $currency) => $this->storefrontAvailable($currency));
 
         // Storefront-safe fields only (the storefront currency object plus
         // the non-internal flags enabled / autoUpdate / rateMode). Internal
@@ -489,14 +508,9 @@ class CurrencyController extends Controller
             ], 422);
         }
 
-        // A transactional currency needs a payment method that accepts it.
-        if ($isTransactional && !$isDefault && $this->paymentMethodsFor($storeId, $code) === []) {
-            return response()->json([
-                'status'  => false,
-                'message' => "No enabled payment method accepts {$code}. Configure a payment method for {$code}, or add it as display-only (transacting currency = default).",
-                'errors'  => ['isTransactional' => ['No eligible payment method for this currency.']],
-            ], 422);
-        }
+        // A transactional currency may be added before a payment method
+        // accepts it (payment methods are configured afterwards). The
+        // storefront lists it only once one does (storefrontAvailable).
 
         // Rate = "1 current default currency = X of this currency".
         // Not sent → take the live rate (same source as "Get current rate").
@@ -646,15 +660,8 @@ class CurrencyController extends Controller
             $validated['defaultForCountries'] = $countries;
         }
 
-        // Becoming transactional needs a payment method that accepts it.
-        if (!$currency->is_default && $request->boolean('isTransactional') && !$currency->is_transactional
-            && $this->paymentMethodsFor($storeId, $currency->code) === []) {
-            return response()->json([
-                'status'  => false,
-                'message' => "No enabled payment method accepts {$currency->code}. Configure a payment method for {$currency->code} first, or keep it display-only.",
-                'errors'  => ['isTransactional' => ['No eligible payment method for this currency.']],
-            ], 422);
-        }
+        // A currency may become transactional before a payment method
+        // accepts it; the storefront lists it only once one does.
 
         $data = [];
 
@@ -1016,11 +1023,14 @@ class CurrencyController extends Controller
             return response()->json(['status' => false, 'message' => 'No default currency found.'], 404);
         }
 
+        // Only a currency the storefront offers (see allCurrencyWeb): a
+        // transactional currency without a payment method falls back to the
+        // default currency.
         $mapped = $enabled->first(fn(Currency $c) => in_array(
             $country,
             array_map(fn($x) => strtoupper((string) $x), (array) $c->default_for_countries),
             true
-        ));
+        ) && $this->storefrontAvailable($c));
 
         return response()->json([
             'status' => true,

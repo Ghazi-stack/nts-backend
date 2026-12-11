@@ -119,8 +119,9 @@ class CartShippingRateMethodIdTest extends MysqlIntegrationTestCase
             ['method_id', 'service_type', 'method_type', 'total_charge', 'currency', 'chargeTotal', 'chargeCurrency'],
             array_slice(array_keys($fetched['rate']), 0, 7)
         );
-        // camelCase aliases appended after the existing keys (same values).
-        $this->assertSame(['methodId', 'serviceType', 'methodType', 'totalCharge'], array_slice(array_keys($fetched['rate']), 7));
+        // camelCase aliases appended after the existing keys (same values),
+        // then the total_charge split (shipping charge / handling fee).
+        $this->assertSame(['methodId', 'serviceType', 'methodType', 'totalCharge', 'shippingCharge', 'handlingFee', 'showHandlingFeeSeparately'], array_slice(array_keys($fetched['rate']), 7));
         $this->assertSame(self::METHOD_ID, $fetched['methodId']);
 
         $this->assertOrderCalculateMatches($fetched['method_id']);
@@ -245,6 +246,66 @@ class CartShippingRateMethodIdTest extends MysqlIntegrationTestCase
         $data = $calculated->getData(true)['data'] ?? $calculated->getData(true);
         $this->assertSame($methodId, (int) $data['matchedRate']['methodId']);
         $this->assertEquals(12.5, $data['shippingCost']);
+    }
+
+    /**
+     * The saved rate returns its total split into the shipping charge and
+     * the zone handling fee of the server quote (shippingCharge +
+     * handlingFee = total_charge), for every zone setting; the total is
+     * unchanged and includes the fee once.
+     */
+    public function test_saved_rate_returns_the_handling_fee_split_of_its_quote(): void
+    {
+        Sanctum::actingAs($this->shopper);
+        DB::table('carts')->insert([
+            'store_id' => self::STORE_ID, 'user_id' => $this->shopper->id, 'product_id' => $this->productId,
+            'quantity' => 1, 'isdraftcart' => 0, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        // Another store's zone for the same country (a 50% fee) never applies.
+        $otherZone = DB::table('shipping_zones')->insertGetId([
+            'store_id' => 5, 'name' => 'Other US', 'zone_type' => 'country', 'countries' => json_encode(['US']), 'is_active' => true,
+            'handling_fee_type' => 'single', 'handling_fee_amount' => 50, 'handling_fee_amount_type' => 'percentage',
+            'show_handling_fee_separately' => true, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $save = fn () => app(CartController::class)->saveShippingRate($this->request('POST', '/api/web/cart/add/shipping-by-rate', [
+            'country' => 'US', 'state' => 'CA', 'city' => 'Bakersfield', 'zip' => '93313',
+            'rate' => ['method_id' => self::METHOD_ID, 'service_type' => 'flat_rate', 'method_type' => 'flat_rate', 'total_charge' => 12.5],
+        ]));
+        $fetch = fn () => app(CartController::class)->getShippingRate($this->request('GET', '/api/web/cart/get/shipping-by-rate'))->getData(true)['data']['rate'];
+        $split = fn (array $rate) => [(float) $rate['total_charge'], (float) $rate['shippingCharge'], (float) $rate['handlingFee'], $rate['showHandlingFeeSeparately']];
+
+        // [zone type, zone amount, zone amount type, method amount, method amount type, shown] => [total, charge, fee, shown]
+        $cases = [
+            'no fee'                  => [['none', null, null, null, null, true], [12.5, 12.5, 0.0, false]],
+            'zone 10% shown'          => [['single', 10, 'percentage', null, null, true], [13.75, 12.5, 1.25, true]],
+            'zone fixed 2.00 shown'   => [['single', 2, 'fixed', null, null, true], [14.5, 12.5, 2.0, true]],
+            'method 10% shown'        => [['per_method', null, null, 10, 'percentage', true], [13.75, 12.5, 1.25, true]],
+            'method fixed 3.00 shown' => [['per_method', null, null, 3, 'fixed', true], [15.5, 12.5, 3.0, true]],
+            'zone 7% combined'        => [['single', 7, 'percentage', null, null, false], [13.38, 12.5, 0.88, false]],
+        ];
+        foreach ($cases as $label => [[$type, $zoneAmount, $zoneAmountType, $methodAmount, $methodAmountType, $shown], $expected]) {
+            DB::table('shipping_zones')->where('store_id', self::STORE_ID)->update(['handling_fee_type' => $type, 'handling_fee_amount' => $zoneAmount,
+                'handling_fee_amount_type' => $zoneAmountType, 'show_handling_fee_separately' => $shown]);
+            DB::table('shipping_methods')->where('id', self::METHOD_ID)->update(['handling_fee_amount' => $methodAmount, 'handling_fee_amount_type' => $methodAmountType]);
+
+            $saved = $save();
+            $this->assertContains($saved->status(), [200, 201], "{$label}: " . $saved->getContent());
+            $this->assertSame($expected, $split($saved->getData(true)['data']['rate']), "{$label} (save response)");
+            $rate = $fetch();
+            $this->assertSame($expected, $split($rate), "{$label} (get)");
+            $this->assertEqualsWithDelta($rate['total_charge'], $rate['shippingCharge'] + $rate['handlingFee'], 0.000001, "{$label}: the parts add up to the total");
+        }
+
+        // A rate saved before the fee was recorded: no fee invented.
+        DB::table('cart_shipping_rates')->update(['handling_fee' => null, 'show_handling_fee_separately' => null]);
+        $this->assertSame([13.38, 13.38, 0.0, false], $split($fetch()));
+
+        // The store's precision: a 3-decimal currency shows 3 decimals and still reconciles.
+        DB::table('currencies')->where('id', $this->currencyId)->update(['decimal_places' => 3]);
+        DB::table('cart_shipping_rates')->update(['total_charge' => 13.375, 'handling_fee' => 0.875, 'show_handling_fee_separately' => true]);
+        $this->app->forgetScopedInstances();
+        $this->assertSame([13.375, 12.5, 0.875, true], $split($fetch()));
+        $this->assertNotNull($otherZone);
     }
 
     private function request(string $method, string $uri, array $parameters = []): Request
