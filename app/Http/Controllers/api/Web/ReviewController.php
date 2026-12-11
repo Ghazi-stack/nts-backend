@@ -165,6 +165,21 @@ class ReviewController extends Controller
             'store_id'   => $storeId,
         ]);
 
+        // Store admin copy: Administrator's Email (Settings > Miscellaneous),
+        // else MAIL_FROM_SB_ADMIN. A mail failure never fails the review.
+        try {
+            $adminEmail = app(\App\Services\StoreMiscellaneousSettings::class)->adminNotificationEmail($storeId);
+            if ($adminEmail) {
+                \Illuminate\Support\Facades\Mail::to($adminEmail)
+                    ->send(new \App\Mail\ReviewSubmittedAdminMail($review, (int) $storeId));
+            }
+        } catch (\Throwable $mailError) {
+            \Log::error('REVIEW ADMIN EMAIL FAILED', [
+                'review_id' => $review->id,
+                'error'     => $mailError->getMessage(),
+            ]);
+        }
+
         return response()->json([
             'status'  => true,
             'message' => 'Review created successfully',

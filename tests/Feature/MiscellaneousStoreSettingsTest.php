@@ -119,6 +119,18 @@ class MiscellaneousStoreSettingsTest extends TestCase
             $t->timestamps();
         });
 
+        $tenant->create('logos', function (Blueprint $t) {
+            $t->id();
+            $t->unsignedBigInteger('store_id');
+            $t->string('logo_url')->nullable();
+            $t->timestamps();
+        });
+        $tenant->create('payments', function (Blueprint $t) {
+            $t->id();
+            $t->unsignedBigInteger('order_id')->nullable();
+            $t->timestamps();
+        });
+
         Schema::connection('central')->create('stores', function (Blueprint $t) {
             $t->id();
             $t->string('name')->nullable();
@@ -172,24 +184,67 @@ class MiscellaneousStoreSettingsTest extends TestCase
         $this->assertSame('platform@example.com', $this->settings()->adminNotificationEmail(self::STORE_ID));
     }
 
-    public function test_order_copies_include_forwarded_invoice_recipients_only_when_on(): void
+    public function test_forwarded_invoice_recipients_only_when_on(): void
     {
         $this->saveMiscellaneous([
-            'administratorEmail'    => 'admin@store.test',
             'forwardOrderInvoices'  => false,
             'invoiceEmailRecipient' => 'a@store.test, b@store.test',
         ]);
-        $this->assertSame(['admin@store.test'], $this->settings()->orderConfirmationCopyRecipients(self::STORE_ID));
+        $this->assertSame([], $this->settings()->invoiceForwardRecipients(self::STORE_ID));
 
         $this->saveMiscellaneous([
-            'administratorEmail'    => 'admin@store.test',
             'forwardOrderInvoices'  => true,
-            'invoiceEmailRecipient' => 'a@store.test, ADMIN@store.test; b@store.test, customer@x.test',
+            'invoiceEmailRecipient' => 'a@store.test, A@store.test; b@store.test',
         ]);
-        $this->assertSame(
-            ['admin@store.test', 'a@store.test', 'b@store.test'],
-            $this->settings()->orderConfirmationCopyRecipients(self::STORE_ID, 'customer@x.test')
-        );
+        $this->assertSame(['a@store.test', 'b@store.test'], $this->settings()->invoiceForwardRecipients(self::STORE_ID));
+    }
+
+    public function test_forwarded_recipients_get_the_pdf_invoice(): void
+    {
+        Mail::fake();
+        $this->seedCatalog();
+        $this->order(1, 'Awaiting Fulfillment', now()->toDateTimeString());
+        $this->saveMiscellaneous([
+            'forwardOrderInvoices'  => true,
+            'invoiceEmailRecipient' => 'a@store.test, b@store.test',
+        ]);
+
+        $sent = app(\App\Services\OrderInvoiceForwarder::class)
+            ->forward(\App\Models\Order::find(1), self::STORE_ID);
+
+        $this->assertSame(['a@store.test', 'b@store.test'], $sent);
+        Mail::assertSent(\App\Mail\PaymentInvoiceMail::class, 2);
+        Mail::assertSent(\App\Mail\PaymentInvoiceMail::class, fn ($mail) => $mail->hasTo('a@store.test')
+            && str_contains($mail->pdf->output(), '%PDF'));
+    }
+
+    public function test_no_invoice_is_forwarded_when_off(): void
+    {
+        Mail::fake();
+        $this->seedCatalog();
+        $this->order(1, 'Awaiting Fulfillment', now()->toDateTimeString());
+        $this->saveMiscellaneous(['forwardOrderInvoices' => false, 'invoiceEmailRecipient' => 'a@store.test']);
+
+        app(\App\Services\OrderInvoiceForwarder::class)->forward(\App\Models\Order::find(1), self::STORE_ID);
+
+        Mail::assertNothingSent();
+    }
+
+    public function test_review_admin_email_renders(): void
+    {
+        $this->seedCatalog();
+        $review = new \App\Models\Review([
+            'product_id' => 1, 'rating' => 3, 'name' => 'Shehrose', 'email' => 's@example.com',
+            'subject' => 'testing', 'comment' => 'Nice part', 'store_id' => self::STORE_ID,
+        ]);
+
+        $mail = new \App\Mail\ReviewSubmittedAdminMail($review, self::STORE_ID);
+        $html = $mail->render();
+
+        $this->assertStringContainsString('New Product Review', $html);
+        $this->assertStringContainsString('Brake Pad', $html);
+        $this->assertStringContainsString('https://newtown.test/brake-pad/', $html);
+        $this->assertStringContainsString('Nice part', $html);
     }
 
     // ------------------------------------------------------------------

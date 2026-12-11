@@ -6671,12 +6671,11 @@ class OrderController extends Controller
                             'customer_type' => $isGuest ? 'guest' : 'registered',
                         ]);
                     }
-                    // Staff copies: the store's Administrator's Email (else MAIL_FROM_SB_ADMIN)
-                    // plus "Forward order invoices" recipients (Settings > Miscellaneous).
-                    $orderCopyEmails = app(\App\Services\StoreMiscellaneousSettings::class)
-                        ->orderConfirmationCopyRecipients($storeId, $validated['email'] ?? null);
-                    foreach ($orderCopyEmails as $copyEmail) {
-                        Mail::to($copyEmail)->send(new \App\Mail\OrderPlacedMail($ord, $customer, $storeId));
+                    // Admin copy: the store's Administrator's Email (Settings > Miscellaneous),
+                    // else MAIL_FROM_SB_ADMIN; skipped when neither.
+                    $adminEmail = app(\App\Services\StoreMiscellaneousSettings::class)->adminNotificationEmail($storeId);
+                    if ($adminEmail) {
+                        Mail::to($adminEmail)->send(new \App\Mail\OrderPlacedMail($ord, $customer, $storeId));
                     }
                 }
             } catch (\Exception $mailError) {
@@ -6691,6 +6690,12 @@ class OrderController extends Controller
                         ]);
                     }
                 }
+            }
+
+            // "Forward Order Invoices" (Settings > Miscellaneous): the PDF invoice
+            // of each order to the listed addresses. Never throws.
+            foreach ($orders as $ord) {
+                app(\App\Services\OrderInvoiceForwarder::class)->forwardAfterResponse($ord, (int) $storeId);
             }
 
             // Cart clear

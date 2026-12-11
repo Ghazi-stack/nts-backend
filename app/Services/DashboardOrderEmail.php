@@ -43,10 +43,11 @@ class DashboardOrderEmail
                 $customerEmailState = 'sent';
                 StoreLogService::orderEmailSent($order, $customerEmail, $logContext);
             }
-            // Staff copies: the store's Administrator's Email (else MAIL_FROM_SB_ADMIN)
-            // plus "Forward order invoices" recipients (Settings > Miscellaneous).
-            foreach (app(StoreMiscellaneousSettings::class)->orderConfirmationCopyRecipients($storeId, $customerEmail) as $copyEmail) {
-                Mail::to($copyEmail)->send(new OrderPlacedMail($order, $customer, $storeId));
+            // Admin copy: the store's Administrator's Email (Settings > Miscellaneous),
+            // else MAIL_FROM_SB_ADMIN; skipped when neither.
+            $adminEmail = app(StoreMiscellaneousSettings::class)->adminNotificationEmail($storeId);
+            if ($adminEmail) {
+                Mail::to($adminEmail)->send(new OrderPlacedMail($order, $customer, $storeId));
             }
         } catch (\Exception $mailError) {
             Log::error($failureLabel, ['error' => $mailError->getMessage()]);
@@ -54,5 +55,8 @@ class DashboardOrderEmail
                 StoreLogService::orderEmailFailed($order, $customerEmail, $mailError->getMessage(), $logContext);
             }
         }
+
+        // "Forward Order Invoices" (Settings > Miscellaneous): the PDF invoice. Never throws.
+        app(OrderInvoiceForwarder::class)->forwardAfterResponse($order, $storeId);
     }
 }

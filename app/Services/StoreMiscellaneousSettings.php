@@ -96,8 +96,8 @@ class StoreMiscellaneousSettings
     // ------------------------------------------------------------------
 
     /**
-     * Addresses that get a copy of every order invoice (order confirmation)
-     * email, when "Forward order invoices" is on. Empty when it is off.
+     * Addresses that get the PDF invoice of every new order, when "Forward
+     * order invoices" is on (OrderInvoiceForwarder). Empty when it is off.
      *
      * @return array<int, string>
      */
@@ -110,33 +110,6 @@ class StoreMiscellaneousSettings
         }
 
         return self::emailList($settings['invoiceEmailRecipient'] ?? null);
-    }
-
-    /**
-     * Every staff address that gets a copy of an order confirmation: the
-     * admin copy plus the forwarded invoice copies, without duplicates.
-     *
-     * @return array<int, string>
-     */
-    public function orderConfirmationCopyRecipients($storeId, ?string $customerEmail = null): array
-    {
-        $recipients = [];
-        $customer = strtolower(trim((string) $customerEmail));
-
-        $admin = $this->adminNotificationEmail($storeId);
-        if ($admin) {
-            $recipients[strtolower($admin)] = $admin;
-        }
-
-        foreach ($this->invoiceForwardRecipients($storeId) as $address) {
-            $lower = strtolower($address);
-            // The customer already gets the email; never send it twice.
-            if ($lower !== $customer) {
-                $recipients[$lower] ??= $address;
-            }
-        }
-
-        return array_values($recipients);
     }
 
     // ------------------------------------------------------------------
