@@ -587,7 +587,159 @@ class DashboardDraftOrderEmailTest extends MysqlIntegrationTestCase
         $this->assertSame([1], array_values(array_unique(array_column(array_column($large['data'], 'customer'), 'totalOrders'))));
     }
 
+    // 11. Customer search (get-customers): same response, no query per customer/order.
+    public function test_customer_search_returns_the_same_customers_with_a_fixed_number_of_queries(): void
+    {
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-12-01 10:00:00'));
+        $this->seedSearchCustomers(1, 3);
+        [$small, $smallQueries] = $this->dashboardGet(\App\Http\Controllers\api\Admin\CustomerController::class, 'index', '/api/dashboard/customers/get-customers?page=1&pageSize=100&search=ahmed');
+        $this->seedSearchCustomers(4, 8);
+        $started = microtime(true);
+        [$large, $largeQueries] = $this->dashboardGet(\App\Http\Controllers\api\Admin\CustomerController::class, 'index', '/api/dashboard/customers/get-customers?page=1&pageSize=100&search=ahmed');
+        $elapsedMs = (int) round((microtime(true) - $started) * 1000);
+        if ($dump = getenv('NTS_DUMP_CUSTOMERS')) {
+            file_put_contents($dump, json_encode(['queries' => [$smallQueries, $largeQueries], 'ms' => $elapsedMs, 'body' => $large], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        }
+
+        // Only matching, non-guest customers of this store; newest first.
+        $this->assertSame(8, $large['pagination']['total']);
+        $this->assertSame(['Ahmed 8', 'Ahmed 7', 'Ahmed 6', 'Ahmed 5', 'Ahmed 4', 'Ahmed 3', 'Ahmed 2', 'Ahmed 1'], array_map(fn ($c) => $c['firstName'] . ' ' . $c['lastName'], $large['data']));
+        // Placed orders only (the draft is not listed), split into current and past.
+        $this->assertSame(2, $large['data'][0]['totalOrders']);
+        $this->assertCount(1, $large['data'][0]['currentOrders']);
+        $this->assertCount(1, $large['data'][0]['pastOrders']);
+        // Pagination keeps working.
+        [$page2] = $this->dashboardGet(\App\Http\Controllers\api\Admin\CustomerController::class, 'index', '/api/dashboard/customers/get-customers?page=2&pageSize=3&search=ahmed');
+        $this->assertSame(['page' => 2, 'pageSize' => 3, 'lastPage' => 3], array_intersect_key($page2['pagination'], ['page' => 1, 'pageSize' => 1, 'lastPage' => 1]));
+        $this->assertSame(['Ahmed 5', 'Ahmed 4', 'Ahmed 3'], array_map(fn ($c) => $c['firstName'] . ' ' . $c['lastName'], $page2['data']));
+
+        $this->assertSame($smallQueries, $largeQueries, 'get-customers must not run a query per customer, order or product.');
+    }
+
+    // 12. Product search (products-filter): same response, no query per product.
+    public function test_product_search_returns_the_same_products_with_a_fixed_number_of_queries(): void
+    {
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-12-01 10:00:00'));
+        $this->seedSearchProducts(1, 3);
+        [, $smallQueries] = $this->dashboardGet(\App\Http\Controllers\api\Admin\ProductController::class, 'filterProducts', '/api/dashboard/products/products-filter?isName=bxg');
+        $this->seedSearchProducts(4, 12);
+        $started = microtime(true);
+        [$large, $largeQueries] = $this->dashboardGet(\App\Http\Controllers\api\Admin\ProductController::class, 'filterProducts', '/api/dashboard/products/products-filter?isName=bxg');
+        $elapsedMs = (int) round((microtime(true) - $started) * 1000);
+        if ($dump = getenv('NTS_DUMP_PRODUCTS')) {
+            file_put_contents($dump, json_encode(['queries' => [$smallQueries, $largeQueries], 'ms' => $elapsedMs, 'body' => $large], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        }
+
+        // Purchasable, in-stock matches of this store only, newest first.
+        $this->assertSame(range(12, 1, -1), array_map(fn ($p) => (int) substr($p['sku'], 4), $large['data']));
+        $this->assertSame('BXG title 12', $large['data'][0]['pageTitle']);
+        $this->assertSame([['id' => $large['data'][0]['categoryIds'][0]['id'], 'name' => 'Search category']], $large['data'][0]['categoryIds']);
+        $this->assertSame($smallQueries, $largeQueries, 'products-filter must not run a query per product.');
+    }
+
     // ---------------------------------------------------------------
+
+    /** A dashboard GET action called directly: [response body, tenant queries]. */
+    private function dashboardGet(string $controller, string $action, string $uri): array
+    {
+        $request = Request::create($uri, 'GET');
+        $request->attributes->set('resolved_store', DB::connection('central')->table('stores')->where('id', 1)->first());
+        $this->app->instance('request', $request);
+        $this->app->forgetScopedInstances();
+
+        DB::connection('tenant')->flushQueryLog();
+        DB::connection('tenant')->enableQueryLog();
+        $response = app($controller)->{$action}($request);
+        $queries = count(DB::connection('tenant')->getQueryLog());
+        DB::connection('tenant')->disableQueryLog();
+
+        $this->assertSame(200, $response->status(), $response->getContent());
+
+        return [$response->getData(true), $queries];
+    }
+
+    /** Customers "Ahmed {n}" with addresses, billing records and orders (one current, one past, one draft). */
+    private function seedSearchCustomers(int $from, int $to): void
+    {
+        DB::table('customers')->insertOrIgnore([
+            'id' => 900, 'store_id' => self::STORE_ID, 'first_name' => 'Zara', 'last_name' => 'Other', 'email' => 'zara@example.test',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('customers')->insertOrIgnore([
+            'id' => 901, 'store_id' => self::STORE_ID, 'first_name' => 'Ahmed', 'last_name' => 'Guest', 'email' => 'guest-ahmed@example.test',
+            'user_type' => 'guest', 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        for ($n = $from; $n <= $to; $n++) {
+            $customerId = DB::table('customers')->insertGetId([
+                'store_id' => self::STORE_ID, 'first_name' => 'Ahmed', 'last_name' => (string) $n, 'email' => "ahmed{$n}@example.test",
+                'phone' => "555-000{$n}", 'city' => 'Lahore', 'country' => 'PK', 'created_at' => now(), 'updated_at' => now(),
+            ]);
+            DB::table('customer_addresses')->insert([
+                'store_id' => self::STORE_ID, 'customer_id' => $customerId, 'first_name' => 'Ahmed', 'last_name' => (string) $n,
+                'address_line_1' => "{$n} Mall Road", 'city' => 'Lahore', 'country' => 'PK', 'is_default' => true, 'type' => 'Residential',
+                'created_at' => now(), 'updated_at' => now(),
+            ]);
+            foreach (['Awaiting Fulfillment' => false, 'Completed' => false, 'Incomplete' => true] as $status => $draft) {
+                $billingId = DB::table('billing_information')->insertGetId([
+                    'store_id' => self::STORE_ID, 'customer_id' => $customerId, 'first_name' => 'Ahmed', 'last_name' => (string) $n,
+                    'email' => "ahmed{$n}@example.test", 'address_line_1' => "{$n} Mall Road", 'city' => 'Lahore', 'country' => 'PK',
+                    'payment_method' => 'bank_deposit', 'shipping_method' => 'flat_rate',
+                    'shipping_data' => json_encode(['display_name' => 'Flat rate']), 'created_at' => now(), 'updated_at' => now(),
+                ]);
+                $orderId = DB::table('orders')->insertGetId([
+                    'store_id' => self::STORE_ID, 'order_number' => $draft ? null : (string) (5000 + $n * 10 + ($status === 'Completed' ? 1 : 0)),
+                    'is_draft' => $draft, 'status' => $status, 'customer_id' => $customerId, 'billing_information_id' => $billingId,
+                    'total_amount' => 45, 'shipping_cost' => 5, 'coupon_code' => $status === 'Completed' ? 'SAVE5' : null,
+                    'currency_code' => 'USD', 'currency_symbol' => '$', 'exchange_rate' => 1, 'email_invoice' => true,
+                    'billing_address' => json_encode(['firstName' => 'Ahmed', 'lastName' => (string) $n]),
+                    'created_at' => now(), 'updated_at' => now(),
+                ]);
+                DB::table('payments')->insert(['order_id' => $orderId, 'amount' => 45, 'payment_status' => 'pending', 'created_at' => now(), 'updated_at' => now()]);
+                DB::table('order_notes')->insert(['order_id' => $orderId, 'note' => "Note {$n}", 'created_at' => now(), 'updated_at' => now()]);
+                DB::table('shipments')->insert(['store_id' => self::STORE_ID, 'order_id' => $orderId, 'tracking_number' => "TRK{$n}", 'created_at' => now(), 'updated_at' => now()]);
+                for ($line = 1; $line <= 2; $line++) {
+                    $productId = DB::table('products')->insertGetId([
+                        'store_id' => self::STORE_ID, 'name' => "Customer product {$orderId}-{$line}", 'sku' => "CP-{$orderId}-{$line}",
+                        'price' => 20, 'current_stock' => 5, 'created_at' => now(), 'updated_at' => now(),
+                    ]);
+                    DB::table('product_contents')->insert(['product_id' => $productId, 'description' => 'Description', 'created_at' => now(), 'updated_at' => now()]);
+                    DB::table('product_seo')->insert(['product_id' => $productId, 'page_title' => 'Title', 'created_at' => now(), 'updated_at' => now()]);
+                    DB::table('product_identifiers')->insert(['product_id' => $productId, 'mpn' => 'MPN', 'created_at' => now(), 'updated_at' => now()]);
+                    DB::table('product_images')->insert(['product_id' => $productId, 'path' => "products/{$productId}.jpg", 'is_primary' => true, 'created_at' => now(), 'updated_at' => now()]);
+                    DB::table('order_items')->insert([
+                        'store_id' => self::STORE_ID, 'order_id' => $orderId, 'product_id' => $productId, 'quantity' => 1,
+                        'price' => 20, 'created_at' => now(), 'updated_at' => now(),
+                    ]);
+                }
+            }
+        }
+    }
+
+    /** Products "BXG widget {n}" (SKU BXG-{n}) with brand, category, images and SEO, plus non-matching ones. */
+    private function seedSearchProducts(int $from, int $to): void
+    {
+        $brandId = DB::table('brands')->where('name', 'Search brand')->value('id')
+            ?? DB::table('brands')->insertGetId(['store_id' => self::STORE_ID, 'name' => 'Search brand', 'created_at' => now(), 'updated_at' => now()]);
+        $categoryId = DB::table('categories')->where('name', 'Search category')->value('id')
+            ?? DB::table('categories')->insertGetId(['store_id' => self::STORE_ID, 'name' => 'Search category', 'created_at' => now(), 'updated_at' => now()]);
+        for ($n = $from; $n <= $to; $n++) {
+            $productId = DB::table('products')->insertGetId([
+                'store_id' => self::STORE_ID, 'name' => "BXG widget {$n}", 'sku' => "BXG-{$n}", 'slug' => "bxg-widget-{$n}",
+                'price' => 10 + $n, 'msrp' => 30, 'brand_id' => $brandId, 'category_id' => $categoryId, 'current_stock' => 5,
+                'allow_purchase' => 1, 'dimensions' => json_encode(['weight' => 2, 'width' => 3, 'height' => 4, 'depth' => 5]),
+                'created_at' => now(), 'updated_at' => now(),
+            ]);
+            DB::table('category_product')->insert(['category_id' => $categoryId, 'product_id' => $productId]);
+            DB::table('product_images')->insert(['product_id' => $productId, 'path' => "products/bxg-{$n}.jpg", 'is_primary' => true, 'created_at' => now(), 'updated_at' => now()]);
+            DB::table('product_seo')->insert(['product_id' => $productId, 'page_title' => "BXG title {$n}", 'product_url' => "/bxg-{$n}", 'meta_description' => 'Meta', 'created_at' => now(), 'updated_at' => now()]);
+        }
+        // Not listed: out of stock, not purchasable, not matching.
+        DB::table('products')->insert([
+            ['store_id' => self::STORE_ID, 'name' => "BXG empty {$to}", 'sku' => "NO-A-{$to}", 'slug' => null, 'price' => 1, 'msrp' => null, 'brand_id' => null, 'category_id' => null, 'current_stock' => 0, 'allow_purchase' => 1, 'dimensions' => null, 'created_at' => now(), 'updated_at' => now()],
+            ['store_id' => self::STORE_ID, 'name' => "BXG hidden {$to}", 'sku' => "NO-B-{$to}", 'slug' => null, 'price' => 1, 'msrp' => null, 'brand_id' => null, 'category_id' => null, 'current_stock' => 5, 'allow_purchase' => 0, 'dimensions' => null, 'created_at' => now(), 'updated_at' => now()],
+            ['store_id' => self::STORE_ID, 'name' => "Other {$to}", 'sku' => "NO-C-{$to}", 'slug' => null, 'price' => 1, 'msrp' => null, 'brand_id' => null, 'category_id' => null, 'current_stock' => 5, 'allow_purchase' => 1, 'dimensions' => null, 'created_at' => now(), 'updated_at' => now()],
+        ]);
+    }
 
     /** list-orders as the dashboard calls it: [response body, tenant queries]. */
     private function listOrders(string $query = ''): array

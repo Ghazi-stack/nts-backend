@@ -54,6 +54,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
     private CentralUser $staff;
     private ?string $failingService = null;   // FedEx service the fake rejects
     private string $fedexCurrency = 'USD';     // currency of the fake FedEx rates
+    private bool $fedexDown = false;           // every FedEx rate request answers 503
     private ?User $shopper = null;
 
     protected function setUp(): void
@@ -1069,7 +1070,8 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
             $row = DB::table('orders')->where('is_draft', 0)->orderByDesc('id')->first();
             $this->assertEquals(12.50, (float) $row->total_amount, $endpoint);
             $this->assertEquals(12.50, (float) $row->shipping_cost, $endpoint);
-            $this->assertSame('Awaiting Payment', $row->status, $endpoint);
+            // Offline methods (bank deposit, cash on delivery) await fulfillment.
+            $this->assertSame('Awaiting Fulfillment', $row->status, $endpoint);
         }
     }
 
@@ -1149,6 +1151,88 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $storefront = $this->calculate(['shippingMethod' => $custom]);
         $storefront->assertOk();
         $this->assertSame(8811, $storefront->json('data.amount'));
+    }
+
+    /**
+     * Dashboard and storefront get-shipping-rates for the same cart: the
+     * same rates (FedEx included), and the measured cost of each call
+     * (tenant queries, FedEx requests).
+     */
+    public function test_dashboard_and_storefront_rates_are_identical_and_measured(): void
+    {
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-12-01 10:00:00'));
+        DB::table('products')->where('id', $this->mug)->update(['fixed_shipping_cost' => 3.00]);
+        $token = $this->staffToken();
+        $destination = ['country_code' => 'US', 'state' => 'CA', 'city' => 'Bakersfield', 'postal_code' => '93313'];
+        $products = [['product_id' => self::LAMP, 'quantity' => 1], ['product_id' => $this->mug, 'quantity' => 1]];
+        foreach ($products as $line) {
+            DB::table('carts')->insert(['store_id' => self::STORE_ID, 'session_id' => 'measure-guest', 'product_id' => $line['product_id'],
+                'quantity' => $line['quantity'], 'isdraftcart' => 0, 'created_at' => now(), 'updated_at' => now()]);
+        }
+        $measure = function (callable $call): array {
+            $queries = 0;
+            $listener = function () use (&$queries) { $queries++; };
+            \Illuminate\Support\Facades\Event::listen(\Illuminate\Database\Events\QueryExecuted::class, $listener);
+            $fedexBefore = count(Http::recorded(fn ($request) => str_contains($request->url(), '/rate/')));
+            $started = microtime(true);
+            $response = $call();
+            $ms = (int) round((microtime(true) - $started) * 1000);
+            \Illuminate\Support\Facades\Event::forget(\Illuminate\Database\Events\QueryExecuted::class);
+
+            return [$response->assertOk()->json(), $queries, count(Http::recorded(fn ($request) => str_contains($request->url(), '/rate/'))) - $fedexBefore, $ms];
+        };
+        $dashboard = fn () => $this->dashboard('POST', '/api/dashboard/checkout/get-shipping-rates', ['destination' => $destination, 'currency' => 'USD', 'products' => $products], $token);
+        $storefront = function () use ($destination) {
+            $this->app['auth']->forgetGuards();
+
+            return $this->postJson('/api/web/checkout/get-shipping-rates', ['destination' => $destination, 'currency' => 'USD'],
+                ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'measure-guest']);
+        };
+
+        $results = [
+            'dashboard' => $measure($dashboard),
+            'storefront' => $measure($storefront),
+            'dashboardAgain' => $measure($dashboard),
+            'storefrontAgain' => $measure($storefront),
+        ];
+        if ($dump = getenv('NTS_DUMP_SHIPPING')) {
+            file_put_contents($dump, json_encode(array_map(fn ($r) => ['queries' => $r[1], 'fedexRequests' => $r[2], 'ms' => $r[3], 'body' => $r[0]], $results), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        }
+
+        $rates = fn (array $body) => array_map(fn ($rate) => [$rate['method_id'], $rate['service_type'], (float) $rate['total_charge']], $body['data']['rates']['rates']);
+        $this->assertSame($rates($results['storefront'][0]), $rates($results['dashboard'][0]));
+        $this->assertContains([self::FEDEX, 'FEDEX_2_DAY', 25.0], $rates($results['dashboard'][0]), 'FedEx 22.00 + fixed 3.00');
+        $this->assertSame($results['dashboard'][0], $results['dashboardAgain'][0]);
+        $this->assertSame($results['storefront'][0], $results['storefrontAgain'][0]);
+    }
+
+    /**
+     * FedEx answering 503 for every service: both endpoints still return
+     * the zone's other methods, never a FedEx rate; a failure is not kept,
+     * so the next quote asks FedEx again and lists its rates.
+     */
+    public function test_fedex_503_keeps_the_other_methods_and_is_not_cached(): void
+    {
+        $token = $this->staffToken();
+        $destination = ['country_code' => 'US', 'state' => 'CA', 'city' => 'Bakersfield', 'postal_code' => '93313'];
+        $body = ['destination' => $destination, 'currency' => 'USD', 'products' => [['product_id' => self::LAMP, 'quantity' => 1]]];
+        DB::table('carts')->insert(['store_id' => self::STORE_ID, 'session_id' => 'down-guest', 'product_id' => self::LAMP,
+            'quantity' => 1, 'isdraftcart' => 0, 'created_at' => now(), 'updated_at' => now()]);
+        $methods = fn ($response) => array_values(array_unique(array_column($response->assertOk()->json('data.rates.rates'), 'method_id')));
+
+        $this->fedexDown = true;
+        $down = $this->dashboard('POST', '/api/dashboard/checkout/get-shipping-rates', $body, $token);
+        $this->app['auth']->forgetGuards();
+        $storefrontDown = $this->postJson('/api/web/checkout/get-shipping-rates', ['destination' => $destination, 'currency' => 'USD'],
+            ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'down-guest']);
+        $this->assertSame([self::FLAT], $methods($down), 'Flat rate stays; FedEx is unavailable (free shipping needs 80).');
+        $this->assertSame([self::FLAT], $methods($storefrontDown));
+
+        $this->fedexDown = false;
+        $up = $this->dashboard('POST', '/api/dashboard/checkout/get-shipping-rates', $body, $token);
+        $this->assertSame([self::FLAT, self::FEDEX], $methods($up));
+        $this->assertEqualsCanonicalizing(['FEDEX_GROUND', 'FEDEX_2_DAY', 'STANDARD_OVERNIGHT'],
+            array_column(array_filter($up->json('data.rates.rates'), fn ($rate) => $rate['method_id'] === self::FEDEX), 'service_type'));
     }
 
     private function calculate(array $extra = [], ?string $token = null)
@@ -1325,6 +1409,9 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
             'fedex.test/oauth/token' => Http::response(['access_token' => 'token', 'expires_in' => 3600]),
             'fedex.test/rate/*' => function (HttpRequest $request) use ($charges) {
                 $service = $request['requestedShipment']['serviceType'] ?? '';
+                if ($this->fedexDown) {
+                    return Http::response(['errors' => [['code' => 'SERVICE.UNAVAILABLE.ERROR', 'message' => 'The service is currently unavailable.']]], 503);
+                }
                 if ($service === $this->failingService) {
                     return Http::response(['errors' => [['code' => 'SERVICE.UNAVAILABLE', 'message' => 'Unavailable']]], 400);
                 }
