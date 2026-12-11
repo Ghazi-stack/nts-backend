@@ -6695,7 +6695,7 @@ class OrderController extends Controller
             // "Forward Order Invoices" (Settings > Miscellaneous): the PDF invoice
             // of each order to the listed addresses. Never throws.
             foreach ($orders as $ord) {
-                app(\App\Services\OrderInvoiceForwarder::class)->forwardAfterResponse($ord, (int) $storeId);
+                app(\App\Services\OrderInvoiceForwarder::class)->forward($ord, (int) $storeId);
             }
 
             // Cart clear

@@ -23,37 +23,47 @@ class OrderInvoiceForwarder
     }
 
     /**
-     * Forwards the invoice after the response was sent to the shopper, so
-     * building the PDF never slows down checkout. In the console (commands,
-     * queue jobs, tests) it is sent right away.
-     */
-    public function forwardAfterResponse(Order $order, int $storeId): void
-    {
-        if (app()->runningInConsole()) {
-            $this->forward($order, $storeId);
-
-            return;
-        }
-
-        app()->terminating(fn () => $this->forward($order, $storeId));
-    }
-
-    /**
+     * Sends the order's PDF invoice to the "Forward Order Invoices" list, in
+     * the same request as the order confirmation.
+     *
      * @return array<int, string> addresses the invoice was sent to
      */
     public function forward(Order $order, int $storeId): array
     {
-        if ($order->is_draft) {
+        try {
+            $settings = $this->settings->all($storeId);
+            $recipients = $this->settings->invoiceForwardRecipients($storeId);
+        } catch (\Throwable $e) {
+            Log::error('Forwarded order invoice: settings could not be read', [
+                'store_id' => $storeId,
+                'error'    => $e->getMessage(),
+            ]);
+
             return [];
         }
 
-        try {
-            $recipients = $this->settings->invoiceForwardRecipients($storeId);
-        } catch (\Throwable $e) {
+        $enabled = StoreMiscellaneousSettings::bool($settings['forwardOrderInvoices'] ?? false);
+
+        if (!$enabled) {
+            return [];
+        }
+
+        if ($order->is_draft) {
+            Log::info('Forwarded order invoice skipped: draft order', [
+                'store_id' => $storeId,
+                'order'    => $order->order_number,
+            ]);
+
             return [];
         }
 
         if ($recipients === []) {
+            Log::warning('Forwarded order invoice skipped: no valid email address in the list', [
+                'store_id' => $storeId,
+                'order'    => $order->order_number,
+                'value'    => $settings['invoiceEmailRecipient'] ?? null,
+            ]);
+
             return [];
         }
 
@@ -86,7 +96,17 @@ class OrderInvoiceForwarder
             }
 
             if ($sent !== []) {
-                StoreLogService::orderEmail($order, 'Forwarded order invoice', implode(', ', $sent), null, []);
+                Log::info('Forwarded order invoice sent', [
+                    'store_id' => $storeId,
+                    'order'    => $order->order_number,
+                    'emails'   => $sent,
+                ]);
+
+                try {
+                    StoreLogService::orderEmail($order, 'Forwarded order invoice', implode(', ', $sent), null, []);
+                } catch (\Throwable $e) {
+                    report($e);
+                }
             }
         } catch (\Throwable $e) {
             Log::error('Forwarded order invoice failed', [

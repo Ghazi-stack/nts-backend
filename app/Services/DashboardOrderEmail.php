@@ -57,6 +57,6 @@ class DashboardOrderEmail
         }
 
         // "Forward Order Invoices" (Settings > Miscellaneous): the PDF invoice. Never throws.
-        app(OrderInvoiceForwarder::class)->forwardAfterResponse($order, $storeId);
+        app(OrderInvoiceForwarder::class)->forward($order, $storeId);
     }
 }
