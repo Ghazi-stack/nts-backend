@@ -532,9 +532,11 @@ Route::prefix('dashboard')->middleware([
         Route::post('/update-categorySingle/{id}', 'updateCategoryExtras')->middleware('permission:edit_categories');
     });
     Route::prefix('categories')->middleware(['store.hash', 'tenant.dashboard', 'permission:categories'])->controller(CategoryController::class)->group(function () {
-        Route::get('/list-categories', 'listCategory');
         Route::get('/category/{id}', 'show');
         Route::get('/slug/{slug}', 'showBySlug');
+    });
+    Route::prefix('categories')->middleware(['store.hash', 'tenant.dashboard'])->controller(CategoryController::class)->group(function () {
+        Route::get('/list-categories', 'listCategory'); 
     });
 
     // Products — Reviews
