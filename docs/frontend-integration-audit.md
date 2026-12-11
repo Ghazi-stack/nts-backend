@@ -84,7 +84,7 @@ Same as item 1. **No change required.**
 | Storefront order responses (my orders, order detail) | `StorefrontOrderResource`, same three fields |
 
 - **Data types:**
-  - `shippingCost` comes from a `decimal(16,6)` column. It is returned as a string such as `"13.750000"`, exactly as before.
+  - `shippingCost` is returned as a string, rounded to the order currency's configured decimal places (for example `"13.75"`; it was `"13.750000"` before).
   - `shippingCharge` and `handlingFee` are JSON numbers.
   - Parse both before doing any arithmetic or comparison.
 
@@ -155,11 +155,11 @@ Flat rate 12.50 with a 10% zone handling fee, shown separately:
 
 ```json
 {
-  "shippingCost": "13.750000",
+  "shippingCost": "13.75",
   "shippingCharge": 12.5,
   "handlingFee": 1.25,
   "showHandlingFeeSeparately": true,
-  "totalAmount": "89.360000"
+  "totalAmount": "89.36"
 }
 ```
 
@@ -167,11 +167,11 @@ The same order with "show separately" off:
 
 ```json
 {
-  "shippingCost": "13.750000",
+  "shippingCost": "13.75",
   "shippingCharge": 12.5,
   "handlingFee": 1.25,
   "showHandlingFeeSeparately": false,
-  "totalAmount": "89.360000"
+  "totalAmount": "89.36"
 }
 ```
 

@@ -1484,7 +1484,11 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $storefrontList = $web('/api/web/orders/my-orders')->json('data');
         $this->assertSame($expected, $split($storefrontList[0]));
         $resource = json_decode((new \App\Http\Resources\OrderResource($placed))->toJson(), true);
-        $this->assertSame($expected + ['totalAmount' => '89.36', 'shippingCostAfterDiscount' => '13.75'], array_intersect_key($resource, $expected + ['totalAmount' => 1, 'shippingCostAfterDiscount' => 1]));
+        $wanted = $expected + ['totalAmount' => '89.36', 'shippingCostAfterDiscount' => '13.75'];
+        $got = array_intersect_key($resource, $wanted);
+        ksort($wanted);
+        ksort($got);
+        $this->assertSame($wanted, $got);
 
         // 4. Emails (default template) and the invoice: separate lines that add up to the total.
         $email = fn () => app(\App\Services\TransactionalEmailService::class)->renderDefault('order_email',
@@ -1506,17 +1510,23 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $html = $email();
         $this->assertStringNotContainsString('Handling fee:', $html);
         $this->assertStringContainsString('13.75', $html);
-        $this->assertSame(['showHandlingFeeSeparately' => false, 'handlingFee' => 1.25], array_intersect_key($web('/api/web/orders/order-detail?orderId=' . $placed->order_number)->json('data'), ['showHandlingFeeSeparately' => 1, 'handlingFee' => 1]));
+        $combined = $web('/api/web/orders/order-detail?orderId=' . $placed->order_number)->json('data');
+        $this->assertFalse($combined['showHandlingFeeSeparately']);
+        $this->assertSame(1.25, $combined['handlingFee']);
 
         // 7. Precision follows the store's currency settings: USD with 3 decimals, and 0 (JPY-like).
+        // A settings change applies from the next request (per-request lookup).
         DB::table('currencies')->where('id', $this->usd)->update(['decimal_places' => 3]);
+        $this->app->forgetScopedInstances();
         $three = $web('/api/web/orders/order-detail?orderId=' . $placed->order_number)->json('data');
         $this->assertSame(['shippingCost' => '13.750', 'shippingCharge' => 12.5, 'handlingFee' => 1.25], array_intersect_key($three, array_flip(['shippingCost', 'shippingCharge', 'handlingFee'])));
         $this->assertSame('89.360', $three['totalAmount']);
         DB::table('currencies')->where('id', $this->usd)->update(['decimal_places' => 0]);
+        $this->app->forgetScopedInstances();
         $zero = $web('/api/web/customers/my-orders?isDraft=false')->json('orders.0');
         // 14 = 13 + 1: the parts add up to the shown total at that precision.
-        $this->assertSame(['shippingCost' => '14', 'shippingCharge' => 13.0, 'handlingFee' => 1.0, 'showHandlingFeeSeparately' => false], $split($zero));
+        // (JSON writes the numbers 13.0 / 1.0 as 13 / 1.)
+        $this->assertSame(['shippingCost' => '14', 'shippingCharge' => 13, 'handlingFee' => 1, 'showHandlingFeeSeparately' => false], $split($zero));
         $this->assertSame('89', $zero['totalAmount']);
         $this->assertSame(89.36, (float) DB::table('orders')->where('id', $placed->id)->value('total_amount'), 'Stored amounts are never rounded.');
     }

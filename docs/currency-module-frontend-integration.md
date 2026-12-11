@@ -14,7 +14,7 @@ Status date: 2026-12-01. Everything below describes implemented and tested behav
 |---|---|---|
 | **Default currency** | The store's base currency. Catalog prices, shipping-method costs, coupon amounts are entered in it. Exactly one per store; always enabled; always transactional; exchange rate always `1`. | `currencies.is_default = true` |
 | **Display-only currency** (BigCommerce "active" currency) | Shoppers see prices converted into it, but checkout **charges the default currency**. | `is_default = false`, `isTransactional = false` |
-| **Transactional currency** | Shoppers see prices in it **and are charged in it**. Needs at least one enabled payment method that accepts it. | `isTransactional = true` |
+| **Transactional currency** | Shoppers see prices in it **and are charged in it**. It can be added before a payment method accepts it; the storefront offers it only while at least one enabled payment method accepts it. | `isTransactional = true` |
 | **Settlement currency** | The currency the merchant's payout lands in. It is **not a store setting**: it is configured in the merchant's Stripe account (Stripe converts the charge currency to the payout currency). This backend never reads or sets it. | Stripe dashboard |
 | **Static exchange rate** | Entered by the merchant (or filled once from "Get current rate"); never changes by itself. Used by every transactional currency. | `rateMode = "static"` |
 | **Dynamic exchange rate** | Refreshed automatically every 4 hours from the provider. Only for display-only currencies with `autoUpdate = true`. | `rateMode = "dynamic"` |
@@ -276,9 +276,10 @@ Errors (422):
 - `"This currency is already added for this store."`
 - `"Invalid country code(s): ZZ"`
 - `"Each country can be the default for only one currency."` with `"conflicts":[{"country":"DE","currency":"EUR"}]`
-- `"No enabled payment method accepts PKR. Configure a payment method for PKR, or add it as display-only (transacting currency = default)."` with `errors.isTransactional`
 - `"Could not load a live rate for GBP→AFN. Enter the exchange rate manually."` with `errors.exchangeRate`
 - `"The default currency must be enabled."`
+
+**Transactional currency without a payment method:** allowed. The currency is saved with `isTransactional: true` (never changed to display-only), and no payment method is created or enabled. Until an enabled payment method of the store accepts the currency (its code, or `*`), the storefront does not offer it (C.2, C.4). As soon as one does (Settings → Payments), the storefront offers it without any change to the currency. Use `GET /api/dashboard/currencies/{id}` → `paymentAvailability` to show the merchant whether it is payable yet. (Before: 422 `No enabled payment method accepts …`.)
 
 ### B.6 Update a currency
 
@@ -401,6 +402,13 @@ This object is returned by `/currencies/default`, `/currencies/for-country` and 
 ### C.2 Enabled currencies
 
 `GET /api/web/currencies` returns `{ "status": true, "data": [ {storefront currency (C.1) + enabled, autoUpdate, rateMode}, ... ] }`.
+
+Listed currencies: enabled ones the shopper can pay in:
+- the default currency, always;
+- display-only currencies (charged in the default currency), always;
+- transactional currencies only while at least one enabled, configured payment method of the store accepts them (the checkout's payment-method rules: its own code or `*`). A transactional currency without one is left out, and listed again automatically once a payment method accepts it (or left out again when it is disabled).
+
+The response shape and order are unchanged.
 - The default comes first, then the rest by code.
 - **Behaviour change:** disabled currencies are no longer returned.
 - **Behaviour change (storefront-safe fields):** each item is the storefront currency object (C.1) plus `enabled`, `autoUpdate` and `rateMode` (`base`, `dynamic` or `static`). The dashboard-only fields `storeId`, `rateSource`, `rateLastAttemptAt`, `rateLastError`, `createdAt` and `updatedAt` are no longer returned. As in C.1, the default currency's `exchangeRate` is always `"1.000000"` and `defaultForCountries` is `[]` (never `null`) when no country is mapped.
@@ -411,7 +419,7 @@ This object is returned by `/currencies/default`, `/currencies/for-country` and 
 
 ### C.4 Currency for a shopper's country
 
-`GET /api/web/currencies/for-country?country=PK`
+`GET /api/web/currencies/for-country?country=PK` (a mapped currency the storefront does not offer, as in C.2, falls back to the default: `matched: false`)
 
 ```json
 { "status": true, "data": { "country": "PK", "matched": true, "currency": {storefront currency} } }
@@ -610,7 +618,7 @@ Pass `amount` already rounded, from the server (`/currencies/convert`) or from y
 | Missing country mapping | `for-country` → `matched:false` + default | Use default |
 | Country conflict | 422 + `conflicts[]` | Show which currency owns the country |
 | Display-only checkout | 200, charged in default currency | Show billing currency |
-| No payment method for a transactional currency | 422 `No enabled payment method accepts …` | Link to payment settings |
+| No payment method for a transactional currency | Saved (201 / 200); not listed on the storefront until a payment method accepts it | Show `paymentAvailability` with a link to payment settings |
 | Stripe not enabled for the charge currency | 422 `Stripe is not enabled for this currency.` (place-order) | Choose another payment method or currency |
 | Default currency disable / set-default on disabled | 422 messages in B.6 / B.7 | Block action |
 | Tenant authorization | 403 `Unauthorized` (other store's currency); 400 invalid `X-Store-Hash` | — |

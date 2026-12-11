@@ -2325,7 +2325,7 @@ Invoice email (`emailInvoice`): `paymentMethod.emailInvoice` when sent, else the
 
 Repeated requests: a placed order paid without Stripe (manual payment and offline methods) is deduplicated per staff user like storefront offline checkout. With the same `Idempotency-Key` header (recommended: one key per "Create order" click), or without a key for an identical request within 2 minutes, the response is `200 "Order already placed successfully."` with the first order(s). No second order, payment or email is created. Reusing a key for a different order returns 409 `reason: idempotency_key_reused`. Card orders are deduplicated by their PaymentIntent, as before.
 
-**Orders: shipping charge and handling fee** (every order response built by `OrderResource`: dashboard `list-orders`, order detail, order creation responses, customer search orders, storefront orders)
+**Orders: shipping charge and handling fee** (every order response: `OrderResource` (dashboard `list-orders`, order detail, order creation responses, customer search orders, storefront `my-orders`), storefront `GET /api/web/orders/order-detail`, `POST /api/web/orders/order-details`, and `GET /api/web/customers/my-orders` (which also gains `shippingCost`))
 
 Three new keys next to the existing `shippingCost` (unchanged: the shipping charged, handling fee included):
 
@@ -2334,6 +2334,10 @@ Three new keys next to the existing `shippingCost` (unchanged: the shipping char
 | `shippingCharge` | number \| null | The shipping without the handling fee. |
 | `handlingFee` | number \| null | The shipping zone handling fee saved with the order's rate (0 when none). `shippingCharge + handlingFee = shippingCost`. |
 | `showHandlingFeeSeparately` | boolean | The zone's "Show handling fee separately" setting when the order was placed (false when there is no fee). Show the fee as its own line only when true; otherwise show `shippingCost` as one amount, as before. |
+
+**Money precision:** order money values are rounded to the decimal places the store configured for the order's currency (`currencies.decimal_places`): `shippingCost`, `shippingCharge`, `handlingFee`, `shippingCostAfterDiscount`, `totalAmount`, `discountAmount`, `manualDiscount` (and `total_amount` / `totalAmount` of the my-orders lists). Each keeps its type: decimal strings stay strings (`"23.793000"` → `"23.79"` for a 2-decimal currency, `"23.793"` for 3), numbers stay numbers. `shippingCharge + handlingFee` always equals the shown `shippingCost`. Stored values are never rounded; JSON writes whole numbers without a fraction (`13.0` → `13`).
+
+**Emails and invoices:** the order confirmation (store template `order_email`, the built-in order email and the status-update email) and the PDF invoice show "Shipping" and "Handling fee" as two lines when `showHandlingFeeSeparately` is true, else one shipping line as before; the total is unchanged (the fee is already in it). Store templates get the variables `order.shipping_charge`, `order.handling_fee` and `order.show_handling_fee_separately`; stores using the unedited default template get the new lines with `php artisan transactional-emails:upgrade --apply` (a dry run without `--apply`; edited templates are left alone).
 
 The values come from the server-quoted rate saved with the order (`billing_information.shipping_data`), never from the browser. The fee is part of `shippingCost` and of the order total once; nothing is recalculated when an order is read. Orders placed before the fee was saved, orders with custom shipping, and orders whose shipping amount was edited later return `handlingFee: 0` and `shippingCharge` = `shippingCost` (their totals are unchanged). `null` only when the order has no `shippingCost`. Before placement, the same split is in the rates (`shippingCharge`, `handlingFee`, `showHandlingFeeSeparately`) and in order-calculate `data.matchedRate`.
 

@@ -329,24 +329,71 @@ class CurrencyModuleTest extends TestCase
             ->assertJsonPath('data.decimalPlaces', 2);
     }
 
-    public function test_transactional_currency_requires_a_payment_method_and_static_rate(): void
+    /**
+     * A transactional currency can be added before any payment method
+     * accepts it; the storefront offers it only while an enabled payment
+     * method of this store accepts it (exact code or "*"). Display-only
+     * currencies are unaffected.
+     */
+    public function test_transactional_currency_can_be_added_before_its_payment_method(): void
     {
         $this->gbpDefault();
+        $this->currency('EUR', ['exchange_rate' => 1.2]); // display-only
 
-        $this->dashboard()->postJson('/api/dashboard/currencies', [
-            'code' => 'PKR', 'name' => 'Pakistani rupee', 'isTransactional' => true, 'exchangeRate' => 364.87,
-        ], $this->headers())->assertStatus(422)->assertJsonPath('errors.isTransactional.0', 'No eligible payment method for this currency.');
-
-        $this->offlinePaymentMethod(['PKR']);
-
-        $this->dashboard()->postJson('/api/dashboard/currencies', [
-            'code' => 'PKR', 'name' => 'Pakistani rupee', 'isTransactional' => true,
-            'autoUpdate' => true, 'exchangeRate' => 364.87,
-        ], $this->headers())
-            ->assertStatus(201)
-            ->assertJsonPath('data.autoUpdate', false)  // transactional → static
+        $created = $this->dashboard()->postJson('/api/dashboard/currencies', [
+            'code' => 'ALL', 'name' => 'Albanian Lek', 'symbol' => 'ALL', 'symbolLocation' => 'left',
+            'decimalToken' => '.', 'thousandsToken' => ',', 'decimalPlaces' => 2, 'exchangeRate' => 82.67,
+            'isTransactional' => true, 'autoUpdate' => true, 'defaultForCountries' => ['AL'], 'enabled' => true, 'isDefault' => false,
+        ], $this->headers());
+        $created->assertStatus(201)
+            ->assertJsonPath('data.code', 'ALL')
+            ->assertJsonPath('data.isTransactional', true)
+            ->assertJsonPath('data.autoUpdate', false)  // transactional -> static
             ->assertJsonPath('data.rateMode', 'static')
             ->assertJsonPath('data.rateSource', 'manual');
+        $this->assertTrue((bool) Currency::where('store_id', self::STORE_ID)->where('code', 'ALL')->value('is_transactional'));
+        // Storefront requests below run with their middleware (store from
+        // X-Store-Hash): drop the no-op stand-ins dashboard() bound.
+        foreach ([\App\Http\Middleware\ResolveStoreByHash::class, \App\Http\Middleware\ConnectTenantDatabase::class] as $middleware) {
+            unset($this->app[$middleware]);
+        }
+
+        $storefront = fn () => collect($this->web('/api/web/currencies')->assertOk()->json('data'))->pluck('code')->all();
+        $methods = DB::connection('tenant')->table('store_payment_methods');
+        $method = fn (string $code, array $currencies, int $storeId = self::STORE_ID) => $methods->insertGetId([
+            'store_id' => $storeId, 'method_code' => $code, 'category' => 'offline', 'display_name' => $code,
+            'is_enabled' => true, 'is_configured' => true, 'available_currencies' => json_encode($currencies),
+            'configuration' => json_encode([]), 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        // No payment method accepts ALL: not offered; the country falls back to the default.
+        $this->assertSame(['GBP', 'EUR'], $storefront());
+        $this->web('/api/web/currencies/for-country?country=AL')->assertOk()
+            ->assertJsonPath('data.matched', false)->assertJsonPath('data.currency.code', 'GBP');
+        // Another store's payment method never counts.
+        $method('bank_deposit', ['ALL'], self::STORE_ID + 1);
+        $this->assertSame(['GBP', 'EUR'], $storefront());
+
+        // An enabled method of this store accepts ALL: offered, no change to the currency needed.
+        $own = $method('cash_on_delivery', ['ALL']);
+        $this->assertSame(['GBP', 'ALL', 'EUR'], $storefront());
+        $this->web('/api/web/currencies/for-country?country=AL')->assertOk()
+            ->assertJsonPath('data.matched', true)->assertJsonPath('data.currency.code', 'ALL');
+
+        // Disabled again: no longer offered.
+        $methods->where('id', $own)->update(['is_enabled' => false]);
+        $this->assertSame(['GBP', 'EUR'], $storefront());
+
+        // A method accepting every currency ("*") also counts.
+        $method('check', ['*']);
+        $this->assertSame(['GBP', 'ALL', 'EUR'], $storefront());
+
+        // Editing: a display-only currency may become transactional without a
+        // payment method (accepted here by "*"); nothing else changed.
+        $eur = Currency::where('store_id', self::STORE_ID)->where('code', 'EUR')->firstOrFail();
+        $this->dashboard()->putJson("/api/dashboard/currencies/{$eur->id}", ['isTransactional' => true], $this->headers())
+            ->assertOk()->assertJsonPath('data.isTransactional', true);
+        $this->assertSame(3, Currency::where('store_id', self::STORE_ID)->count());
     }
 
     public function test_country_defaults_validated_and_unique_per_store(): void
@@ -777,6 +824,8 @@ class CurrencyModuleTest extends TestCase
         $this->gbpDefault();
         $this->currency('PKR', ['exchange_rate' => 364, 'default_for_countries' => ['PK'], 'is_transactional' => true]);
         $this->currency('ZAR', ['exchange_rate' => 22, 'default_for_countries' => ['ZA'], 'enabled' => false]);
+        // PKR is transactional: offered (and mapped) while a payment method accepts it.
+        $this->offlinePaymentMethod(['PKR']);
 
         $this->web('/api/web/currencies/default')->assertOk()->assertJsonPath('data.code', 'GBP');
 
