@@ -46,8 +46,8 @@ class Permission extends Model
     }
 
     /**
-     * "Admin Permissions to Remove" document (Dec 9, 2026): 66 permissions
-     * (68 minus manage_order_settings and manage_abandoned_cart_settings, restored)
+     * "Admin Permissions to Remove" document (Dec 9, 2026): 65 permissions
+     * (68 minus manage_order_settings, manage_abandoned_cart_settings and blog, restored)
      * hidden from GET /dashboard/permissions. Their DB rows and existing user
      * assignments are kept (nothing is deleted), and route checks are not
      * changed. Commented out in PermissionSeeder as well (except the 3 stray
@@ -121,7 +121,7 @@ class Permission extends Model
         'view_locations',                     // 130
         'create_locations',                   // 131
         'edit_locations',                     // 132
-        'blog',                               // 25  "Manage News"
+        // 'blog' ("Manage News") restored 2026-12-11 (sales_manager)
         'real_time',                          // 31
         'merchandising',                      // 32
         'orders',                             // 33  Orders Report

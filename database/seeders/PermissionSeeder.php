@@ -32,13 +32,14 @@ use App\Models\Permission;
  * - "Legacy / no effect" entries exist for BigCommerce parity only and are not
  *   enforced anywhere yet.
  * - Lines marked "[Removed 2026-12-09]" are commented out per the
- *   "Admin Permissions to Remove" document (Dec 9, 2026): 63 here, plus the
+ *   "Admin Permissions to Remove" document (Dec 9, 2026): 62 here, plus the
  *   3 stray DB rows banners/logs/redirects. They are NOT in $removed, so the
  *   seeder does not delete their existing DB rows or user assignments; they
  *   are only hidden from GET /dashboard/permissions
- *   (Permission::HIDDEN_FROM_LIST). 61 permissions remain active.
+ *   (Permission::HIDDEN_FROM_LIST). 62 permissions remain active.
  * - manage_order_settings and manage_abandoned_cart_settings were restored
- *   (system_admin) on 2026-12-09 at the team's request.
+ *   (system_admin) on 2026-12-09 at the team's request; blog (sales_manager)
+ *   was restored on 2026-12-11.
  */
 class PermissionSeeder extends Seeder
 {
@@ -98,7 +99,7 @@ class PermissionSeeder extends Seeder
             ['group' => 'sales_manager', 'name' => 'delete_customers', 'label' => 'Delete Customers', 'slug' => '/manage/customers/delete', 'sort_order' => 18],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'manage_customer_store_credit', 'label' => 'Manage Customer Store Credit', 'slug' => '/manage/customers/store-credit', 'sort_order' => 19],
             ['group' => 'sales_manager', 'name' => 'export_customers', 'label' => 'Export Customers', 'slug' => '/manage/customers/export', 'sort_order' => 20],
-            // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'blog', 'label' => 'Manage News', 'slug' => '/manage/storefront/blog', 'sort_order' => 21],
+            ['group' => 'sales_manager', 'name' => 'blog', 'label' => 'Manage News', 'slug' => '/manage/storefront/blog', 'sort_order' => 21],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'google_shopping_feed', 'label' => 'Google Shopping Feed', 'slug' => '/manage/marketing/google-shopping', 'sort_order' => 22], // Legacy / no effect
             ['group' => 'sales_manager', 'name' => 'google_xml_sitemap', 'label' => 'Google XML Sitemap', 'slug' => '/manage/storefront/google-xml-sitemap', 'sort_order' => 23],
             ['group' => 'sales_manager', 'name' => 'brands', 'label' => 'Manage Brands', 'slug' => '/manage/products/brands', 'sort_order' => 24],
