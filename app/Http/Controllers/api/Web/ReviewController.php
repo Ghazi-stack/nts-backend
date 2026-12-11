@@ -131,6 +131,29 @@ class ReviewController extends Controller
             ], 403);
         }
 
+        // Settings > Miscellaneous > Product review rate limiting: at most N
+        // reviews per reviewer (account or email) every X minutes.
+        $rateLimit = app(\App\Services\StoreMiscellaneousSettings::class)->reviewRateLimit($storeId);
+        if ($rateLimit) {
+            $recentReviews = Review::where('store_id', $storeId)
+                ->where(function ($query) use ($user, $formEmail) {
+                    $query->where('user_id', $user->id)
+                        ->orWhereRaw('LOWER(email) = ?', [$formEmail]);
+                })
+                ->where('created_at', '>=', now()->subMinutes($rateLimit['minutes']))
+                ->count();
+
+            if ($recentReviews >= $rateLimit['maxReviews']) {
+                return response()->json([
+                    'status'           => false,
+                    'message'          => 'You can post ' . $rateLimit['maxReviews'] . ' '
+                        . ($rateLimit['maxReviews'] === 1 ? 'review' : 'reviews')
+                        . ' every ' . $rateLimit['minutes'] . ' minutes. Please try again later.',
+                    'retryAfterMinutes' => $rateLimit['minutes'],
+                ], 429);
+            }
+        }
+
         $review = Review::create([
             'user_id'    => $user->id,
             'product_id' => $request->productId,

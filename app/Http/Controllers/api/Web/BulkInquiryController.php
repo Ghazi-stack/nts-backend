@@ -41,7 +41,8 @@ class BulkInquiryController extends Controller
                 'sku' => $validated['sku'],
             ]);
 
-             $adminEmail = config('mail.admin_notification_address'); 
+            // The store's Administrator's Email, else MAIL_FROM_SB_ADMIN.
+            $adminEmail = app(\App\Services\StoreMiscellaneousSettings::class)->adminNotificationEmail($storeId);
             if ($adminEmail) Mail::to($adminEmail)->send(new BulkInquiryMail($bulkInquiry));
 
             return response()->json([

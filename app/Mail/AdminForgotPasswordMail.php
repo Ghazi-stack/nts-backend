@@ -12,6 +12,9 @@ class AdminForgotPasswordMail extends StoreMailable
 {
     use Queueable, SerializesModels;
 
+    /** Staff security email: always the platform mailer, never the store's SMTP server. */
+    protected bool $usesStoreSmtp = false;
+
     public $userName;
     public $userEmail;
     public $resetLink;

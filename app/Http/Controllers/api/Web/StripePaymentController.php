@@ -581,8 +581,8 @@ class StripePaymentController extends Controller
                 ]);
             }
 
-            // Admin copy goes to the configured address (MAIL_FROM_SB_ADMIN); skipped when unset.
-            $adminEmail = config('mail.admin_notification_address');
+            // Admin copy: the store's Administrator's Email, else MAIL_FROM_SB_ADMIN; skipped when neither.
+            $adminEmail = app(\App\Services\StoreMiscellaneousSettings::class)->adminNotificationEmail($storeId);
             if ($adminEmail) {
                 \Illuminate\Support\Facades\Mail::to($adminEmail)
                     ->send(new \App\Mail\OrderStatusUpdatedMail($order, $newStatus, $storeId));

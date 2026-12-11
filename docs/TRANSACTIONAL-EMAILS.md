@@ -54,6 +54,7 @@ All 14 templates keep the original (BigCommerce-style) design and phrases. Only 
 | `order_notification` | Order messages: the store's reply to the customer, and the customer's message to the store admin | `CustomerMessageController::adminReply`, `CustomerMessageController::store` | Yes | Off: the customer gets no email; the admin still gets the default email `CustomerMessageAdminMail`. On without a usable store template: the built-in default template. To the admin: "Hello {{name}}" is the store, `{{store}}` in phrases is the customer's name, the button opens the dashboard, Reply-To is the customer |
 | `return_requested` | **New.** Return request confirmation | `OrderController::submitReturnRequest` (storefront `POST orders/return-order`) | Yes | Yes when the template is live; otherwise the built-in default template is sent (phrases the store edited and from/reply-to/cc/bcc are kept) |
 | `account_settings_edited` | **New.** "Your account details have changed" (lists Email, Password, Name, Phone, Company), sent to the address the account had **before** the change | `CustomerController::updateAccount` | Yes | Yes; sent only when the template is live |
+| `product_review_request` | **New.** Product review request (one "Review product" link per item, to the product page) | `reviews:send-review-requests` (hourly), N days after the order is marked Shipped or Completed (Settings > Store settings > Miscellaneous > Product Review Emails). Guests only when "send product review emails to guest customers" is on. Sent once per order (`review_request_sent` timeline event) | Yes | Yes when the template is live; otherwise the built-in default template |
 
 `return_requested` and `account_settings_edited` have no built-in (Blade) version. `return_requested` falls back to the built-in default template (`TransactionalEmailLiveTemplates`), so customers get it even before the store's templates are upgraded (logged as `Transactional email sent with built-in default template`). `account_settings_edited` is still sent only after the upgrade (section 4).
 
@@ -69,7 +70,6 @@ These templates have a working preview with sample data, but the platform has no
 |---|---|
 | `return_status_change` | There is no endpoint to change a return request's status. |
 | `gift_certificate_recipient` | There is no gift certificate feature. |
-| `product_review_request` | There is no review-request job. |
 | `guest_order_access` | There is no "email me my order link" flow (`orders/track-order` returns JSON only). |
 
 Pickup: the platform has no pickup-location settings (address, opening hours), so "Order ready for pickup" shows the store name and website as the location.

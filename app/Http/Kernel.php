@@ -96,5 +96,6 @@ class Kernel extends HttpKernel
         'tenant.database' => \App\Http\Middleware\ConnectTenantDatabase::class,
         'tenant.dashboard' => \App\Http\Middleware\ResolveDashboardTenant::class,
         'staff.settings.log' => \App\Http\Middleware\LogStaffSettingsChange::class,
+        'store.purchasing' => \App\Http\Middleware\EnsureStorePurchasingAllowed::class,
     ];
 }

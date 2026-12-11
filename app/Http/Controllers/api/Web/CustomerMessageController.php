@@ -707,9 +707,10 @@ class CustomerMessageController extends Controller
 
     /**
      * Where a customer's message is emailed for the store's admin: the
-     * Order Notifications email (Settings), else the store profile email,
-     * else the store owner's email, else the platform address
-     * (MAIL_FROM_SB_ADMIN). Null when there is none.
+     * Order Notifications email (Settings), else the Administrator's Email
+     * (Settings > Miscellaneous), else the store profile email, else the
+     * store owner's email, else the platform address (MAIL_FROM_SB_ADMIN).
+     * Null when there is none.
      */
     private function storeAdminEmail(int $storeId): ?string
     {
@@ -719,6 +720,13 @@ class CustomerMessageController extends Controller
             $candidates[] = \App\Models\OrderNotificationSetting::where('store_id', $storeId)->value('email_address');
         } catch (\Throwable $e) {
             report($e);
+        }
+
+        // Settings > Miscellaneous > Administrator's Email: when set, the
+        // store profile / owner / platform addresses are no longer used.
+        $administratorEmail = app(\App\Services\StoreMiscellaneousSettings::class)->administratorEmail($storeId);
+        if ($administratorEmail) {
+            $candidates[] = $administratorEmail;
         }
 
         try {

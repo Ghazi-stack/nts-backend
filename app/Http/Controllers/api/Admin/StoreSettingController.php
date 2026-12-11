@@ -7,7 +7,9 @@ use App\Models\Order;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use App\Models\StoreSetting;
+use App\Services\StoreMiscellaneousSettings;
 use Exception;
+use Symfony\Component\Mailer\Transport\Smtp\EsmtpTransport;
 
 class StoreSettingController extends Controller
 {
@@ -53,7 +55,28 @@ class StoreSettingController extends Controller
                 'required',
                 'regex:/^[0-9]+$/',
             ],
+            // Settings > Miscellaneous (all optional, so older clients keep working).
+            'miscellaneous.reviewEmailDays'          => 'sometimes|nullable|integer|min:0|max:365',
+            'miscellaneous.invoiceEmailRecipient'    => 'sometimes|nullable|string|max:2000',
+            'miscellaneous.smtpServerOption'         => 'sometimes|nullable|string|in:default,custom,own,smtp',
+            'miscellaneous.smtpHostname'             => 'sometimes|nullable|string|max:255',
+            'miscellaneous.smtpUsername'             => 'sometimes|nullable|string|max:255',
+            'miscellaneous.smtpPassword'             => 'sometimes|nullable|string|max:1000',
+            'miscellaneous.smtpPort'                 => 'sometimes|nullable|integer|min:1|max:65535',
+            'miscellaneous.administratorEmail'       => 'sometimes|required|email|max:255',
+            'miscellaneous.throttleReviewsPerPeriod' => 'sometimes|nullable|integer|min:1|max:1000',
+            'miscellaneous.throttlePeriodValue'      => 'sometimes|nullable|integer|min:1|max:1440',
+            'miscellaneous.throttlePeriodUnit'       => 'sometimes|nullable|string|in:minutes,hours',
         ]);
+
+        $miscellaneousErrors = $this->validateMiscellaneousRules($request->input('miscellaneous'));
+        if ($miscellaneousErrors !== []) {
+            return response()->json([
+                'status'  => false,
+                'message' => reset($miscellaneousErrors)[0],
+                'errors'  => $miscellaneousErrors,
+            ], 422);
+        }
 
         try {
             // Always use the legacy tenant store ID.
@@ -139,16 +162,27 @@ class StoreSettingController extends Controller
                     }
                 }
 
+                // The SMTP password is write-only: stored encrypted, and the
+                // saved one is kept when the request does not send a new one.
+                if (is_array($data['miscellaneous'])) {
+                    $data['miscellaneous'] = StoreMiscellaneousSettings::prepareForSave(
+                        $data['miscellaneous'],
+                        is_array($setting->miscellaneous) ? $setting->miscellaneous : []
+                    );
+                }
+
                 $setting->fill($data);
                 $setting->save();
             });
+
+            app(StoreMiscellaneousSettings::class)->forget($storeId);
 
             $setting = StoreSetting::where('store_id', $storeId)->first();
 
             return response()->json([
                 'status'  => true,
                 'message' => 'Settings saved successfully',
-                'data'    => $setting
+                'data'    => $this->forDashboard($setting)
             ], 200);
 
         } catch (\Illuminate\Http\Exceptions\HttpResponseException $e) {
@@ -188,7 +222,8 @@ class StoreSettingController extends Controller
 
             $settings = StoreSetting::where('store_id', $storeId)
                 ->orderBy('id', 'desc')
-                ->get();
+                ->get()
+                ->map(fn (StoreSetting $setting) => $this->forDashboard($setting));
 
             return response()->json([
                 'status' => true,
@@ -201,6 +236,182 @@ class StoreSettingController extends Controller
                 'error'   => $e->getMessage()
             ], 500);
         }
+    }
+
+    /**
+     * Storefront (public) store settings: same shape as index(), without
+     * any SMTP server details.
+     */
+    public function publicIndex()
+    {
+        try {
+            $storeId = $this->getStoreId();
+
+            $settings = StoreSetting::where('store_id', $storeId)
+                ->orderBy('id', 'desc')
+                ->get()
+                ->map(function (StoreSetting $setting) {
+                    $setting->miscellaneous = StoreMiscellaneousSettings::forStorefront($setting->miscellaneous);
+
+                    return $setting;
+                });
+
+            return response()->json([
+                'status' => true,
+                'data'   => $settings
+            ]);
+        } catch (Exception $e) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Something went wrong',
+                'error'   => $e->getMessage()
+            ], 500);
+        }
+    }
+
+    /**
+     * "Test SMTP Settings": connects and signs in to the SMTP server given in
+     * the form (not saved yet). Without smtpPassword the saved password is
+     * used. With testEmail, a test email is also sent there.
+     */
+    public function testSmtp(Request $request)
+    {
+        $input = \App\Support\ApiCase::camelInput($request->all());
+
+        $validator = \Illuminate\Support\Facades\Validator::make($input, [
+            'smtpHostname' => 'required|string|max:255',
+            'smtpUsername' => 'nullable|string|max:255',
+            'smtpPassword' => 'nullable|string|max:1000',
+            'smtpPort'     => 'nullable|integer|min:1|max:65535',
+            'testEmail'    => 'nullable|email|max:255',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'status'  => false,
+                'message' => $validator->errors()->first(),
+                'errors'  => $validator->errors(),
+            ], 422);
+        }
+
+        $validated = $validator->validated();
+        $storeId = $this->getStoreId();
+
+        $password = $validated['smtpPassword'] ?? null;
+        if ($password === null || $password === '') {
+            $saved = app(StoreMiscellaneousSettings::class)->all($storeId);
+            $password = StoreMiscellaneousSettings::decryptPassword($saved[StoreMiscellaneousSettings::SMTP_PASSWORD_KEY] ?? null);
+        }
+
+        $config = StoreMiscellaneousSettings::buildSmtpConfig(
+            $validated['smtpHostname'],
+            $validated['smtpPort'] ?? null,
+            $validated['smtpUsername'] ?? null,
+            $password
+        );
+
+        $mailerName = 'store_smtp_test_' . $storeId . '_' . substr(sha1(json_encode($config) . microtime()), 0, 12);
+        $testEmail = $validated['testEmail'] ?? null;
+
+        try {
+            config(['mail.mailers.' . $mailerName => $config]);
+            $mailer = app('mail.manager')->mailer($mailerName);
+
+            $transport = $mailer->getSymfonyTransport();
+            if ($transport instanceof EsmtpTransport) {
+                // Connects, starts TLS and signs in: throws when any step fails.
+                $transport->start();
+            }
+
+            if ($testEmail) {
+                $from = StoreMiscellaneousSettings::validEmail($validated['smtpUsername'] ?? null)
+                    ?? app(StoreMiscellaneousSettings::class)->administratorEmail($storeId)
+                    ?? config('mail.from.address');
+
+                $mailer->raw(
+                    'This is a test email from your store. Your SMTP server settings work.',
+                    function ($message) use ($testEmail, $from) {
+                        $message->to($testEmail)
+                            ->from($from, current_store_registry()->name ?? platform_name())
+                            ->subject('SMTP settings test');
+                    }
+                );
+            }
+
+            if ($transport instanceof EsmtpTransport) {
+                $transport->stop();
+            }
+
+            return response()->json([
+                'status'  => true,
+                'message' => $testEmail
+                    ? 'Connected to the SMTP server and sent a test email to ' . $testEmail . '.'
+                    : 'Connected to the SMTP server successfully.',
+                'data'    => [
+                    'connected'     => true,
+                    'testEmailSent' => (bool) $testEmail,
+                ],
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Could not connect to the SMTP server: ' . $e->getMessage(),
+                'data'    => [
+                    'connected'     => false,
+                    'testEmailSent' => false,
+                ],
+            ], 422);
+        } finally {
+            app('mail.manager')->purge($mailerName);
+            config(['mail.mailers.' . $mailerName => null]);
+        }
+    }
+
+    /**
+     * Rules that span several Miscellaneous fields. Errors are keyed like
+     * Laravel validation errors.
+     *
+     * @return array<string, array<int, string>>
+     */
+    private function validateMiscellaneousRules($miscellaneous): array
+    {
+        if (!is_array($miscellaneous)) {
+            return [];
+        }
+
+        $errors = [];
+
+        if (array_key_exists('invoiceEmailRecipient', $miscellaneous)) {
+            $invalid = StoreMiscellaneousSettings::invalidEmails($miscellaneous['invoiceEmailRecipient']);
+            if ($invalid !== []) {
+                $errors['miscellaneous.invoiceEmailRecipient'][] = 'Invalid email address: ' . implode(', ', $invalid) . '.';
+            }
+        }
+
+        if (StoreMiscellaneousSettings::bool($miscellaneous['forwardOrderInvoices'] ?? false)
+            && StoreMiscellaneousSettings::emailList($miscellaneous['invoiceEmailRecipient'] ?? null) === []) {
+            $errors['miscellaneous.invoiceEmailRecipient'][] = 'Enter at least one email address to forward order invoices to.';
+        }
+
+        if (StoreMiscellaneousSettings::isCustomSmtpOption($miscellaneous['smtpServerOption'] ?? null)
+            && trim((string) ($miscellaneous['smtpHostname'] ?? '')) === '') {
+            $errors['miscellaneous.smtpHostname'][] = 'The SMTP hostname is required when using your own SMTP server.';
+        }
+
+        return $errors;
+    }
+
+    /**
+     * A settings row as returned to the dashboard: the SMTP password is
+     * never returned, only whether one is saved (smtpPasswordSet).
+     */
+    private function forDashboard(?StoreSetting $setting): ?StoreSetting
+    {
+        if ($setting) {
+            $setting->miscellaneous = StoreMiscellaneousSettings::forDashboard($setting->miscellaneous);
+        }
+
+        return $setting;
     }
 
     public function getWebsiteSeo()

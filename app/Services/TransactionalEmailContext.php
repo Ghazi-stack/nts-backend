@@ -27,6 +27,8 @@ class TransactionalEmailContext
         'order_notification',
         'return_requested',
         'account_settings_edited',
+        // Sent by reviews:send-review-requests (Settings > Miscellaneous > Product Review Emails).
+        'product_review_request',
     ];
 
     /**

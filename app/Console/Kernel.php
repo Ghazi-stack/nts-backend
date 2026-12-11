@@ -36,6 +36,8 @@ class Kernel extends ConsoleKernel
     protected function schedule(Schedule $schedule): void
     {
         $schedule->command('cart:send-abandoned-reminders')->everyFiveMinutes()->withoutOverlapping();
+        // Settings > Miscellaneous > Product Review Emails.
+        $schedule->command('reviews:send-review-requests')->hourly()->withoutOverlapping();
     }
 
     /**

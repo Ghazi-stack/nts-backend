@@ -6644,10 +6644,12 @@ class OrderController extends Controller
                             'customer_type' => $isGuest ? 'guest' : 'registered',
                         ]);
                     }
-                    // Admin copy goes to the configured address (MAIL_FROM_SB_ADMIN); skipped when unset.
-                    $adminEmail = config('mail.admin_notification_address');
-                    if ($adminEmail) {
-                        Mail::to($adminEmail)->send(new \App\Mail\OrderPlacedMail($ord, $customer, $storeId));
+                    // Staff copies: the store's Administrator's Email (else MAIL_FROM_SB_ADMIN)
+                    // plus "Forward order invoices" recipients (Settings > Miscellaneous).
+                    $orderCopyEmails = app(\App\Services\StoreMiscellaneousSettings::class)
+                        ->orderConfirmationCopyRecipients($storeId, $validated['email'] ?? null);
+                    foreach ($orderCopyEmails as $copyEmail) {
+                        Mail::to($copyEmail)->send(new \App\Mail\OrderPlacedMail($ord, $customer, $storeId));
                     }
                 }
             } catch (\Exception $mailError) {
@@ -9161,8 +9163,8 @@ class OrderController extends Controller
                             ]);
                         }
 
-                        // Admin copy goes to the configured address (MAIL_FROM_SB_ADMIN); skipped when unset.
-                        $adminEmail = config('mail.admin_notification_address');
+                        // Admin copy: the store's Administrator's Email, else MAIL_FROM_SB_ADMIN; skipped when neither.
+                        $adminEmail = app(\App\Services\StoreMiscellaneousSettings::class)->adminNotificationEmail($storeId);
                         if ($adminEmail) {
                             Mail::to($adminEmail)->send(new OrderStatusUpdatedMail($order, $newStatus, $storeId, $shipment));
                         }

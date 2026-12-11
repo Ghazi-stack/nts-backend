@@ -20,6 +20,9 @@ class StoreOwnershipTransferOtpMail extends StoreMailable
 {
     use Queueable, SerializesModels;
 
+    /** Staff security email: always the platform mailer, never the store's SMTP server. */
+    protected bool $usesStoreSmtp = false;
+
     public ?string $logoUrl = null;
     public string $storePath = '#';
 

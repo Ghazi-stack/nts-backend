@@ -16,6 +16,9 @@ class AppServiceProvider extends ServiceProvider
         // Store localization settings are cached per request / queued job
         // only (scoped), so a long-running worker never keeps stale ones.
         $this->app->scoped(\App\Services\StoreLocalization::class);
+        // Settings > Miscellaneous (admin email, SMTP, purchasing, reviews):
+        // same per-request / per-job cache.
+        $this->app->scoped(\App\Services\StoreMiscellaneousSettings::class);
     }
 
     /**

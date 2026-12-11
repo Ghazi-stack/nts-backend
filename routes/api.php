@@ -883,6 +883,8 @@ Route::prefix('dashboard')->middleware([
         Route::prefix('store-setting')->middleware('staff.settings.log:Store')->controller(StoreSettingController::class)->group(function () {
             Route::get('/get-store-setting', 'index');
             Route::post('/add-store-setting', 'store');
+            // Settings > Miscellaneous > "Test SMTP Settings"
+            Route::post('/test-smtp', 'testSmtp')->middleware('throttle:10,1');
         });
     });
 
@@ -1135,14 +1137,14 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     // ðŸ›’ Cart (Guest + Auth dono)
     Route::prefix('cart')->controller(CartController::class)->group(function () {
         Route::get('/list',           'index');       // GET   - Cart list dekho     
-        Route::post('/add-cart',      'storeCart');   // POST  - Item add karo
-        Route::put('/update/{id}',    'updateCart');  // PUT   - Quantity set karo
+        Route::post('/add-cart',      'storeCart')->middleware('store.purchasing');   // POST  - Item add karo
+        Route::put('/update/{id}',    'updateCart')->middleware('store.purchasing');  // PUT   - Quantity set karo
         Route::delete('/delete/{id}', 'destroyCart');
         Route::post('/add/shipping-by-rate', 'saveShippingRate');
         Route::get('/get/shipping-by-rate', 'getShippingRate');
         // Route::delete('/cart-remove-product', 'removeProduct');
         Route::delete('/remove-shipping-rate', 'removeShippingRate');
-        Route::post('/add-by-sku', 'storeCartBySku');
+        Route::post('/add-by-sku', 'storeCartBySku')->middleware('store.purchasing');
         Route::delete('/clear-all', 'clearCart');
     });
 
@@ -1154,7 +1156,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     });
 
     Route::prefix('cart')->middleware('auth:sanctum')->controller(OrderController::class)->group(function () {
-        Route::post('/load-saved-quote', 'loadSavedQuote');
+        Route::post('/load-saved-quote', 'loadSavedQuote')->middleware('store.purchasing');
     });
 
     // â¤ï¸ Wishlist (auth required)
@@ -1167,7 +1169,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
 
 
     Route::prefix('orders')->controller(OrderController::class)->group(function () {
-        Route::post('/place-order', 'store');
+        Route::post('/place-order', 'store')->middleware('store.purchasing');
         Route::post('/order-calculate', 'calculate');
         Route::get('/order-detail', 'detail');
         Route::post('/track-order', 'trackOrder')->middleware('throttle:20,1');
@@ -1264,7 +1266,8 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     });
 
     Route::prefix('store-setting')->controller(StoreSettingController::class)->group(function () {
-        Route::get('/get-store-setting', 'index');
+        // Same response as before, without SMTP server details.
+        Route::get('/get-store-setting', 'publicIndex');
         Route::get('/get-website-seo', 'getWebsiteSeo');
     });
 
@@ -1306,17 +1309,17 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     Route::post(
         '/stripe/express-checkout/create-intent',
         [StripePaymentController::class, 'createExpressCheckoutIntent']
-    );
+    )->middleware('store.purchasing');
 
     Route::post(
         'stripe/express-checkout/update-intent',
         [StripePaymentController::class, 'updateExpressCheckoutIntent']
-    );
+    )->middleware('store.purchasing');
 
     // Stripe Checkout Session for the re-priced checkout (the order is
     // created by place-order with checkoutSessionId, or by the webhook).
     Route::post('/checkout/stripe-session', [OrderController::class, 'createStripeCheckoutSession'])
-        ->middleware('throttle:60,1');
+        ->middleware(['throttle:60,1', 'store.purchasing']);
     // Read-only status of that session (never creates the order).
     Route::get('/checkout/stripe-session/{sessionId}', [OrderController::class, 'showStripeCheckoutSession'])
         ->where('sessionId', 'cs_[A-Za-z0-9_]+')

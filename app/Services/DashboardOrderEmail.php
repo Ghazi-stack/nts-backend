@@ -43,10 +43,10 @@ class DashboardOrderEmail
                 $customerEmailState = 'sent';
                 StoreLogService::orderEmailSent($order, $customerEmail, $logContext);
             }
-            // Admin copy goes to the configured address (MAIL_FROM_SB_ADMIN); skipped when unset.
-            $adminEmail = config('mail.admin_notification_address');
-            if ($adminEmail) {
-                Mail::to($adminEmail)->send(new OrderPlacedMail($order, $customer, $storeId));
+            // Staff copies: the store's Administrator's Email (else MAIL_FROM_SB_ADMIN)
+            // plus "Forward order invoices" recipients (Settings > Miscellaneous).
+            foreach (app(StoreMiscellaneousSettings::class)->orderConfirmationCopyRecipients($storeId, $customerEmail) as $copyEmail) {
+                Mail::to($copyEmail)->send(new OrderPlacedMail($order, $customer, $storeId));
             }
         } catch (\Exception $mailError) {
             Log::error($failureLabel, ['error' => $mailError->getMessage()]);
