@@ -281,6 +281,15 @@ class TransactionalEmailContext
         $shipping = (float) (data_get($order, 'shipping_cost') ?? data_get($order, 'shippingCost') ?? 0);
         // Shipping after a shipping_discount / free_shipping coupon.
         $shippingAfterDiscount = max(0.0, $shipping - \App\Support\OrderCouponShipping::shippingPartFor($order));
+        // The handling fee saved with the order's shipping rate (part of
+        // $shipping, never added to it); shown as its own line only when the
+        // zone shows it separately. Orders without a saved fee: none.
+        $split = $order instanceof \App\Models\Order
+            ? \App\Support\OrderShippingCharges::for($order)
+            : ['shippingCharge' => $shipping, 'handlingFee' => 0.0, 'showHandlingFeeSeparately' => false];
+        $handlingFee = (float) ($split['handlingFee'] ?? 0);
+        $shippingCharge = (float) ($split['shippingCharge'] ?? $shipping);
+        $showHandlingFee = (bool) ($split['showHandlingFeeSeparately'] ?? false) && $handlingFee > 0;
         $discount = (float) (data_get($order, 'discountAmount') ?? 0);
         $manual = (float) (data_get($order, 'manual_discount') ?? data_get($order, 'manualDiscount') ?? 0);
         $total = (float) (data_get($order, 'total_amount') ?? data_get($order, 'totalAmount') ?? 0);
@@ -302,6 +311,14 @@ class TransactionalEmailContext
             'shipping_value'    => $shipping,
             'shipping_after_discount'       => self::money($shippingAfterDiscount, $fmt),
             'shipping_after_discount_value' => $shippingAfterDiscount,
+            // Shipping without the handling fee, and the fee (shipping_charge
+            // + handling_fee = shipping). Templates show them as two lines
+            // only when show_handling_fee_separately is true.
+            'shipping_charge'               => self::money($shippingCharge, $fmt),
+            'shipping_charge_value'         => $shippingCharge,
+            'handling_fee'                  => $handlingFee > 0 ? self::money($handlingFee, $fmt) : '',
+            'handling_fee_value'            => $handlingFee,
+            'show_handling_fee_separately'  => $showHandlingFee,
             'discount'          => $discount > 0 ? self::money($discount, $fmt) : '',
             'discount_value'    => $discount,
             'manual_discount'   => $manual > 0 ? self::money($manual, $fmt) : '',
@@ -593,6 +610,9 @@ class TransactionalEmailContext
             'order.subtotal'        => 'Items subtotal',
             'order.shipping'        => 'Shipping cost',
             'order.shipping_after_discount' => 'Shipping after a shipping coupon (same as order.shipping without one)',
+            'order.shipping_charge' => 'Shipping without the handling fee',
+            'order.handling_fee'    => 'Handling fee (empty if none); included in order.shipping and order.total',
+            'order.show_handling_fee_separately' => 'True when the shipping zone shows the handling fee as its own line',
             'order.discount'        => 'Coupon/automatic discount (empty if none)',
             'order.manual_discount' => 'Manual discount (empty if none)',
             'order.coupon_code'     => 'Coupon code',

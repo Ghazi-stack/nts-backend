@@ -46,6 +46,8 @@ class CarouselApiTest extends MysqlIntegrationTestCase
         $resolver = Mockery::mock(TenantCredentialResolver::class);
         $resolver->shouldReceive('connectByStoreHash')->andReturn($store);
         $resolver->shouldReceive('disconnect')->zeroOrMoreTimes();
+        // Queued image cleanup (DeleteStoreMediaObject) runs in this store's tenant.
+        $resolver->shouldReceive('runForStoreHash')->andReturnUsing(fn ($hash, callable $callback) => $callback($store));
         $this->app->instance(TenantCredentialResolver::class, $resolver);
 
         $this->ownerToken = $this->tokenFor($ownerId);
@@ -224,6 +226,8 @@ class CarouselApiTest extends MysqlIntegrationTestCase
         $this->api('GET', '/get-carousel', [], $this->clerkToken)->assertForbidden();
         $this->api('POST', '/add-carousel', ['slides' => [['heading' => 'x']]], $this->clerkToken)->assertForbidden();
         $this->api('DELETE', '/delete-carousel/1', [], $this->clerkToken)->assertForbidden();
+        $this->app['auth']->forgetGuards();
+        $this->flushHeaders();
         $this->withHeaders(['X-Store-Hash' => self::STORE_HASH, 'Accept' => 'application/json'])->getJson(self::BASE . '/get-carousel')->assertUnauthorized();
         $this->assertSame(0, DB::table('carousels')->count());
     }
@@ -233,44 +237,20 @@ class CarouselApiTest extends MysqlIntegrationTestCase
     private function api(string $method, string $path, array $data = [], ?string $token = null)
     {
         $this->app['auth']->forgetGuards();
+        // Headers of an earlier request are never reused.
+        $this->flushHeaders();
         $headers = [
             'X-Store-Hash' => self::STORE_HASH,
             'Accept' => 'application/json',
             'Authorization' => 'Bearer ' . ($token ?? $this->designerToken),
         ];
 
-        return $method === 'GET'
-            ? $this->withHeaders($headers)->get(self::BASE . $path)
-            : $this->withHeaders($headers)->call($method, self::BASE . $path, $this->withoutFiles($data), [], $this->filesOf($data), $this->transformHeadersToServerVars($headers));
-    }
-
-    /** Form fields of a request body (uploaded files removed). */
-    private function withoutFiles(array $data): array
-    {
-        $out = [];
-        foreach ($data as $key => $value) {
-            if ($value instanceof UploadedFile) {
-                continue;
-            }
-            $out[$key] = is_array($value) ? $this->withoutFiles($value) : $value;
-        }
-
-        return $out;
-    }
-
-    /** The uploaded files of a request body, at the same keys. */
-    private function filesOf(array $data): array
-    {
-        $out = [];
-        foreach ($data as $key => $value) {
-            if ($value instanceof UploadedFile) {
-                $out[$key] = $value;
-            } elseif (is_array($value) && ($files = $this->filesOf($value)) !== []) {
-                $out[$key] = $files;
-            }
-        }
-
-        return $out;
+        // post() sends UploadedFile values as multipart files.
+        return match ($method) {
+            'GET' => $this->withHeaders($headers)->get(self::BASE . $path),
+            'POST' => $this->withHeaders($headers)->post(self::BASE . $path, $data),
+            'DELETE' => $this->withHeaders($headers)->delete(self::BASE . $path, $data),
+        };
     }
 
     /** The storage key of an image URL (store-scoped persistent storage). */

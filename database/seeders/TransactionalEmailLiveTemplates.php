@@ -77,6 +77,7 @@ class TransactionalEmailLiveTemplates
                     'brand_label'    => 'Brand:',
                     'subtotal_label' => 'Subtotal:',
                     'shipping_label' => 'Shipping:',
+                    'handling_fee_label' => 'Handling fee:',
                     'discount_label' => 'Discount:',
                     'total_label'    => 'Total:',
                 ],
@@ -348,7 +349,15 @@ class TransactionalEmailLiveTemplates
     {
         return '<table width="100%" cellpadding="0" cellspacing="0" style="margin:8px 0 16px">'
             . self::totalRow("{{lang 'subtotal_label'}}", '{{order.subtotal}}')
-            . '{{#if order.shipping_value}}' . self::totalRow("{{lang 'shipping_label'}}", '{{order.shipping}}') . '{{/if}}'
+            // The handling fee is part of order.shipping and order.total: as
+            // its own line only when the zone shows it separately (shipping
+            // without the fee + the fee), otherwise one combined shipping line.
+            . '{{#if order.shipping_value}}'
+            . '{{#if order.show_handling_fee_separately}}'
+            . self::totalRow("{{lang 'shipping_label'}}", '{{order.shipping_charge}}')
+            . self::totalRow("{{lang 'handling_fee_label'}}", '{{order.handling_fee}}')
+            . '{{else}}' . self::totalRow("{{lang 'shipping_label'}}", '{{order.shipping}}') . '{{/if}}'
+            . '{{/if}}'
             . '{{#if order.discount}}' . self::totalRow("{{lang 'discount_label'}}", '-{{order.discount}}') . '{{/if}}'
             . '{{#if order.manual_discount}}' . self::totalRow("{{lang 'discount_label'}}", '-{{order.manual_discount}}') . '{{/if}}'
             . self::totalRow("{{lang 'total_label'}}", '{{order.total}}', true)

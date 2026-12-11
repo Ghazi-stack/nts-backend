@@ -821,6 +821,9 @@ class OrderController extends Controller
                 \App\Support\OrderCouponShipping::couponType($order, (int) $storeId)
             );
 
+            // Money values at the order currency's configured precision.
+            $moneyDecimals = \App\Support\OrderMoney::decimalsFor($order);
+
             return response()->json([
                 'status' => true,
                 'message' => 'Order retrieved successfully.',
@@ -829,14 +832,16 @@ class OrderController extends Controller
                     'id' => $order->public_id,
                     'orderNumber' => $order->order_number,
                     'status' => $order->status,
-                    'shippingCost' => $order->shipping_cost,
+                    'shippingCost' => \App\Support\OrderMoney::like($order->shipping_cost, $moneyDecimals),
+                    // shippingCost split into shipping and handling fee, as OrderResource returns it.
+                    ...\App\Support\OrderShippingCharges::for($order),
                     'staffNotes' => null,
                     'trackingNumber' => $order->tracking_number,
                     'shippedAt' => $order->shipped_at,
-                    'discountAmount' => $order->discountAmount,
-                    'manualDiscount' => $order->manual_discount,
+                    'discountAmount' => \App\Support\OrderMoney::like($order->discountAmount, $moneyDecimals),
+                    'manualDiscount' => \App\Support\OrderMoney::like($order->manual_discount, $moneyDecimals),
                     'couponCode' => $order->coupon_code,
-                    'totalAmount' => $order->total_amount,
+                    'totalAmount' => \App\Support\OrderMoney::like($order->total_amount, $moneyDecimals),
                     'amountDecimal' => $calculation
                         ? (float) $calculation->amount_decimal
                         : null,
@@ -850,7 +855,7 @@ class OrderController extends Controller
                     'displayTotalAmount' => $toDisplay($order->total_amount),
                     'displayShippingCost' => $toDisplay($order->shipping_cost),
                     // New: shipping after a shipping_discount / free_shipping coupon (0 with free shipping).
-                    'shippingCostAfterDiscount' => $couponShipping['shippingCostAfterDiscount'],
+                    'shippingCostAfterDiscount' => \App\Support\OrderMoney::like($couponShipping['shippingCostAfterDiscount'], $moneyDecimals),
                     // New: the applied coupon's discount type, null without a coupon.
                     'couponType' => $couponShipping['couponType'],
                     'createdAt' => $order->created_at,
@@ -1075,22 +1080,27 @@ class OrderController extends Controller
                 \App\Support\OrderCouponShipping::couponType($order, (int) $order->store_id)
             );
 
+            // Money values at the order currency's configured precision.
+            $moneyDecimals = \App\Support\OrderMoney::decimalsFor($order);
+
             // Build order response
             $orderResponse = [
                 // Public order id (the order number), never the internal orders.id.
                 "id" => $order->public_id,
                 "orderNumber" => $order->order_number,
                 "status" => ucfirst($order->status),
-                "shippingCost" => $order->shipping_cost,
+                "shippingCost" => \App\Support\OrderMoney::like($order->shipping_cost, $moneyDecimals),
+                // shippingCost split into shipping and handling fee, as OrderResource returns it.
+                ...\App\Support\OrderShippingCharges::for($order),
                 // New: shipping after a shipping_discount / free_shipping coupon (0 with free shipping).
-                "shippingCostAfterDiscount" => $couponShipping['shippingCostAfterDiscount'],
+                "shippingCostAfterDiscount" => \App\Support\OrderMoney::like($couponShipping['shippingCostAfterDiscount'], $moneyDecimals),
                 // New: the applied coupon's discount type, null without a coupon.
                 "couponType" => $couponShipping['couponType'],
                 "comments" => $order->comments,
                 // Merchant-only: never sent to the storefront.
                 "staffNotes" => null,
                 "isDraft" => $order->is_draft,
-                "totalAmount" => $order->total_amount,
+                "totalAmount" => \App\Support\OrderMoney::like($order->total_amount, $moneyDecimals),
                 "amountDecimal" => $calculation ? (float) $calculation->amount_decimal : null,  // ← yeh add kiya
                 'currencyCode' => $order->currency_code,
                 'currencySymbol' => $order->currency_symbol,
@@ -1099,10 +1109,10 @@ class OrderController extends Controller
                 "carrierCode" => $order->shipping_provider,
                 "carrierName" => $order->shipping_provider,
                 "shippedAt" => $order->shipped_at,
-                'discountAmount'     => $order->discountAmount,
+                'discountAmount'     => \App\Support\OrderMoney::like($order->discountAmount, $moneyDecimals),
                 'couponCode'         => $order->coupon_code,
                 'manualDiscount' => $order->manual_discount !== null
-                    ? (float) $order->manual_discount
+                    ? round((float) $order->manual_discount, $moneyDecimals)
                     : 0,
                 "customerId" => $customer->id ?? null,
                 "customerGroup" => $customer->customer_group ?? null,
@@ -1212,7 +1222,7 @@ class OrderController extends Controller
                         // Store-local date in the store's date format.
                         'createdAt'    => \App\Support\StoreFormat::date($order->created_at, $order->store_id),
                         'createdAtIso' => \App\Support\StorefrontOrderAccess::iso($order->created_at),
-                        'totalAmount'  => $order->total_amount,
+                        'totalAmount'  => \App\Support\OrderMoney::like($order->total_amount, \App\Support\OrderMoney::decimalsFor($order)),
                         'label'        => 'Order #' . $order->order_number . ' - Placed on ' . \App\Support\StoreFormat::date($order->created_at, $order->store_id) . ' for ' . \App\Services\TransactionalEmailContext::money($order->total_amount, $formats[$fmtKey]),
                     ];
                 });

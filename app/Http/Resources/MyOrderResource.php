@@ -9,12 +9,20 @@ class MyOrderResource extends JsonResource
 {
     public function toArray(Request $request): array
     {
+        // Money values at the order currency's configured precision.
+        $decimals = \App\Support\OrderMoney::decimalsFor($this->resource);
+
         return [
             // Public order id: order number, or the internal id for drafts.
             'id' => $this->public_id,
             'order_number' => $this->order_number,
             'status' => $this->status,
-            'total_amount' => $this->total_amount,
+            'total_amount' => \App\Support\OrderMoney::like($this->total_amount, $decimals),
+            // New: the shipping charged (handling fee included) and its split,
+            // as the other order responses return them
+            // (shippingCharge + handlingFee = shippingCost).
+            'shippingCost' => \App\Support\OrderMoney::like($this->shipping_cost, $decimals),
+            ...\App\Support\OrderShippingCharges::for($this->resource),
             'currencyCode'       => $this->currency_code,
             'currencySymbol'     => $this->currency_symbol,
             'exchangeRate'       => $this->exchange_rate,

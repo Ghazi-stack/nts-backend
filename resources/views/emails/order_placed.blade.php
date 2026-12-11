@@ -410,6 +410,10 @@
     $discountAmt = $orderData->discountAmount ?? 0;
     // Shipping coupon (shipping_discount / free_shipping): shipping after it.
     $shippingCouponPart = \App\Support\OrderCouponShipping::shippingPartFor($order);
+    // The handling fee saved with the order's rate (part of the shipping and
+    // the total): its own line only when the zone shows it separately.
+    $shippingSplit = \App\Support\OrderShippingCharges::for($order);
+    $showHandlingFee = !empty($shippingSplit['showHandlingFeeSeparately']);
     $manualDiscount = $orderData->manual_discount ?? $orderData->manualDiscount ?? 0;
     $orderStatus = $orderData->status ?? 'Pending';
     $orderComments = $orderData->comments ?? null;
@@ -591,7 +595,24 @@
                                                         <tr>
                                                             <th>
                                                                 <table class="total__content">
-                                                                    @if($shippingCost > 0)
+                                                                    @if($shippingCost > 0 && $showHandlingFee)
+                                                                    <tr class="total__item">
+                                                                        <th class="total__name">
+                                                                            <p>Shipping:</p>
+                                                                        </th>
+                                                                        <th class="total__value">
+                                                                            <p><strong>{{ \App\Services\TransactionalEmailContext::money($shippingSplit['shippingCharge'], $moneyFmt) }}</strong></p>
+                                                                        </th>
+                                                                    </tr>
+                                                                    <tr class="total__item">
+                                                                        <th class="total__name">
+                                                                            <p>Handling fee:</p>
+                                                                        </th>
+                                                                        <th class="total__value">
+                                                                            <p><strong>{{ \App\Services\TransactionalEmailContext::money($shippingSplit['handlingFee'], $moneyFmt) }}</strong></p>
+                                                                        </th>
+                                                                    </tr>
+                                                                    @elseif($shippingCost > 0)
                                                                     <tr class="total__item">
                                                                         <th class="total__name">
                                                                             <p>Shipping:</p>

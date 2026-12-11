@@ -21,6 +21,8 @@ class AppServiceProvider extends ServiceProvider
         $this->app->scoped(\App\Services\StoreMiscellaneousSettings::class);
         // Offline payment method names: read once per store per request.
         $this->app->scoped(\App\Services\PaymentMethodLabels::class);
+        // Order money display precision: one currency lookup per store and code per request.
+        $this->app->scoped(\App\Support\OrderMoney::class);
     }
 
     /**

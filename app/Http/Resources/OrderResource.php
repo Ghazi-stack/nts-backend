@@ -14,13 +14,17 @@ class OrderResource extends JsonResource
 {
     public function toArray(Request $request): array
     {
+        // Money values at the order currency's configured precision (values
+        // keep their type: decimal strings stay strings, numbers numbers).
+        $decimals = \App\Support\OrderMoney::decimalsFor($this->resource);
+
         return [
             // Public order identifier: the order number for placed orders,
             // the internal id for drafts (they have no number yet).
             'id'             => $this->public_id,
             'orderNumber'    => $this->order_number,
             'status'         => $this->status,
-            'shippingCost'       => $this->shipping_cost,
+            'shippingCost'       => \App\Support\OrderMoney::like($this->shipping_cost, $decimals),
             // New: shippingCost split into the shipping charge and the
             // handling fee saved with the order's shipping rate
             // (shippingCharge + handlingFee = shippingCost), and whether the
@@ -28,7 +32,7 @@ class OrderResource extends JsonResource
             ...\App\Support\OrderShippingCharges::for($this->resource),
             // New: shipping after a shipping_discount / free_shipping coupon
             // (placed orders; the stored shipping otherwise).
-            'shippingCostAfterDiscount' => \App\Support\OrderCouponShipping::afterDiscountFor($this->resource),
+            'shippingCostAfterDiscount' => \App\Support\OrderMoney::like(\App\Support\OrderCouponShipping::afterDiscountFor($this->resource), $decimals),
             // New: the applied coupon's discount type (e.g. shipping_discount), null without a coupon.
             'couponType'         => \App\Support\OrderCouponShipping::couponTypeFor($this->resource),
             'comments'           => $this->comments,
@@ -38,7 +42,7 @@ class OrderResource extends JsonResource
             'deviceType'         => $this->device_type,
             'userType'           => $this->user_type,
             'emailInvoice'       => $this->email_invoice,
-            'totalAmount'        => $this->total_amount,
+            'totalAmount'        => \App\Support\OrderMoney::like($this->total_amount, $decimals),
             'currencyCode'       => $this->currency_code,
             'currencySymbol'     => $this->currency_symbol,
             'exchangeRate'       => $this->exchange_rate,
@@ -47,10 +51,10 @@ class OrderResource extends JsonResource
             'displayCurrencyCode'   => $this->display_currency_code ?? $this->currency_code,
             'displayCurrencySymbol' => $this->display_currency_symbol ?? $this->currency_symbol,
             'displayExchangeRate'   => $this->display_exchange_rate ?? $this->exchange_rate,
-            'discountAmount'     => $this->discountAmount,
+            'discountAmount'     => \App\Support\OrderMoney::like($this->discountAmount, $decimals),
             'couponCode'         => $this->coupon_code,
             'manualDiscount' => $this->manual_discount !== null
-                ? (float) $this->manual_discount
+                ? round((float) $this->manual_discount, $decimals)
                 : 0,
             'newsletter'         => $this->newsletter,
             'ipAddress'          => $this->ip_address,

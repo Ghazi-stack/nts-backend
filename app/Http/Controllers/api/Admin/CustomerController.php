@@ -1134,6 +1134,8 @@ class CustomerController extends Controller
             $query = Order::with([
                 'items.product.images',
                 'returnRequest',
+                // The saved shipping rate (MyOrderResource shippingCharge / handlingFee).
+                'billingInformation',
             ])
                 ->where('store_id', current_store_id())
                 ->where('user_id', (int) optional($shopper)->id);
@@ -1195,7 +1197,8 @@ class CustomerController extends Controller
                     // ISO-8601 copies of the dates are added.
                     unset($resource['order_number'], $resource['total_amount']);
                     $resource['orderNumber']  = $order->order_number;
-                    $resource['totalAmount']  = $order->total_amount;
+                    // At the order currency's configured precision.
+                    $resource['totalAmount']  = \App\Support\OrderMoney::like($order->total_amount, \App\Support\OrderMoney::decimalsFor($order));
                     $resource['isDraft']      = (bool) $order->is_draft;
                     $resource['createdAtIso'] = \App\Support\StorefrontOrderAccess::iso($order->created_at);
                     $resource['updatedAtIso'] = \App\Support\StorefrontOrderAccess::iso($order->updated_at);

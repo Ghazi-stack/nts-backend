@@ -32,19 +32,24 @@ class OrderShippingCharges
             return ['shippingCharge' => null, 'handlingFee' => null, 'showHandlingFeeSeparately' => false];
         }
 
-        $total = round(max(0.0, (float) $order->shipping_cost), 6);
+        $storedTotal = max(0.0, (float) $order->shipping_cost);
         $rate = $order->billingInformation?->shipping_data;
         $rate = is_array($rate) ? $rate : [];
 
         $savedTotal = $rate['total_charge'] ?? null;
         // The full fee, also when it was shown combined (handling_fee is 0 then).
         $savedFee = $rate['breakdown']['handling_fee'] ?? $rate['handling_fee'] ?? null;
-        $isOrderRate = is_numeric($savedTotal) && abs((float) $savedTotal - $total) < self::SAME_AMOUNT;
+        $isOrderRate = is_numeric($savedTotal) && abs((float) $savedTotal - $storedTotal) < self::SAME_AMOUNT;
 
-        $fee = $isOrderRate && is_numeric($savedFee) ? round(min(max(0.0, (float) $savedFee), $total), 6) : 0.0;
+        // Shown at the order currency's configured precision; the charge is
+        // the shown total minus the shown fee, so the two parts always add
+        // up to the shown shippingCost.
+        $decimals = OrderMoney::decimalsFor($order);
+        $total = round($storedTotal, $decimals);
+        $fee = $isOrderRate && is_numeric($savedFee) ? round(min(max(0.0, (float) $savedFee), $storedTotal), $decimals) : 0.0;
 
         return [
-            'shippingCharge'            => round($total - $fee, 6),
+            'shippingCharge'            => round($total - $fee, $decimals),
             'handlingFee'               => $fee,
             'showHandlingFeeSeparately' => $isOrderRate && $fee > 0 && (bool) ($rate['show_handling_fee_separately'] ?? false),
         ];

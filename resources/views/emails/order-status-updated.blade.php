@@ -456,7 +456,26 @@
                                                                         </th>
                                                                     </tr>
 
-                                                                    @if($order->shipping_cost > 0)
+                                                                    {{-- The handling fee is part of the shipping cost: its own line only when the zone shows it separately. --}}
+                                                                    @php $shippingSplit = \App\Support\OrderShippingCharges::for($order); @endphp
+                                                                    @if($order->shipping_cost > 0 && !empty($shippingSplit['showHandlingFeeSeparately']))
+                                                                    <tr>
+                                                                        <th style="width: 120px; padding-right: 30px;">
+                                                                            <p>Shipping Cost:</p>
+                                                                        </th>
+                                                                        <th>
+                                                                            <p><strong>{{ \App\Services\TransactionalEmailContext::money($shippingSplit['shippingCharge'], $moneyFmt) }}</strong></p>
+                                                                        </th>
+                                                                    </tr>
+                                                                    <tr>
+                                                                        <th style="width: 120px; padding-right: 30px;">
+                                                                            <p>Handling Fee:</p>
+                                                                        </th>
+                                                                        <th>
+                                                                            <p><strong>{{ \App\Services\TransactionalEmailContext::money($shippingSplit['handlingFee'], $moneyFmt) }}</strong></p>
+                                                                        </th>
+                                                                    </tr>
+                                                                    @elseif($order->shipping_cost > 0)
                                                                     <tr>
                                                                         <th style="width: 120px; padding-right: 30px;">
                                                                             <p>Shipping Cost:</p>

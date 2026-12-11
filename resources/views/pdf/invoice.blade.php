@@ -345,10 +345,23 @@
                 <td class="label">Subtotal:</td>
                 <td class="value">{{ $order->currency_symbol ?? '$' }}{{ number_format($subtotal, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
             </tr>
+            {{-- The handling fee is part of the shipping (and of the total): as its own line only when the zone shows it separately. --}}
+            @php $shippingSplit = \App\Support\OrderShippingCharges::for($order); @endphp
+            @if(!empty($shippingSplit['showHandlingFeeSeparately']))
+            <tr>
+                <td class="label">Shipping:</td>
+                <td class="value">{{ $order->currency_symbol ?? '$' }}{{ number_format($shippingSplit['shippingCharge'] ?? 0, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
+            </tr>
+            <tr>
+                <td class="label">Handling Fee:</td>
+                <td class="value">{{ $order->currency_symbol ?? '$' }}{{ number_format($shippingSplit['handlingFee'] ?? 0, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
+            </tr>
+            @else
             <tr>
                 <td class="label">Shipping:</td>
                 <td class="value">{{ $order->currency_symbol ?? '$' }}{{ number_format($order->shipping_cost ?? 0, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
             </tr>
+            @endif
             @php $shippingCouponPart = \App\Support\OrderCouponShipping::shippingPartFor($order); @endphp
             @if($shippingCouponPart > 0)
             <tr>

@@ -1433,6 +1433,94 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $this->assertEquals([13.75, 13.75, 0.0, false], $split($detail($orderId)));
     }
 
+    /**
+     * The saved shipping split (shippingCharge + handlingFee = shippingCost)
+     * on every order response, in emails and the invoice, at the order
+     * currency's configured precision; the fee is never added twice.
+     */
+    public function test_shipping_split_is_returned_everywhere_and_formatted_with_the_currency_precision(): void
+    {
+        DB::table('store_settings')->insert([
+            'store_id' => self::STORE_ID, 'miscellaneous' => json_encode(['startingOrderNumber' => '1001']),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('shipping_zones')->update(['handling_fee_type' => 'single', 'handling_fee_amount' => 10,
+            'handling_fee_amount_type' => 'percentage', 'show_handling_fee_separately' => true]);
+        $shopper = $this->shopperToken();
+        $token = $this->staffToken();
+        $order = [
+            'isMultiAddress' => false, 'selectedCurrency' => ['id' => $this->usd, 'exchangeRate' => '1.000000'], 'coupon' => null,
+            'method_id' => self::FLAT, 'service_type' => 'flat_rate', 'destination' => self::US,
+            'products' => [['product_id' => self::LAMP, 'quantity' => 1]], 'manualDiscount' => 0,
+        ];
+        $session = $this->dashboard('POST', '/api/dashboard/orders/order-calculate', $order, $token);
+        $this->dashboard('POST', '/api/dashboard/orders/existing-customer', $order + [
+            'customerId' => $this->customerId, 'sessionToken' => $session->json('data.sessionToken'), 'amount' => $session->json('data.amount'),
+            'paymentMethod' => ['method' => 'manual_payment', 'emailInvoice' => false],
+            'billingInformation' => ['firstName' => 'Ada', 'lastName' => 'Lovelace', 'email' => 'ada@example.test', 'addressLine1' => '1 Main Street', 'city' => 'Los Angeles', 'state' => 'CA', 'zip' => '90001', 'country' => 'US'],
+        ], $token)->assertOk();
+        $placed = \App\Models\Order::with('billingInformation')->where('is_draft', 0)->latest('id')->firstOrFail();
+        $this->assertEquals(89.36, (float) $placed->total_amount, '75.61 + 12.50 + 1.25 handling, once');
+        // Another store's order of the same shopper id never appears.
+        DB::table('orders')->insert(['store_id' => self::OTHER_STORE_ID, 'user_id' => $this->shopper->id, 'order_number' => '9001', 'is_draft' => 0,
+            'status' => 'Completed', 'total_amount' => 5, 'shipping_cost' => 5, 'currency_code' => 'USD', 'created_at' => now(), 'updated_at' => now()]);
+
+        $web = function (string $uri) use ($shopper) {
+            $this->app['auth']->forgetGuards();
+
+            return $this->getJson($uri, ['X-Store-Hash' => self::STORE_HASH, 'Authorization' => 'Bearer ' . $shopper])->assertOk();
+        };
+        $split = fn (array $data) => array_intersect_key($data, array_flip(['shippingCost', 'shippingCharge', 'handlingFee', 'showHandlingFeeSeparately']));
+        $expected = ['shippingCost' => '13.75', 'shippingCharge' => 12.5, 'handlingFee' => 1.25, 'showHandlingFeeSeparately' => true];
+
+        // 1-3. Storefront order detail, both "my orders" lists, order resources.
+        $detail = $web('/api/web/orders/order-detail?orderId=' . $placed->order_number)->json('data');
+        $this->assertSame($expected, $split($detail));
+        $this->assertSame('89.36', $detail['totalAmount']);
+        $myOrders = $web('/api/web/customers/my-orders?isDraft=false')->json('orders');
+        $this->assertCount(1, $myOrders, 'Only this store\'s orders.');
+        $this->assertSame($expected, $split($myOrders[0]));
+        $this->assertSame('89.36', $myOrders[0]['totalAmount']);
+        $storefrontList = $web('/api/web/orders/my-orders')->json('data');
+        $this->assertSame($expected, $split($storefrontList[0]));
+        $resource = json_decode((new \App\Http\Resources\OrderResource($placed))->toJson(), true);
+        $this->assertSame($expected + ['totalAmount' => '89.36', 'shippingCostAfterDiscount' => '13.75'], array_intersect_key($resource, $expected + ['totalAmount' => 1, 'shippingCostAfterDiscount' => 1]));
+
+        // 4. Emails (default template) and the invoice: separate lines that add up to the total.
+        $email = fn () => app(\App\Services\TransactionalEmailService::class)->renderDefault('order_email',
+            \App\Services\TransactionalEmailContext::withLegacyAliases(['order' => \App\Services\TransactionalEmailContext::order(\App\Models\Order::with('billingInformation', 'items.product')->findOrFail($placed->id))]))['html'];
+        $html = $email();
+        $this->assertStringContainsString('Handling fee:', $html);
+        $this->assertStringContainsString('12.50', $html);
+        $this->assertStringContainsString('1.25', $html);
+        $this->assertStringContainsString('89.36', $html);
+        $this->assertStringNotContainsString('13.75', $html, 'Not also the combined line.');
+        $invoice = view('pdf.invoice', ['orders' => collect([$placed]), 'order' => $placed, 'logoBase64' => null, 'store' => null])->render();
+        $this->assertStringContainsString('Handling Fee:', $invoice);
+        $blade = (new \App\Mail\OrderPlacedMail($placed, $placed->customer, self::STORE_ID))->render();
+        $this->assertStringContainsString('Handling fee:', $blade);
+
+        // 5. Shown combined: one shipping line, no fee line; the API still reports the fee.
+        $snapshot = $placed->billingInformation->shipping_data;
+        DB::table('billing_information')->where('id', $placed->billing_information_id)->update(['shipping_data' => json_encode(['show_handling_fee_separately' => false] + $snapshot)]);
+        $html = $email();
+        $this->assertStringNotContainsString('Handling fee:', $html);
+        $this->assertStringContainsString('13.75', $html);
+        $this->assertSame(['showHandlingFeeSeparately' => false, 'handlingFee' => 1.25], array_intersect_key($web('/api/web/orders/order-detail?orderId=' . $placed->order_number)->json('data'), ['showHandlingFeeSeparately' => 1, 'handlingFee' => 1]));
+
+        // 7. Precision follows the store's currency settings: USD with 3 decimals, and 0 (JPY-like).
+        DB::table('currencies')->where('id', $this->usd)->update(['decimal_places' => 3]);
+        $three = $web('/api/web/orders/order-detail?orderId=' . $placed->order_number)->json('data');
+        $this->assertSame(['shippingCost' => '13.750', 'shippingCharge' => 12.5, 'handlingFee' => 1.25], array_intersect_key($three, array_flip(['shippingCost', 'shippingCharge', 'handlingFee'])));
+        $this->assertSame('89.360', $three['totalAmount']);
+        DB::table('currencies')->where('id', $this->usd)->update(['decimal_places' => 0]);
+        $zero = $web('/api/web/customers/my-orders?isDraft=false')->json('orders.0');
+        // 14 = 13 + 1: the parts add up to the shown total at that precision.
+        $this->assertSame(['shippingCost' => '14', 'shippingCharge' => 13.0, 'handlingFee' => 1.0, 'showHandlingFeeSeparately' => false], $split($zero));
+        $this->assertSame('89', $zero['totalAmount']);
+        $this->assertSame(89.36, (float) DB::table('orders')->where('id', $placed->id)->value('total_amount'), 'Stored amounts are never rounded.');
+    }
+
     private function calculate(array $extra = [], ?string $token = null)
     {
         // Each call authenticates afresh, as separate HTTP requests do.

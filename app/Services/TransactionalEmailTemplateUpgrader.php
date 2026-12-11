@@ -49,6 +49,16 @@ class TransactionalEmailTemplateUpgrader
     ];
 
     /**
+     * sha1 of earlier v3 bodies (current design, before a later default
+     * change): an untouched one is refreshed to the current default, keeping
+     * the owner's phrase values. order_email: before the separate handling
+     * fee line (order.show_handling_fee_separately).
+     */
+    private const EARLIER_V3_HASHES = [
+        'order_email' => ['e5d8220274f9fde4a478b7407154279bf0ba2d11'],
+    ];
+
+    /**
      * @return array<string, string> template key => outcome
      */
     public function upgradeStore(int $templateStoreId, bool $apply): array
@@ -78,6 +88,20 @@ class TransactionalEmailTemplateUpgrader
 
             if ($hash === self::hash($current['body_html'])) {
                 $report[$key] = self::ALREADY_CURRENT;
+                continue;
+            }
+
+            // Untouched earlier v3 template (only the body changed since).
+            if (in_array($hash, self::EARLIER_V3_HASHES[$key] ?? [], true)) {
+                $report[$key] = self::REFRESHED;
+                if ($apply) {
+                    $this->replace(
+                        $tpl,
+                        $current,
+                        collect($current['phrases'])->pluck('phrase_value', 'phrase_name')->all(),
+                        (string) $current['subject']
+                    );
+                }
                 continue;
             }
 
