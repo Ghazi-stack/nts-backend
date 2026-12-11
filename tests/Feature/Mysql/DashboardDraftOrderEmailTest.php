@@ -696,7 +696,7 @@ class DashboardDraftOrderEmailTest extends MysqlIntegrationTestCase
                 ]);
                 DB::table('payments')->insert(['order_id' => $orderId, 'amount' => 45, 'payment_status' => 'pending', 'created_at' => now(), 'updated_at' => now()]);
                 DB::table('order_notes')->insert(['order_id' => $orderId, 'note' => "Note {$n}", 'created_at' => now(), 'updated_at' => now()]);
-                DB::table('shipments')->insert(['store_id' => self::STORE_ID, 'order_id' => $orderId, 'tracking_number' => "TRK{$n}", 'created_at' => now(), 'updated_at' => now()]);
+                DB::table('shipments')->insert(['store_id' => self::STORE_ID, 'order_id' => $orderId, 'shipped_to' => "Ahmed {$n}", 'tracking_number' => "TRK{$n}", 'created_at' => now(), 'updated_at' => now()]);
                 for ($line = 1; $line <= 2; $line++) {
                     $productId = DB::table('products')->insertGetId([
                         'store_id' => self::STORE_ID, 'name' => "Customer product {$orderId}-{$line}", 'sku' => "CP-{$orderId}-{$line}",

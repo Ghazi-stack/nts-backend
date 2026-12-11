@@ -2,6 +2,7 @@
 
 namespace App\Services\FedEx;
 
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use App\Models\FedexConfiguration;
@@ -190,6 +191,21 @@ class FedExRateService
             '/'
         ) . '/rate/v1/rates/quotes';
 
+        // Successful quotes of the identical request (same store, account,
+        // service and payload) are reused for a short time, so one checkout
+        // (rate list, order-calculate, order creation) asks FedEx once per
+        // service. Only services without a valid cached quote are requested.
+        $cacheTtl = self::rateCacheSeconds();
+        $cacheKeys = [];
+        foreach ($payloads as $serviceType => $payload) {
+            $cacheKeys[$serviceType] = $this->rateCacheKey($config, (string) $serviceType, $payload, $preferredCurrency);
+            $cached = $cacheTtl > 0 ? $this->cachedRates($cacheKeys[$serviceType]) : null;
+            if ($cached !== null) {
+                array_push($allRates, ...$cached);
+                unset($payloads[$serviceType]);
+            }
+        }
+
         $responses = $payloads === [] ? [] : Http::pool(function ($pool) use ($payloads, $token, $url) {
             $requests = [];
             foreach ($payloads as $serviceType => $payload) {
@@ -272,6 +288,7 @@ class FedExRateService
                     $preferredCurrency
                 );
 
+                $serviceRates = [];
                 foreach ($rates as $rate) {
                     /*
                      * Because this request was made for one service,
@@ -287,6 +304,13 @@ class FedExRateService
                     }
 
                     $allRates[] = $rate;
+                    $serviceRates[] = $rate;
+                }
+
+                // Only a successful quote with rates is kept (never an
+                // error, a 503 or an empty answer).
+                if ($cacheTtl > 0 && $serviceRates !== []) {
+                    $this->cacheRates($cacheKeys[$serviceType], $serviceRates, $cacheTtl);
                 }
 
             } catch (\Throwable $e) {
@@ -343,6 +367,72 @@ class FedExRateService
     public static function timeoutSeconds(): int
     {
         return max(1, (int) config('services.fedex.rate_timeout', 15));
+    }
+
+    /** Seconds a successful rate quote is reused (FEDEX_RATE_CACHE_TTL; 0 = off). */
+    public static function rateCacheSeconds(): int
+    {
+        return max(0, (int) config('services.fedex.rate_cache_ttl', 120));
+    }
+
+    /**
+     * Cache key of one service quote. Isolated per tenant database and store
+     * (legacy store ID) and per FedEx configuration and credentials, and
+     * covering every rating input: the request payload (account, shipper and
+     * recipient addresses, weights, dimensions, declared value, currency,
+     * customs, service, rate type) and the currency the rates are read in.
+     * A saved configuration change (updated_at) starts a new key.
+     */
+    private function rateCacheKey(FedexConfiguration $config, string $serviceType, array $payload, ?string $preferredCurrency): string
+    {
+        try {
+            $tenantDatabase = (string) \Illuminate\Support\Facades\DB::connection('tenant')->getDatabaseName();
+        } catch (\Throwable) {
+            $tenantDatabase = '';
+        }
+        try {
+            $storeId = (string) (current_store_id() ?? '');
+        } catch (\Throwable) {
+            $storeId = '';
+        }
+
+        return 'fedex_rates_' . hash('sha256', json_encode([
+            $tenantDatabase,
+            $storeId,
+            $config->getKey(),
+            (string) $config->updated_at,
+            (string) $config->api_base_url,
+            (string) $config->client_id,
+            (string) $config->account_number,
+            strtoupper((string) ($config->rate_type ?? '')),
+            strtoupper($serviceType),
+            strtoupper((string) $preferredCurrency),
+            $payload,
+        ]));
+    }
+
+    /** A cached quote's rates, or null (none, invalid, or the cache is unavailable). */
+    private function cachedRates(string $key): ?array
+    {
+        try {
+            $rates = Cache::get($key);
+        } catch (\Throwable $e) {
+            Log::warning('FedEx rate cache unavailable', ['error' => $e->getMessage()]);
+
+            return null;
+        }
+
+        return is_array($rates) && $rates !== [] ? $rates : null;
+    }
+
+    private function cacheRates(string $key, array $rates, int $ttl): void
+    {
+        try {
+            Cache::put($key, $rates, now()->addSeconds($ttl));
+        } catch (\Throwable $e) {
+            // A cache outage never breaks a quote.
+            Log::warning('FedEx rate cache unavailable', ['error' => $e->getMessage()]);
+        }
     }
 
     /** Seconds to connect to FedEx (FEDEX_CONNECT_TIMEOUT). */

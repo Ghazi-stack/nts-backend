@@ -37,14 +37,26 @@ class CustomerController extends Controller
                 ], 400);
             }
 
+            // Everything the response reads is loaded here, once per page:
+            //  - orders: placed orders only (the response lists only those;
+            //    drafts were loaded and then filtered out);
+            //  - product content / seo / identifiers and the shipment, which
+            //    OrderResource reads for every item / order (one query each
+            //    before). brand and categories stay unloaded: OrderResource
+            //    returns them only when loaded, so loading them would change
+            //    the response;
+            //  - the order's customer with its placed-order count
+            //    (CustomerResource totalOrders), instead of a count per order.
             $query = Customer::with([
                 'addresses',
                 'billingInformations',
-                'orders.items.product.images',
-                'orders.customer',
+                'orders' => fn ($orders) => $orders->where('is_draft', 0),
+                'orders.items.product' => fn ($product) => $product->with(['images', 'content', 'seo', 'identifiers']),
+                'orders.customer' => fn ($customer) => $customer->withCount(['orders as total_orders' => fn ($o) => $o->where('is_draft', 0)]),
                 'orders.billingInformation',
                 'orders.notes',
                 'orders.payment',
+                'orders.shipment',
             ])->where('store_id', $storeId)
 
             // Always exclude guest records, regardless of search filters
@@ -190,6 +202,13 @@ class CustomerController extends Controller
             }
 
             $customers = $query->paginate($request->input('pageSize', 50));
+
+            // Coupon types (OrderResource couponType / shippingCostAfterDiscount)
+            // of every listed order in one batch instead of one lookup per order.
+            \App\Support\OrderCouponShipping::preloadCouponTypes(
+                $customers->getCollection()->flatMap(fn ($customer) => $customer->orders),
+                (int) $storeId
+            );
 
             $customers->getCollection()->transform(function ($customer) {
                 $orders = $customer->orders

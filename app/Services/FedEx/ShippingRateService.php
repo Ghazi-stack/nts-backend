@@ -599,7 +599,9 @@ class ShippingRateService
     {
         return $this->remember('units|' . $storeId, function () use ($storeId) {
             $defaults = LocalizationSetting::defaultSettings();
-            $settings = LocalizationSetting::forStore($storeId);
+            // The request's cached store settings (StoreLocalization), as the
+            // package builder reads them: one lookup per request.
+            $settings = app(\App\Services\StoreLocalization::class)->settings($storeId);
             $dimensions = $settings['physical_dimensions'];
             $country = strtoupper(trim((string) ($settings['country']['country_code'] ?? '')));
 

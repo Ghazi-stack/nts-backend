@@ -828,6 +828,9 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
 
         // Still refused: FedEx for fixed-cost products only, a service FedEx
         // does not offer, an unknown method, a method with another's service.
+        // FedEx stops offering Ground from here on: the successful Ground
+        // quote above (kept for FEDEX_RATE_CACHE_TTL) is cleared first.
+        \Illuminate\Support\Facades\Cache::flush();
         $this->failingService = 'FEDEX_GROUND';
         $lamp = [['product_id' => self::LAMP, 'quantity' => 1]];
         foreach ([
@@ -1171,7 +1174,8 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         }
         $measure = function (callable $call): array {
             $queries = 0;
-            $listener = function () use (&$queries) { $queries++; };
+            $sql = [];
+            $listener = function ($query) use (&$queries, &$sql) { $queries++; $sql[] = $query->sql; };
             \Illuminate\Support\Facades\Event::listen(\Illuminate\Database\Events\QueryExecuted::class, $listener);
             $fedexBefore = count(Http::recorded(fn ($request) => str_contains($request->url(), '/rate/')));
             $started = microtime(true);
@@ -1179,7 +1183,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
             $ms = (int) round((microtime(true) - $started) * 1000);
             \Illuminate\Support\Facades\Event::forget(\Illuminate\Database\Events\QueryExecuted::class);
 
-            return [$response->assertOk()->json(), $queries, count(Http::recorded(fn ($request) => str_contains($request->url(), '/rate/'))) - $fedexBefore, $ms];
+            return [$response->assertOk()->json(), $queries, count(Http::recorded(fn ($request) => str_contains($request->url(), '/rate/'))) - $fedexBefore, $ms, $sql];
         };
         $dashboard = fn () => $this->dashboard('POST', '/api/dashboard/checkout/get-shipping-rates', ['destination' => $destination, 'currency' => 'USD', 'products' => $products], $token);
         $storefront = function () use ($destination) {
@@ -1196,7 +1200,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
             'storefrontAgain' => $measure($storefront),
         ];
         if ($dump = getenv('NTS_DUMP_SHIPPING')) {
-            file_put_contents($dump, json_encode(array_map(fn ($r) => ['queries' => $r[1], 'fedexRequests' => $r[2], 'ms' => $r[3], 'body' => $r[0]], $results), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+            file_put_contents($dump, json_encode(array_map(fn ($r) => ['queries' => $r[1], 'fedexRequests' => $r[2], 'ms' => $r[3], 'sql' => $r[4], 'body' => $r[0]], $results), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
         }
 
         $rates = fn (array $body) => array_map(fn ($rate) => [$rate['method_id'], $rate['service_type'], (float) $rate['total_charge']], $body['data']['rates']['rates']);

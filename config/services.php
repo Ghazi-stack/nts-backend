@@ -107,6 +107,12 @@ return [
         // Checkout waits for the quote, so a stalled FedEx call must end.
         'rate_timeout' => (int) env('FEDEX_RATE_TIMEOUT', 15),
         'connect_timeout' => (int) env('FEDEX_CONNECT_TIMEOUT', 5),
+        // Seconds a successful FedEx rate quote is reused for the identical
+        // request (same store, account, service, addresses, package, value
+        // and currency): the rate list, order-calculate and order creation
+        // of one checkout then ask FedEx once. Failures are never kept.
+        // 0 disables the cache.
+        'rate_cache_ttl' => (int) env('FEDEX_RATE_CACHE_TTL', 120),
     ],
 
 ];

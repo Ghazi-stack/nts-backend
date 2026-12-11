@@ -266,7 +266,9 @@ class ShippingPackageBuilder
      */
     public static function storeWeightUnit(?int $storeId): string
     {
-        $unit = LocalizationSetting::forStore($storeId)['physical_dimensions']['weight_unit'] ?? null;
+        // The request's cached store settings (StoreLocalization): the same
+        // values as LocalizationSetting::forStore(), read once per request.
+        $unit = app(\App\Services\StoreLocalization::class)->settings($storeId)['physical_dimensions']['weight_unit'] ?? null;
 
         return MeasurementUnits::weightLabel($unit)
             ?? MeasurementUnits::weightLabel(LocalizationSetting::defaultSettings()['physical_dimensions']['weight_unit']);

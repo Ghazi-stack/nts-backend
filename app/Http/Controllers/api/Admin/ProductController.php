@@ -372,7 +372,11 @@ class ProductController extends Controller
             $baseQuery = Product::with([
                 'brand:id,name',
                 'categories:id,name',
-                'images:id,product_id,path,is_primary'
+                'images:id,product_id,path,is_primary',
+                // ProductListResource reads pageTitle / productUrl /
+                // metaDescription for every product: loaded with the list
+                // instead of one query per product.
+                'seo:id,product_id,page_title,product_url,meta_description',
             ])
                 ->select([
                     'id',

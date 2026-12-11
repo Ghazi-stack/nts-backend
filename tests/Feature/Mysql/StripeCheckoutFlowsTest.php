@@ -3322,7 +3322,8 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertNotNull($order, 'The offline order was not saved.');
         $this->assertSame('1001', (string) $order->order_number);
         $this->assertSame('guest-session-from-test', $order->session_id);
-        $this->assertSame('Awaiting Payment', $order->status);
+        // A placed offline order awaits fulfillment (paid outside the store).
+        $this->assertSame('Awaiting Fulfillment', $order->status);
         $this->assertSame(0, (int) $order->is_draft);
         $billingAddress = json_decode((string) $order->billing_address, true);
         $this->assertSame('Ada Lovelace', $billingAddress['name']);
