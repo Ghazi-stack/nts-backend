@@ -21,6 +21,11 @@ class OrderResource extends JsonResource
             'orderNumber'    => $this->order_number,
             'status'         => $this->status,
             'shippingCost'       => $this->shipping_cost,
+            // New: shippingCost split into the shipping charge and the
+            // handling fee saved with the order's shipping rate
+            // (shippingCharge + handlingFee = shippingCost), and whether the
+            // zone shows the fee separately. Orders without a saved fee: fee 0.
+            ...\App\Support\OrderShippingCharges::for($this->resource),
             // New: shipping after a shipping_discount / free_shipping coupon
             // (placed orders; the stored shipping otherwise).
             'shippingCostAfterDiscount' => \App\Support\OrderCouponShipping::afterDiscountFor($this->resource),

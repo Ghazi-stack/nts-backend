@@ -285,68 +285,93 @@ class ShippingRateService
                 continue;
             }
 
-            // Package value and customs values of the FedEx-shipped
-            // products, converted once from the store default currency to
-            // the order currency.
-            try {
-                $carrierValues = $this->carrierValues($packageInfo, $targetCurrency, $baseCurrency, $storeCurrencies);
-            } catch (\Throwable $e) {
-                Log::error('FedEx package value currency conversion failed', [
-                    'method_id' => $method->id,
-                    'currency' => $targetCurrency,
-                    'message' => $e->getMessage(),
-                ]);
-                continue;
+            // FedEx currency: the order currency (as before), unless this
+            // FedEx account and origin are known to accept only other
+            // currencies (learned from FedEx's own CURRENCY.TYPE.INVALID
+            // answer, see fedexRetryCurrency). FedEx's rates are then in that
+            // currency and converted once to the order currency below.
+            $fedexAccountKey = $this->fedexAccountCurrencyKey($fedexConfig, (string) ($origin['country_code'] ?? ''));
+            $accountCurrency = $this->learnedFedexCurrency($fedexAccountKey, $storeCurrencies);
+            $quoteCurrency = $accountCurrency ?? $currency;
+            $valueCurrency = $accountCurrency ?? $targetCurrency;
+            $fedexResult = null;
+            for ($attempt = 1; $attempt <= 2; $attempt++) {
+                // Package value and customs values of the FedEx-shipped
+                // products, converted once from the store default currency to
+                // the currency FedEx is quoted in.
+                try {
+                    $carrierValues = $this->carrierValues($packageInfo, $valueCurrency, $baseCurrency, $storeCurrencies);
+                } catch (\Throwable $e) {
+                    Log::error('FedEx package value currency conversion failed', [
+                        'method_id' => $method->id,
+                        'currency' => $valueCurrency,
+                        'message' => $e->getMessage(),
+                    ]);
+                    continue 2;
+                }
+                $storeUnits = $this->storeUnits($storeId);
+                $packageBox = isset($packageInfo['package_length']) || isset($packageInfo['package_width']) || isset($packageInfo['package_height'])
+                    ? [
+                        'length' => $packageInfo['package_length'] ?? null,
+                        'width'  => $packageInfo['package_width'] ?? null,
+                        'height' => $packageInfo['package_height'] ?? null,
+                    ]
+                    : $this->packageDimensions($carrierValues['items'], $storeUnits['factoring']);
+
+                $shipmentData = [
+                    'origin_postal_code'       => $origin['postal_code'],
+                    'origin_country_code'      => $origin['country_code'],
+                    'origin_state'             => $origin['state'] ?? null,
+                    'origin_city'              => $origin['city'] ?? null,
+                    'destination_postal_code'  => $destination['postal_code'] ?? null,
+                    'destination_country_code' => $destination['country_code'],
+                    'destination_state'        => $destination['state'] ?? null,
+                    'destination_city'         => $destination['city'] ?? null,
+                    // Only products the carrier ships (not free / fixed-cost ones).
+                    'total_weight'             => $rules['weight'] > 0 ? $rules['weight'] : ($packageInfo['total_weight'] ?? 1.0),
+                    // The package's unit: the store's configured weight unit;
+                    // FedExRateService converts it to LB or KG.
+                    'weight_unit'              => $packageInfo['weight_unit'] ?? $storeUnits['weight'],
+                    // The package's own dimensions (dashboard), else the box of
+                    // the FedEx-shipped cart products, in the store's length unit.
+                    'package_length'           => $packageBox['length'],
+                    'package_width'            => $packageBox['width'],
+                    'package_height'           => $packageBox['height'],
+                    'dimension_unit'           => $packageInfo['dimension_unit'] ?? $storeUnits['length'],
+                    // The store's default country (localization), used for a
+                    // product without its own country of origin.
+                    'default_country_of_origin' => $storeUnits['country'],
+                    // Declared value of the carrier-shipped products only, in
+                    // the order currency.
+                    'package_value'            => $carrierValues['package_value'],
+                    // Currency of package_value and of the customs values.
+                    'value_currency'           => $carrierValues['currency'],
+                    // Products the carrier ships, for international customs,
+                    // with unit prices and line totals in that currency.
+                    'customs_items'            => $carrierValues['items'],
+                ];
+
+
+
+                $fedexResult = $this->fedexRateService->getRates(
+                    $fedexConfig,
+                    $shipmentData,
+                    $quoteCurrency,
+                    $onlyMethodId !== null && $onlyServiceType !== null && trim($onlyServiceType) !== '' ? [$onlyServiceType] : null
+                );
+
+                if ($fedexResult['success'] || $attempt === 2) {
+                    break;
+                }
+                // Only a currency rejection is retried, once, in a currency
+                // FedEx named and the store can convert (never guessed).
+                $retryCurrency = $this->fedexRetryCurrency($fedexResult, $quoteCurrency, $valueCurrency, $storeCurrencies, $fedexConfig, $method);
+                if ($retryCurrency === null) {
+                    break;
+                }
+                $this->rememberFedexCurrency($fedexAccountKey, $retryCurrency);
+                $quoteCurrency = $valueCurrency = $retryCurrency;
             }
-            $storeUnits = $this->storeUnits($storeId);
-            $packageBox = isset($packageInfo['package_length']) || isset($packageInfo['package_width']) || isset($packageInfo['package_height'])
-                ? [
-                    'length' => $packageInfo['package_length'] ?? null,
-                    'width'  => $packageInfo['package_width'] ?? null,
-                    'height' => $packageInfo['package_height'] ?? null,
-                ]
-                : $this->packageDimensions($carrierValues['items'], $storeUnits['factoring']);
-
-            $shipmentData = [
-                'origin_postal_code'       => $origin['postal_code'],
-                'origin_country_code'      => $origin['country_code'],
-                'origin_state'             => $origin['state'] ?? null,
-                'origin_city'              => $origin['city'] ?? null,
-                'destination_postal_code'  => $destination['postal_code'] ?? null,
-                'destination_country_code' => $destination['country_code'],
-                'destination_state'        => $destination['state'] ?? null,
-                'destination_city'         => $destination['city'] ?? null,
-                // Only products the carrier ships (not free / fixed-cost ones).
-                'total_weight'             => $rules['weight'] > 0 ? $rules['weight'] : ($packageInfo['total_weight'] ?? 1.0),
-                // The package's unit: the store's configured weight unit;
-                // FedExRateService converts it to LB or KG.
-                'weight_unit'              => $packageInfo['weight_unit'] ?? $storeUnits['weight'],
-                // The package's own dimensions (dashboard), else the box of
-                // the FedEx-shipped cart products, in the store's length unit.
-                'package_length'           => $packageBox['length'],
-                'package_width'            => $packageBox['width'],
-                'package_height'           => $packageBox['height'],
-                'dimension_unit'           => $packageInfo['dimension_unit'] ?? $storeUnits['length'],
-                // The store's default country (localization), used for a
-                // product without its own country of origin.
-                'default_country_of_origin' => $storeUnits['country'],
-                // Declared value of the carrier-shipped products only, in
-                // the order currency.
-                'package_value'            => $carrierValues['package_value'],
-                // Currency of package_value and of the customs values.
-                'value_currency'           => $carrierValues['currency'],
-                // Products the carrier ships, for international customs,
-                // with unit prices and line totals in that currency.
-                'customs_items'            => $carrierValues['items'],
-            ];
-
-
-            $fedexResult = $this->fedexRateService->getRates(
-                $fedexConfig,
-                $shipmentData,
-                $currency,
-                $onlyMethodId !== null && $onlyServiceType !== null && trim($onlyServiceType) !== '' ? [$onlyServiceType] : null
-            );
 
             if ($fedexResult['success']) {
                 // Fixed product charges are configured in the store base
@@ -792,6 +817,94 @@ class ShippingRateService
     }
 
     /** Base-currency amount in the target currency (no call for zero). */
+    /**
+     * Cache key of the currency a FedEx account accepts for shipments from
+     * one origin country: per tenant database, FedEx credentials and account
+     * (a saved configuration change starts a new key).
+     */
+    private function fedexAccountCurrencyKey(\App\Models\FedexConfiguration $config, string $originCountry): string
+    {
+        try {
+            $tenantDatabase = (string) \Illuminate\Support\Facades\DB::connection('tenant')->getDatabaseName();
+        } catch (\Throwable) {
+            $tenantDatabase = '';
+        }
+
+        return 'fedex_account_currency_' . hash('sha256', json_encode([
+            $tenantDatabase,
+            $config->getKey(),
+            (string) $config->updated_at,
+            (string) $config->api_base_url,
+            (string) $config->client_id,
+            (string) $config->account_number,
+            strtoupper(trim($originCountry)),
+        ]));
+    }
+
+    /** The learned account currency, when the store can still convert it (else null). */
+    private function learnedFedexCurrency(string $key, array $storeCurrencies): ?string
+    {
+        try {
+            $code = \Illuminate\Support\Facades\Cache::get($key);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        return is_string($code) && isset($storeCurrencies[$code]) ? $code : null;
+    }
+
+    private function rememberFedexCurrency(string $key, string $code): void
+    {
+        try {
+            \Illuminate\Support\Facades\Cache::put($key, $code, now()->addSeconds(max(60, (int) config('services.fedex.account_currency_ttl', 86400))));
+        } catch (\Throwable) {
+            // Learned again on the next quote.
+        }
+    }
+
+    /**
+     * After FedEx rejected the currency (CURRENCY.TYPE.INVALID, with the
+     * currencies valid for this account and shipment): the first of those
+     * the store has an exchange rate for. Null when the error was not about
+     * the currency, the rejected currency was already one of them, or the
+     * store cannot convert any of them (logged with the action to take).
+     */
+    private function fedexRetryCurrency(array $fedexResult, ?string $quoteCurrency, string $valueCurrency, array $storeCurrencies, \App\Models\FedexConfiguration $config, ShippingMethod $method): ?string
+    {
+        $allowed = array_map('strtoupper', (array) ($fedexResult['allowedCurrencies'] ?? []));
+        if ($allowed === []) {
+            return null;
+        }
+        $sent = array_filter([strtoupper((string) $quoteCurrency), strtoupper($valueCurrency)]);
+        if (array_diff($sent, $allowed) === []) {
+            return null;
+        }
+
+        foreach ($allowed as $code) {
+            if (isset($storeCurrencies[$code])) {
+                Log::info('FedEx account currency differs from the order currency; quoting in the account currency', [
+                    'method_id' => $method->id,
+                    'fedex_configuration_id' => $config->id,
+                    'order_currency' => $quoteCurrency ?? $valueCurrency,
+                    'fedex_currency' => $code,
+                    'allowed_currencies' => $allowed,
+                ]);
+
+                return $code;
+            }
+        }
+
+        Log::error('FedEx rates unavailable: the FedEx account does not accept the order currency and the store cannot convert any currency it accepts', [
+            'method_id' => $method->id,
+            'fedex_configuration_id' => $config->id,
+            'order_currency' => $quoteCurrency ?? $valueCurrency,
+            'allowed_currencies' => $allowed,
+            'action' => 'Add one of the allowed currencies (' . implode(', ', $allowed) . ') to the store currencies with an exchange rate, so FedEx rates can be converted to the order currency.',
+        ]);
+
+        return null;
+    }
+
     protected function convertExtra(float $amount, string $targetCurrency, string $baseCurrency = 'USD', array $storeCurrencies = []): float
     {
         if ($amount <= 0) {

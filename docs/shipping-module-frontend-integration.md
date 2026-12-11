@@ -721,6 +721,8 @@ What the order keeps (historical record):
 
 The snapshot is written once, at placement. Later changes to shipping settings, product shipping fields or FedEx rates do not change it, and no order path recalculates shipping from current settings; only an explicit dashboard edit of the shipping amount changes `shipping_cost`. Order API responses are unchanged: `billingInformation.shippingData` is still the display label string.
 
+FedEx currency: FedEx is asked for rates in the order currency. When the FedEx account does not accept it (`CURRENCY.TYPE.INVALID`, for example a USD-only US account and a GBP order), the quote is repeated once in the currency FedEx names (declared and customs values too) and the rates are converted once to the order currency with the store's exchange rates; the account currency is remembered (`FEDEX_ACCOUNT_CURRENCY_TTL`, default one day) so later quotes ask in it directly. The store must have that currency (with an exchange rate) in its currencies; otherwise no FedEx rate is listed and the error log names the currency to add. Responses are unchanged: rates are in the selected currency.
+
 Dashboard order creation: when a method is selected and the server quotes it, the server quote is charged, including a free (0) quote. The `shippingMethod.cost` sent by the dashboard is used only when no server rate matches (custom shipping). Explicit dashboard options: `shippingMethod: {"method": "custom", "name": "...", "cost": 250}` charges that cost without quoting any method (saved as `shippingMethod: "custom"`, `shippingData`: the name), and `shippingMethod: {"method": "none"}` places the order without shipping (`shippingMethod: "none"`, `shippingData: "No Shipping Method"`). See `FRONTEND-ORDER-PAYMENT-INTEGRATION.md`.
 
 ---
