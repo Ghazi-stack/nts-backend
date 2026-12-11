@@ -134,6 +134,11 @@ class ProductController extends Controller
                     'is_duplicate',
                     'parent_id',
                     'store_id',
+                    // Read by ProductListResource (dimensions, quantity,
+                    // callPricing): without them the list showed 0 / null.
+                    'dimensions',
+                    'quantity',
+                    'call_pricing',
                 ])
                 ->where('store_id', $storeId);
 
