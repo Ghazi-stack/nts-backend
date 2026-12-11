@@ -2325,6 +2325,18 @@ Invoice email (`emailInvoice`): `paymentMethod.emailInvoice` when sent, else the
 
 Repeated requests: a placed order paid without Stripe (manual payment and offline methods) is deduplicated per staff user like storefront offline checkout. With the same `Idempotency-Key` header (recommended: one key per "Create order" click), or without a key for an identical request within 2 minutes, the response is `200 "Order already placed successfully."` with the first order(s). No second order, payment or email is created. Reusing a key for a different order returns 409 `reason: idempotency_key_reused`. Card orders are deduplicated by their PaymentIntent, as before.
 
+**Orders: shipping charge and handling fee** (every order response built by `OrderResource`: dashboard `list-orders`, order detail, order creation responses, customer search orders, storefront orders)
+
+Three new keys next to the existing `shippingCost` (unchanged: the shipping charged, handling fee included):
+
+| Key | Type | Meaning |
+|---|---|---|
+| `shippingCharge` | number \| null | The shipping without the handling fee. |
+| `handlingFee` | number \| null | The shipping zone handling fee saved with the order's rate (0 when none). `shippingCharge + handlingFee = shippingCost`. |
+| `showHandlingFeeSeparately` | boolean | The zone's "Show handling fee separately" setting when the order was placed (false when there is no fee). Show the fee as its own line only when true; otherwise show `shippingCost` as one amount, as before. |
+
+The values come from the server-quoted rate saved with the order (`billing_information.shipping_data`), never from the browser. The fee is part of `shippingCost` and of the order total once; nothing is recalculated when an order is read. Orders placed before the fee was saved, orders with custom shipping, and orders whose shipping amount was edited later return `handlingFee: 0` and `shippingCharge` = `shippingCost` (their totals are unchanged). `null` only when the order has no `shippingCost`. Before placement, the same split is in the rates (`shippingCharge`, `handlingFee`, `showHandlingFeeSeparately`) and in order-calculate `data.matchedRate`.
+
 **Dashboard order creation: custom shipping and "None"** (`POST /api/dashboard/orders/existing-customer`, `POST /api/dashboard/orders/new-customer`, and `POST /api/dashboard/orders/order-calculate` for the total)
 
 Sent in the existing `shippingMethod` object. A configured method keeps working as before (`methodId` / `serviceType` / `destination`).

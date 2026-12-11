@@ -113,6 +113,10 @@ return [
         // of one checkout then ask FedEx once. Failures are never kept.
         // 0 disables the cache.
         'rate_cache_ttl' => (int) env('FEDEX_RATE_CACHE_TTL', 120),
+        // Seconds the currency a FedEx account accepts (learned from FedEx's
+        // CURRENCY.TYPE.INVALID answer) is remembered per account and origin
+        // country, so later quotes ask in that currency directly.
+        'account_currency_ttl' => (int) env('FEDEX_ACCOUNT_CURRENCY_TTL', 86400),
     ],
 
 ];

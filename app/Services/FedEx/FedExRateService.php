@@ -168,6 +168,9 @@ class FedExRateService
 
         $allRates = [];
         $errors = [];
+        // Currencies FedEx accepts for this account and shipment, from
+        // CURRENCY.TYPE.INVALID answers (CURRENCY_CODE_LIST).
+        $allowedCurrencies = [];
 
         // One request per enabled service (the request pattern proven with
         // FedEx), sent concurrently: the slowest service, not the sum of
@@ -260,6 +263,10 @@ class FedExRateService
 
                 if (!$successful) {
                     $errorMessage = $this->extractErrorMessage($responseData);
+                    $allowedCurrencies = array_values(array_unique(array_merge(
+                        $allowedCurrencies,
+                        self::allowedCurrenciesFromErrors(is_array($responseData) ? $responseData : [])
+                    )));
 
                     $errors[] = [
                         'service' => $serviceType,
@@ -360,7 +367,47 @@ class FedExRateService
             'success' => false,
             'error' => $errorMessage,
             'rates' => [],
+            // ISO codes FedEx named as the only valid currencies for this
+            // account / shipment (empty when no currency error occurred).
+            'allowedCurrencies' => $allowedCurrencies,
+            'requestedCurrency' => $preferredCurrency !== null ? strtoupper($preferredCurrency) : null,
         ];
+    }
+
+    /**
+     * The ISO currency codes a CURRENCY.TYPE.INVALID error lists as valid
+     * (its CURRENCY_CODE_LIST parameter, or the same list in the message).
+     * Other errors (freight minimum weight, unserviced route, ...) list none.
+     *
+     * @return array<int, string>
+     */
+    public static function allowedCurrenciesFromErrors(array $responseData): array
+    {
+        $codes = [];
+        foreach ((array) ($responseData['errors'] ?? []) as $error) {
+            if (!is_array($error) || strtoupper((string) ($error['code'] ?? '')) !== 'CURRENCY.TYPE.INVALID') {
+                continue;
+            }
+            $lists = [];
+            foreach ((array) ($error['parameterList'] ?? []) as $parameter) {
+                if (is_array($parameter) && str_contains(strtoupper((string) ($parameter['key'] ?? '')), 'CURRENCY')) {
+                    $lists[] = (string) ($parameter['value'] ?? '');
+                }
+            }
+            if (preg_match('/CURRENCY_CODE_LIST\W+([A-Z ,;|]+)/', strtoupper((string) ($error['message'] ?? '')), $match)) {
+                $lists[] = $match[1];
+            }
+            foreach ($lists as $list) {
+                foreach (preg_split('/[^A-Z]+/', strtoupper($list)) ?: [] as $code) {
+                    // Only real currency codes (never other words of the message).
+                    if (strlen($code) === 3 && self::supportsCurrency(self::isoCurrencyCode($code))) {
+                        $codes[] = self::isoCurrencyCode($code);
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($codes));
     }
 
     /** Seconds a FedEx rate request may take (FEDEX_RATE_TIMEOUT). */

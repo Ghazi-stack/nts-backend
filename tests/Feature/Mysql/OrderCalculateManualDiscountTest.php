@@ -8,6 +8,7 @@ use App\Models\User;
 use App\Services\CurrencyConversionService;
 use App\Services\TenantCredentialResolver;
 use Illuminate\Http\Client\Request as HttpRequest;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
@@ -55,6 +56,7 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
     private ?string $failingService = null;   // FedEx service the fake rejects
     private string $fedexCurrency = 'USD';     // currency of the fake FedEx rates
     private bool $fedexDown = false;           // every FedEx rate request answers 503
+    private ?array $fedexAccountCurrencies = null; // currencies the FedEx account accepts (null: any)
     private ?User $shopper = null;
 
     protected function setUp(): void
@@ -1239,6 +1241,198 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
             array_column(array_filter($up->json('data.rates.rates'), fn ($rate) => $rate['method_id'] === self::FEDEX), 'service_type'));
     }
 
+    /**
+     * FedEx currency: a USD-only FedEx account and a GBP order. FedEx's
+     * CURRENCY.TYPE.INVALID answer names USD; the quote is repeated once in
+     * USD (declared / customs values too) and the USD rates are converted
+     * once to GBP with the store's rates (GBP 0.80 per USD). Later quotes
+     * ask in USD directly. US -> US (domestic) and US -> GB (international,
+     * customs) both; a USD order is unchanged; an account currency the store
+     * cannot convert lists no FedEx rate; other FedEx errors are not retried.
+     */
+    public function test_fedex_quotes_in_the_account_currency_and_converts_once(): void
+    {
+        $gbp = $this->currency('GBP', 0.8, 2);
+        DB::table('shipping_zones')->update(['countries' => json_encode(['US', 'GB'])]);
+        FedexConfiguration::query()->update(['enabled_services' => json_encode(['FEDEX_GROUND', 'FEDEX_2_DAY', 'STANDARD_OVERNIGHT', 'INTERNATIONAL_ECONOMY'])]);
+        DB::table('products')->where('id', self::LAMP)->update(['country_of_origin' => 'US', 'commodity_description' => 'Desk lamp']);
+        $this->fedexAccountCurrencies = ['USD'];
+        $service = app(\App\Services\FedEx\ShippingRateService::class);
+        $package = fn (int $quantity) => app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(self::STORE_ID, [['product_id' => self::LAMP, 'quantity' => $quantity]]);
+        $requests = fn () => collect(Http::recorded())->filter(fn ($pair) => str_contains($pair[0]->url(), '/rate/'))->values();
+        $fedex = fn (array $result) => collect($result['rates'] ?? [])->where('method_id', self::FEDEX)
+            ->mapWithKeys(fn ($rate) => [$rate['service_type'] => [$rate['currency'], $rate['total_charge']]])->all();
+        $log = [];
+
+        // 1. US -> US, GBP order: rejected in GBP, quoted in USD, shown in GBP.
+        $before = $requests()->count();
+        $domesticGbp = $service->getCheckoutShippingRates(self::US, $package(1), self::STORE_ID, null, 'GBP');
+        $sent = $requests()->slice($before);
+        $this->assertSame(['GBP', 'GBP', 'GBP', 'USD', 'USD', 'USD'], $sent->map(fn ($pair) => $pair[0]['requestedShipment']['preferredCurrency'])->all());
+        $this->assertSame(['FEDEX_GROUND' => ['GBP', 12.0], 'FEDEX_2_DAY' => ['GBP', 17.6], 'STANDARD_OVERNIGHT' => ['GBP', 32.0]], $fedex($domesticGbp));
+        $this->assertArrayNotHasKey('customsClearanceDetail', $sent->last()[0]['requestedShipment'], 'Domestic: no customs.');
+        $log['US->US GBP'] = ['sent' => 'GBP then USD', 'returned' => 'USD', 'rate' => 0.8, 'FEDEX_2_DAY' => '22.00 USD -> 17.60 GBP'];
+
+        // Learned: the next quote (another package, so no cached rate) asks in USD at once.
+        $before = $requests()->count();
+        $service->getCheckoutShippingRates(self::US, $package(2), self::STORE_ID, null, 'GBP');
+        $this->assertSame(['USD', 'USD', 'USD'], $requests()->slice($before)->map(fn ($pair) => $pair[0]['requestedShipment']['preferredCurrency'])->values()->all());
+
+        // 2. US -> US, USD order: one quote, unchanged amounts.
+        $before = $requests()->count();
+        $domesticUsd = $service->getCheckoutShippingRates(self::US, $package(3), self::STORE_ID, null, 'USD');
+        $this->assertSame(3, $requests()->count() - $before);
+        $this->assertSame(['USD', 22.0], $fedex($domesticUsd)['FEDEX_2_DAY']);
+
+        // 3. US -> GB, GBP order: international, customs values in USD too.
+        $uk = ['country_code' => 'GB', 'state' => null, 'city' => 'London', 'postal_code' => 'SW1A 1AA'];
+        Cache::flush();
+        $before = $requests()->count();
+        $intlGbp = $service->getCheckoutShippingRates($uk, $package(1), self::STORE_ID, null, 'GBP');
+        $sent = $requests()->slice($before)->values();
+        $this->assertSame(['INTERNATIONAL_ECONOMY', 'INTERNATIONAL_ECONOMY'], $sent->map(fn ($pair) => $pair[0]['requestedShipment']['serviceType'])->all());
+        $this->assertSame('UKL', $sent[0][0]['requestedShipment']['customsClearanceDetail']['commodities'][0]['customsValue']['currency']);
+        $this->assertSame('USD', $sent[1][0]['requestedShipment']['customsClearanceDetail']['commodities'][0]['customsValue']['currency']);
+        $this->assertSame(75.61, $sent[1][0]['requestedShipment']['customsClearanceDetail']['commodities'][0]['customsValue']['amount']);
+        $this->assertSame(['INTERNATIONAL_ECONOMY' => ['GBP', 44.0]], $fedex($intlGbp));
+
+        // 4. US -> GB, USD order.
+        $intlUsd = $service->getCheckoutShippingRates($uk, $package(2), self::STORE_ID, null, 'USD');
+        $this->assertSame(['INTERNATIONAL_ECONOMY' => ['USD', 55.0]], $fedex($intlUsd));
+
+        // 5. The account accepts only a currency the store has no rate for:
+        // no FedEx rate (never another currency guessed), the flat rate stays.
+        Cache::flush();
+        $this->fedexAccountCurrencies = ['CAD'];
+        $before = $requests()->count();
+        $unsupported = $service->getCheckoutShippingRates(self::US, $package(1), self::STORE_ID, null, 'GBP');
+        $this->assertSame([], $fedex($unsupported));
+        $this->assertContains(self::FLAT, array_column($unsupported['rates'], 'method_id'));
+        $this->assertSame(3, $requests()->count() - $before, 'Not retried: no convertible allowed currency.');
+
+        // 6. Services failing for other reasons: only the currency is retried;
+        // the other errors stay errors, the other services are returned.
+        Cache::flush();
+        $this->fedexAccountCurrencies = ['USD'];
+        $this->failingService = 'FEDEX_GROUND';
+        $mixed = $service->getCheckoutShippingRates(self::US, $package(1), self::STORE_ID, null, 'GBP');
+        $this->assertSame(['FEDEX_2_DAY' => ['GBP', 17.6], 'STANDARD_OVERNIGHT' => ['GBP', 32.0]], $fedex($mixed));
+        $this->fedexAccountCurrencies = null;
+        $before = $requests()->count();
+        $service->getCheckoutShippingRates(self::US, $package(4), self::STORE_ID, null, 'USD');
+        $this->assertSame(3, $requests()->count() - $before, 'A non-currency error is never retried.');
+
+        // Dashboard and storefront endpoints: the same GBP rates.
+        Cache::flush();
+        $this->failingService = null;
+        $this->fedexAccountCurrencies = ['USD'];
+        DB::table('carts')->insert(['store_id' => self::STORE_ID, 'session_id' => 'gbp-guest', 'product_id' => self::LAMP,
+            'quantity' => 1, 'isdraftcart' => 0, 'created_at' => now(), 'updated_at' => now()]);
+        $dashboard = $this->dashboard('POST', '/api/dashboard/checkout/get-shipping-rates', ['destination' => self::US, 'currency' => 'GBP', 'products' => [['product_id' => self::LAMP, 'quantity' => 1]]], $this->staffToken())->assertOk();
+        $this->app['auth']->forgetGuards();
+        $storefront = $this->postJson('/api/web/checkout/get-shipping-rates', ['destination' => self::US, 'currency' => 'GBP'], ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'gbp-guest'])->assertOk();
+        $this->assertSame($storefront->json('data.rates.rates'), $dashboard->json('data.rates.rates'));
+        $this->assertSame(17.6, collect($dashboard->json('data.rates.rates'))->firstWhere('service_type', 'FEDEX_2_DAY')['total_charge']);
+
+        if ($dump = getenv('NTS_DUMP_FEDEX_CURRENCY')) {
+            file_put_contents($dump, json_encode($log + ['US->US USD' => $fedex($domesticUsd), 'US->GB GBP' => $fedex($intlGbp), 'US->GB USD' => $fedex($intlUsd)], JSON_PRETTY_PRINT));
+        }
+        $this->assertNotNull($gbp);
+    }
+
+    /**
+     * Shipping handling fees are saved with the order and returned by the
+     * order APIs: for every zone setting (none, one zone fee, per-method
+     * fee; percentage and fixed; shown separately or not), order-calculate
+     * charges the rate's total once, both dashboard order endpoints and
+     * storefront place-order save it, and the order returns shippingCost =
+     * shippingCharge + handlingFee. Updates and historical orders never
+     * invent or duplicate a fee.
+     */
+    public function test_handling_fees_are_saved_with_orders_and_returned_once(): void
+    {
+        DB::table('store_settings')->insert([
+            'store_id' => self::STORE_ID, 'miscellaneous' => json_encode(['startingOrderNumber' => '1001']),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('store_payment_methods')->insert([
+            'store_id' => self::STORE_ID, 'method_code' => 'cash_on_delivery', 'category' => 'offline', 'display_name' => 'Cash on delivery',
+            'is_enabled' => true, 'is_configured' => true, 'available_currencies' => json_encode(['*']),
+            'configuration' => json_encode(['delivery_information' => 'Pay the courier.']), 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $this->shopperToken(); // the existing customer's account
+        $token = $this->staffToken();
+        $order = [
+            'isMultiAddress' => false, 'selectedCurrency' => ['id' => $this->usd, 'exchangeRate' => '1.000000'], 'coupon' => null,
+            'method_id' => self::FLAT, 'service_type' => 'flat_rate', 'destination' => self::US,
+            'products' => [['product_id' => self::LAMP, 'quantity' => 1]], 'manualDiscount' => 0,
+        ];
+        $billing = ['firstName' => 'Ada', 'lastName' => 'Lovelace', 'email' => 'ada@example.test', 'addressLine1' => '1 Main Street', 'city' => 'Los Angeles', 'state' => 'CA', 'zip' => '90001', 'country' => 'US'];
+        $detail = fn (int $id) => json_decode((new \App\Http\Resources\OrderResource(\App\Models\Order::with('billingInformation')->findOrFail($id)))->toJson(), true);
+        $split = fn (array $data) => [(float) $data['shippingCost'], $data['shippingCharge'], $data['handlingFee'], $data['showHandlingFeeSeparately']];
+
+        // [zone type, zone amount, zone amount type, method amount, method amount type, shown separately] => fee on the 12.50 flat rate
+        $cases = [
+            'no fee'                  => [['none', null, null, null, null, true], 0.0],
+            'zone 10% shown'          => [['single', 10, 'percentage', null, null, true], 1.25],
+            'zone fixed 2.00 shown'   => [['single', 2, 'fixed', null, null, true], 2.0],
+            'method 10% shown'        => [['per_method', null, null, 10, 'percentage', true], 1.25],
+            'method fixed 3.00 shown' => [['per_method', null, null, 3, 'fixed', true], 3.0],
+            'zone 10% combined'       => [['single', 10, 'percentage', null, null, false], 1.25],
+        ];
+        $endpointIndex = 0;
+        foreach ($cases as $label => [[$type, $zoneAmount, $zoneAmountType, $methodAmount, $methodAmountType, $shown], $fee]) {
+            DB::table('shipping_zones')->update(['handling_fee_type' => $type, 'handling_fee_amount' => $zoneAmount,
+                'handling_fee_amount_type' => $zoneAmountType, 'show_handling_fee_separately' => $shown]);
+            DB::table('shipping_methods')->where('id', self::FLAT)->update(['handling_fee_amount' => $methodAmount, 'handling_fee_amount_type' => $methodAmountType]);
+            $total = round(12.50 + $fee, 2);
+            $showsFee = $shown && $fee > 0;
+
+            // The rate list and order-calculate: the fee once in the shipping total.
+            $calculated = $this->dashboard('POST', '/api/dashboard/orders/order-calculate', $order, $token);
+            $this->assertSame(200, $calculated->status(), "{$label}: " . $calculated->getContent());
+            $this->assertEquals($total, $calculated->json('data.shippingCost'), $label);
+            $this->assertEquals($fee, $calculated->json('data.matchedRate.handlingFee') + ($shown ? 0 : 0), $label);
+            $this->assertSame((int) round((75.61 + $total) * 100), $calculated->json('data.amount'), "{$label}: products + shipping incl. fee, once");
+
+            // Placed by each order endpoint in turn, then read back.
+            $endpoint = ['existing-customer', 'new-customer', 'storefront'][$endpointIndex++ % 3];
+            if ($endpoint === 'storefront') {
+                $this->app['auth']->forgetGuards();
+                $this->postJson('/api/web/orders/place-order', $order + $billing + [
+                    'paymentMethod' => 'Cash on delivery', 'paymentMethodCode' => 'cash_on_delivery', 'isMultiAddress' => false,
+                    'amount' => $calculated->json('data.amount'), 'shippingCost' => 0,
+                ], ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'fee-guest-' . $endpointIndex, 'Idempotency-Key' => 'fee-' . $endpointIndex])->assertOk();
+            } else {
+                $session = $this->dashboard('POST', '/api/dashboard/orders/order-calculate', $order, $token);
+                $placed = $this->dashboard('POST', "/api/dashboard/orders/{$endpoint}", $order + [
+                    'sessionToken' => $session->json('data.sessionToken'), 'amount' => $session->json('data.amount'),
+                    'paymentMethod' => ['method' => 'manual_payment', 'emailInvoice' => false], 'billingInformation' => $billing,
+                ] + ($endpoint === 'existing-customer'
+                    ? ['customerId' => $this->customerId]
+                    : ['email' => "fee{$endpointIndex}@example.test", 'password' => 'secret123', 'password_confirmation' => 'secret123', 'firstName' => 'Grace', 'lastName' => 'Hopper']), $token);
+                $this->assertSame(200, $placed->status(), "{$label} {$endpoint}: " . $placed->getContent());
+                $response = $endpoint === 'existing-customer' ? $placed->json('data') : $placed->json('data.0');
+                $this->assertEquals([$total, round(12.50, 6), $fee, $showsFee], $split($response), "{$label} {$endpoint} response");
+            }
+            $row = DB::table('orders')->where('is_draft', 0)->orderByDesc('id')->first();
+            $this->assertEquals($total, (float) $row->shipping_cost, "{$label} {$endpoint}");
+            $this->assertEquals(round(75.61 + $total, 2), (float) $row->total_amount, "{$label} {$endpoint}: total counts the fee once");
+            $this->assertEquals([$total, 12.5, $fee, $showsFee], $split($detail((int) $row->id)), "{$label} {$endpoint} detail");
+        }
+
+        // Re-reading changes nothing; an edited shipping amount shows no stale fee.
+        $orderId = (int) DB::table('orders')->where('is_draft', 0)->orderByDesc('id')->value('id');
+        $this->assertSame($detail($orderId)['handlingFee'], $detail($orderId)['handlingFee']);
+        DB::table('orders')->where('id', $orderId)->update(['shipping_cost' => 20]);
+        $this->assertEquals([20.0, 20.0, 0.0, false], $split($detail($orderId)));
+
+        // A historical order without a saved rate: no fee invented, totals unchanged.
+        DB::table('billing_information')->where('id', DB::table('orders')->where('id', $orderId)->value('billing_information_id'))->update(['shipping_data' => null]);
+        DB::table('orders')->where('id', $orderId)->update(['shipping_cost' => 13.75]);
+        $this->assertEquals([13.75, 13.75, 0.0, false], $split($detail($orderId)));
+    }
+
     private function calculate(array $extra = [], ?string $token = null)
     {
         // Each call authenticates afresh, as separate HTTP requests do.
@@ -1408,11 +1602,31 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
     /** FedEx sandbox stand-in: OAuth token and one rate per requested service. */
     private function fakeFedex(): void
     {
-        $charges = ['FEDEX_GROUND' => 15.0, 'FEDEX_2_DAY' => 22.0, 'STANDARD_OVERNIGHT' => 40.0];
+        $charges = ['FEDEX_GROUND' => 15.0, 'FEDEX_2_DAY' => 22.0, 'STANDARD_OVERNIGHT' => 40.0, 'INTERNATIONAL_ECONOMY' => 55.0];
         Http::fake([
             'fedex.test/oauth/token' => Http::response(['access_token' => 'token', 'expires_in' => 3600]),
             'fedex.test/rate/*' => function (HttpRequest $request) use ($charges) {
                 $service = $request['requestedShipment']['serviceType'] ?? '';
+                // An account that accepts only some currencies rejects any
+                // other preferred, declared or customs value currency, as
+                // FedEx does (CURRENCY.TYPE.INVALID with CURRENCY_CODE_LIST).
+                if ($this->fedexAccountCurrencies !== null) {
+                    $shipment = $request['requestedShipment'] ?? [];
+                    $sent = array_filter([
+                        $shipment['preferredCurrency'] ?? null,
+                        $shipment['requestedPackageLineItems'][0]['declaredValue']['currency'] ?? null,
+                        $shipment['customsClearanceDetail']['commodities'][0]['customsValue']['currency'] ?? null,
+                    ]);
+                    foreach ($sent as $code) {
+                        if (!in_array(\App\Services\FedEx\FedExRateService::isoCurrencyCode($code), $this->fedexAccountCurrencies, true)) {
+                            return Http::response(['errors' => [[
+                                'code' => 'CURRENCY.TYPE.INVALID',
+                                'message' => 'Currency type is invalid. Please update and try again.',
+                                'parameterList' => [['key' => 'CURRENCY_CODE_LIST', 'value' => implode(',', $this->fedexAccountCurrencies)]],
+                            ]]], 400);
+                        }
+                    }
+                }
                 if ($this->fedexDown) {
                     return Http::response(['errors' => [['code' => 'SERVICE.UNAVAILABLE.ERROR', 'message' => 'The service is currently unavailable.']]], 503);
                 }
