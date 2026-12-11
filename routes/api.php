@@ -667,9 +667,9 @@ Route::prefix('dashboard')->middleware([
 
     // ===================== STOREFRONT — CAROUSEL =====================
     Route::prefix('carousels')->middleware(['store.hash', 'tenant.dashboard', 'permission:store_design'])->controller(CarouselController::class)->group(function () {
-        Route::get('/get-crousel', 'index');
+        Route::get('/get-carousel', 'index');
         Route::get('/get-single/{id}', 'show');
-        Route::post('/add-crousel', 'store');
+        Route::post('/add-carousel', 'store');
         Route::post('/update-carousel/{id}', 'update');
         Route::delete('/delete-carousel/{id}', 'destroy');
     });
@@ -1240,7 +1240,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         });
 
     Route::prefix('carousels')->controller(CarouselController::class)->group(function () {
-        Route::get('/get-crousel', 'index');
+        Route::get('/get-carousel', 'index');
         Route::get('/get-single/{id}', 'show');
     });
 

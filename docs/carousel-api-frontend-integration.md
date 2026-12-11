@@ -1,387 +1,333 @@
 # Carousel API: frontend integration guide
 
-**Audience:** dashboard frontend developers building the home page carousel (Store design) screens.
-**Basis:**
+**Audience:** dashboard frontend developers building the home page carousel screens (Store design), and storefront developers who display it.
+
+**Basis:** the current backend:
 - `app/Http/Controllers/api/Admin/CarouselController.php`;
 - `app/Http/Resources/CarouselResource.php`;
-- `app/Models/Carousel.php`;
-- the tenant `carousels` table;
-- the routes in `routes/api.php`, as listed by `php artisan route:list --path=carousels`.
+- `app/Models/Carousel.php` and `app/Models/CarouselSetting.php`;
+- the `carousels` and `carousel_settings` tenant tables;
+- `routes/api.php`.
 
-The route spellings are the registered ones (`get-crousel`, `add-crousel`). Do not correct them.
+## 0. What changed (read this first)
 
-> **Read the "Known limitations" section first.**
-> - `get-single/{id}` is registered but has no controller method: it always fails.
-> - `update-carousel/{id}` ignores `{id}` and matches slides by `order`.
-> - Validation errors are returned as HTTP 500, not 422.
+| Before | Now |
+|---|---|
+| `GET …/get-crousel`, `POST …/add-crousel` | **`GET …/get-carousel`, `POST …/add-carousel`**. The old spellings were removed and now return 404, on the dashboard **and the storefront** (`/api/web/carousels/get-crousel` → `/api/web/carousels/get-carousel`). |
+| `get-single/{id}` always returned 500 (no controller method) | Returns the slide, or 404. |
+| `swapInterval` only echoed back | **Saved per store** and returned by every endpoint. The `swapInterval` query parameter of the list is no longer used. |
+| `update-carousel/{id}` ignored `{id}` and matched slides by `order` | `{id}` must be one of the store's slides. Slides are identified by **`id`**. You can add, remove and reorder slides, and clear fields. |
+| Create returned only the new slides | Create and update return **the whole carousel** (settings and every slide). |
+| Validation errors returned HTTP 500 | **HTTP 422** with an `errors` object. |
+| No image checks; partial saves on error | Images are checked (type and size), and every write is one transaction. |
+| `500` responses carried an `error` with internal details | `500` returns only `status` and `message`; details are logged. |
+
+The slide object keeps the same keys: `id`, `heading`, `text`, `buttonText`, `link`, `altText`, `image`, `order`.
 
 ---
 
-## 1. Base URL and endpoints
+## 1. Model
 
-All five routes are in the dashboard group: `/api/dashboard/...`.
+- **One carousel per store.** The carousel is the store's ordered list of slides plus its settings.
+- **Slides** are identified by `id`. Their position is `order`: 1 for the first slide, then 2, 3 and so on.
+- **Order renumbering:** after every create, update or delete, `order` is renumbered 1…n with no gaps and no duplicates.
+- **Settings:** `swapInterval`, the seconds between slides. The default is 5 while a store has never saved one.
 
-| # | Method | Full path | Controller action |
+## 2. Endpoints
+
+| # | Method | URL | Purpose |
 |---|---|---|---|
-| 1 | GET | `/api/dashboard/carousels/get-crousel` | `index` |
-| 2 | GET | `/api/dashboard/carousels/get-single/{id}` | `show`, **missing** (see §8) |
-| 3 | POST | `/api/dashboard/carousels/add-crousel` | `store` |
-| 4 | POST | `/api/dashboard/carousels/update-carousel/{id}` | `update` |
-| 5 | DELETE | `/api/dashboard/carousels/delete-carousel/{id}` | `destroy` |
+| 1 | GET | `/api/dashboard/carousels/get-carousel` | The carousel: settings and all slides |
+| 2 | GET | `/api/dashboard/carousels/get-single/{id}` | One slide (by slide ID) and the settings |
+| 3 | POST | `/api/dashboard/carousels/add-carousel` | Add slides and save settings |
+| 4 | POST | `/api/dashboard/carousels/update-carousel/{id}` | Edit, add, remove and reorder slides; save settings |
+| 5 | DELETE | `/api/dashboard/carousels/delete-carousel/{id}` | Delete one slide, or a comma-separated list |
 
-Full URL: `{API_HOST}/api/dashboard/carousels/...`, for example `https://api.example.com/api/dashboard/carousels/get-crousel`.
+The storefront (public, read only, `X-Store-Hash` only) has the same responses as 1 and 2:
+- `GET /api/web/carousels/get-carousel`
+- `GET /api/web/carousels/get-single/{id}`
 
-Related, but not part of this guide: the storefront reads the same list without dashboard authentication through `GET /api/web/carousels/get-crousel`. `GET /api/web/carousels/get-single/{id}` also exists and has the same missing-method problem.
+## 3. Headers, authentication and permission (dashboard)
 
-## 2. Headers, authentication and permission
+| Header | Value |
+|---|---|
+| `Authorization` | `Bearer <dashboard login token>` |
+| `X-Store-Hash` | `store-` followed by 12 lowercase letters or digits |
+| `Accept` | `application/json` |
+| `Content-Type` | `multipart/form-data` (let the browser set it from `FormData`) when uploading images; `application/json` otherwise |
 
-Every dashboard request passes this middleware:
-- group: `store.hash`, `tenant.database`, `auth:sanctum`;
-- carousel routes: `store.hash`, `tenant.dashboard`, `permission:store_design`.
+The user needs the **`store_design`** permission in this store. The store owner always has it.
 
-| Header | Required | Value |
+Every read and write is limited to the store of `X-Store-Hash`. Slide IDs of another store are treated as not found (404) or invalid (422), and are never changed.
+
+| HTTP | Body | When |
 |---|---|---|
-| `Authorization` | yes | `Bearer <dashboard login token>` (Sanctum) |
-| `X-Store-Hash` | yes | The store hash: `store-` followed by 12 lowercase letters or digits, e.g. `store-abcdefghijkl` |
-| `Accept` | yes | `application/json` (so errors come back as JSON) |
-| `Content-Type` | depends on endpoint | `multipart/form-data` when uploading images (let the browser set it with the boundary), otherwise `application/json` |
-
-**Permission:** the user needs the `store_design` permission for this store. The store owner has every permission automatically.
-
-**Store isolation:** every query is limited to the store resolved from `X-Store-Hash`. A slide of another store is never read, changed or deleted.
-
-Access errors are returned before the controller runs:
-
-| HTTP | Body | Cause |
-|---|---|---|
-| 400 | `{"success": false, "message": "The store-hash header is required."}` | `X-Store-Hash` missing |
-| 400 | `{"success": false, "message": "The store-hash format is invalid."}` | Wrong format |
-| 404 | `{"success": false, "message": "Store not found."}` | Unknown store hash |
-| 400 | `{"status": false, "message": "A valid X-Store-Hash header is required."}` | Dashboard tenant check |
-| 401 | `{"status": false, "message": "Unauthenticated."}` | Missing or invalid token |
-| 403 | `{"status": false, "message": "Unauthorized dashboard access."}` | Token can't access this store's dashboard |
-| 403 | `{"status": false, "message": "You do not have access to this resource."}` | A customer account |
-| 403 | `{"status": false, "message": "Your account is inactive for this store."}` | Staff account inactive in this store |
+| 400 | `{"success": false, "message": "The store-hash header is required."}` (or `"The store-hash format is invalid."`) | Missing or bad `X-Store-Hash` |
+| 401 | `{"status": false, "message": "Unauthenticated."}` (or Laravel's `{"message": "Unauthenticated."}`) | Missing or invalid token |
 | 403 | `{"status": false, "message": "You do not have permission to access this resource."}` | No `store_design` permission |
+| 403 | `{"status": false, "message": "Unauthorized dashboard access."}` / `"Your account is inactive for this store."` | The token can't use this store |
 
-Note that the store-hash middleware answers with `success`, while the others use `status`.
+## 4. Slide and settings objects
 
-## 3. Slide object (response)
+```json
+{
+  "id": 12,
+  "heading": "Summer sale",
+  "text": "Up to 50% off",
+  "buttonText": "Shop now",
+  "link": "/sale",
+  "altText": "Summer sale banner",
+  "image": "https://<storage-host>/<path>/carousel_images/<file>.jpg",
+  "order": 1
+}
+```
 
-Every endpoint that returns slides uses `CarouselResource`:
+- `image` is the full URL of the uploaded image, or `null`.
+- Text fields are strings or `null`.
+- `id` and `order` are integers.
+- `settings` is `{ "swapInterval": <integer seconds> }`.
 
-| Key | Type | Source column | Notes |
-|---|---|---|---|
-| `id` | integer | `id` | Slide ID. |
-| `heading` | string \| null | `heading` (varchar 255) | |
-| `text` | string \| null | `text` (text) | |
-| `buttonText` | string \| null | `button_text` (varchar 255) | |
-| `link` | string \| null | `link` (varchar 255) | Any string; it isn't checked to be a URL. |
-| `altText` | string \| null | `alt_text` (varchar 255) | |
-| `image` | string \| null | `image_url` (text) | Full URL of the uploaded image (store-scoped persistent storage, S3). `null` when no image was uploaded. |
-| `order` | integer \| null | `order` (int) | Display position. It's also the key `update-carousel` uses to find a slide. |
+## 5. Response formats
 
-Slides have no `createdAt`, `updatedAt` or `storeId` in responses.
-
----
-
-## 4. GET `/api/dashboard/carousels/get-crousel` (list)
-
-Returns every slide of the store, sorted by `order` ascending, without pagination.
-
-| Query parameter | Type | Required | Default | Notes |
-|---|---|---|---|---|
-| `swapInterval` | integer | no | `5` | **Echoed back only** in `settings.swapInterval`. It isn't stored anywhere (see §8). |
-
-**200:**
+**Success (list, create, update):**
 ```json
 {
   "status": true,
   "message": "Carousel items retrieved successfully",
-  "settings": { "swapInterval": 5 },
-  "slides": [
-    {
-      "id": 12,
-      "heading": "Summer sale",
-      "text": "Up to 50% off",
-      "buttonText": "Shop now",
-      "link": "/sale",
-      "altText": "Summer sale banner",
-      "image": "https://<storage-host>/.../carousel_images/<file>.jpg",
-      "order": 1
-    }
-  ]
+  "settings": { "swapInterval": 8 },
+  "slides": [ { "id": 31, "heading": "New", "text": null, "buttonText": null, "link": null, "altText": null, "image": null, "order": 1 },
+              { "id": 12, "heading": "Summer sale", "text": "Up to 50% off", "buttonText": "Shop now", "link": "/sale", "altText": "Summer sale banner", "image": "https://…/carousel_images/a.jpg", "order": 2 } ]
 }
 ```
 
-With no slides, `slides` is `[]`.
+`slides` is every slide of the store, sorted by `order`. With no slides it is `[]`, and `settings.swapInterval` is the saved value or `5`.
 
-**Errors:**
-- **400:** `{"status": false, "message": "Store not selected or token invalid."}`
-- **500:** `{"status": false, "message": "Failed to retrieve carousels", "error": "<exception message>"}`
+| Endpoint | HTTP | `message` |
+|---|---|---|
+| get-carousel | 200 | `Carousel items retrieved successfully` |
+| add-carousel | **201** | `Carousel slides created successfully` |
+| update-carousel | 200 | `Carousel slides updated successfully` |
 
-```bash
-curl -X GET "https://api.example.com/api/dashboard/carousels/get-crousel?swapInterval=5" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "X-Store-Hash: store-abcdefghijkl" \
-  -H "Accept: application/json"
-```
-
-## 5. GET `/api/dashboard/carousels/get-single/{id}` (one slide): currently not working
-
-The route is registered and points to `CarouselController@show`, but **the controller has no `show` method**. Every call fails with HTTP 500:
-- `APP_DEBUG=false`: Laravel's generic `{"message": "Server Error"}`.
-- `APP_DEBUG=true`: the exception message, `Method App\Http\Controllers\api\Admin\CarouselController::show does not exist.`
-
-No success response exists. Until the backend adds the method, **load the list (§4) and pick the slide by `id` in the frontend.**
-
-```bash
-curl -X GET "https://api.example.com/api/dashboard/carousels/get-single/12" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "X-Store-Hash: store-abcdefghijkl" \
-  -H "Accept: application/json"
-# -> 500 (see above)
-```
-
-## 6. POST `/api/dashboard/carousels/add-crousel` (create)
-
-Creates one slide per entry of `slides`. Every entry always creates a new row; nothing is matched or updated.
-
-### Request
-
-Use `multipart/form-data` whenever a slide has an image. Without images, a JSON body with the same structure also works.
-
-| Field | Type | Required | Validation | Saved as |
-|---|---|---|---|---|
-| `slides` | array | yes, in practice | none. Missing or empty creates nothing and still returns 201. | |
-| `slides[i][heading]` | string | no | `nullable\|string` | `heading` |
-| `slides[i][text]` | string | no | `nullable\|string` | `text` |
-| `slides[i][buttonText]` | string | no | `nullable\|string` | `button_text` |
-| `slides[i][link]` | string | no | `nullable\|string` | `link` |
-| `slides[i][altText]` | string | no | `nullable\|string` | `alt_text` |
-| `slides[i][order]` | integer | no | `nullable\|integer` | `order`. Omitted: saved as `null`. |
-| `slides[i][image]` | file | no | **none** (type and size aren't checked) | Uploaded; its URL is saved as `image_url` and returned as `image` |
-| `settings[swapInterval]` | integer | no | none | **Not saved.** Echoed back (default `5`). |
-
-Rules:
-- **String length:** the database limits `heading`, `buttonText`, `link` and `altText` to 255 characters, but the API doesn't validate length. Enforce at most 255 in the form; a longer value fails as a 500 (§8).
-- **Image file:** the backend accepts any uploaded file. Restrict uploads in the form, for example to `image/jpeg`, `image/png` and `image/webp`, with a size limit.
-- **Keys:** use the camelCase keys. `button_text` and `alt_text` are ignored.
-
-### Response 201
+**Single slide (get-single):**
 ```json
-{
-  "status": true,
-  "message": "Carousel slides created successfully",
-  "settings": { "swapInterval": 5 },
-  "slides": [
-    {
-      "id": 13,
-      "heading": "New arrivals",
-      "text": "Fresh stock every week",
-      "buttonText": "Browse",
-      "link": "/new",
-      "altText": "New arrivals banner",
-      "image": "https://<storage-host>/.../carousel_images/<file>.png",
-      "order": 2
-    }
-  ]
-}
+{ "status": true, "message": "Carousel item retrieved successfully", "settings": { "swapInterval": 8 },
+  "slide": { "id": 12, "heading": "Summer sale", "text": "Up to 50% off", "buttonText": "Shop now", "link": "/sale", "altText": "Summer sale banner", "image": "https://…", "order": 2 } }
 ```
 
-### Errors
-- **400:** `{"status": false, "message": "Store not selected or token invalid."}`
-- **500, invalid field:** for example a non-integer `order`.
-  ```json
-  {"status": false, "message": "Failed to create carousel slides", "error": "The order field must be an integer."}
-  ```
-  Validation runs per slide, and there's no transaction. Slides before the invalid one are already saved, so reload the list after an error.
-- **500, upload failure:** `{"status": false, "message": "Failed to create carousel slides", "error": "<message>"}`
-
-```bash
-curl -X POST "https://api.example.com/api/dashboard/carousels/add-crousel" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "X-Store-Hash: store-abcdefghijkl" \
-  -H "Accept: application/json" \
-  -F "slides[0][heading]=New arrivals" \
-  -F "slides[0][text]=Fresh stock every week" \
-  -F "slides[0][buttonText]=Browse" \
-  -F "slides[0][link]=/new" \
-  -F "slides[0][altText]=New arrivals banner" \
-  -F "slides[0][order]=2" \
-  -F "slides[0][image]=@./new-arrivals.png" \
-  -F "settings[swapInterval]=5"
-```
-
-## 7. POST `/api/dashboard/carousels/update-carousel/{id}` (update)
-
-**`{id}` is required in the URL but not used.** Slides are matched by their **`order`** value, within this store:
-- **Matched:** the entry has an `order`, and a slide with that `order` exists. The **first** such slide is updated.
-  - A field that's omitted or `null` **keeps its current value**. A field can't be cleared through this endpoint.
-  - A new `slides[i][image]` file replaces the image, and the old file is queued for removal. Without a file, the image is kept.
-- **Not matched:** the entry has no `order`, or no slide has that `order`. **A new slide is created.**
-- **Not deleted:** slides you don't send are left as they are.
-- **No re-ordering by id:** an `id` inside a slide entry is ignored, so you can't move an existing slide to a new position. Changing `order` creates a new slide; to re-order, delete and re-create.
-
-### Request
-The same fields as create (§6), multipart when images are sent, plus `settings[swapInterval]` (echoed only). Send the full set of slides the form shows, each with its current `order`.
-
-### Response 200
+**Delete:**
 ```json
-{
-  "status": true,
-  "message": "Carousel slides updated successfully",
-  "settings": { "swapInterval": 5 },
-  "slides": [
-    { "id": 12, "heading": "Summer sale - last days", "text": "Up to 50% off", "buttonText": "Shop now",
-      "link": "/sale", "altText": "Summer sale banner", "image": "https://<storage-host>/.../carousel_images/<file>.jpg", "order": 1 }
-  ]
-}
-```
-
-`slides` lists every entry processed, both updated and newly created, in request order.
-
-### Errors
-- **400:** `{"status": false, "message": "Store not selected or token invalid."}`
-- **500:** `{"status": false, "message": "Failed to update carousel slides", "error": "<validation or exception message>"}`. Entries before the failing one are already saved.
-
-```bash
-curl -X POST "https://api.example.com/api/dashboard/carousels/update-carousel/12" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "X-Store-Hash: store-abcdefghijkl" \
-  -H "Accept: application/json" \
-  -F "slides[0][order]=1" \
-  -F "slides[0][heading]=Summer sale - last days" \
-  -F "slides[0][image]=@./summer-v2.jpg" \
-  -F "settings[swapInterval]=6"
-```
-
-## 8. DELETE `/api/dashboard/carousels/delete-carousel/{id}` (delete)
-
-`{id}` is one slide ID or a **comma-separated list** of IDs, for example `12` or `12,13,15`. Only slides of this store are deleted; IDs of other stores or unknown IDs are ignored. Each deleted slide's image is queued for removal from storage, and the deletion is recorded in the store's staff log.
-
-**200:**
-```json
-{"status": true, "message": "Carousel items deleted successfully"}
+{ "status": true, "message": "Carousel items deleted successfully" }
 ```
 
 **Errors:**
-- **404:** `{"status": false, "message": "No matching carousel items found"}`, when none of the IDs belong to this store.
-- **400:** `{"status": false, "message": "Store not selected or token invalid."}`
-- **500:** `{"status": false, "message": "Failed to delete carousel items", "error": "<message>"}`
+
+| HTTP | Body | When |
+|---|---|---|
+| 422 | `{"status": false, "message": "<first error>", "errors": {"slides.0.image": ["The slides.0.image field must be an image."], …}}` | Invalid input (§7) |
+| 404 | `{"status": false, "message": "Carousel item not found."}` | get-single / update-carousel: `{id}` is not one of this store's slides |
+| 404 | `{"status": false, "message": "No matching carousel items found"}` | delete-carousel: none of the IDs are this store's |
+| 400 | `{"status": false, "message": "Store not selected or token invalid."}` | No store context |
+| 500 | `{"status": false, "message": "Failed to create carousel slides"}`, or `"Failed to update carousel slides"`, `"Failed to delete carousel items"`, `"Failed to retrieve carousels"`, `"Failed to retrieve the carousel item"` | Unexpected error. It's logged on the server, and nothing was saved. |
+
+## 6. Requests
+
+### 6.1 GET `get-carousel`
+No parameters.
+
+### 6.2 GET `get-single/{id}`
+`{id}` is a slide ID.
+
+### 6.3 POST `add-carousel`
+Adds every entry of `slides` as a new slide and saves `settings.swapInterval` when it's sent. Everything runs in one transaction: if any slide fails, nothing is saved.
+
+Send `multipart/form-data` when there are images. A JSON body with the same keys also works when there are no images.
+
+| Field | Required | Rule |
+|---|---|---|
+| `slides` | **yes** | Array with at least 1 entry |
+| `slides[i][heading]` | no | string, max 255 |
+| `slides[i][text]` | no | string, max 65,535 |
+| `slides[i][buttonText]` | no | string, max 255 |
+| `slides[i][link]` | no | string, max 255 (not checked as a URL) |
+| `slides[i][altText]` | no | string, max 255 |
+| `slides[i][order]` | no | integer ≥ 0: the position to insert at (1 = first). Omitted: after the last slide. |
+| `slides[i][image]` | no | file; image of type jpg, jpeg, png, gif or webp; **max 5 MB** (5120 KB) |
+| `settings[swapInterval]` | no | integer 1–600 (seconds). Omitted: the saved value is kept. |
+
+Text values are trimmed, and an empty text is saved as `null`.
+
+### 6.4 POST `update-carousel/{id}`
+`{id}` must be one of this store's slides; otherwise the response is 404. Everything in the request is applied in one transaction, and the response is the whole carousel.
+
+| Field | Meaning |
+|---|---|
+| `heading`, `text`, `buttonText`, `link`, `altText`, `order`, `image`, `removeImage` (top level) | Edit **slide `{id}`**. Same rules as the `slides[i][…]` fields below. |
+| `slides[i][id]` | An existing slide of this store: that slide is edited. **Omit `id` to add a new slide.** An ID of another store or an unknown ID returns 422 (`slides.i.id`). |
+| `slides[i][heading]`, `[text]`, `[buttonText]`, `[link]`, `[altText]` | Same rules as in create. |
+| `slides[i][order]` | integer ≥ 0: move the slide to that position (1 = first). |
+| `slides[i][image]` | A new image file: replaces the slide's image. |
+| `slides[i][removeImage]` | `1` (form data) or `true` (JSON): removes the slide's image (no new file). `0` / omitted: no change. |
+| `removeSlideIds[]` | IDs of slides to delete (this store's only; otherwise 422 `removeSlideIds.i`). |
+| `settings[swapInterval]` | integer 1–600: saved. |
+
+How the fields apply when editing a slide:
+
+| What you send | Result |
+|---|---|
+| Field **not sent** | Unchanged |
+| Field sent **empty** (`""`) or `null` | **Cleared** (saved as `null`) |
+| Field sent with a value | Set |
+| No new `image` file | The current image is kept |
+| A new `image` file | Replaces the image. The old file is deleted from storage after the change is saved. |
+| `removeImage=1` | Removes the image. The file is deleted after the change is saved. |
+
+Reordering:
+- Each slide sent with an `order` is placed at that position.
+- The other slides keep their relative order around it.
+- Afterwards, all positions are renumbered 1…n.
+- To set the full order explicitly, send every slide's `id` with its new `order` (1…n).
+
+Slides that aren't mentioned in the request are unchanged; they're never deleted implicitly.
+
+### 6.5 DELETE `delete-carousel/{id}`
+`{id}` is one slide ID or a comma-separated list (`12,13,15`). Only this store's slides are deleted; IDs of other stores are ignored. Their images are deleted from storage after the deletion is saved, and the remaining slides are renumbered 1…n.
+
+## 7. Validation (422)
+
+422 is returned when:
+- `slides` is missing or empty (add-carousel);
+- a text field is not a string, or is too long;
+- `order` is not an integer, or is negative;
+- `image` is not an image file, isn't one of jpg/jpeg/png/gif/webp, or is larger than 5 MB;
+- `swapInterval` is not an integer from 1 to 600;
+- `removeImage` is not a boolean (form data: `1`/`0`; JSON: `true`/`false`/`1`/`0`);
+- `slides[i][id]` or `removeSlideIds[i]` is not one of this store's slides.
+
+Nothing is saved when validation fails. Field keys in `errors` follow the request: `slides.0.image`, `settings.swapInterval`, `removeSlideIds.1`, and so on.
+
+## 8. cURL
 
 ```bash
-curl -X DELETE "https://api.example.com/api/dashboard/carousels/delete-carousel/12,13" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "X-Store-Hash: store-abcdefghijkl" \
-  -H "Accept: application/json"
+H=(-H "Authorization: Bearer $TOKEN" -H "X-Store-Hash: store-abcdefghijkl" -H "Accept: application/json")
+API=https://api.example.com/api/dashboard/carousels
+
+# List
+curl "${H[@]}" "$API/get-carousel"
+
+# One slide
+curl "${H[@]}" "$API/get-single/12"
+
+# Create two slides with images, and save the interval
+curl "${H[@]}" -X POST "$API/add-carousel" \
+  -F "settings[swapInterval]=8" \
+  -F "slides[0][heading]=Summer sale" -F "slides[0][text]=Up to 50% off" \
+  -F "slides[0][buttonText]=Shop now" -F "slides[0][link]=/sale" -F "slides[0][altText]=Summer sale banner" \
+  -F "slides[0][image]=@./summer.jpg" \
+  -F "slides[1][heading]=New arrivals" -F "slides[1][image]=@./new.png"
+
+# Update: edit slide 12 (clear its text, move it to position 3), replace slide 13's image,
+# add a slide at position 1, delete slide 15, change the interval
+curl "${H[@]}" -X POST "$API/update-carousel/12" \
+  -F "settings[swapInterval]=10" \
+  -F "slides[0][id]=12" -F "slides[0][heading]=Summer sale - last days" -F "slides[0][text]=" -F "slides[0][order]=3" \
+  -F "slides[1][id]=13" -F "slides[1][image]=@./new-v2.png" \
+  -F "slides[2][heading]=Flash deal" -F "slides[2][order]=1" \
+  -F "removeSlideIds[]=15"
+
+# Update only slide 12 (top-level fields) and remove its image
+curl "${H[@]}" -X POST "$API/update-carousel/12" -F "buttonText=Buy now" -F "removeImage=1"
+
+# Delete one slide, or several
+curl "${H[@]}" -X DELETE "$API/delete-carousel/12"
+curl "${H[@]}" -X DELETE "$API/delete-carousel/13,14"
+
+# Storefront (no login)
+curl -H "X-Store-Hash: store-abcdefghijkl" -H "Accept: application/json" https://api.example.com/api/web/carousels/get-carousel
 ```
 
-## 9. Known limitations (current backend behaviour)
-
-1. **`get-single/{id}` always fails:** HTTP 500, because `CarouselController::show` doesn't exist. Use the list instead.
-2. **Validation errors are HTTP 500, not 422:** the controller catches the validation exception and returns `{"status": false, "message": "Failed to ...", "error": "<first validation message>"}`. Show `error` to the user, and validate in the form.
-3. **No transaction:** in create and update, slides processed before a failing slide stay saved.
-4. **`update-carousel/{id}` ignores `{id}`:** matching is by `order`, so:
-   - two slides with the same `order` can't be told apart (the first one is updated);
-   - a field can't be cleared;
-   - a slide can't be moved to a new `order`, because that creates a new slide.
-   Give every slide a unique `order`.
-5. **`swapInterval` is never stored:** responses echo the value sent, or `5`. Keep the setting elsewhere, or treat 5 seconds as fixed.
-6. **No image validation:** any file type and size is accepted. Validate in the browser.
-7. **The list has no pagination.**
-
-## 10. TypeScript examples
+## 9. TypeScript
 
 ```ts
 const API = `${import.meta.env.VITE_API_URL}/api/dashboard/carousels`;
 
 export interface CarouselSlide {
-  id: number;
-  heading: string | null;
-  text: string | null;
-  buttonText: string | null;
-  link: string | null;
-  altText: string | null;
-  image: string | null;
-  order: number | null;
+  id: number; heading: string | null; text: string | null; buttonText: string | null;
+  link: string | null; altText: string | null; image: string | null; order: number;
 }
+export interface Carousel { status: true; message: string; settings: { swapInterval: number }; slides: CarouselSlide[] }
+export interface ApiError { status: false; message: string; errors?: Record<string, string[]> }
 
-export interface CarouselResponse {
-  status: boolean;
-  message: string;
-  settings: { swapInterval: number };
-  slides: CarouselSlide[];
-}
-
+/** A slide to save: with `id` = edit that slide, without = new slide. */
 export interface SlideInput {
-  heading?: string; text?: string; buttonText?: string; link?: string; altText?: string;
-  order?: number;      // required to update an existing slide (matched by order)
-  image?: File;        // optional new image
+  id?: number;
+  heading?: string | null; text?: string | null; buttonText?: string | null; link?: string | null; altText?: string | null;
+  order?: number;          // position, 1 = first
+  image?: File;            // new image (jpg/png/gif/webp, max 5 MB)
+  removeImage?: boolean;   // remove the current image
 }
 
-function headers(token: string, storeHash: string): HeadersInit {
-  // No Content-Type: the browser sets it (with the multipart boundary) for FormData.
-  return { Authorization: `Bearer ${token}`, 'X-Store-Hash': storeHash, Accept: 'application/json' };
-}
+const headers = (token: string, storeHash: string): HeadersInit =>
+  ({ Authorization: `Bearer ${token}`, 'X-Store-Hash': storeHash, Accept: 'application/json' });
 
 async function parse<T>(res: Response): Promise<T> {
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok || body.status === false || body.success === false) {
-    // Validation errors arrive as 500 with { status: false, message, error }.
-    throw new Error(body.error ?? body.message ?? `HTTP ${res.status}`);
-  }
+  const body = await res.json();
+  if (!res.ok || body.status === false || body.success === false) throw body as ApiError; // 422: body.errors per field
   return body as T;
 }
 
-function slidesForm(slides: SlideInput[], swapInterval?: number): FormData {
+function toForm(slides: SlideInput[], opts: { swapInterval?: number; removeSlideIds?: number[] } = {}): FormData {
   const form = new FormData();
-  slides.forEach((slide, i) => {
+  slides.forEach((s, i) => {
+    if (s.id !== undefined) form.append(`slides[${i}][id]`, String(s.id));
     (['heading', 'text', 'buttonText', 'link', 'altText'] as const).forEach((key) => {
-      if (slide[key] !== undefined) form.append(`slides[${i}][${key}]`, slide[key] as string);
+      // undefined = unchanged; null or '' = clear
+      if (s[key] !== undefined) form.append(`slides[${i}][${key}]`, s[key] ?? '');
     });
-    if (slide.order !== undefined) form.append(`slides[${i}][order]`, String(slide.order));
-    if (slide.image) form.append(`slides[${i}][image]`, slide.image);
+    if (s.order !== undefined) form.append(`slides[${i}][order]`, String(s.order));
+    if (s.image) form.append(`slides[${i}][image]`, s.image);
+    if (s.removeImage) form.append(`slides[${i}][removeImage]`, '1');
   });
-  if (swapInterval !== undefined) form.append('settings[swapInterval]', String(swapInterval));
+  if (opts.swapInterval !== undefined) form.append('settings[swapInterval]', String(opts.swapInterval));
+  (opts.removeSlideIds ?? []).forEach((id) => form.append('removeSlideIds[]', String(id)));
   return form;
 }
 
 export const carouselApi = {
-  list: (token: string, storeHash: string, swapInterval = 5) =>
-    fetch(`${API}/get-crousel?swapInterval=${swapInterval}`, { headers: headers(token, storeHash) })
-      .then((r) => parse<CarouselResponse>(r)),
-
-  // get-single/{id} currently returns 500 (no show method): read from the list.
-  get: async (token: string, storeHash: string, id: number) =>
-    (await carouselApi.list(token, storeHash)).slides.find((s) => s.id === id) ?? null,
-
-  create: (token: string, storeHash: string, slides: SlideInput[], swapInterval?: number) =>
-    fetch(`${API}/add-crousel`, { method: 'POST', headers: headers(token, storeHash), body: slidesForm(slides, swapInterval) })
-      .then((r) => parse<CarouselResponse>(r)),
-
-  // {id} is required by the route but ignored; slides are matched by `order`.
-  update: (token: string, storeHash: string, anyId: number, slides: SlideInput[], swapInterval?: number) =>
-    fetch(`${API}/update-carousel/${anyId}`, { method: 'POST', headers: headers(token, storeHash), body: slidesForm(slides, swapInterval) })
-      .then((r) => parse<CarouselResponse>(r)),
-
-  remove: (token: string, storeHash: string, ids: number[]) =>
-    fetch(`${API}/delete-carousel/${ids.join(',')}`, { method: 'DELETE', headers: headers(token, storeHash) })
-      .then((r) => parse<{ status: boolean; message: string }>(r)),
+  list: (t: string, h: string) => fetch(`${API}/get-carousel`, { headers: headers(t, h) }).then(parse<Carousel>),
+  get: (t: string, h: string, id: number) =>
+    fetch(`${API}/get-single/${id}`, { headers: headers(t, h) })
+      .then(parse<{ status: true; message: string; settings: { swapInterval: number }; slide: CarouselSlide }>),
+  create: (t: string, h: string, slides: SlideInput[], swapInterval?: number) =>
+    fetch(`${API}/add-carousel`, { method: 'POST', headers: headers(t, h), body: toForm(slides, { swapInterval }) }).then(parse<Carousel>),
+  /** `anchorId`: any existing slide of the carousel (e.g. the one being edited). */
+  update: (t: string, h: string, anchorId: number, slides: SlideInput[], opts: { swapInterval?: number; removeSlideIds?: number[] } = {}) =>
+    fetch(`${API}/update-carousel/${anchorId}`, { method: 'POST', headers: headers(t, h), body: toForm(slides, opts) }).then(parse<Carousel>),
+  remove: (t: string, h: string, ids: number[]) =>
+    fetch(`${API}/delete-carousel/${ids.join(',')}`, { method: 'DELETE', headers: headers(t, h) })
+      .then(parse<{ status: true; message: string }>),
 };
 ```
 
-## 11. Recommended frontend flow
+## 10. Recommended frontend flow
 
-1. **List:** call `get-crousel` on page load. Render `slides` in their returned order, ascending `order`.
-2. **Create:** assign the next unused `order` (the highest `order` + 1), then call `add-crousel` with the slide and its image.
-3. **Edit:** send the edited slide to `update-carousel/{anySlideId}` with its **current, unchanged `order`**. Include `image` only when a new file was chosen.
-   - Clearing a field isn't supported.
-   - To change a slide's position, delete it and create it again with the new `order`.
-4. **Delete:** confirm with the user, then call `delete-carousel/{id}`, or pass several IDs separated by commas.
-5. **After every write:** reload the list with `get-crousel`. Partial saves are possible after an error (§9.3), so the list is the source of truth.
-6. **Display:** use `get-crousel` directly. Do not call `get-single/{id}` (§5).
+1. **Load:** `get-carousel`. Render `slides` as returned, already sorted by `order`, and show `settings.swapInterval`.
+2. **Add slides:**
+   - with no slides yet: use `add-carousel`;
+   - otherwise: use `add-carousel`, or `update-carousel/{anyId}` with entries that have no `id`.
+3. **Edit (one save for the whole form):** call `update-carousel/{anyExistingId}` with:
+   - every edited slide, with its `id` and only the fields that changed (send `""` to clear a field);
+   - new slides, without `id`;
+   - `removeSlideIds[]` for slides the user deleted;
+   - `order` for every slide if the user reordered them (1…n);
+   - `settings[swapInterval]`.
+4. **Delete from the list:** `delete-carousel/{id}`, or `delete-carousel/{id1,id2}`.
+5. **After every write:** replace the local state with the response's `slides` and `settings`. On create and update they're the whole carousel, with the final IDs, positions and image URLs.
+6. **Errors:** on 422, show `errors[field][0]` next to the field: `slides.{i}.{field}`, `settings.swapInterval` or `removeSlideIds.{i}`. A 422 or 500 means nothing was saved.
 
-## 12. Verification
+## 11. Notes and limitations
 
-All five endpoints were checked against `CarouselController`, `CarouselResource`, the `Carousel` model, the `carousels` table columns, the image upload service (`PersistentMedia::store`) and the middleware listed in §2. No Form Request classes are used; validation is inline in the controller. The frontend source isn't in this workspace, so existing frontend usage could not be checked.
+- **Old route spellings:** `get-crousel` and `add-crousel` no longer exist (404). The storefront must call `/api/web/carousels/get-carousel`.
+- **One carousel per store:** there's no carousel ID. `{id}` in `get-single`, `update-carousel` and `delete-carousel` is a **slide** ID.
+- **Pagination:** the list isn't paginated. It returns all of the store's slides.
+- **Image cleanup:** a replaced or removed image is deleted from storage after the change is committed, through the queued media-cleanup job. Every upload gets its own storage key, so a deleted file is never used by another slide.
+- **Order renumbering:** `order` values are renumbered 1…n after every change. Slides saved earlier with duplicate positions get distinct positions on the first change.

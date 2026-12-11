@@ -323,8 +323,12 @@ class TenantRuntimeLifecycleTest extends MysqlIntegrationTestCase
         $this->assertMatchesRegularExpression('#^4/carousel_images/[^/]+\.jpg$#', $firstKey);
         Storage::disk('s3')->assertExists($firstKey);
 
-        $controller->update($this->mediaRequest(['slides' => [['heading' => 'One', 'order' => 1]]],
-            ['slides' => [['image' => UploadedFile::fake()->image('two.jpg')]]]));
+        // The slide is identified by its ID (update-carousel contract).
+        $slideId = (int) DB::table('carousels')->value('id');
+        $updated = $controller->update($this->mediaRequest(['slides' => [['id' => $slideId, 'heading' => 'One']]],
+            ['slides' => [['image' => UploadedFile::fake()->image('two.jpg')]]]), $slideId);
+        $this->assertSame(200, $updated->status(), $updated->getContent());
+        $this->assertSame(1, DB::table('carousels')->count());
         $second = DB::table('carousels')->value('image_url');
         Storage::disk('s3')->assertMissing($firstKey);
         Storage::disk('s3')->assertExists($this->key($second, 'carousel_images'));
