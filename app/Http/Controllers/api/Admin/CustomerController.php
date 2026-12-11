@@ -179,7 +179,8 @@ class CustomerController extends Controller
                 'email'      => 'email',
                 'phone'      => 'phone',
                 'orders'     => 'orders_count',
-                'joinDate'   => 'created_at',
+                // sortBy is lower-cased above: "joinDate" arrives as "joindate".
+                'joindate'   => 'created_at',
                 'join_date'  => 'created_at',
                 'datejoined' => 'created_at',
                 'date'       => 'created_at',

@@ -228,12 +228,14 @@ class OrderController extends Controller
                 });
             }
 
+            // order_number is a text column: compared as a number (as the
+            // sort below does), so 999 is below 1000.
             if ($request->filled('orderIdFrom')) {
-                $query->where('order_number', '>=', (int) $request->input('orderIdFrom'));
+                $query->whereRaw('CAST(orders.order_number AS UNSIGNED) >= ?', [(int) $request->input('orderIdFrom')]);
             }
 
             if ($request->filled('orderIdTo')) {
-                $query->where('order_number', '<=', (int) $request->input('orderIdTo'));
+                $query->whereRaw('CAST(orders.order_number AS UNSIGNED) <= ?', [(int) $request->input('orderIdTo')]);
             }
 
             if ($request->filled('orderTotalFrom')) {
@@ -337,7 +339,8 @@ class OrderController extends Controller
                 'total'        => 'total_amount',
                 'Total'        => 'total_amount',
                 'total_amount' => 'total_amount',
-                'orderTotal'   => 'total_amount',
+                // sortBy is lower-cased below: "orderTotal" arrives as "ordertotal".
+                'ordertotal'   => 'total_amount',
                 'date'         => 'created_at',
                 'Date'         => 'created_at',
                 'created_at'   => 'created_at',
@@ -363,8 +366,8 @@ class OrderController extends Controller
                         ),
                         (
                             SELECT TRIM(CONCAT(COALESCE(first_name, ''), ' ', COALESCE(last_name, '')))
-                            FROM billing_informations
-                            WHERE billing_informations.id = orders.billing_information_id
+                            FROM billing_information
+                            WHERE billing_information.id = orders.billing_information_id
                             LIMIT 1
                         ),
                         ''

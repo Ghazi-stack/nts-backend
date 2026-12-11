@@ -149,8 +149,8 @@ class ShipmentController extends Controller
                 ),
                 (
                     SELECT TRIM(CONCAT(COALESCE(first_name, ''), ' ', COALESCE(last_name, '')))
-                    FROM billing_informations
-                    INNER JOIN orders ON orders.billing_information_id = billing_informations.id
+                    FROM billing_information
+                    INNER JOIN orders ON orders.billing_information_id = billing_information.id
                     WHERE orders.id = shipments.order_id
                     LIMIT 1
                 ),
