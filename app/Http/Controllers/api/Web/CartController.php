@@ -2803,6 +2803,16 @@ class CartController extends Controller
             if ($this->cartShippingRateHasCurrency()) {
                 $shippingData += $currencyFields;
             }
+            // The quote's handling fee (included in total_charge, same
+            // currency) and display setting, split as the rates list splits
+            // them (ShippingRateService::responseRate).
+            if ($this->cartShippingRateHasHandlingFee()) {
+                $split = \App\Services\FedEx\ShippingRateService::responseRate($matchedRate);
+                $shippingData += [
+                    'handling_fee'                 => (float) ($split['handlingFee'] ?? 0),
+                    'show_handling_fee_separately' => (bool) ($split['showHandlingFeeSeparately'] ?? false),
+                ];
+            }
 
             if ($shippingRate) {
                 $shippingRate->update($shippingData);
@@ -3058,6 +3068,10 @@ class CartController extends Controller
             'methodType'  => $shippingRate->method_type,
             'totalCharge' => $shippingRate->total_charge,
         ];
+        // total_charge split into the shipping charge and the zone handling
+        // fee saved with the rate, as the rates list returns them
+        // (shippingCharge + handlingFee = total_charge).
+        $rate += $this->shippingRateSplit($shippingRate);
 
         // This record only restores the shopper's selection in the UI.
         // order-calculate and place-order never read it: they re-quote the
@@ -3074,6 +3088,34 @@ class CartController extends Controller
             'rate'      => $rate,
             'methodId'  => $methodId,
         ];
+    }
+
+    /**
+     * shippingCharge / handlingFee / showHandlingFeeSeparately of a saved
+     * rate, at the decimal places the store configured for the rate's
+     * currency: the charge is the shown total minus the shown fee, so the
+     * parts add up to the shown total. A rate saved without a fee (before it
+     * was recorded, or none applies): fee 0, charge = total, not separate.
+     */
+    private function shippingRateSplit(CartShippingRate $shippingRate): array
+    {
+        $currency = (string) ($shippingRate->currency ?: (app(\App\Services\Shipping\ShippingDisplayCurrency::class)->defaultCurrency((int) $shippingRate->store_id)?->code ?? ''));
+        $decimals = app(\App\Support\OrderMoney::class)->decimals($shippingRate->store_id, $currency);
+        $total = round(max(0.0, (float) $shippingRate->total_charge), $decimals);
+        $fee = round(min(max(0.0, (float) ($shippingRate->handling_fee ?? 0)), (float) $shippingRate->total_charge), $decimals);
+
+        return [
+            'shippingCharge'            => round($total - $fee, $decimals),
+            'handlingFee'               => $fee,
+            'showHandlingFeeSeparately' => $fee > 0 && (bool) $shippingRate->show_handling_fee_separately,
+        ];
+    }
+
+    /** Whether this tenant's cart_shipping_rates has the handling fee columns (migration applied). */
+    private function cartShippingRateHasHandlingFee(): bool
+    {
+        return \Illuminate\Support\Facades\Schema::connection('tenant')
+            ->hasColumns('cart_shipping_rates', ['handling_fee', 'show_handling_fee_separately']);
     }
 
     /** Whether this tenant's cart_shipping_rates has the currency columns (migration applied). */

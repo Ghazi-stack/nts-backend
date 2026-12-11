@@ -5007,9 +5007,11 @@ class OrderController extends Controller
                     ], 422);
                 }
 
-                // Paid outside the store (bank deposit, check, cash on
-                // delivery, ...): a placed offline order awaits fulfillment.
-                $localOrderStatus = 'Awaiting Fulfillment';
+                // Order status rule: only manual_payment (dashboard) creates an
+                // order awaiting fulfillment; every other method, offline ones
+                // included (bank deposit, check, cash on delivery, ...), creates
+                // it awaiting payment.
+                $localOrderStatus = 'Awaiting Payment';
             } else {
             $stripeSettings = app(\App\Services\StripePaymentSettingsResolver::class)
                 ->resolve((int) $storeId, $currencyCode);
@@ -5093,9 +5095,12 @@ class OrderController extends Controller
                 ? 'completed'
                 : 'authorized';
 
-            $localOrderStatus = $captureMethod === 'automatic'
-                ? 'Awaiting Fulfillment'
-                : 'Awaiting Payment';
+            // Order status rule: only manual_payment creates an order awaiting
+            // fulfillment; Stripe orders are created awaiting payment, whatever
+            // the capture method (the payment record keeps completed /
+            // authorized, and the existing payment and webhook flows still
+            // move the order on).
+            $localOrderStatus = 'Awaiting Payment';
 
             $stripeMethodTypes = ['card'];
             if ($stripeSettings['active']) {
@@ -10633,9 +10638,9 @@ class OrderController extends Controller
                     return $paymentChoice;
                 }
             }
-            $isManualPayment = ($paymentChoice['kind'] ?? null) === 'manual';
-            // Offline methods (bank deposit, check, cash on delivery, ...):
-            // placed orders await fulfillment, as manual payments do.
+            // The resolved payment method code (never its label): only
+            // manual_payment creates an order awaiting fulfillment.
+            $isManualPayment = ($paymentChoice['code'] ?? null) === self::DASHBOARD_MANUAL_PAYMENT;
             $isOfflinePayment = ($paymentChoice['kind'] ?? null) === 'offline';
             // paymentMethod.emailInvoice (the payment step), else the
             // top-level emailInvoice, else on.
@@ -11077,9 +11082,9 @@ class OrderController extends Controller
                 // NULL until OrderNumberGenerator assigns it; an empty string
                 // collides with orders_store_order_number_unique.
                 'order_number'                 => null,
-                // Manual payment is taken by staff: the order is paid. Offline
-                // methods are paid outside the store: ready for fulfillment.
-                'status'                       => (($isManualPayment || $isOfflinePayment) && !$isDraft) ? 'Awaiting Fulfillment' : 'Awaiting Payment',
+                // Only manual_payment (taken by staff: paid) awaits fulfillment;
+                // every other method, offline ones included, awaits payment.
+                'status'                       => ($isManualPayment && !$isDraft) ? 'Awaiting Fulfillment' : 'Awaiting Payment',
                 'is_draft'                     => $isDraft,
                 'isdrafturl'                   => null,
                 'device_type'                  => $validated['deviceType'] ?? 'desktop',
@@ -13932,9 +13937,9 @@ class OrderController extends Controller
                     return $paymentChoice;
                 }
             }
-            $isManualPayment = ($paymentChoice['kind'] ?? null) === 'manual';
-            // Offline methods (bank deposit, check, cash on delivery, ...):
-            // placed orders await fulfillment, as manual payments do.
+            // The resolved payment method code (never its label): only
+            // manual_payment creates an order awaiting fulfillment.
+            $isManualPayment = ($paymentChoice['code'] ?? null) === self::DASHBOARD_MANUAL_PAYMENT;
             $isOfflinePayment = ($paymentChoice['kind'] ?? null) === 'offline';
             // paymentMethod.emailInvoice (the payment step), else the
             // top-level emailInvoice, else on.
@@ -14464,9 +14469,9 @@ class OrderController extends Controller
                     'customer_id'                  => $customer->id,
                     'user_id'                      => $storeUser->id,
                     'billing_information_id'       => $billing->id,
-                    // Manual payment is taken by staff: the order is paid.
-                    // Offline methods are paid outside the store: ready for fulfillment.
-                    'status'                       => $isDraft ? 'Incomplete' : (($isManualPayment || $isOfflinePayment) ? 'Awaiting Fulfillment' : 'Awaiting Payment'),
+                    // Only manual_payment (taken by staff: paid) awaits
+                    // fulfillment; every other method awaits payment.
+                    'status'                       => $isDraft ? 'Incomplete' : ($isManualPayment ? 'Awaiting Fulfillment' : 'Awaiting Payment'),
                     'is_draft'                     => $isDraft,
                     'isdrafturl'                   => null,
                     'device_type'                  => $validated['deviceType'] ?? null,

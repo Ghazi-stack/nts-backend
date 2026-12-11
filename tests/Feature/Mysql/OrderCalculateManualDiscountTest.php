@@ -1075,8 +1075,8 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
             $row = DB::table('orders')->where('is_draft', 0)->orderByDesc('id')->first();
             $this->assertEquals(12.50, (float) $row->total_amount, $endpoint);
             $this->assertEquals(12.50, (float) $row->shipping_cost, $endpoint);
-            // Offline methods (bank deposit, cash on delivery) await fulfillment.
-            $this->assertSame('Awaiting Fulfillment', $row->status, $endpoint);
+            // Offline methods (bank deposit, cash on delivery) await payment: only manual_payment awaits fulfillment.
+            $this->assertSame('Awaiting Payment', $row->status, $endpoint);
         }
     }
 

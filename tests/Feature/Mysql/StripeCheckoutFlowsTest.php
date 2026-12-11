@@ -907,7 +907,8 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame(['card'], $intent['params']['payment_method_types']);
         $this->assertArrayNotHasKey('setup_future_usage', $intent['params']);
         $this->assertSame('completed', DB::table('payments')->value('payment_status'));
-        $this->assertSame('Awaiting Fulfillment', DB::table('orders')->value('status'));
+        // Only manual_payment creates an order awaiting fulfillment; Stripe orders start awaiting payment.
+        $this->assertSame('Awaiting Payment', DB::table('orders')->value('status'));
         // A per-attempt customer is not a saved-cards customer.
         $this->assertSame(0, DB::table('stripe_customers')->count());
 
@@ -2319,7 +2320,8 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             $payment->stripe_session_id, $payment->stripe_checkout_session_id, $payment->payment_status,
             $payment->stripe_account_id, $payment->stripe_currency, $payment->presentment_currency, (int) $payment->presentment_amount,
         ]);
-        $this->assertSame('Awaiting Fulfillment', DB::table('orders')->value('status'));
+        // Only manual_payment creates an order awaiting fulfillment; Stripe orders start awaiting payment.
+        $this->assertSame('Awaiting Payment', DB::table('orders')->value('status'));
         $this->assertSame(9, (int) DB::table('products')->value('current_stock'));
         $sessionOrder = DB::table('orders')->first();
         $this->assertSame('1 Test Street', json_decode((string) $sessionOrder->billing_address, true)['addressLine1']);
@@ -3322,8 +3324,8 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertNotNull($order, 'The offline order was not saved.');
         $this->assertSame('1001', (string) $order->order_number);
         $this->assertSame('guest-session-from-test', $order->session_id);
-        // A placed offline order awaits fulfillment (paid outside the store).
-        $this->assertSame('Awaiting Fulfillment', $order->status);
+        // Only manual_payment creates an order awaiting fulfillment: offline orders await payment.
+        $this->assertSame('Awaiting Payment', $order->status);
         $this->assertSame(0, (int) $order->is_draft);
         $billingAddress = json_decode((string) $order->billing_address, true);
         $this->assertSame('Ada Lovelace', $billingAddress['name']);

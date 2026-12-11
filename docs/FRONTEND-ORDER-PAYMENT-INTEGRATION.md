@@ -233,7 +233,7 @@ sequenceDiagram
 ```
 - If the cart or total changed between the two calls, the resubmission fails with 422 `This payment does not match the current checkout. Start the payment again.`
 - `Payment verification failed.` (422, with `payment_status`/`expected_status`) means Stripe ended in an unexpected state. The server has already released the intent. Start a fresh attempt.
-- Capture: with `transactionType = authorize_capture` the payment is captured immediately (`payment_status: succeeded`, order `Awaiting Fulfillment`). With `authorize_only` it is only authorized (`requires_capture`, order `Awaiting Payment`) and the merchant captures it later in the dashboard. The frontend does nothing differently, but it should not tell the shopper "paid" from the order `status` alone.
+- Capture: with `transactionType = authorize_capture` the payment is captured immediately (`payment_status: succeeded`); with `authorize_only` it is only authorized (`requires_capture`) and the merchant captures it later in the dashboard. Either way the order is created `Awaiting Payment` (only the dashboard's `manual_payment` creates an order `Awaiting Fulfillment`); the `payment_intent.succeeded` webhook and the dashboard capture move it on. The frontend does nothing differently, but it should not tell the shopper "paid" from the order `status` alone.
 
 ### D. Stripe Checkout Session (Checkout Elements, `ui_mode: custom` / `elements`)
 
@@ -292,11 +292,11 @@ sequenceDiagram
   B->>API: POST /orders/order-calculate
   API-->>B: data.amount
   B->>API: POST /orders/place-order (Idempotency-Key) {paymentMethodCode:"cash_on_delivery", paymentMethod:"Cash on delivery", amount, ...} (no paymentMethodId)
-  API-->>B: 200 {status:true, order_number, payment_intent_id:null, data:[{status:"Awaiting Fulfillment"}]}
+  API-->>B: 200 {status:true, order_number, payment_intent_id:null, data:[{status:"Awaiting Payment"}]}
   B->>B: show paymentInstructions + order_number
 ```
 - Stripe is never called, and offline checkout works even with no Stripe configuration.
-- The placed order's status is `Awaiting Fulfillment` (before: `Awaiting Payment`). Its `billingInformation.paymentMethod` is the store's configured name of the method (`store_payment_methods.display_name`, else the catalog name), not the code. Orders saved earlier with a code (`bank_deposit`, `check`, ...) are also returned with the name.
+- The placed order's status is `Awaiting Payment` (only the dashboard's `manual_payment` creates an order `Awaiting Fulfillment`). Its `billingInformation.paymentMethod` is the store's configured name of the method (`store_payment_methods.display_name`, else the catalog name), not the code. Orders saved earlier with a code (`bank_deposit`, `check`, ...) are also returned with the name.
 - The method must be offered for the **charge** currency, otherwise 422 `The selected payment method is not available for this store or currency.`
 - Idempotent: send an `Idempotency-Key` and reuse it on retries (§2.7).
 
@@ -551,7 +551,7 @@ flowchart TD
   P --> V{re-price<br/>|server−amount| ≤ 1?}
   V -- no --> E422[422 Amount mismatch]
   V -- yes --> PAY{payment}
-  PAY -- offline --> O1[order: Awaiting Fulfillment]
+  PAY -- offline --> O1[order: Awaiting Payment]
   PAY -- Stripe PI --> S1[PaymentIntent server total] --> R{status}
   R -- requires_action --> TDS[200 requires_action<br/>nothing saved]
   R -- succeeded / requires_capture --> O2[orders, items, stock, payments,<br/>timeline, order_calculations]
@@ -2307,7 +2307,7 @@ A placed (non-draft) order is priced exactly as `POST /api/dashboard/orders/orde
 | `paymentMethod.method` | Accepted when | Order status | Payment record |
 |---|---|---|---|
 | `stripe`, `credit_card`, `card`, `credit card`, `Credit Card (Via Stripe)` | Stripe is not switched off for the currency (as place-order: 422 `Stripe is not enabled for this currency.`) | `Awaiting Payment` (authorized, captured later), unchanged | Stripe PaymentIntent `authorized`, unchanged. 3D Secure: `status: "requires_action"`, resubmit with `paymentIntentId` (unchanged) |
-| An offline method: `bank_deposit`, `cash_on_delivery`, `check`, `money_order`, `pay_in_store`, or its display name (`Cash on delivery`, the store's own label) | The store offers it for the currency (enabled, configured, currency accepted; as the storefront payment list). Otherwise 422 `The selected payment method is not available for this store or currency.` | **`Awaiting Fulfillment`** (before: `Awaiting Payment`). `billingInformation.paymentMethod` is the store's configured name of the method (e.g. `Bank deposit` or the merchant's own label), not the code | none, unchanged (recorded when the merchant receives the money) |
+| An offline method: `bank_deposit`, `cash_on_delivery`, `check`, `money_order`, `pay_in_store`, or its display name (`Cash on delivery`, the store's own label) | The store offers it for the currency (enabled, configured, currency accepted; as the storefront payment list). Otherwise 422 `The selected payment method is not available for this store or currency.` | `Awaiting Payment` (only `manual_payment` creates an order `Awaiting Fulfillment`). `billingInformation.paymentMethod` is the store's configured name of the method (e.g. `Bank deposit` or the merchant's own label), not the code | none, unchanged (recorded when the merchant receives the money) |
 | `manual_payment` (new) | Always (staff records the payment) | **`Awaiting Fulfillment`** | `payment_status: "completed"`, no PaymentIntent, `paymentMethod: "manual_payment"`, `description` |
 | anything else (`paypal`, `apple_pay`, `google_pay`, unknown names) | Never: 422 `The selected payment method is not available for dashboard orders.` | | |
 
@@ -2579,11 +2579,11 @@ Alias summary: `methodId`→`method_id`, `serviceType`→`service_type`, `destin
 3. The offline method is detected from `paymentMethodCode`.
 4. Validation.
 5. Store check, then the currency is resolved. A display-only currency is switched to the **charge currency** (the store default). Then the store's exchange rate is read.
-6. **Offline:** the method must be offered by the store for the charge currency. It must be enabled and configured under the same rules as the storefront payment list, and for a non-default transactional currency it must be configured specifically for that currency. Otherwise 422. The order status becomes `Awaiting Fulfillment`, and the method's configured name is saved as the payment method.
+6. **Offline:** the method must be offered by the store for the charge currency. It must be enabled and configured under the same rules as the storefront payment list, and for a non-default transactional currency it must be configured specifically for that currency. Otherwise 422. The order status becomes `Awaiting Payment`, and the method's configured name is saved as the payment method.
    **Stripe:**
    - Stripe settings for the currency are resolved and the Stripe account context (platform or connected account) is resolved.
    - The PaymentMethod `paymentMethodId` is looked up **on that account**.
-   - The capture method is set. If the store's transaction type is `authorize_capture`, it is `automatic`: order status `Awaiting Fulfillment`, payment `completed`, Stripe status expected `succeeded`. Otherwise it is `manual`: order status `Awaiting Payment`, payment `authorized`, Stripe status expected `requires_capture`.
+   - The capture method is set. If the store's transaction type is `authorize_capture`, it is `automatic`: payment `completed`, Stripe status expected `succeeded`. Otherwise it is `manual`: payment `authorized`, Stripe status expected `requires_capture`. The order status is `Awaiting Payment` in both cases (only `manual_payment` creates an order `Awaiting Fulfillment`).
    - The allowed method types are `card` (if card / Apple Pay / Google Pay is on) and `link` (if Link is effectively on).
    - Saved-card checks run, then 3D Secure resubmission ownership checks, then the Stripe Customer is resolved. All of this happens **before** any DB write.
 7. **Draft context** (signed-in only): the shopper's current merchant quote is loaded, if any (see "Draft orders / quotes").
@@ -2733,7 +2733,7 @@ Notes on the shape:
 - Top-level keys are **snake_case** (`payment_intent_id`, `payment_status`, `capture_method`, `risk_score`, `risk_level`, `order_number`). The `data[]` entries are camelCase `OrderResource`.
 - `order_number` is a **string** (e.g. `"1001"`, possibly zero-padded). It is the order number of the first order. `data[].id` is the public id, which equals `orderNumber` for placed orders.
 - `data` is **always an array**. It has one element for single-address orders and one per destination for multi-address orders.
-- Offline orders: `payment_intent_id`, `payment_status`, `capture_method`, `risk_score`, `risk_level` are all `null`. `data[].status` is `"Awaiting Fulfillment"`. No `payments` row is written.
+- Offline orders: `payment_intent_id`, `payment_status`, `capture_method`, `risk_score`, `risk_level` are all `null`. `data[].status` is `"Awaiting Payment"`. No `payments` row is written.
 - Stripe: `payment_status` is the PaymentIntent status (`succeeded` for automatic capture, `requires_capture` for manual). `risk_level` is Stripe's outcome value, or `null` when there is no charge outcome (the stored payment row defaults to `normal`).
 - `billingAddress` comes from Stripe's card billing details when present (the `name` is filled, `firstName`/`lastName` are null), otherwise from the billing information.
 - In `products[]` the key `price` is the **order item price** (the later key overrides the catalog `price` in the resource). For a merchant draft it can be the draft's line price.
@@ -3080,7 +3080,7 @@ The same description and receipt update is applied to the Checkout Session's Pay
 
 | Store setting `transactionType` | `capture_method` | Stripe status required | `payments.payment_status` | Order `status` |
 |---|---|---|---|---|
-| `authorize_capture` (settings active) | `automatic` | `succeeded` | `completed` | `Awaiting Fulfillment` |
+| `authorize_capture` (settings active) | `automatic` | `succeeded` | `completed` | `Awaiting Payment` (at creation) |
 | `authorize_only`, or settings inactive or never saved | `manual` | `requires_capture` | `authorized` | `Awaiting Payment` |
 
 Any other final status gets 422 *"Payment verification failed."* with `payment_status` and `expected_status`, and the hold is released. Funds of an `authorized` payment are taken later through the dashboard capture (`POST /api/dashboard/stripe/capture`, not a storefront call). For path B the capture method is the one stored with the session when it was created.
@@ -3224,7 +3224,7 @@ Any other final status gets 422 *"Payment verification failed."* with `payment_s
   "data": [ { "...": "OrderResource" } ]
 }
 ```
-  `payment_status` is `null` and `risk_score`/`risk_level` are absent in the "already placed" shape. The resulting payment is `completed` + order `Awaiting Fulfillment` (automatic capture), or `authorized` + `Awaiting Payment` (manual).
+  `payment_status` is `null` and `risk_score`/`risk_level` are absent in the "already placed" shape. The resulting payment is `completed` (automatic capture) or `authorized` (manual); the order is created `Awaiting Payment` either way.
 - **Errors:**
 
 | Status | Message / body | When |
