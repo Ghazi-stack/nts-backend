@@ -46,6 +46,19 @@ class ShippingMethod extends Model
         'handling_fee_amount' => \App\Casts\MoneyDecimal::class,
     ];
 
+    protected static function booted(): void
+    {
+        // An administrator enabling or disabling a FedEx method while the
+        // store's FedEx account is disconnected: the choice stands and is not
+        // overridden by the reconnect (FedexAccountService). The global
+        // disconnect / reconnect update rows in bulk and never come here.
+        static::updated(function (ShippingMethod $method) {
+            if ($method->method_type === 'fedex_realtime' && $method->wasChanged('is_active')) {
+                app(\App\Services\FedEx\FedexAccountService::class)->forgetSnapshotMethod($method);
+            }
+        });
+    }
+
     public function shippingZone()
     {
         return $this->belongsTo(ShippingZone::class);

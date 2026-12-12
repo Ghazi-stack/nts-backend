@@ -925,6 +925,12 @@ Route::prefix('dashboard')->middleware([
             Route::post('/duplicate-method/{id}', 'duplicate');
         });
 
+        // Store-wide shipping settings (Out of Delivery Zone message)
+        Route::prefix('shipping-settings')->middleware('staff.settings.log:Shipping settings')->controller(\App\Http\Controllers\api\FedEx\ShippingSettingsController::class)->group(function () {
+            Route::get('/get-out-of-delivery-zone-message', 'showOutOfDeliveryZoneMessage');
+            Route::put('/update-out-of-delivery-zone-message', 'updateOutOfDeliveryZoneMessage');
+        });
+
         // FedEx Configuration
         Route::prefix('fedex-config')->middleware('staff.settings.log:FedEx shipping')->controller(FedexConfigurationController::class)->group(function () {
             Route::get('/get-config/{methodId}', 'show');
@@ -935,6 +941,10 @@ Route::prefix('dashboard')->middleware([
             Route::post('/get-quote/{methodId}', 'getQuote');
             Route::get('/get-quote-logs/{methodId}', 'quoteLogs');
             Route::get('/get-services', 'availableServices');
+            // The store's one FedEx account (shared by every zone).
+            Route::get('/get-account', 'showAccount');
+            Route::post('/connect-account', 'connectAccount');
+            Route::post('/disconnect-account', 'disconnectAccount');
         });
     });
 

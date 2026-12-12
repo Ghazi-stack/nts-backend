@@ -8,6 +8,7 @@ use App\Models\User;
 use App\Models\Customer;
 use Illuminate\Http\Request;
 use App\Mail\UserRegistrationMail;
+use App\Services\OwnerRegistrationAttempts;
 use Illuminate\Support\Facades\DB;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\UserResource;
@@ -540,6 +541,9 @@ class AuthController extends Controller
     public function registerOwner(Request $request)
     {
         $central = DB::connection('central');
+        // Owner registration attempt claimed by this request (idempotency key).
+        $attempt = null;
+        $attempts = app(OwnerRegistrationAttempts::class);
 
         try {
             $userRole = (int) $request->input('userRole');
@@ -825,6 +829,48 @@ class AuthController extends Controller
             |--------------------------------------------------------------------------
             */
 
+            // A double-submitted registration (same idempotency key) never
+            // creates a second store: only the request that claims the key
+            // runs it. Without a key, registration works as before.
+            $idempotencyKey = $this->ownerRegistrationIdempotencyKey($request);
+
+            if ($idempotencyKey !== null && !$attempts->available()) {
+                // Central migration not run yet: register as before.
+                Log::warning('Owner registration idempotency key ignored: the owner_registration_attempts table is missing.');
+                $idempotencyKey = null;
+            }
+
+            if ($idempotencyKey !== null) {
+                if (!preg_match(OwnerRegistrationAttempts::KEY_PATTERN, $idempotencyKey)) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'Validation errors',
+                        'errors'  => ['idempotencyKey' => ['The idempotency key must be 8 to 100 letters, digits or . _ : - characters.']],
+                    ], 422);
+                }
+
+                $claim = $attempts->claim($idempotencyKey, OwnerRegistrationAttempts::fingerprint($request->all()));
+
+                switch ($claim['state']) {
+                    case 'mismatch':
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'This idempotency key was already used for a different registration.',
+                        ], 422);
+
+                    case 'processing':
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'This registration is still being processed. Retry shortly with the same idempotency key.',
+                        ], 409)->header('Retry-After', '5');
+
+                    case 'completed':
+                        return $this->replayOwnerRegistration($request, $claim['attempt']);
+                }
+
+                $attempt = $claim['attempt'];
+            }
+
             $central->beginTransaction();
 
             $existingUser = CentralUser::on('central')
@@ -835,19 +881,19 @@ class AuthController extends Controller
                 if ((int) $existingUser->userRole !== 1) {
                     $central->rollBack();
 
-                    return response()->json([
+                    return $attempts->finish($attempt, response()->json([
                         'status'  => false,
                         'message' => 'This email is already registered with another role.',
-                    ], 422);
+                    ], 422));
                 }
 
                 if (!Hash::check($request->password, $existingUser->password)) {
                     $central->rollBack();
 
-                    return response()->json([
+                    return $attempts->finish($attempt, response()->json([
                         'status'  => false,
                         'message' => 'Invalid password. For additional stores use the original registration password.',
-                    ], 401);
+                    ], 401));
                 }
 
                 $user = $existingUser;
@@ -890,10 +936,10 @@ class AuthController extends Controller
             if (!$registryStoreId || !$legacyStoreId) {
                 $central->rollBack();
 
-                return response()->json([
+                return $attempts->finish($attempt, response()->json([
                     'status'  => false,
                     'message' => 'The store does not have a valid legacy_store_id.',
-                ], 422);
+                ], 422));
             }
 
             // Associate the owner with the central registry store.
@@ -965,9 +1011,14 @@ class AuthController extends Controller
 
                 $adminEmail = config('mail.admin_notification_address');
 
-                if ($adminEmail) Mail::to($adminEmail)->send(
-                    new UserRegistrationMail($user, $store->id)
-                );
+                // The admin copy goes only to a different address: when the
+                // owner registers with the admin address it would be a second
+                // identical "Thanks for registering" email to the same inbox.
+                if ($adminEmail && strcasecmp(trim((string) $adminEmail), trim((string) $user->email)) !== 0) {
+                    Mail::to($adminEmail)->send(
+                        new UserRegistrationMail($user, $store->id)
+                    );
+                }
             } catch (\Throwable $mailError) {
                 Log::error('REGISTRATION EMAIL FAILED', [
                     'error'      => $mailError->getMessage(),
@@ -978,7 +1029,7 @@ class AuthController extends Controller
             $token = $user->createToken('auth_token', ['*'], now()->addDay())->plainTextToken; // bounded like a login token
             $expireAt = Carbon::now()->addDays(1)->format('Y-m-d H:i:s');
 
-            return response()->json([
+            return $attempts->finish($attempt, response()->json([
                 'status'              => true,
                 'message'             => $existingUser
                     ? 'New store created successfully for existing owner'
@@ -991,7 +1042,7 @@ class AuthController extends Controller
                 'isOwner'             => true,
                 'store_hash'          => $registryStore->store_hash,
                 'provisioning_status' => $registryStore->provisioning_status,
-            ], 201);
+            ], 201), (int) $user->id, $legacyStoreId);
         } catch (\Throwable $e) {
             if ($central->transactionLevel() > 0) {
                 $central->rollBack();
@@ -1000,7 +1051,7 @@ class AuthController extends Controller
             // A concurrent duplicate (email / phone / membership) that passed
             // validation: a controlled conflict, not a 500 with SQL details.
             if ($duplicate = $this->duplicateRegistrationResponse($e)) {
-                return $duplicate;
+                return $attempts->finish($attempt, $duplicate);
             }
 
             Log::error('Owner/staff registration failed', [
@@ -1009,11 +1060,56 @@ class AuthController extends Controller
             ]);
             report($e);
 
-            return response()->json([
+            return $attempts->finish($attempt, response()->json([
                 'status'  => false,
                 'message' => 'Something went wrong during registration.',
-            ], 500);
+            ], 500));
         }
+    }
+
+    /** Idempotency key of an owner registration: header first, then body. */
+    private function ownerRegistrationIdempotencyKey(Request $request): ?string
+    {
+        $key = $request->header('Idempotency-Key') ?? $request->input('idempotencyKey');
+
+        if (!is_string($key) || trim($key) === '') {
+            return null;
+        }
+
+        return trim($key);
+    }
+
+    /**
+     * The saved result of a completed owner registration, for a repeat of
+     * the same attempt: nothing is created or sent again. The login token is
+     * never saved; a new one is issued once the password is checked again.
+     */
+    private function replayOwnerRegistration(Request $request, object $attempt)
+    {
+        $user = $attempt->user_id ? CentralUser::on('central')->find($attempt->user_id) : null;
+
+        if (!$user || !Hash::check((string) $request->input('password'), $user->password)) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Invalid password. For additional stores use the original registration password.',
+            ], 401);
+        }
+
+        $saved = app(OwnerRegistrationAttempts::class)->savedResponse($attempt);
+        $token = $user->createToken('auth_token', ['*'], now()->addDay())->plainTextToken;
+
+        // Same keys and order as the original response.
+        $body = [];
+        foreach ($saved as $key => $value) {
+            $body[$key] = $value;
+            if ($key === 'message') {
+                $body['token'] = $token;
+                $body['expireAt'] = Carbon::now()->addDays(1)->format('Y-m-d H:i:s');
+            }
+        }
+
+        return response()->json($body, (int) ($attempt->response_status ?: 201))
+            ->header('Idempotent-Replayed', 'true');
     }
 
 

@@ -1382,16 +1382,35 @@ class CheckoutShippingController extends Controller
             |
             */
             if (is_array($rates) && ($rates['success'] ?? true) === false) {
-                return response()->json([
+                $errorCode = $rates['code'] ?? 'NO_ELIGIBLE_RATES';
+
+                // Out of delivery zone: no zone covers the address, or only
+                // Rest of the World does and it has no method / rate for this
+                // order. The store's saved message is returned (additive keys;
+                // the error code is unchanged).
+                $outOfDeliveryZone = $errorCode === 'NO_SHIPPING_ZONE'
+                    || (in_array($errorCode, ['SHIPPING_NOT_AVAILABLE', 'NO_ELIGIBLE_RATES'], true)
+                        && ($rates['zone']['type'] ?? null) === \App\Models\ShippingZone::MATCH_REST_OF_WORLD);
+                $outOfDeliveryZoneMessage = $outOfDeliveryZone
+                    ? \App\Models\ShippingSetting::outOfDeliveryZoneMessage((int) $storeId)
+                    : null;
+
+                $body = [
                     'status'    => false,
-                    'message'   => $rates['error'] ?? 'No shipping methods are available for this address.',
-                    'errorCode' => $rates['code'] ?? 'NO_ELIGIBLE_RATES',
+                    'message'   => $outOfDeliveryZoneMessage ?? $rates['error'] ?? 'No shipping methods are available for this address.',
+                    'errorCode' => $errorCode,
                     'data'      => [
                         'rates' => $this->legacyRatesResponse($rates),
 
                         'package' => self::packageResponse($packageInfo),
                     ],
-                ], 422);
+                ];
+                if ($outOfDeliveryZone) {
+                    $body['outOfDeliveryZone'] = true;
+                    $body['outOfDeliveryZoneMessage'] = $outOfDeliveryZoneMessage;
+                }
+
+                return response()->json($body, 422);
             }
 
             /*

@@ -16,6 +16,15 @@ Public/customer storefront routes mostly use `web` as a route prefix and require
 
 `POST /api/dashboard/user/register` calls owner/staff registration. Owner path validates fields and role, creates/reuses central owner identity, creates central store registry row, generates a hash, and runs tenant provisioning synchronously. The provisioner claims the registry row as provisioning, creates a per-store database and limited database account, installs tenant schema, seeds roles/payment/email/shipping defaults, imports eligible legacy records, then activates the central store. Owner membership and permissions are added centrally. Staff path targets an active store, creates/reuses a central identity, adds central membership and selected permissions, and sends access setup mail. Tenant creation is not performed for staff.
 
+Owner registration (`userRole: 1`) accepts an optional idempotency key: the `Idempotency-Key` header (or `idempotencyKey` in the body), 8–100 characters of letters, digits and `. _ : -`. The frontend generates one key (for example a UUID) per registration attempt, keeps it for retries of that attempt (double-click, timeout, network retry) and generates a new key for a new attempt, such as another store. With a key:
+
+- The first request runs the registration. A repeat of a finished registration returns the original `201` response (same store, `store_hash`, user, permissions) with a new `token`, and the header `Idempotent-Replayed: true`. The `password` must match; nothing is created or emailed again.
+- A repeat while the first request is still running returns `409` with `Retry-After: 5`. Retry with the same key.
+- A key used for different details (email, store name, `base_url`) returns `422`.
+- After a failed registration (any non-2xx response), the same key may be retried and registers normally.
+
+Without a key, registration works as before: every request is a new registration, so a double submit can create two stores. Attempts are stored in the central `owner_registration_attempts` table (migration `2026_12_12_000001`), without tokens.
+
 ## Customer and cart flow
 
 Customer registration/login/reset and storefront customer endpoints resolve a store and use tenant data. Cart endpoints support guest context, SKU/item add, update/delete, shipping-rate selection, and authenticated guest-cart transfer. `CartContextService` is the common identity/context utility. Checkout form data is persisted per tenant and expired rows are cleaned hourly. Storefront API exposes `/web/orders/order-calculate` and `/web/orders/place-order`; authenticated routes expose customer order history, invoices, return requests, saved addresses, and messages.

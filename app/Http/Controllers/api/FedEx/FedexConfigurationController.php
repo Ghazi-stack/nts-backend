@@ -8,6 +8,8 @@ use App\Models\FedexConfiguration;
 use App\Models\StoreShippingAddress;
 use App\Services\FedEx\FedExRateService;
 use App\Services\FedEx\FedExAuthService;
+use App\Services\FedEx\FedexAccountService;
+use App\Models\FedexAccount;
 use App\Support\ApiCase;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
@@ -87,7 +89,8 @@ class FedexConfigurationController extends Controller
             'message' => 'No FedEx configuration found.',
             // Saving this method without credentials uses the store's
             // connected FedEx account (no separate registration per zone).
-            'connectedAccountAvailable' => $this->connectedAccount($method) !== null,
+            'connectedAccountAvailable' => (bool) $this->accounts()->forStore((int) $method->store_id)?->is_connected
+                || $this->connectedAccount($method) !== null,
         ]);
 
         return response()->json([
@@ -131,11 +134,27 @@ class FedexConfigurationController extends Controller
             'handlingFeeAmountType' => 'handling_fee_amount_type',
         ]);
 
-        // A zone's first FedEx configuration saved without credentials uses
-        // the FedEx account already connected for this store: one
-        // registration serves every zone. Each zone keeps its own services,
-        // packaging, rate type, drop-off and destination type.
-        if (!$method->fedexConfiguration && !array_intersect_key($configFields, array_flip(self::ACCOUNT_COLUMNS))) {
+        // One FedEx account per store: credentials sent with any zone's
+        // configuration are the store's global account; the zone saves only
+        // its own settings. Connection state is unchanged by a save (a
+        // reconnect is verified by test-connection).
+        $credentialFields = array_intersect_key($configFields, array_flip(self::ACCOUNT_COLUMNS));
+        $accounts = $this->accounts();
+        $storeId = (int) $method->store_id;
+        $useGlobalAccount = $accounts->available()
+            && ($credentialFields !== [] || $accounts->forStore($storeId) !== null);
+
+        if ($useGlobalAccount) {
+            if ($credentialFields !== []) {
+                $accounts->saveCredentials($storeId, $credentialFields);
+            }
+            $configFields = array_diff_key($configFields, $credentialFields);
+        }
+
+        // Tenants not migrated yet (no fedex_accounts table): a zone's first FedEx configuration saved without
+        // credentials uses the FedEx account already connected for this
+        // store, as before.
+        if (!$useGlobalAccount && !$method->fedexConfiguration && !$credentialFields) {
             $account = $this->connectedAccount($method);
             if ($account) {
                 foreach (self::ACCOUNT_COLUMNS as $column) {
@@ -196,6 +215,15 @@ class FedexConfigurationController extends Controller
         [$method, $error] = $this->resolveMethod($methodId);
         if ($error) return $error;
 
+        // The store's global account: verified once for every zone; a
+        // successful reconnect restores the zones enabled before the last
+        // disconnect (FedexAccountService).
+        if ($this->accounts()->forStore((int) $method->store_id)) {
+            $result = $this->accounts()->verifyAndConnect((int) $method->store_id);
+
+            return response()->json(['success' => $result['success'], 'message' => $result['message']]);
+        }
+
         $config = $method->fedexConfiguration;
         if (!$config) return response()->json(['success' => false, 'message' => 'No FedEx configuration found.'], 400);
 
@@ -209,6 +237,14 @@ class FedexConfigurationController extends Controller
     {
         [$method, $error] = $this->resolveMethod($methodId);
         if ($error) return $error;
+
+        // The store's global account: disconnecting it disables FedEx in
+        // every zone (their enabled state is kept for the reconnect).
+        if ($this->accounts()->forStore((int) $method->store_id)) {
+            $result = $this->accounts()->disconnect((int) $method->store_id);
+
+            return response()->json(['success' => $result['success'], 'message' => $result['message']]);
+        }
 
         $config = $method->fedexConfiguration;
         if ($config) {
@@ -277,6 +313,97 @@ class FedexConfigurationController extends Controller
 
         // FedExRateService keeps its snake_case shipment keys; only the response is converted.
         return response()->json(ApiCase::toCamel($this->rateService->getRates($config, $shipmentData)));
+    }
+
+    // ------------------------------------------------ store FedEx account
+
+    /** GET fedex-config/get-account: the store's global FedEx account (no secrets). */
+    public function showAccount(): JsonResponse
+    {
+        $storeId = current_store_id();
+        if (!$storeId) {
+            return response()->json(['status' => false, 'message' => 'Store not selected or token invalid.'], 400);
+        }
+
+        return response()->json(['success' => true, 'data' => $this->accountData($this->accounts()->forStore((int) $storeId))]);
+    }
+
+    /**
+     * POST fedex-config/connect-account: saves the credentials sent (optional)
+     * and verifies the account with FedEx. Connect and reconnect.
+     */
+    public function connectAccount(Request $request): JsonResponse
+    {
+        $storeId = current_store_id();
+        if (!$storeId) {
+            return response()->json(['status' => false, 'message' => 'Store not selected or token invalid.'], 400);
+        }
+        if (!$this->accounts()->available()) {
+            return response()->json(['success' => false, 'message' => 'The store FedEx account is not available yet.'], 409);
+        }
+
+        $validated = validator(ApiCase::camelInput($request->all()), [
+            'clientId' => 'sometimes|required|string|max:255',
+            'clientSecret' => 'sometimes|required|string|max:255',
+            'accountNumber' => 'sometimes|required|string|max:50',
+            'apiBaseUrl' => 'sometimes|string|url|max:255',
+            'wsKey' => 'sometimes|nullable|string|max:255',
+            'wsPassword' => 'sometimes|nullable|string|max:255',
+            'meterNumber' => 'sometimes|nullable|string|max:50',
+        ])->validate();
+
+        $credentials = ApiCase::toColumns($validated, array_intersect(self::FIELDS, self::ACCOUNT_COLUMNS));
+        if ($credentials !== []) {
+            $this->accounts()->saveCredentials((int) $storeId, $credentials);
+        }
+
+        $result = $this->accounts()->verifyAndConnect((int) $storeId);
+
+        return response()->json([
+            'success' => $result['success'],
+            'message' => $result['message'],
+            'data' => $this->accountData($this->accounts()->forStore((int) $storeId)),
+        ], $result['success'] ? 200 : 422);
+    }
+
+    /** POST fedex-config/disconnect-account: disconnects FedEx for every zone. */
+    public function disconnectAccount(): JsonResponse
+    {
+        $storeId = current_store_id();
+        if (!$storeId) {
+            return response()->json(['status' => false, 'message' => 'Store not selected or token invalid.'], 400);
+        }
+
+        $result = $this->accounts()->disconnect((int) $storeId);
+
+        return response()->json([
+            'success' => $result['success'],
+            'message' => $result['message'],
+            'data' => $this->accountData($this->accounts()->forStore((int) $storeId)),
+        ]);
+    }
+
+    /** Public view of the account: identifiers and status only. */
+    private function accountData(?FedexAccount $account): ?array
+    {
+        if (!$account) {
+            return null;
+        }
+
+        return [
+            'isConnected' => (bool) $account->is_connected,
+            'hasCredentials' => $account->hasCredentials(),
+            'clientId' => $account->client_id,
+            'accountNumber' => $account->account_number,
+            'apiBaseUrl' => $account->api_base_url,
+            'connectedAt' => $account->connected_at?->toIso8601String(),
+            'disconnectedAt' => $account->disconnected_at?->toIso8601String(),
+        ];
+    }
+
+    private function accounts(): FedexAccountService
+    {
+        return app(FedexAccountService::class);
     }
 
     public function availableServices(): JsonResponse

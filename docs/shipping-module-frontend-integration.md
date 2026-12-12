@@ -423,10 +423,50 @@ Base: `/api/dashboard/fedex-config`. Endpoints: `get-config/{methodId}`, `save-c
 For a method with no configuration yet, `data` is `null` and the response adds `connectedAccountAvailable` (boolean, new):
 `true` when another zone of the store already has a connected FedEx account.
 
-**One FedEx account for every zone (new).** When a method's first `save-config` sends none of `clientId`, `clientSecret`,
-`accountNumber`, the store's connected FedEx account is reused (credentials, `apiBaseUrl`, legacy keys) and the method is
-saved as connected: no separate registration per zone. The zone still saves its own `enabledServices`, `packagingType`,
-`rateType`, `dropoffType`, `destinationType` and `includePackageValue`. Sending credentials keeps them, as before.
+**One FedEx account per store (new).** A store has one FedEx account, shared by all its zones. Each zone keeps its own
+settings: `displayName`, `dropoffType`, `packagingType`, `packingMethod`, `rateType`, `includePackageValue`,
+`destinationType`, `enabledServices`, and its method fees. Each zone's FedEx is still switched on and off with the method's
+own `isActive` (`shipping-methods/toggle-method/{id}`).
+
+- Credentials sent to `save-config` on any zone (`clientId`, `clientSecret`, `accountNumber`, `apiBaseUrl`, `wsKey`,
+  `wsPassword`, `meterNumber`) update the store's one account; they apply to every zone. Sending none keeps the account.
+  New or changed credentials are **not connected** (`isConnected: false`, no FedEx rates) until FedEx verifies them:
+  call `test-connection/{methodId}` or `connect-account` after saving. Zones keep their `isActive` meanwhile.
+- `get-config` and the zone list's `fedexConfiguration` are unchanged in shape and types. `clientId`, `accountNumber`,
+  `apiBaseUrl` show the store account, and `isConnected` is the account's connection state (the same for every zone).
+- New zones get a disabled FedEx method; connecting the account never enables a zone.
+- `test-connection/{methodId}` verifies the store account with FedEx. `disconnect/{methodId}` disconnects the store
+  account, for every zone. Both keep their `{ "success": bool, "message": string }` responses.
+
+**Disconnect and reconnect.** Disconnecting records which zones had FedEx enabled, disables FedEx in every zone, and sets
+`isConnected` to `false`. Zone settings are kept. Checkout returns no FedEx rates while disconnected. A repeated disconnect
+changes nothing, and so does disconnecting an account that is not connected. A successful reconnect (FedEx verified the credentials) enables FedEx again in exactly the recorded zones;
+a failed reconnect changes nothing. Rules:
+
+- A zone whose FedEx you enable or disable while disconnected keeps your choice on reconnect.
+- Connecting a different FedEx account (different client ID, account number or API URL) restores no zone: enable the
+  zones you want. Changing only the secret of the same account is not a different account.
+- The recorded zones are never returned by the API.
+
+Store account endpoints (new, same base, same permission):
+
+| Method | Path | Body | Response `data` |
+|---|---|---|---|
+| GET | `get-account` | | the account, or `null` when the store has none |
+| POST | `connect-account` | optional `clientId`, `clientSecret`, `accountNumber`, `apiBaseUrl` (saved first), then verified | the account; `200` connected, `422` not verified |
+| POST | `disconnect-account` | | the account |
+
+Account object: `{ "isConnected": bool, "hasCredentials": bool, "clientId": string|null, "accountNumber": string|null,
+"apiBaseUrl": string, "connectedAt": string|null, "disconnectedAt": string|null }`. The secret is never returned.
+Responses: `{ "success": bool, "message": string, "data": {...} }`.
+
+**After the migration** (section 5) every store has an empty, disconnected account: the earlier per-zone credentials
+were removed. The merchant enters the FedEx credentials once (any zone's `save-config`, or `connect-account`) and
+verifies them; FedEx then quotes in every zone whose FedEx method is enabled.
+
+**Deleting a zone** deletes its methods and their FedEx configuration. The store account, its connection and the other
+zones are unchanged; a deleted method is never restored by a reconnect.
+
 `get-services` returns `services` and `pickupTypes`.
 
 `get-quote` parameters: `destinationCountry` (required), `destinationState`, `destinationZip`,
@@ -501,6 +541,26 @@ through `php artisan app:migrate-all-tenants` or `php artisan localization-setti
 (both idempotent).
 
 ---
+
+### 2.13 Out of Delivery Zone message (new)
+
+One message per store, shown at checkout when the customer's address cannot be shipped to (section 3.3).
+Base: `/api/dashboard/shipping-settings` (permission `manage_shipping`).
+
+| Method | Path | Body |
+|---|---|---|
+| GET | `get-out-of-delivery-zone-message` | |
+| PUT | `update-out-of-delivery-zone-message` | `{ "outOfDeliveryZoneMessage": "..." }` (legacy `out_of_delivery_zone_message` accepted) |
+
+Both return:
+
+```json
+{ "success": true, "data": { "outOfDeliveryZoneMessage": "Unfortunately one or more items in your cart can't be shipped to your location. Please choose a different delivery address." } }
+```
+
+The update adds `"message": "Out of delivery zone message saved successfully."`. The message is trimmed; it is required and
+at most 1000 characters (`422` validation errors keyed `outOfDeliveryZoneMessage`). Every store starts with the default
+message shown above (new stores at provisioning, existing stores by the tenant migration, which never replaces a saved message).
 
 ## 3. Checkout: shipping rates
 
@@ -599,6 +659,13 @@ Before this change, "no zone" came back as HTTP 200 with `status: true` and `dat
 | `NO_SHIPPING_ZONE` | No enabled zone covers the address | "We don't ship to this address." |
 | `SHIPPING_NOT_AVAILABLE` | The matching zone has no active methods (blocked area) | "We don't ship to this area." |
 | `NO_ELIGIBLE_RATES` | The zone has methods but none apply to this order (e.g. free shipping minimum not met, weight range not matched, FedEx unavailable) | "No shipping options for this order. Try changing your cart or address." |
+
+**Out of Delivery Zone (new).** When the address cannot be shipped to, the store's Out of Delivery Zone message (section 2.13)
+replaces `message`, and the response adds `"outOfDeliveryZone": true` and `"outOfDeliveryZoneMessage"` (the same text).
+This happens for `NO_SHIPPING_ZONE`, and for `SHIPPING_NOT_AVAILABLE` / `NO_ELIGIBLE_RATES` when the matched zone is the
+Rest of the World zone (`data.rates.zone.type` = `rest_of_world`). `errorCode`, `data` and the HTTP status are unchanged.
+Other failures (a country, state or ZIP zone with nothing eligible) keep their own message and have no `outOfDeliveryZone` key.
+Show `outOfDeliveryZoneMessage` when `outOfDeliveryZone` is `true`.
 
 Other existing errors are unchanged:
 
@@ -837,3 +904,5 @@ Re-request rates whenever the country, state or postcode changes. A different po
   - A state zone no longer matches an address that has no state. Such an address falls to the country or Rest of World zone.
   - Disabled zones and zones without methods behave as described in section 1.2.
 - **Deleting a zone also deletes its methods.** Before, they were left behind as orphaned rows.
+- **One FedEx account per store** (tenant migration `2026_12_12_000002_create_fedex_accounts_table.php`): creates `fedex_accounts` in each tenant database (never in the central database), makes the zone credential columns of `fedex_configurations` nullable, removes the existing per-zone FedEx credentials (they are not carried over) and gives every store of the tenant an empty, disconnected account. Zone settings and each method's `isActive` are kept; no FedEx rate is requested until new credentials are saved and verified. Running it again changes nothing. FedEx endpoints and response shapes are unchanged (section 2.12).
+- **Out of Delivery Zone message** (tenant migration `2026_12_12_000003_create_shipping_settings_table.php`): creates `shipping_settings` in each tenant database with the default message for its stores; new stores get it at provisioning. A saved message is never replaced.

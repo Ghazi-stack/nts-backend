@@ -20,10 +20,11 @@ use App\Models\FedexConfiguration;
  * already has shipping zones keeps its own data; only missing default
  * methods (disabled) are added to its zones.
  *
- * FedEx credentials come from config('services.fedex') (FEDEX_* env values).
- * With them the FedEx method is created connected (still disabled); without
- * them it is created disabled and unconnected, so the merchant can connect
- * it from the dashboard.
+ * The store's one FedEx account is created disconnected, holding the
+ * config('services.fedex') credentials (FEDEX_* env values) when set; the
+ * merchant verifies or replaces them from the dashboard. The FedEx method is
+ * created disabled. Tenants without fedex_accounts keep the earlier per-zone
+ * behaviour.
  *
  * Usage: php artisan tenants:seed-shipping [--store-hash=...]
  */
@@ -43,6 +44,15 @@ class ShippingSeeder extends Seeder
 
         $result = DB::connection('tenant')->transaction(function () use ($storeId) {
             $zonesCreated = $this->seedZones($storeId);
+
+            // Store-wide shipping settings (Out of Delivery Zone message):
+            // the default row, never replacing a saved message.
+            \App\Models\ShippingSetting::ensureDefaults($storeId);
+
+            // The store's one FedEx account (tenant fedex_accounts): created
+            // disconnected, with the FEDEX_* credentials when configured; the
+            // merchant verifies it from the dashboard. Never changed once present.
+            app(\App\Services\FedEx\FedexAccountService::class)->ensureAccount($storeId, $this->fedexCredentials() ?? []);
 
             // Every zone of the store (seeded now or created before default
             // initialization existed) gets its missing default methods,
@@ -167,12 +177,18 @@ class ShippingSeeder extends Seeder
         ]);
 
         if ($fedex !== null) {
-            FedexConfiguration::create([
-                'shipping_method_id'    => $usFedex->id,
+            // One FedEx account per store: the credentials go to the store's
+            // global account (when the tenant has fedex_accounts, see run()),
+            // the zone keeps only its own settings.
+            $globalAccount = app(\App\Services\FedEx\FedexAccountService::class)->available();
+
+            FedexConfiguration::create(($globalAccount ? [] : [
                 'client_id'             => $fedex['client_id'],
                 'client_secret'         => $fedex['client_secret'],
                 'account_number'        => $fedex['account_number'],
                 'api_base_url'          => $fedex['api_base_url'],
+            ]) + [
+                'shipping_method_id'    => $usFedex->id,
                 'display_name'          => 'FedEx',
                 'dropoff_type'          => 'DROPOFF_AT_FEDEX_LOCATION',
                 'packaging_type'        => 'YOUR_PACKAGING',

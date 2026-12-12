@@ -16,10 +16,39 @@ class FedexConfiguration extends Model
     protected $casts = ['enabled_services'=>'array','include_package_value'=>'boolean','is_connected'=>'boolean'];
     protected $hidden = ['ws_password'];
 
-    public function setClientSecretAttribute($value) { $this->attributes['client_secret'] = Crypt::encryptString($value); }
-    public function getClientSecretAttribute($value) { try { return Crypt::decryptString($value); } catch (\Exception $e) { return $value; } }
+    public function setClientSecretAttribute($value) { $this->attributes['client_secret'] = $value === null ? null : Crypt::encryptString($value); }
+    public function getClientSecretAttribute($value) { if ($account = $this->globalAccount()) return $account->client_secret; if ($value === null) return null; try { return Crypt::decryptString($value); } catch (\Exception $e) { return $value; } }
     public function setWsPasswordAttribute($value) { if ($value) $this->attributes['ws_password'] = Crypt::encryptString($value); }
-    public function getWsPasswordAttribute($value) { if (!$value) return null; try { return Crypt::decryptString($value); } catch (\Exception $e) { return $value; } }
+    public function getWsPasswordAttribute($value) { if ($account = $this->globalAccount()) return $account->ws_password; if (!$value) return null; try { return Crypt::decryptString($value); } catch (\Exception $e) { return $value; } }
+
+    /*
+     * One FedEx account per store: when the store has one (fedex_accounts),
+     * the credentials and the connection state of every zone's configuration
+     * are the account's. The zone keeps its own settings (services,
+     * packaging, rate type, ...). A tenant not migrated yet (no
+     * fedex_accounts table) keeps using the zone's own credentials.
+     */
+    public function getClientIdAttribute($value) { return $this->accountValue('client_id', $value); }
+    public function getAccountNumberAttribute($value) { return $this->accountValue('account_number', $value); }
+    public function getApiBaseUrlAttribute($value) { return $this->accountValue('api_base_url', $value); }
+    public function getWsKeyAttribute($value) { return $this->accountValue('ws_key', $value); }
+    public function getMeterNumberAttribute($value) { return $this->accountValue('meter_number', $value); }
+    public function getIsConnectedAttribute($value) { $account = $this->globalAccount(); return $account ? (bool) $account->is_connected : (bool) $value; }
+
+    /** The store's global FedEx account, when this configuration belongs to a store that has one. */
+    public function globalAccount(): ?FedexAccount
+    {
+        $methodId = $this->attributes['shipping_method_id'] ?? null;
+
+        return $methodId ? app(\App\Services\FedEx\FedexAccountService::class)->forMethodId((int) $methodId) : null;
+    }
+
+    private function accountValue(string $column, $value)
+    {
+        $account = $this->globalAccount();
+
+        return $account ? $account->{$column} : $value;
+    }
 
     public function shippingMethod() { return $this->belongsTo(ShippingMethod::class); }
     public function quoteLogs() { return $this->hasMany(FedexQuoteLog::class, 'fedex_configuration_id'); }

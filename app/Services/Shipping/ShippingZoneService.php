@@ -151,6 +151,9 @@ class ShippingZoneService
             if ($methodIds->isNotEmpty()) {
                 FedexConfiguration::whereIn('shipping_method_id', $methodIds)->delete();
                 ShippingMethod::whereIn('id', $methodIds)->delete();
+                // A FedEx activation snapshot must not keep the deleted methods.
+                // The store's FedEx account and its connection are unchanged.
+                app(\App\Services\FedEx\FedexAccountService::class)->forgetSnapshotMethodIds((int) $zone->store_id, $methodIds);
             }
 
             $zone->delete();

@@ -109,6 +109,8 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
             'database.connections.tenant.account_host' => '%',
         ]);
         DB::purge('provisioner');
+        // Provisioning (and the email template seeder it runs) sends no email.
+        \Illuminate\Support\Facades\Mail::fake();
 
         try {
             $stores = [];
@@ -149,7 +151,7 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
                 $this->assertGreaterThan(0, $this->scalar("SELECT COUNT(*) FROM `{$store->tenant_database}`.`store_payment_methods` WHERE store_id = ?", [$store->legacy_store_id]));
                 $this->assertSame(0, $this->scalar("SELECT COUNT(*) FROM `{$store->tenant_database}`.`store_payment_methods` WHERE store_id <> ?", [$store->legacy_store_id]));
 
-                $urlDefaults = $this->rows("SELECT entity_type, format_type, custom_format FROM `{$store->tenant_database}`.`url_settings` WHERE store_id = ? ORDER BY entity_type", [$store->legacy_store_id]);
+                $urlDefaults = $this->rows("SELECT entity_type, format_type, custom_format FROM `{$store->tenant_database}`.`url_settings` WHERE store_id = ? ORDER BY CAST(entity_type AS CHAR)",[$store->legacy_store_id]);
                 $this->assertSame([
                     ['entity_type' => 'category', 'format_type' => 'seo_optimized_short', 'custom_format' => '/%categoryname%/'],
                     ['entity_type' => 'product', 'format_type' => 'seo_optimized_short', 'custom_format' => '/%sku%/'],
@@ -203,6 +205,10 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
             // Re-running both seeders on a configured tenant changes nothing.
             // The tenant connection still points at the last provisioned store.
             $this->assertSeedersKeepTenantConfiguration($b);
+            $this->assertShippingAccountAndMessage($b);
+
+            \Illuminate\Support\Facades\Mail::assertNothingSent();
+            \Illuminate\Support\Facades\Mail::assertNothingQueued();
 
             // Never created in the central database.
             $centralHasCurrencies = $this->scalar(
@@ -240,7 +246,7 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
 
         $methods = $this->rows("SELECT * FROM `{$db}`.`shipping_methods` ORDER BY sort_order, id");
         $this->assertSame(
-            ['free_shipping', 'custom_label', 'flat_rate_weight', 'flat_rate_weight', 'flat_rate', 'fedex_realtime', 'pickup_in_store'],
+            ['free_shipping', 'custom_label', 'flat_rate_weight', 'flat_rate_weight', 'pickup_in_store', 'flat_rate', 'fedex_realtime'],
             array_map(fn ($m) => $m->method_type, $methods)
         );
         foreach ($methods as $method) {
@@ -317,6 +323,86 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
         $this->assertSame('Owner subject', $tenant->table('transactional_email_templates')->where('key', 'password_reset')->value('subject'));
         $this->assertSame('Owner title', $tenant->table('transactional_email_phrases')->where('template_id', $templateId)->where('phrase_name', 'title')->value('phrase_value'));
         $this->assertSame(1, (int) $tenant->table('shipping_zones')->value('is_active'));
+    }
+
+    /**
+     * Tenant migrations 2026_12_12_000002/000003 on MySQL: one disconnected
+     * FedEx account per store from provisioning (zone credentials nullable,
+     * same types), existing zone credentials removed when the migration runs
+     * on an existing tenant (zone settings and is_active kept, the account
+     * kept), and the Out of Delivery Zone message (default at provisioning, a
+     * saved message kept when the migration runs again).
+     */
+    private function assertShippingAccountAndMessage(object $store): void
+    {
+        $db = $store->tenant_database;
+        $storeId = (int) $store->legacy_store_id;
+        $tenant = DB::connection('tenant');
+        $this->assertSame($db, $tenant->getDatabaseName());
+
+        $columns = [];
+        foreach ($this->rows("SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'fedex_configurations'", [$db]) as $column) {
+            $columns[$column->COLUMN_NAME] = [$column->DATA_TYPE, $column->IS_NULLABLE];
+        }
+        $this->assertSame(['varchar', 'YES'], $columns['client_id']);
+        $this->assertSame(['text', 'YES'], $columns['client_secret']);
+        $this->assertSame(['varchar', 'YES'], $columns['account_number']);
+        $this->assertSame(1, $this->scalar("SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'fedex_accounts' AND COLUMN_NAME = 'store_id' AND NON_UNIQUE = 0", [$db]));
+
+        // Provisioning: this store's account only, not connected (whether or not FEDEX_* config is set).
+        $accounts = $this->rows("SELECT store_id, is_connected, activation_snapshot FROM `{$db}`.`fedex_accounts`");
+        $this->assertCount(1, $accounts);
+        $this->assertSame($storeId, (int) $accounts[0]->store_id);
+        $this->assertSame(0, (int) $accounts[0]->is_connected);
+        $this->assertNull($accounts[0]->activation_snapshot);
+        $accountBefore = $this->rows("SELECT * FROM `{$db}`.`fedex_accounts`");
+
+        // Default message for this store only, from provisioning.
+        $messages = $this->rows("SELECT store_id, out_of_delivery_zone_message FROM `{$db}`.`shipping_settings`");
+        $this->assertCount(1, $messages);
+        $this->assertSame($storeId, (int) $messages[0]->store_id);
+        $this->assertSame(\App\Models\ShippingSetting::DEFAULT_OUT_OF_DELIVERY_ZONE_MESSAGE, $messages[0]->out_of_delivery_zone_message);
+
+        // A zone holding its own credentials from before the global account, enabled.
+        $methodId = (int) $tenant->table('shipping_methods')->where('method_type', 'fedex_realtime')->value('id');
+        $tenant->table('fedex_configurations')->where('shipping_method_id', $methodId)->delete();
+        $tenant->table('fedex_configurations')->insert([
+            'shipping_method_id' => $methodId, 'client_id' => 'legacy-client',
+            'client_secret' => \Illuminate\Support\Facades\Crypt::encryptString('legacy-secret'), 'account_number' => '123',
+            'packaging_type' => 'FEDEX_BOX', 'enabled_services' => json_encode(['FEDEX_GROUND']), 'is_connected' => 1,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $tenant->table('shipping_methods')->where('id', $methodId)->update(['is_active' => 1]);
+        $tenant->table('shipping_settings')->where('store_id', $storeId)->update(['out_of_delivery_zone_message' => 'Custom message.']);
+
+        // Run both migrations again (twice), as a deployment would on an existing tenant.
+        foreach ([1, 2] as $run) {
+            foreach (['2026_12_12_000002_create_fedex_accounts_table', '2026_12_12_000003_create_shipping_settings_table'] as $name) {
+                (require database_path("migrations/tenant/{$name}.php"))->up();
+            }
+        }
+        app()->forgetScopedInstances();
+
+        // Zone credentials removed; its settings and is_active kept; the account unchanged.
+        $config = $tenant->table('fedex_configurations')->where('shipping_method_id', $methodId)->first();
+        $this->assertNull($config->client_id);
+        $this->assertNull($config->client_secret);
+        $this->assertNull($config->account_number);
+        $this->assertSame('FEDEX_BOX', $config->packaging_type);
+        $this->assertSame(['FEDEX_GROUND'], json_decode($config->enabled_services, true));
+        $this->assertSame(1, (int) $tenant->table('shipping_methods')->where('id', $methodId)->value('is_active'));
+        $this->assertEquals($accountBefore, $this->rows("SELECT * FROM `{$db}`.`fedex_accounts`"));
+        // Not connected: the zone reports it and is not quoted.
+        $this->assertFalse((bool) \App\Models\FedexConfiguration::where('shipping_method_id', $methodId)->first()->is_connected);
+        $this->assertSame('Custom message.', $tenant->table('shipping_settings')->where('store_id', $storeId)->value('out_of_delivery_zone_message'));
+        $this->assertSame(1, $this->scalar("SELECT COUNT(*) FROM `{$db}`.`shipping_settings`"));
+        $this->assertSame(['accountsCreated' => 0, 'zoneCredentialsCleared' => 0], app(\App\Services\FedEx\FedexAccountMigrator::class)->migrate());
+
+        // Never in the central database: no FedEx account, credentials or activation state there.
+        $this->assertSame(0, $this->scalar(
+            "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN ('fedex_accounts', 'shipping_settings')",
+            [self::CENTRAL_DB]
+        ));
     }
 
     private function assertTenantSchemaIsComplete(string $schema): void

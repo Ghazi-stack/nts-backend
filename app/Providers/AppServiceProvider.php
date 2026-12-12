@@ -23,6 +23,8 @@ class AppServiceProvider extends ServiceProvider
         $this->app->scoped(\App\Services\PaymentMethodLabels::class);
         // Order money display precision: one currency lookup per store and code per request.
         $this->app->scoped(\App\Support\OrderMoney::class);
+        // The store's global FedEx account: looked up once per request.
+        $this->app->scoped(\App\Services\FedEx\FedexAccountService::class);
     }
 
     /**

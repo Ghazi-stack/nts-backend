@@ -160,6 +160,7 @@ class ShippingMethodManager
 
             FedexConfiguration::query()->where('shipping_method_id', $method->id)->delete();
             $method->delete();
+            app(\App\Services\FedEx\FedexAccountService::class)->forgetSnapshotMethod($method);
         });
     }
 
