@@ -496,6 +496,68 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $this->assertSame(16372, $this->calculate(['products' => $shopperLines])->json('data.amount'));
     }
 
+    /**
+     * DELETE /api/dashboard/orders/drafts/{id}: the draft is soft deleted and
+     * its quote closed (the shopper is back on the normal cart); placed orders
+     * and other stores' drafts are never deleted.
+     */
+    public function test_staff_delete_a_draft_order_only(): void
+    {
+        $shopperToken = $this->shopperToken();
+        $token = $this->staffToken();
+        $session = $this->startDiscountSession(10, $token);
+        $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
+            $this->draftPayload(['customerId' => $this->customerId, 'sessionToken' => $session]), $token)->assertOk();
+        $draft = $this->latestDraft();
+        $quoteToken = substr((string) $draft->isdrafturl, strpos((string) $draft->isdrafturl, 'quoteToken=') + strlen('quoteToken='));
+
+        // The customer has opened the quote: the draft is their current cart.
+        $this->app['auth']->forgetGuards();
+        $this->postJson('/api/web/cart/load-saved-quote', ['quoteToken' => $quoteToken],
+            ['X-Store-Hash' => self::STORE_HASH, 'Authorization' => 'Bearer ' . $shopperToken])->assertOk();
+        $this->assertEquals(10.0, $this->calculate([], $shopperToken)->json('data.manualDiscount'));
+
+        // A placed order with a number is never deleted here.
+        $placed = DB::table('orders')->insertGetId([
+            'store_id' => self::STORE_ID, 'order_number' => '5001', 'is_draft' => 0, 'status' => 'Awaiting Payment',
+            'customer_id' => $this->customerId, 'total_amount' => 10, 'shipping_cost' => 0,
+            'currency_code' => 'USD', 'currency_symbol' => '$', 'exchange_rate' => 1,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        foreach ([(string) $placed, '5001'] as $id) {
+            $this->dashboard('DELETE', '/api/dashboard/orders/drafts/' . $id, [], $token)->assertStatus(404);
+        }
+        $this->assertNull(DB::table('orders')->where('id', $placed)->value('deleted_at'));
+
+        // Staff without add_order cannot delete.
+        $viewer = CentralUser::on('central')->findOrFail($this->staffMember('viewer@example.test', 1, ['view_orders']));
+        $this->dashboard('DELETE', '/api/dashboard/orders/drafts/' . $draft->id, [], $this->tokenFor($viewer))->assertStatus(403);
+        $this->assertNull(DB::table('orders')->where('id', $draft->id)->value('deleted_at'));
+
+        $deleted = $this->dashboard('DELETE', '/api/dashboard/orders/drafts/' . $draft->id, [], $token);
+        $deleted->assertOk()->assertJson(['status' => true, 'message' => 'Draft order deleted.', 'data' => ['id' => (int) $draft->id]]);
+
+        // Soft deleted, with its items kept; gone from the draft list.
+        $this->assertNotNull(DB::table('orders')->where('id', $draft->id)->value('deleted_at'));
+        $this->assertGreaterThan(0, DB::table('order_items')->where('order_id', $draft->id)->count());
+        $owner = CentralUser::on('central')->where('email', 'owner@example.test')->firstOrFail();
+        $listed = $this->dashboard('GET', '/api/dashboard/orders/list-drafts', [], $this->tokenFor($owner));
+        $this->assertSame(200, $listed->status(), $listed->getContent());
+        $listed = $listed->json('data');
+        $this->assertNotContains((int) $draft->id, array_map(fn ($row) => (int) $row['id'], $listed));
+
+        // The quote is closed: no draft cart rows left, the shopper is on the normal cart.
+        $this->assertSame(0, DB::table('carts')->where('quote_token', $quoteToken)->whereNull('deleted_at')->count());
+        $this->assertSame(0, DB::table('user_cart_contexts')->where('quote_token', $quoteToken)->count());
+        $data = $this->calculate([], $shopperToken)->json('data');
+        $this->assertEquals(0.0, $data['manualDiscount']);
+        $this->assertSame(8811, $data['amount']);
+
+        // The other fixture draft is untouched; deleting again is 404.
+        $this->assertNull(DB::table('orders')->where('id', $this->draft)->value('deleted_at'));
+        $this->dashboard('DELETE', '/api/dashboard/orders/drafts/' . $draft->id, [], $token)->assertStatus(404);
+    }
+
     /** New customer: the same, in the session's currency. */
     public function test_a_new_customer_draft_takes_its_sessions_discount(): void
     {

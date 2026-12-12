@@ -9679,6 +9679,89 @@ class OrderController extends Controller
         ]);
     }
 
+    /**
+     * DELETE /api/dashboard/orders/drafts/{id}: staff delete a draft order of
+     * this store, by its draft id (the "id" list-drafts returns). Placed
+     * orders are never touched (404).
+     *
+     * The draft is soft deleted, as the storefront delete does; its items,
+     * staff-set prices and history stay with it. Its quote is closed so no
+     * shopper is left on it: the quote's draft cart rows, saved checkout form
+     * and shipping selection, its pending coupon reservation, and any shopper
+     * cart context still on the quote (back to the normal cart). The shopper's
+     * normal cart is not touched.
+     */
+    public function destroyDashboardDraft($id)
+    {
+        $storeId = current_store_id();
+        if (!$storeId) {
+            return response()->json(['status' => false, 'message' => 'Store not selected'], 400);
+        }
+
+        $draft = Order::query()
+            ->where('store_id', $storeId)
+            ->whereDraftId($id)
+            ->first();
+        if (!$draft) {
+            return response()->json(['status' => false, 'message' => 'Draft order not found.'], 404);
+        }
+
+        // The quote token, read from the quote URL as the draft save wrote it.
+        $quoteUrl = (string) ($draft->isdrafturl ?? '');
+        $quoteToken = str_contains($quoteUrl, 'quoteToken=')
+            ? substr($quoteUrl, strpos($quoteUrl, 'quoteToken=') + 11)
+            : '';
+
+        try {
+            DB::transaction(function () use ($draft, $storeId, $quoteToken) {
+                if ($quoteToken !== '') {
+                    \App\Models\Cart::query()
+                        ->where('store_id', $storeId)
+                        ->where('quote_token', $quoteToken)
+                        ->where('isdraftcart', 1)
+                        ->delete();
+                    CheckoutFormData::query()
+                        ->where('store_id', $storeId)
+                        ->where('quote_token', $quoteToken)
+                        ->delete();
+                    CartShippingRate::query()
+                        ->where('store_id', $storeId)
+                        ->where('quote_token', $quoteToken)
+                        ->delete();
+                    // Pending (unused) coupon of this draft only, soft deleted
+                    // as the cart's coupon cleanup does.
+                    CouponUsage::query()
+                        ->where('store_id', $storeId)
+                        ->where('is_draft', 1)
+                        ->where('draft_token', $quoteToken)
+                        ->where('user_used', 0)
+                        ->where('is_delete', 0)
+                        ->update(['is_delete' => 1]);
+                    \App\Models\UserCartContext::query()
+                        ->where('store_id', $storeId)
+                        ->where('quote_token', $quoteToken)
+                        ->update(['quote_token' => null]);
+                }
+
+                $draft->delete();
+            });
+        } catch (\Throwable $e) {
+            Log::error('Dashboard draft delete failed', [
+                'store_id' => $storeId,
+                'draft_id' => $draft->id,
+                'error'    => $e->getMessage(),
+            ]);
+
+            return response()->json(['status' => false, 'message' => 'Draft order could not be deleted.'], 500);
+        }
+
+        return response()->json([
+            'status'  => true,
+            'message' => 'Draft order deleted.',
+            'data'    => ['id' => (int) $draft->id],
+        ]);
+    }
+
     public function submitReturnRequest(Request $request)
     {
         $user = auth('sanctum')->user();
