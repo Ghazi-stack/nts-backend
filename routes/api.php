@@ -801,10 +801,11 @@ Route::prefix('dashboard')->middleware([
 
 
     // Email Marketing
+    // Manage Email Marketing Settings (settings kept for existing users).
     Route::prefix('email-marketings')->middleware([
         'store.hash',
         'tenant.dashboard',
-        'permission:settings',
+        'permission:email_marketing,settings',
         'staff.settings.log:Email marketing',
     ])->controller(EmailMarketingController::class)->group(function () {
         Route::get('/get-email-marketing', 'show');
@@ -1032,13 +1033,16 @@ Route::prefix('dashboard')->middleware([
     //Newsletter
     // Route::get('/subscribers/export', [NewsletterController::class, 'exportSubscribers']);
     // Route::delete('/subscribers/delete-all', [NewsletterController::class, 'deleteAllSubscribers']);
+    // Export: Export Subscribers or Manage Email Marketing Settings.
+    // Delete all: Manage Email Marketing Settings. settings kept for existing users.
     Route::middleware([
         'store.hash',
         'tenant.dashboard',
-        'permission:settings',
     ])->group(function () {
-        Route::get('/subscribers/export', [NewsletterController::class, 'exportSubscribers']);
-        Route::delete('/subscribers/delete-all', [NewsletterController::class, 'deleteAllSubscribers']);
+        Route::get('/subscribers/export', [NewsletterController::class, 'exportSubscribers'])
+            ->middleware('permission:export_subscribers,email_marketing,settings');
+        Route::delete('/subscribers/delete-all', [NewsletterController::class, 'deleteAllSubscribers'])
+            ->middleware('permission:email_marketing,settings');
     });
 
     // â”€â”€ Checkout Shipping Rates (Dashboard) â”€â”€

@@ -110,7 +110,7 @@ class PermissionSeeder extends Seeder
             ['group' => 'sales_manager', 'name' => 'add_brands', 'label' => 'Add Brands', 'slug' => '/manage/products/brands/add', 'sort_order' => 25],
             ['group' => 'sales_manager', 'name' => 'edit_brands', 'label' => 'Edit Brands', 'slug' => '/manage/products/brands/edit', 'sort_order' => 26],
             ['group' => 'sales_manager', 'name' => 'delete_brands', 'label' => 'Delete Brands', 'slug' => '/manage/products/brands/delete', 'sort_order' => 27],
-            ['group' => 'sales_manager', 'name' => 'export_subscribers', 'label' => 'Export Subscribers', 'slug' => '/manage/marketing/export-subscribers', 'sort_order' => 28], // Legacy / no effect
+            ['group' => 'sales_manager', 'name' => 'export_subscribers', 'label' => 'Export Subscribers', 'slug' => '/manage/marketing/export-subscribers', 'sort_order' => 28], // GET /subscribers/export
             // [Removed 2026-12-11] ['group' => 'sales_manager', 'name' => 'analytics_store_overview', 'label' => 'Analytics Store Overview', 'slug' => '/manage/analytics/store-overview', 'sort_order' => 29],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'product_statistics', 'label' => 'Product Statistics', 'slug' => '/manage/analytics/product-statistics', 'sort_order' => 30],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'order_statistics', 'label' => 'Order Statistics', 'slug' => '/manage/analytics/order-statistics', 'sort_order' => 31],

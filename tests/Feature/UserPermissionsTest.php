@@ -746,6 +746,32 @@ class UserPermissionsTest extends TestCase
         $this->assertContains('real_time', $names);
     }
 
+    public function test_email_marketing_and_subscriber_export_accept_their_own_permissions(): void
+    {
+        $expected = [
+            'api/dashboard/email-marketings/get-email-marketing' => ['GET', 'email_marketing,settings'],
+            'api/dashboard/email-marketings/email-marketing'     => ['PUT', 'email_marketing,settings'],
+            'api/dashboard/subscribers/export'                   => ['GET', 'export_subscribers,email_marketing,settings'],
+            'api/dashboard/subscribers/delete-all'               => ['DELETE', 'email_marketing,settings'],
+        ];
+
+        foreach ($expected as $uri => [$method, $permissions]) {
+            $route = collect(\Illuminate\Support\Facades\Route::getRoutes()->getRoutes())
+                ->first(fn ($r) => $r->uri() === $uri && in_array($method, $r->methods(), true));
+
+            $this->assertNotNull($route, "$method $uri");
+            $this->assertContains("permission:$permissions", $route->gatherMiddleware(), "$method $uri");
+        }
+
+        // A staff member with only email_marketing or export_subscribers passes.
+        $this->grant($this->staff, ['email_marketing']);
+        $this->assertSame(200, $this->middleware($this->staff, 'email_marketing', 'settings'));
+
+        $this->grant($this->other, ['export_subscribers']);
+        $this->assertSame(200, $this->middleware($this->other, 'export_subscribers', 'email_marketing', 'settings'));
+        $this->assertSame(403, $this->middleware($this->other, 'email_marketing', 'settings'));
+    }
+
     public function test_my_permissions_returns_every_permission_for_the_owner(): void
     {
         Sanctum::actingAs($this->owner, ['*'], 'sanctum');
