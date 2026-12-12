@@ -162,8 +162,8 @@ class UserPermissionsTest extends TestCase
     public function test_role_presets_match_the_bigcommerce_groups(): void
     {
         $this->assertCount(21, \App\Models\Permission::idsForRole('sales_staff'));
-        $this->assertCount(43, \App\Models\Permission::idsForRole('sales_manager'));
-        $this->assertCount(58, \App\Models\Permission::idsForRole('store_administrator'));
+        $this->assertCount(45, \App\Models\Permission::idsForRole('sales_manager'));
+        $this->assertCount(60, \App\Models\Permission::idsForRole('store_administrator'));
         $this->assertNull(\App\Models\Permission::idsForRole('custom'));
     }
 
@@ -264,7 +264,7 @@ class UserPermissionsTest extends TestCase
     {
         (new PermissionSeeder())->run();
 
-        $this->assertCount(58, $this->storeUserPermissionIds($this->owner));
+        $this->assertCount(60, $this->storeUserPermissionIds($this->owner));
     }
 
     public function test_login_with_empty_email_and_password_is_a_validation_error_not_a_500(): void
@@ -281,7 +281,7 @@ class UserPermissionsTest extends TestCase
             'password' => 'secret123',
         ])->assertOk()->assertJsonPath('isOwner', true)->json('permissions');
 
-        $this->assertSame(58, collect($groups)->sum(fn ($g) => count($g['permissions'])));
+        $this->assertSame(60, collect($groups)->sum(fn ($g) => count($g['permissions'])));
     }
 
     public function test_staff_login_still_returns_no_permissions_until_a_store_is_selected(): void
@@ -381,7 +381,7 @@ class UserPermissionsTest extends TestCase
 
         (new PermissionSeeder())->run();
 
-        $this->assertSame(58, $central->table('permissions')->count());
+        $this->assertSame(60, $central->table('permissions')->count());
         $this->assertFalse($central->table('permissions')->where('id', $oldId)->exists());
         $this->assertFalse($central->table('user_permissions')->where('permission_id', $oldId)->exists());
         // Assignments of kept permissions stay.
@@ -396,7 +396,7 @@ class UserPermissionsTest extends TestCase
         $central = DB::connection('central');
 
         $this->assertSame(21, $central->table('permissions')->where('group', 'sales_staff')->count());
-        $this->assertSame(22, $central->table('permissions')->where('group', 'sales_manager')->count());
+        $this->assertSame(24, $central->table('permissions')->where('group', 'sales_manager')->count());
         $this->assertSame(15, $central->table('permissions')->where('group', 'system_admin')->count());
 
         $this->assertSame(
@@ -686,7 +686,9 @@ class UserPermissionsTest extends TestCase
         $names = collect($this->dashboard()->getJson('/api/dashboard/permissions', $this->headers())
             ->assertOk()->json('data'))->flatMap(fn ($g) => collect($g['permissions'])->pluck('name'))->all();
 
-        $this->assertCount(58, $names);
+        $this->assertCount(60, $names);
+        $this->assertContains('delete_orders_restorable', $names);
+        $this->assertContains('delete_orders_permanently', $names);
         $this->assertNotContains('real_time', $names);
         $this->assertNotContains('blog', $names);
         $this->assertNotContains('google_xml_sitemap', $names);
@@ -770,6 +772,34 @@ class UserPermissionsTest extends TestCase
         $this->grant($this->other, ['export_subscribers']);
         $this->assertSame(200, $this->middleware($this->other, 'export_subscribers', 'email_marketing', 'settings'));
         $this->assertSame(403, $this->middleware($this->other, 'email_marketing', 'settings'));
+    }
+
+    public function test_draft_order_delete_accepts_either_delete_orders_permission(): void
+    {
+        $route = collect(\Illuminate\Support\Facades\Route::getRoutes()->getRoutes())
+            ->first(fn ($r) => $r->uri() === 'api/dashboard/orders/drafts/{id}' && in_array('DELETE', $r->methods(), true));
+
+        $this->assertNotNull($route);
+        $this->assertContains('permission:delete_orders_restorable,delete_orders_permanently', $route->gatherMiddleware());
+
+        $names = ['delete_orders_restorable', 'delete_orders_permanently'];
+
+        // Neither (add_order alone is not enough).
+        $this->grant($this->staff, ['add_order']);
+        $this->assertSame(403, $this->middleware($this->staff, ...$names));
+
+        // Either one is enough.
+        $this->grant($this->staff, ['delete_orders_restorable']);
+        $this->assertSame(200, $this->middleware($this->staff, ...$names));
+        $this->grant($this->other, ['delete_orders_permanently']);
+        $this->assertSame(200, $this->middleware($this->other, ...$names));
+
+        // The owner has both (and passes every check).
+        $this->seed(\Database\Seeders\PermissionSeeder::class);
+        $ownerIds = $this->storeUserPermissionIds($this->owner);
+        $this->assertContains($this->permissionId('delete_orders_restorable'), $ownerIds);
+        $this->assertContains($this->permissionId('delete_orders_permanently'), $ownerIds);
+        $this->assertSame(200, $this->middleware($this->owner, ...$names));
     }
 
     public function test_my_permissions_returns_every_permission_for_the_owner(): void

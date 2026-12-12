@@ -442,7 +442,8 @@ Route::prefix('dashboard')->middleware([
         Route::post('/create-draft', 'createDraftOrder')->middleware('permission:add_order');
         Route::get('/get-draft-order', 'getDraftOrders')->middleware('permission:all_orders');
         // Delete one draft (by its draft id); placed orders are refused.
-        Route::delete('/drafts/{id}', 'destroyDashboardDraft')->middleware('permission:add_order');
+        // Delete Orders (Restorable) or Delete Orders (Permanently).
+        Route::delete('/drafts/{id}', 'destroyDashboardDraft')->middleware('permission:delete_orders_restorable,delete_orders_permanently');
     });
 
     // Orders — Shipments

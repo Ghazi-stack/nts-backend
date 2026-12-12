@@ -504,7 +504,10 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
     public function test_staff_delete_a_draft_order_only(): void
     {
         $shopperToken = $this->shopperToken();
-        $token = $this->staffToken();
+        $creatorToken = $this->staffToken();
+        // Deleting needs Delete Orders (Restorable) or Delete Orders (Permanently).
+        $token = $this->tokenFor(CentralUser::on('central')->findOrFail(
+            $this->staffMember('deleter@example.test', 1, ['add_order', 'delete_orders_restorable'])));
         $session = $this->startDiscountSession(10, $token);
         $this->dashboard('POST', '/api/dashboard/orders/existing-customer',
             $this->draftPayload(['customerId' => $this->customerId, 'sessionToken' => $session]), $token)->assertOk();
@@ -529,9 +532,10 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         }
         $this->assertNull(DB::table('orders')->where('id', $placed)->value('deleted_at'));
 
-        // Staff without add_order cannot delete.
+        // Staff without a delete permission cannot delete, add_order included.
         $viewer = CentralUser::on('central')->findOrFail($this->staffMember('viewer@example.test', 1, ['view_orders']));
         $this->dashboard('DELETE', '/api/dashboard/orders/drafts/' . $draft->id, [], $this->tokenFor($viewer))->assertStatus(403);
+        $this->dashboard('DELETE', '/api/dashboard/orders/drafts/' . $draft->id, [], $creatorToken)->assertStatus(403);
         $this->assertNull(DB::table('orders')->where('id', $draft->id)->value('deleted_at'));
 
         $deleted = $this->dashboard('DELETE', '/api/dashboard/orders/drafts/' . $draft->id, [], $token);

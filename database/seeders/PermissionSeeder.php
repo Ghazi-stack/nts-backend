@@ -33,13 +33,14 @@ use App\Models\Permission;
  * - "Legacy / no effect" entries exist for BigCommerce parity only and are not
  *   enforced anywhere yet.
  * - Lines marked "[Removed 2026-12-09]" are commented out per the
- *   "Admin Permissions to Remove" document (Dec 9, 2026): 62 here, plus the
+ *   "Admin Permissions to Remove" document (Dec 9, 2026): 60 here, plus the
  *   3 stray DB rows banners/logs/redirects. They are NOT in $removed, so the
  *   seeder does not delete their existing DB rows or user assignments; they
  *   are only hidden from GET /dashboard/permissions
- *   (Permission::HIDDEN_FROM_LIST). 58 permissions remain active.
+ *   (Permission::HIDDEN_FROM_LIST). 60 permissions remain active.
  * - manage_order_settings and manage_abandoned_cart_settings were restored
- *   (system_admin) on 2026-12-09 at the team's request.
+ *   (system_admin) on 2026-12-09 at the team's request; delete_orders_restorable
+ *   and delete_orders_permanently (sales_manager) on 2026-12-12.
  * - Lines marked "[Removed 2026-12-11]" (blog "Manage News", google_xml_sitemap,
  *   analytics_store_overview, customers "Customers Report")
  *   are hidden the same way and are not given to store owners
@@ -95,8 +96,8 @@ class PermissionSeeder extends Seeder
             ['group' => 'sales_manager', 'name' => 'edit_categories', 'label' => 'Edit Categories', 'slug' => '/manage/products/categories/edit', 'sort_order' => 10],
             ['group' => 'sales_manager', 'name' => 'delete_categories', 'label' => 'Delete Categories', 'slug' => '/manage/products/categories/delete', 'sort_order' => 11],
             ['group' => 'sales_manager', 'name' => 'export_orders', 'label' => 'Export Orders', 'slug' => '/manage/orders/export', 'sort_order' => 12],
-            // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'delete_orders_restorable', 'label' => 'Delete Orders (Restorable)', 'slug' => '/manage/orders/delete-restorable', 'sort_order' => 13], // Legacy / no effect
-            // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'delete_orders_permanently', 'label' => 'Delete Orders (Permanently)', 'slug' => '/manage/orders/delete-permanently', 'sort_order' => 14],
+            ['group' => 'sales_manager', 'name' => 'delete_orders_restorable', 'label' => 'Delete Orders (Restorable)', 'slug' => '/manage/orders/delete-restorable', 'sort_order' => 13], // Legacy / no effect
+            ['group' => 'sales_manager', 'name' => 'delete_orders_permanently', 'label' => 'Delete Orders (Permanently)', 'slug' => '/manage/orders/delete-permanently', 'sort_order' => 14],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'restore_orders', 'label' => 'Restore Orders', 'slug' => '/manage/orders/restore', 'sort_order' => 15],
             ['group' => 'sales_manager', 'name' => 'order_messages', 'label' => 'Order Messages', 'slug' => '/manage/orders/messages', 'sort_order' => 16],
             ['group' => 'sales_manager', 'name' => 'add_customer', 'label' => 'Add a Customer', 'slug' => '/manage/customers/add', 'sort_order' => 17],

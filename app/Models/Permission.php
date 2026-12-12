@@ -51,8 +51,9 @@ class Permission extends Model
     }
 
     /**
-     * "Admin Permissions to Remove" document (Dec 9, 2026): 68 permissions
-     * (68 minus manage_order_settings and manage_abandoned_cart_settings, restored,
+     * "Admin Permissions to Remove" document (Dec 9, 2026): 66 permissions
+     * (68 minus manage_order_settings, manage_abandoned_cart_settings,
+     * delete_orders_restorable and delete_orders_permanently, restored,
      * plus google_xml_sitemap, analytics_store_overview and customers, hidden on
      * 2026-12-11)
      * hidden from GET /dashboard/permissions. Their DB rows and existing user
@@ -65,8 +66,8 @@ class Permission extends Model
         'banners',                            // 29  duplicate of manage_banners
         'download_digital_products',          // 57
         'product_options',                    // 58
-        'delete_orders_restorable',           // 50
-        'delete_orders_permanently',          // 51
+        // 'delete_orders_restorable' restored 2026-12-12 (sales_manager)
+        // 'delete_orders_permanently' restored 2026-12-12 (sales_manager)
         'restore_orders',                     // 52
         'manage_customer_store_credit',       // 72
         'google_shopping_feed',               // 96
