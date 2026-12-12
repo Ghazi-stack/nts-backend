@@ -164,6 +164,12 @@ class ShippingRateService
         foreach ($methods as $method) {
             $method->baseDecimals = $baseDecimals;
         }
+        // Estimated Freight Cost weight ranges are in the store's
+        // localization weight unit, like product weights. A package that
+        // names another unit (a dashboard package total) is converted to it
+        // for range matching only; the carrier request keeps the package's
+        // own weight and unit.
+        $rules['range_weight'] = $this->rangeWeight($rules['weight'], $packageInfo['weight_unit'] ?? null, $storeId);
         $rules['fixed_charge'] = round($rules['fixed_charge'], $baseDecimals);
         $rules['fixed_value'] = round($rules['fixed_value'], $baseDecimals);
         $rules['carrier_value'] = round($rules['carrier_value'], $baseDecimals);
@@ -545,9 +551,25 @@ class ShippingRateService
             return 0.0;
         }
 
-        $charge = $method->calculateStaticRate($conditionSubtotal, $rules['weight'], max(1, $rules['count']));
+        $charge = $method->calculateStaticRate($conditionSubtotal, $rules['range_weight'] ?? $rules['weight'], max(1, $rules['count']));
 
         return $charge === null ? null : max(0.0, (float) $charge);
+    }
+
+    /**
+     * The method-charged weight in the store's localization weight unit
+     * (physical_dimensions.weight_unit), at 2 decimals as package weights
+     * are compared. Package weights without a unit, or in an unknown one,
+     * are already in the store unit (ShippingPackageBuilder).
+     */
+    protected function rangeWeight(float $weight, ?string $packageUnit, ?int $storeId): float
+    {
+        if ($packageUnit === null || trim($packageUnit) === '') {
+            return round($weight, 2);
+        }
+        $converted = MeasurementUnits::convertWeight($weight, $packageUnit, $this->storeUnits($storeId)['weight']);
+
+        return round($converted ?? $weight, 2);
     }
 
     /**

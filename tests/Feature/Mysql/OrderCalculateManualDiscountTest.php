@@ -948,11 +948,11 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         foreach ([
             // Catalog price 75.61: under the free-shipping minimum (80), first range.
             'lamp, catalog price' => [[['product_id' => self::LAMP, 'quantity' => 1]],
-                [[self::FLAT, 'flat_rate', 12.50], [46, 'flat_rate_weight', 7.00], [47, 'flat_rate_weight', 10.00], [self::FEDEX, 'FEDEX_2_DAY', 22.00]], [self::FREE]],
+                [[self::FLAT, 'flat_rate', 12.50], [46, 'flat_rate_weight', 2.00], [47, 'flat_rate_weight', 10.00], [self::FEDEX, 'FEDEX_2_DAY', 22.00]], [self::FREE]],
             // Staff price 2600: free shipping applies, second order-total range;
             // weight and FedEx unchanged.
             'lamp, price 2600' => [[['product_id' => self::LAMP, 'quantity' => 1, 'price' => 2600]],
-                [[self::FREE, 'free_shipping', 0.00], [self::FLAT, 'flat_rate', 12.50], [46, 'flat_rate_weight', 7.00], [47, 'flat_rate_weight', 4.00], [self::FEDEX, 'FEDEX_2_DAY', 22.00]], []],
+                [[self::FREE, 'free_shipping', 0.00], [self::FLAT, 'flat_rate', 12.50], [46, 'flat_rate_weight', 2.00], [47, 'flat_rate_weight', 4.00], [self::FEDEX, 'FEDEX_2_DAY', 22.00]], []],
             // Fixed-cost product, catalog price 20: one option with its 3.00.
             'mug, catalog price' => [[['product_id' => $this->mug, 'quantity' => 1]],
                 [[self::FLAT, 'flat_rate', 3.00]], [self::FEDEX, self::FREE]],
@@ -1009,8 +1009,8 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
      */
     public function test_dashboard_orders_charge_the_order_calculate_amount_with_camel_case_shipping_keys(): void
     {
-        // Ship by weight: default 5.00 + range (0 up to 10) 2.00 + fixed
-        // method handling fee 1.50 = 8.50 USD.
+        // Ship by weight: range (0 – 10) 2.00 (the default 5.00 applies only
+        // when no range matches) + fixed method handling fee 1.50 = 3.50 USD.
         $zone = (int) DB::table('shipping_methods')->where('id', self::FLAT)->value('shipping_zone_id');
         DB::table('shipping_zones')->where('id', $zone)->update(['handling_fee_type' => 'per_method']);
         DB::table('shipping_methods')->insert($this->method(46, $zone, 'flat_rate_weight', 'Freight', [
@@ -1043,9 +1043,9 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         foreach (['existing-customer', 'new-customer'] as $endpoint) {
             $calculated = $this->dashboard('POST', '/api/dashboard/orders/order-calculate', $order + ['manualDiscount' => 10], $token);
             $this->assertSame(200, $calculated->status(), $calculated->getContent());
-            // EUR: 68.05 + shipping 7.65 (8.50 USD, handling once) - manual 10.00 (order currency).
-            $this->assertEquals(7.65, $calculated->json('data.shippingCost'), $endpoint);
-            $this->assertSame(6570, $calculated->json('data.amount'), $endpoint);
+            // EUR: 68.05 + shipping 3.15 (3.50 USD, handling once) - manual 10.00 (order currency).
+            $this->assertEquals(3.15, $calculated->json('data.shippingCost'), $endpoint);
+            $this->assertSame(6120, $calculated->json('data.amount'), $endpoint);
 
             $body = $order + [
                 'sessionToken' => $calculated->json('data.sessionToken'),
@@ -1057,16 +1057,16 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
                     'firstName' => 'Grace', 'lastName' => 'Hopper']);
 
             // A wrong amount is still refused (the server recalculates).
-            $wrong = $this->dashboard('POST', "/api/dashboard/orders/{$endpoint}", $body + ['amount' => 6570 - 765], $token);
+            $wrong = $this->dashboard('POST', "/api/dashboard/orders/{$endpoint}", $body + ['amount' => 6120 - 315], $token);
             $this->assertSame(422, $wrong->status(), $wrong->getContent());
             $this->assertSame('Amount mismatch. Order cannot be placed.', $wrong->json('message'));
-            $this->assertSame(6570, $wrong->json('calculated'), $endpoint);
+            $this->assertSame(6120, $wrong->json('calculated'), $endpoint);
 
-            $placed = $this->dashboard('POST', "/api/dashboard/orders/{$endpoint}", $body + ['amount' => 6570], $token);
+            $placed = $this->dashboard('POST', "/api/dashboard/orders/{$endpoint}", $body + ['amount' => 6120], $token);
             $this->assertSame(200, $placed->status(), $placed->getContent());
             $row = DB::table('orders')->where('is_draft', 0)->orderByDesc('id')->first();
-            $this->assertEquals(65.70, (float) $row->total_amount, $endpoint);
-            $this->assertEquals(7.65, (float) $row->shipping_cost, $endpoint);
+            $this->assertEquals(61.20, (float) $row->total_amount, $endpoint);
+            $this->assertEquals(3.15, (float) $row->shipping_cost, $endpoint);
             $this->assertEquals(10.00, (float) $row->manual_discount, $endpoint);
             $this->assertSame('EUR', $row->currency_code);
         }

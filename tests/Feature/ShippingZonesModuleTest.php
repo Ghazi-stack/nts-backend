@@ -1134,6 +1134,46 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertNoSnakeKeys($this->dashboard()->patchJson("/api/dashboard/shipping-zones/toggle-zone/{$z['la']->id}", [], $this->headers())->assertOk()->json());
     }
 
+    public function test_estimated_freight_ranges_are_validated_on_create_and_update(): void
+    {
+        $z = $this->standardZones();
+        $add = "/api/dashboard/shipping-methods/add-method/{$z['us']->id}";
+        $freight = fn (array $ranges) => ['methodType' => 'flat_rate_weight', 'displayName' => 'Estimated Freight Cost', 'chargeShippingBy' => 'by_order_total',
+            'defaultShippingCost' => 5, 'rateDisplayType' => 'percentage', 'ranges' => $ranges];
+
+        // Inclusive, non-overlapping ranges with gaps, in any order; decimals; a single-value range.
+        $created = $this->dashboard()->postJson($add, $freight([
+            ['from' => 5001, 'upTo' => 10000, 'cost' => 20],
+            ['from' => 1000, 'upTo' => 5000, 'cost' => 10],
+            ['from' => 10000.01, 'upTo' => 10000.01, 'cost' => 25.5],
+        ]), $this->headers())->assertCreated()->assertJsonPath('data.ranges.0.upTo', 10000)->json('data');
+        // Touching ranges (Up To = next From) stay valid: the shared value belongs to the lower range.
+        $this->dashboard()->postJson($add, $freight([['from' => 0, 'upTo' => 10, 'cost' => 1], ['from' => 10, 'upTo' => 20, 'cost' => 2]]), $this->headers())
+            ->assertCreated();
+        $this->assertSame(1.0, ShippingMethod::where('display_name', 'Estimated Freight Cost')->latest('id')->first()->calculateStaticRate(10, 0));
+
+        foreach ([
+            ['ranges.1.from', [['from' => 0, 'upTo' => 100, 'cost' => 1], ['from' => 50, 'upTo' => 150, 'cost' => 2]]],      // overlap
+            ['ranges.0.from', [['from' => 20, 'upTo' => 30, 'cost' => 1], ['from' => 0, 'upTo' => 25, 'cost' => 2]]],       // overlap, unsorted
+            ['ranges.0.upTo', [['from' => 10, 'upTo' => 5, 'cost' => 1]]],                                                      // Up To < From
+            ['ranges.0.cost', [['from' => 0, 'upTo' => 5, 'cost' => -1]]],                                                      // negative cost
+            ['ranges.0.from', [['from' => -1, 'upTo' => 5, 'cost' => 1]]],                                                      // negative limit
+            ['ranges.1.upTo', [['from' => 0, 'upTo' => 5, 'cost' => 1], ['from' => 6, 'upTo' => 'x', 'cost' => 1]]],          // not a number
+        ] as [$field, $ranges]) {
+            $this->dashboard()->postJson($add, $freight($ranges), $this->headers())
+                ->assertStatus(422)->assertJsonValidationErrors($field);
+        }
+        $this->dashboard()->postJson($add, ['methodType' => 'flat_rate_weight', 'displayName' => 'X', 'defaultShippingCost' => -1], $this->headers())
+            ->assertStatus(422)->assertJsonValidationErrors('defaultShippingCost');
+
+        // Update: the same rules; nothing is saved on failure.
+        $update = "/api/dashboard/shipping-methods/update-method/{$created['id']}";
+        $this->dashboard()->putJson($update, ['ranges' => [['from' => 0, 'upTo' => 100, 'cost' => 1], ['from' => 99, 'upTo' => 200, 'cost' => 2]]], $this->headers())
+            ->assertStatus(422)->assertJsonValidationErrors('ranges.1.from');
+        $this->assertCount(3, ShippingMethod::find($created['id'])->ranges);
+        $this->dashboard()->putJson($update, ['ranges' => []], $this->headers())->assertOk()->assertJsonPath('data.ranges', []);
+    }
+
     public function test_methods_api_accepts_camel_case_and_maps_to_existing_columns(): void
     {
         $z = $this->standardZones();

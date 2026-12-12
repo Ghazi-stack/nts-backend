@@ -310,6 +310,86 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
         $this->assertEquals(17.5, (float) DB::table('cart_shipping_rates')->latest('id')->value('total_charge'));
     }
 
+    public function test_estimated_freight_is_the_same_amount_from_rates_to_saved_rate_calculate_and_placed_order(): void
+    {
+        // Estimated Freight Cost by discounted order total: 0 – 29.99 => 9,
+        // 30 – 100 => 4 (inclusive); plus the 3.00 fixed-cost product and the
+        // zone's single 2.00 handling fee, once.
+        $freightId = DB::table('shipping_methods')->insertGetId([
+            'shipping_zone_id' => DB::table('shipping_zones')->value('id'), 'store_id' => self::STORE_ID, 'method_type' => 'flat_rate_weight',
+            'display_name' => 'Estimated Freight Cost', 'is_active' => true, 'charge_shipping_by' => 'by_order_total',
+            'use_discounted_subtotal' => true, 'ranges' => json_encode([['from' => 0, 'up_to' => 29.99, 'cost' => 9], ['from' => 30, 'up_to' => 100, 'cost' => 4]]),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('coupon_code')->insert([
+            'store_id' => self::STORE_ID, 'couponCode' => 'SAVE10', 'discountType' => 'per_total_discount',
+            'discountAmount' => 10, 'enabled' => 1, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $lines = [[$this->widgetId, 1], [$this->fixedId, 1]]; // 35; with SAVE10 25
+        $this->cart($lines);
+
+        // Checkout rates: 4 + 3 + 2 = 9, split for display.
+        $rate = $this->rateFor($this->rates(), $freightId);
+        $this->assertEquals(9, $rate['total_charge']);
+        $this->assertEquals(7, $rate['shippingCharge']);
+        $this->assertEquals(2, $rate['handlingFee']);
+        $this->assertSame('flat_rate_weight', $rate['method_type']);
+
+        // With the coupon the discounted subtotal (25) is in the first range: 9 + 3 + 2 = 14.
+        $withCoupon = app(CheckoutShippingController::class)->getRates($this->request('POST', '/x', [
+            'destination' => ['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '93313'], 'couponCode' => 'SAVE10',
+        ]))->getData(true)['data']['rates']['rates'];
+        $this->assertEquals(14, $this->rateFor($withCoupon, $freightId)['total_charge']);
+
+        // Saved rate: the server quote (not the client's amount).
+        $saved = app(CartController::class)->saveShippingRate($this->request('POST', '/x', [
+            'countryCode' => 'US', 'state' => 'CA', 'zip' => '93313', 'couponCode' => 'SAVE10',
+            'rate' => ['methodId' => $freightId, 'totalCharge' => 0.01],
+        ]));
+        $this->assertSame(201, $saved->status(), $saved->getContent());
+        $this->assertEquals(14, (float) DB::table('cart_shipping_rates')->latest('id')->value('total_charge'));
+
+        // Order calculate: the same amounts, with and without the coupon.
+        $this->assertEquals(9, $this->calculate($lines, $freightId)['shippingCost']);
+        $couponId = (int) DB::table('coupon_code')->where('couponCode', 'SAVE10')->value('id');
+        $response = app(OrderController::class)->calculate($this->calculateRequest($lines, $freightId, [
+            'coupon' => ['id' => $couponId, 'couponCode' => 'SAVE10'],
+        ]));
+        $this->assertSame(200, $response->status(), $response->getContent());
+        $this->assertEquals(14, $response->getData(true)['data']['shippingCost']);
+
+        // Placed order: the server quote and its breakdown are persisted.
+        DB::table('store_settings')->insert([
+            'store_id' => self::STORE_ID, 'miscellaneous' => json_encode(['startingOrderNumber' => '1001']),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('store_payment_methods')->insert([
+            'store_id' => self::STORE_ID, 'method_code' => 'cash_on_delivery', 'category' => 'offline',
+            'display_name' => 'Cash on delivery', 'is_enabled' => true, 'is_configured' => true,
+            'available_currencies' => json_encode(['*']), 'configuration' => json_encode(['delivery_information' => 'Pay the courier.']),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $this->postJson('/api/web/orders/place-order', [
+            'paymentMethod' => 'Cash on delivery', 'paymentMethodCode' => 'cash_on_delivery',
+            'firstName' => 'Ada', 'lastName' => 'Lovelace', 'email' => 'ada@example.test',
+            'addressLine1' => '1 Main Street', 'city' => 'Bakersfield', 'state' => 'CA', 'zip' => '93313', 'country' => 'US',
+            'isMultiAddress' => false,
+            'amount' => 4400,          // 35 + 9
+            'shippingCost' => 0.01,    // ignored: the server quote is charged
+            'method_id' => $freightId,
+            'destination' => self::DEST,
+            'selectedCurrency' => ['id' => $this->currencyId, 'exchangeRate' => 1],
+            'products' => [['product_id' => $this->widgetId, 'quantity' => 1], ['product_id' => $this->fixedId, 'quantity' => 1]],
+        ], ['X-Store-Hash' => 'store-abcdefghijkl', 'X-Session-ID' => 'freight-guest-session', 'Idempotency-Key' => 'freight-snapshot-1'])
+            ->assertOk()->assertJsonPath('status', true);
+
+        $order = DB::table('orders')->first();
+        $this->assertEquals(9, (float) $order->shipping_cost);
+        $snapshot = json_decode((string) DB::table('billing_information')->where('id', $order->billing_information_id)->value('shipping_data'), true);
+        $this->assertSame($freightId, (int) $snapshot['method_id']);
+        $this->assertEquals(['method_charge' => 4, 'fixed_product_charge' => 3, 'handling_fee' => 2], $snapshot['breakdown']);
+    }
+
     // ------------------------------------------------------------ helpers
 
     private function rates(): array

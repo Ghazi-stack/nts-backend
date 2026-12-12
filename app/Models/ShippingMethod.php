@@ -114,28 +114,26 @@ class ShippingMethod extends Model
                 return $this->flat_rate_type === 'per_item' ? $this->flat_rate_amount * $itemCount : $this->flat_rate_amount;
 
             case 'flat_rate_weight':
-                // by_weight ya by_order_total — konsi value pe range check karni hai
-                $value = $this->charge_shipping_by === 'by_order_total' ? $orderTotal : $totalWeight;
-
-                // Shipping charge = default shipping cost + the cost of the
-                // one range the weight / order total falls in. The handling
-                // fee is added by the caller (ShippingRateService), once.
+                // Estimated Freight Cost. $orderTotal is conditionSubtotal()
+                // (the discounted subtotal only for By Order Total with
+                // use_discounted_subtotal); $totalWeight is the method-charged
+                // products' weight in the store's localization weight unit.
+                // Shipping charge = the cost of the one range the value falls
+                // in; when no range matches (gap, below or above every range,
+                // or no ranges), the default shipping cost. Never both. The
+                // handling fee is added by the caller (ShippingRateService),
+                // once.
+                $value = $this->chargesByOrderTotal() ? $orderTotal : $totalWeight;
                 $default = $this->defaultShippingCost($orderTotal);
 
-                // ── Ranges defined hain to unke hisaab se ──
                 if (!empty($this->ranges) && is_array($this->ranges)) {
-                    $rangeCost = $this->matchingRangeCost($value);
-                    if ($rangeCost !== null) {
-                        return ($default ?? 0.0) + $rangeCost;
-                    }
-                    // No range matched: the default shipping cost applies
-                    // when configured, otherwise the method is not offered.
-                    return $default;
+                    // No range matched and no default configured: the method
+                    // is not offered (never a silent free rate).
+                    return $this->matchingRangeCost($value) ?? $default;
                 }
 
-                // Only a default shipping cost configured (no ranges and no
-                // legacy weight rate): that cost.
-                if ($this->weight_rate_amount === null && $default !== null) {
+                // No ranges: the default shipping cost when configured.
+                if ($default !== null) {
                     return $default;
                 }
 
@@ -156,27 +154,34 @@ class ShippingMethod extends Model
         }
     }
 
+    /** Estimated Freight Cost charged by order total (else by weight). */
+    public function chargesByOrderTotal(): bool
+    {
+        return $this->getAttribute('charge_shipping_by') === 'by_order_total';
+    }
+
+    /** Tolerance for comparing a weight or amount with a range limit. */
+    private const RANGE_EPSILON = 1e-9;
+
     /**
-     * Cost of the first valid range containing $value, or null when none
-     * does. "From" is inclusive and "Up to (but not including)" exclusive,
-     * as the dashboard labels it: 601 up to 701 matches 601 .. 700.99, not
-     * 701. A range without a valid upper limit or cost never matches. Only
-     * one range's cost is ever returned.
+     * Cost of the one range containing $value, or null when none does.
+     *
+     * Both limits are inclusive: a range matches From <= value <= Up To
+     * (1,000 – 5,000 matches 1,000 and 5,000; 10 – 50 kg matches 50 kg and
+     * 50.01 – 100 starts after it). Ranges are tried in ascending From, so
+     * when two ranges touch (one's Up To equals the next one's From, as in
+     * ranges saved before limits became inclusive) that shared value belongs
+     * to the lower range only: every value matches at most one range. A
+     * value in a gap between ranges, or below or above all of them, matches
+     * none (the caller then applies the default shipping cost). A range
+     * without a numeric Up To or cost, with a negative limit or cost, or
+     * with Up To below From never matches.
      */
     public function matchingRangeCost(float $value): ?float
     {
-        foreach ((array) $this->ranges as $range) {
-            if (!is_array($range) || !isset($range['up_to'], $range['cost'])
-                || !is_numeric($range['up_to']) || !is_numeric($range['cost'])) {
-                continue;
-            }
-            $from = isset($range['from']) && is_numeric($range['from']) ? (float) $range['from'] : 0.0;
-            $upTo = (float) $range['up_to'];
-            if ($upTo <= $from) {
-                continue;
-            }
-            if ($value >= $from && $value < $upTo) {
-                return max(0.0, (float) $range['cost']);
+        foreach (self::validRanges((array) $this->ranges) as $range) {
+            if ($value >= $range['from'] - self::RANGE_EPSILON && $value <= $range['upTo'] + self::RANGE_EPSILON) {
+                return round($range['cost'], $this->moneyDecimals());
             }
         }
 
@@ -184,10 +189,86 @@ class ShippingMethod extends Model
     }
 
     /**
-     * Default shipping cost of a ranges method (always part of its charge):
-     * default_shipping_cost,
-     * as a fixed amount or (rate_display_type "percentage") as that
-     * percentage of the order total basis. Null when not configured.
+     * The usable stored ranges ({from, up_to, cost}; camelCase upTo also
+     * read), as floats {from, upTo, cost}, in ascending From (stable).
+     *
+     * @return array<int, array{from: float, upTo: float, cost: float}>
+     */
+    private static function validRanges(array $ranges): array
+    {
+        $valid = [];
+        foreach ($ranges as $range) {
+            if (!is_array($range)) {
+                continue;
+            }
+            $upTo = $range['up_to'] ?? $range['upTo'] ?? null;
+            $from = $range['from'] ?? 0;
+            $cost = $range['cost'] ?? null;
+            if (!is_numeric($upTo) || !is_numeric($cost) || !is_numeric($from)
+                || (float) $from < 0 || (float) $cost < 0 || (float) $upTo < (float) $from) {
+                continue;
+            }
+            $valid[] = ['from' => (float) $from, 'upTo' => (float) $upTo, 'cost' => (float) $cost];
+        }
+        usort($valid, fn (array $a, array $b) => $a['from'] <=> $b['from']);
+
+        return $valid;
+    }
+
+    /**
+     * Validation errors of dashboard ranges ({from, upTo, cost}, already
+     * numeric and >= 0), keyed ranges.{index}.{field} as the request sends
+     * them: Up To below From, or a range overlapping another one. Ranges
+     * may touch (Up To of one = From of the next; the shared value belongs
+     * to the lower range) and may leave gaps (the default cost applies).
+     *
+     * @return array<string, string>
+     */
+    public static function rangeErrors(array $ranges): array
+    {
+        $errors = [];
+        $ordered = [];
+        foreach ($ranges as $index => $range) {
+            $from = (float) ($range['from'] ?? 0);
+            $upTo = (float) ($range['upTo'] ?? 0);
+            if ($upTo < $from) {
+                $errors["ranges.{$index}.upTo"] = 'Up to must be greater than or equal to From.';
+                continue;
+            }
+            $ordered[] = ['index' => $index, 'from' => $from, 'upTo' => $upTo];
+        }
+        usort($ordered, fn (array $a, array $b) => [$a['from'], $a['upTo']] <=> [$b['from'], $b['upTo']]);
+
+        $previous = null;
+        foreach ($ordered as $range) {
+            if ($previous !== null && $range['from'] < $previous['upTo'] - self::RANGE_EPSILON) {
+                $errors["ranges.{$range['index']}.from"] = sprintf(
+                    'This range overlaps the range %s – %s. Ranges may not overlap; a From equal to the previous Up To belongs to the previous range.',
+                    self::rangeLimit($previous['from']),
+                    self::rangeLimit($previous['upTo'])
+                );
+            }
+            if ($previous === null || $range['upTo'] > $previous['upTo']) {
+                $previous = $range;
+            }
+        }
+
+        return $errors;
+    }
+
+    private static function rangeLimit(float $value): string
+    {
+        return rtrim(rtrim(number_format($value, 6, '.', ''), '0'), '.');
+    }
+
+    /**
+     * Default shipping cost of Estimated Freight Cost, charged only when no
+     * range matches: default_shipping_cost as a fixed amount (store default
+     * currency), or with rate_display_type "percentage" that percentage of
+     * $orderTotal, the conditionSubtotal() basis: the discounted subtotal
+     * only for By Order Total with use_discounted_subtotal, else the regular
+     * subtotal. Always money, never a percentage of weight. Null when not
+     * configured.
      */
     public function defaultShippingCost(float $orderTotal): ?float
     {
@@ -216,7 +297,12 @@ class ShippingMethod extends Model
     {
         $subtotal = max(0.0, $subtotal);
         $discountedSubtotal = min($subtotal, max(0.0, $discountedSubtotal));
-        $basis = $this->use_discounted_subtotal ? $discountedSubtotal : $subtotal;
+        // Estimated Freight Cost by weight: "Use discounted order subtotal"
+        // belongs to By Order Total only, so a percentage default cost is a
+        // percentage of the regular subtotal (a stored flag is ignored).
+        $usesDiscounted = $this->use_discounted_subtotal
+            && !($this->method_type === 'flat_rate_weight' && !$this->chargesByOrderTotal());
+        $basis = $usesDiscounted ? $discountedSubtotal : $subtotal;
 
         return round(max(0.0, $basis), $this->moneyDecimals());
     }

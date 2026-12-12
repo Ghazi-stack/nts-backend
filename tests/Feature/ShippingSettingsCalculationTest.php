@@ -726,15 +726,15 @@ class ShippingSettingsCalculationTest extends TestCase
         $this->assertSame(34.0, $this->rateFor($three, $perOrder->id)['total_charge']);
     }
 
-    public function test_order_total_ranges_up_to_but_not_including_with_default(): void
+    public function test_order_total_ranges_are_inclusive_and_the_default_applies_only_outside_them(): void
     {
         $zone = $this->zone();
         $method = $this->method($zone, [
             'method_type' => 'flat_rate_weight', 'charge_shipping_by' => 'by_order_total', 'default_shipping_cost' => 30,
             'ranges' => [['from' => 601, 'up_to' => 701, 'cost' => 600]],
         ]);
-        // Default cost + the matching range's cost; the default alone outside every range.
-        $cases = ['601' => 630.0, '700.99' => 630.0, '701' => 30.0, '600.99' => 30.0, '50' => 30.0];
+        // The matching range's cost alone (From and Up To inclusive); the default alone outside every range.
+        $cases = ['601' => 600.0, '700.99' => 600.0, '701' => 600.0, '701.01' => 30.0, '600.99' => 30.0, '50' => 30.0];
         foreach ($cases as $price => $expected) {
             $p = $this->product(['price' => (float) $price]);
             $this->assertSame($expected, $this->rateFor($this->rates([[$p, 1]]), $method->id)['total_charge'], "subtotal {$price}");
@@ -751,8 +751,8 @@ class ShippingSettingsCalculationTest extends TestCase
         ]);
         $p = $this->product(['price' => 800]);
 
-        // 800 - 100 = 700 -> 10% default (70) + range 600; 800 without discount -> 10% default = 80.
-        $this->assertSame(670.0, $this->rateFor($this->rates([[$p, 1]], 100.0), $method->id)['total_charge']);
+        // 800 - 100 = 700 -> range 600 only; 800 without discount -> no range, 10% default of 800 = 80.
+        $this->assertSame(600.0, $this->rateFor($this->rates([[$p, 1]], 100.0), $method->id)['total_charge']);
         $this->assertSame(80.0, $this->rateFor($this->rates([[$p, 1]]), $method->id)['total_charge']);
     }
 
@@ -863,5 +863,250 @@ class ShippingSettingsCalculationTest extends TestCase
 
         $fedex = array_values(array_filter($this->rates([[$p, 1]])['rates'], fn ($r) => (int) $r['method_id'] === $fedexMethod->id));
         $this->assertSame([19.11, 48.5], array_column($fedex, 'total_charge'));
+    }
+
+    // ------------------------------------------ Estimated Freight Cost
+
+    private const FREIGHT_TOTAL_RANGES = [
+        ['from' => 1000, 'up_to' => 5000, 'cost' => 10],
+        ['from' => 5001, 'up_to' => 10000, 'cost' => 20],
+        ['from' => 10001, 'up_to' => 20000, 'cost' => 30],
+    ];
+
+    private const FREIGHT_WEIGHT_RANGES = [
+        ['from' => 10, 'up_to' => 50, 'cost' => 10],
+        ['from' => 50.01, 'up_to' => 100, 'cost' => 20],
+        ['from' => 100.01, 'up_to' => 200, 'cost' => 30],
+    ];
+
+    private function freight(ShippingZone $zone, string $by, array $attrs = []): ShippingMethod
+    {
+        return $this->method($zone, array_merge([
+            'method_type' => 'flat_rate_weight', 'display_name' => 'Estimated Freight Cost', 'charge_shipping_by' => $by,
+            'ranges' => $by === 'by_order_total' ? self::FREIGHT_TOTAL_RANGES : self::FREIGHT_WEIGHT_RANGES,
+        ], $attrs));
+    }
+
+    /** The store's Localization -> Physical Dimensions weight unit. */
+    private function storeWeightUnit(string $unit): void
+    {
+        $this->app->scoped(\App\Services\StoreLocalization::class, fn () => new class($unit) extends \App\Services\StoreLocalization {
+            public function __construct(private string $unit) {}
+
+            public function settings(?int $storeId): array
+            {
+                $settings = \App\Models\LocalizationSetting::defaultSettings();
+                $settings['physical_dimensions']['weight_unit'] = $this->unit;
+
+                return $settings;
+            }
+        });
+    }
+
+    private function freightCharge(ShippingMethod $method, array $lines, float $discount = 0.0, string $currency = 'USD'): ?float
+    {
+        return $this->rateFor($this->rates($lines, $discount, $currency), $method->id)['total_charge'] ?? null;
+    }
+
+    public function test_freight_by_order_total_matches_inclusive_ranges_and_falls_back_to_a_fixed_default(): void
+    {
+        $method = $this->freight($this->zone(), 'by_order_total', ['default_shipping_cost' => 7]);
+
+        $cases = [
+            '1000' => 10.0, '5000' => 10.0,         // both limits of the first range
+            '5001' => 20.0, '10000' => 20.0, '10001' => 30.0, '20000' => 30.0,
+            '5000.5' => 7.0,                          // between two ranges
+            '999.99' => 7.0,                          // below every range
+            '20000.01' => 7.0,                        // above every range
+        ];
+        foreach ($cases as $price => $expected) {
+            $p = $this->product(['price' => (float) $price]);
+            $this->assertSame($expected, $this->freightCharge($method, [[$p, 1]]), "subtotal {$price}");
+        }
+
+        // Multiple products and quantities: 2 x 1500 + 3 x 1000 = 6000.
+        $this->assertSame(20.0, $this->freightCharge($method, [[$this->product(['price' => 1500]), 2], [$this->product(['price' => 1000]), 3]]));
+    }
+
+    public function test_freight_by_order_total_uses_the_subtotal_selected_by_the_discount_checkbox(): void
+    {
+        $zone = $this->zone();
+        $ranges = ['ranges' => [['from' => 1000, 'up_to' => 5000, 'cost' => 10]], 'default_shipping_cost' => 5, 'rate_display_type' => 'percentage'];
+        $regular = $this->freight($zone, 'by_order_total', $ranges);
+        $discounted = $this->freight($zone, 'by_order_total', $ranges + ['use_discounted_subtotal' => true]);
+        $p = $this->product(['price' => 8000]);
+
+        // 8,000, no matching range: 5% default = 400.
+        $this->assertSame(400.0, $this->freightCharge($regular, [[$p, 1]]));
+        $this->assertSame(400.0, $this->freightCharge($discounted, [[$p, 1]]));
+
+        // 1,000 off (7,000): the percentage of each method's own subtotal.
+        $response = $this->rates([[$p, 1]], 1000.0);
+        $this->assertSame(400.0, $this->rateFor($response, $regular->id)['total_charge'], '5% of 8,000 (before discounts)');
+        $this->assertSame(350.0, $this->rateFor($response, $discounted->id)['total_charge'], '5% of 7,000 (after discounts)');
+
+        // 4,000 off (4,000): only the discounted method reaches the range.
+        $response = $this->rates([[$p, 1]], 4000.0);
+        $this->assertSame(400.0, $this->rateFor($response, $regular->id)['total_charge']);
+        $this->assertSame(10.0, $this->rateFor($response, $discounted->id)['total_charge']);
+
+        // Checkout / order placement quote the same amounts (with the discount).
+        $quote = app(CheckoutShippingQuoteService::class);
+        $lines = [['product_id' => $p, 'quantity' => 1]];
+        $this->assertSame(10.0, $quote->quote(self::STORE_ID, 'USD', $lines, ['countryCode' => 'US'], $discounted->id, null, 4000.0)['total_charge']);
+        $this->assertSame(400.0, $quote->quote(self::STORE_ID, 'USD', $lines, ['countryCode' => 'US'], $regular->id, null, 4000.0)['total_charge']);
+    }
+
+    public function test_freight_without_ranges_uses_the_default_and_without_either_is_not_offered(): void
+    {
+        $zone = $this->zone();
+        $fixedTotal = $this->freight($zone, 'by_order_total', ['ranges' => [], 'default_shipping_cost' => 12]);
+        $percentTotal = $this->freight($zone, 'by_order_total', ['ranges' => null, 'default_shipping_cost' => 10, 'rate_display_type' => 'percentage']);
+        $fixedWeight = $this->freight($zone, 'by_weight', ['ranges' => [], 'default_shipping_cost' => 6]);
+        $nothing = $this->freight($zone, 'by_weight', ['ranges' => []]);
+        $noDefault = $this->freight($zone, 'by_weight');
+        $p = $this->product(['price' => 250, 'weight' => 3]);
+
+        $response = $this->rates([[$p, 2]]);
+        $this->assertSame(12.0, $this->rateFor($response, $fixedTotal->id)['total_charge']);
+        $this->assertSame(50.0, $this->rateFor($response, $percentTotal->id)['total_charge'], '10% of 500');
+        $this->assertSame(6.0, $this->rateFor($response, $fixedWeight->id)['total_charge']);
+        $this->assertNull($this->rateFor($response, $nothing->id), 'No ranges and no default: not offered.');
+        $this->assertNull($this->rateFor($response, $noDefault->id), '6 lb is below every range and there is no default.');
+    }
+
+    public function test_freight_by_weight_matches_decimal_ranges_and_falls_back_to_a_fixed_default(): void
+    {
+        $zone = $this->zone();
+        $method = $this->freight($zone, 'by_weight', ['default_shipping_cost' => 5]);
+        $gapped = $this->freight($zone, 'by_weight', ['ranges' => [['from' => 0, 'up_to' => 10, 'cost' => 1], ['from' => 20, 'up_to' => 30, 'cost' => 3]], 'default_shipping_cost' => 2]);
+
+        $cases = [
+            '10' => 10.0, '50' => 10.0,               // both limits of the first range
+            '50.01' => 20.0, '100' => 20.0, '100.01' => 30.0, '200' => 30.0,
+            '9.99' => 5.0,                            // below every range
+            '200.01' => 5.0,                          // above every range
+            '0' => 5.0,                               // no weight: below every range
+        ];
+        foreach ($cases as $weight => $expected) {
+            $p = $this->product(['price' => 10, 'weight' => (float) $weight]);
+            $this->assertSame($expected, $this->freightCharge($method, [[$p, 1]]), "weight {$weight}");
+        }
+
+        // Between two ranges: the default.
+        $this->assertSame(2.0, $this->freightCharge($gapped, [[$this->product(['weight' => 15]), 1]]));
+        $this->assertSame(1.0, $this->freightCharge($gapped, [[$this->product(['weight' => 0]), 1]]), 'A range from 0 covers weightless products.');
+        $this->assertSame(1.0, $this->freightCharge($gapped, [[$this->product(['weight' => null]), 1]]), 'Missing weight counts as 0.');
+
+        // Quantities and several products: 2 x 25.5 + 3 x 0 = 51.
+        $this->assertSame(20.0, $this->freightCharge($method, [[$this->product(['weight' => 25.5]), 2], [$this->product(['weight' => 0]), 3]]));
+
+        // Only method-charged products are weighed (not free or fixed-cost ones).
+        $heavyFree = $this->product(['weight' => 500, 'free_shipping' => true]);
+        $this->assertSame(10.0, $this->freightCharge($method, [[$this->product(['weight' => 20]), 1], [$heavyFree, 1]]));
+    }
+
+    public function test_freight_by_weight_percentage_default_is_money_from_the_regular_subtotal(): void
+    {
+        // Percentage default by weight: a percentage of the order subtotal
+        // (never of the weight); "use discounted subtotal" is By Order Total only.
+        $method = $this->freight($this->zone(), 'by_weight', [
+            'default_shipping_cost' => 10, 'rate_display_type' => 'percentage', 'use_discounted_subtotal' => true,
+        ]);
+        $p = $this->product(['price' => 200, 'weight' => 300]); // above every range
+
+        $this->assertSame(20.0, $this->freightCharge($method, [[$p, 1]]));
+        $this->assertSame(20.0, $this->freightCharge($method, [[$p, 1]], 50.0), '10% of 200, not of 150 or of the weight');
+    }
+
+    public function test_freight_weight_ranges_follow_the_store_weight_unit(): void
+    {
+        $zone = $this->zone();
+        $method = $this->freight($zone, 'by_weight', ['default_shipping_cost' => 5]);
+        $quote = fn (float $weight, ?string $unit) => $this->rateFor(app(ShippingRateService::class)->getCheckoutShippingRates(
+            self::US,
+            array_filter(['total_weight' => $weight, 'weight_unit' => $unit, 'order_total' => 100, 'item_count' => 1], fn ($v) => $v !== null),
+            self::STORE_ID, self::ORIGIN, 'USD'
+        ), $method->id)['total_charge'];
+
+        // Kilogram store: ranges and product weights are kilograms.
+        $this->storeWeightUnit('kg');
+        $this->assertSame(10.0, $this->freightCharge($method, [[$this->product(['weight' => 50]), 1]]), '50 kg');
+        $this->assertSame(10.0, $quote(50, null), 'A package without a unit is in the store unit.');
+        $this->assertSame(10.0, $quote(110.23, 'LB'), '110.23 lb = 50.00 kg');
+        $this->assertSame(20.0, $quote(110.27, 'LB'), '110.27 lb = 50.02 kg');
+
+        // Pound store: the same ranges are pounds.
+        $this->storeWeightUnit('lbs');
+        $this->assertSame(10.0, $this->freightCharge($method, [[$this->product(['weight' => 50]), 1]]), '50 lb');
+        $this->assertSame(30.0, $quote(50, 'KG'), '50 kg = 110.23 lb');
+        $this->assertSame(10.0, $quote(50, 'LB'));
+    }
+
+    public function test_freight_handling_fee_follows_the_zone_mode_once_per_rate(): void
+    {
+        $zone = $this->zone(['handling_fee_type' => 'single', 'handling_fee_amount' => 3, 'handling_fee_amount_type' => 'fixed', 'show_handling_fee_separately' => true]);
+        $method = $this->freight($zone, 'by_weight', ['default_shipping_cost' => 5, 'handling_fee_amount' => 50, 'handling_fee_amount_type' => 'percentage']);
+        $p = $this->product(['price' => 10, 'weight' => 4]);
+
+        // Single: the zone fee once, whatever the quantity (5 x 4 = 20 kg -> 10).
+        $rate = $this->rateFor($this->rates([[$p, 5]]), $method->id);
+        $this->assertSame([13.0, 10.0, 3.0], [$rate['total_charge'], $rate['shipping_charge'], $rate['handling_fee']]);
+        $this->assertSame(['method_charge' => 10.0, 'fixed_product_charge' => 0.0, 'handling_fee' => 3.0], $rate['breakdown']);
+        $rate = $this->rateFor($this->rates([[$p, 20]]), $method->id); // 80 -> 20
+        $this->assertSame([23.0, 20.0, 3.0], [$rate['total_charge'], $rate['shipping_charge'], $rate['handling_fee']]);
+
+        // Single percentage: of the freight charge.
+        $zone->update(['handling_fee_amount_type' => 'percentage', 'handling_fee_amount' => 10]);
+        $this->assertSame(22.0, $this->freightCharge($method, [[$p, 20]]));
+
+        // Per method: the method's own fee (50% of 20), not the zone's.
+        $zone->update(['handling_fee_type' => 'per_method']);
+        $rate = $this->rateFor($this->rates([[$p, 20]]), $method->id);
+        $this->assertSame([30.0, 20.0, 10.0], [$rate['total_charge'], $rate['shipping_charge'], $rate['handling_fee']]);
+
+        // None: no fee at all.
+        $zone->update(['handling_fee_type' => 'none']);
+        $rate = $this->rateFor($this->rates([[$p, 20]]), $method->id);
+        $this->assertSame([20.0, 20.0, 0.0], [$rate['total_charge'], $rate['shipping_charge'], $rate['handling_fee']]);
+
+        // Fixed-cost products: their total is added once, and is no fee base.
+        $zone->update(['handling_fee_type' => 'single', 'handling_fee_amount_type' => 'percentage', 'handling_fee_amount' => 10]);
+        $fixed = $this->product(['price' => 10, 'weight' => 100, 'fixed_shipping_cost' => 7]);
+        $rate = $this->rateFor($this->rates([[$p, 20], [$fixed, 2]]), $method->id);
+        $this->assertSame(['method_charge' => 20.0, 'fixed_product_charge' => 14.0, 'handling_fee' => 2.0], $rate['breakdown']);
+        $this->assertSame(36.0, $rate['total_charge']);
+    }
+
+    public function test_freight_ranges_are_matched_in_the_store_currency_and_converted_once(): void
+    {
+        $zone = $this->zone(['handling_fee_type' => 'single', 'handling_fee_amount' => 3, 'handling_fee_amount_type' => 'fixed', 'show_handling_fee_separately' => true]);
+        $method = $this->freight($zone, 'by_order_total', ['default_shipping_cost' => 5, 'rate_display_type' => 'percentage']);
+        // 1,100 USD is in the first range; its GBP value (880) would not be.
+        $p = $this->product(['price' => 1100]);
+
+        $rate = $this->rateFor($this->rates([[$p, 1]], 0.0, 'GBP'), $method->id);
+        $this->assertSame('GBP', $rate['currency']);
+        $this->assertSame(10.4, $rate['total_charge'], '(10 + 3) x 0.8');
+        $this->assertSame(10.4, round($rate['shipping_charge'] + $rate['handling_fee'], 2));
+        $this->assertSame(2.4, $rate['handling_fee']);
+
+        // No range (25,000): 5% of the store-currency subtotal, then converted.
+        $this->assertSame(1002.4, $this->freightCharge($method, [[$this->product(['price' => 25000]), 1]], 0.0, 'GBP'), '(1250 + 3) x 0.8');
+
+        // Selection quotes the same converted amount.
+        $quoted = app(CheckoutShippingQuoteService::class)->quote(self::STORE_ID, 'GBP', [['product_id' => $p, 'quantity' => 1]], ['countryCode' => 'US'], $method->id);
+        $this->assertSame(10.4, $quoted['total_charge']);
+    }
+
+    public function test_freight_of_another_store_never_applies(): void
+    {
+        $ours = $this->freight($this->zone(), 'by_weight', ['default_shipping_cost' => 5]);
+        $theirs = $this->freight($this->zone([], self::OTHER_STORE_ID), 'by_weight', ['default_shipping_cost' => 99]);
+
+        $rates = $this->rates([[$this->product(['weight' => 20]), 1]])['rates'];
+        $this->assertSame([$ours->id], array_map(fn ($r) => (int) $r['method_id'], $rates));
+        $this->assertSame(10.0, $rates[0]['total_charge']);
+        $this->assertNull($this->rateFor(['rates' => $rates], $theirs->id));
     }
 }

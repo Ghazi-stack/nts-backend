@@ -121,6 +121,7 @@ class ShippingMethodController extends Controller
         ] + $this->sharedRules())->validate();
 
         $this->validateMethodHandlingFee($validated, $validated['methodType']);
+        $this->validateRanges($validated);
 
         try {
             $method = $this->manager->create($zone, $this->columns($validated));
@@ -150,6 +151,7 @@ class ShippingMethodController extends Controller
         ] + $this->sharedRules())->validate();
 
         $this->validateMethodHandlingFee($validated, $method->method_type);
+        $this->validateRanges($validated);
 
         // methodType cannot be changed after creation (unchanged behaviour).
         unset($validated['methodType']);
@@ -292,6 +294,22 @@ class ShippingMethodController extends Controller
         }
 
         return $columns;
+    }
+
+    /**
+     * Estimated Freight Cost ranges: Up To >= From and no overlaps (touching
+     * ranges are allowed; the shared limit belongs to the lower range).
+     * Numbers, minimums and required fields are checked by sharedRules().
+     */
+    private function validateRanges(array $validated): void
+    {
+        if (!is_array($validated['ranges'] ?? null)) {
+            return;
+        }
+        $errors = ShippingMethod::rangeErrors($validated['ranges']);
+        if ($errors !== []) {
+            throw ValidationException::withMessages(array_map(fn (string $message) => [$message], $errors));
+        }
     }
 
     private function validateMethodHandlingFee(array &$validated, string $methodType): void

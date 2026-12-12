@@ -103,6 +103,35 @@ class MeasurementUnits
         return round($value * $factor, $precision);
     }
 
+    /** Kilograms per pound (exact, international avoirdupois pound). */
+    private const KG_PER_POUND = 0.45359237;
+
+    /**
+     * A weight converted between localization units or package labels (oz,
+     * lbs/LB, g, kg, tonnes), across systems when needed. Null for an
+     * unknown unit.
+     */
+    public static function convertWeight(float $value, ?string $from, ?string $to, int $precision = 4): ?float
+    {
+        $from = self::weightUnit($from);
+        $to = self::weightUnit($to);
+        if ($from === null || $to === null) {
+            return null;
+        }
+        if ($from === $to) {
+            return round($value, $precision);
+        }
+
+        $kilograms = isset(self::POUND_UNITS[$from])
+            ? $value * self::POUND_UNITS[$from] * self::KG_PER_POUND
+            : $value * self::KILOGRAM_UNITS[$from];
+        $converted = isset(self::POUND_UNITS[$to])
+            ? $kilograms / self::KG_PER_POUND / self::POUND_UNITS[$to]
+            : $kilograms / self::KILOGRAM_UNITS[$to];
+
+        return round($converted, $precision);
+    }
+
     /** A length converted between in and cm (IN/CM labels accepted). Null for an unknown unit. */
     public static function convertLength(float $value, ?string $from, ?string $to, int $precision = 4): ?float
     {
