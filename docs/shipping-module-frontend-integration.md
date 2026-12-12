@@ -430,17 +430,26 @@ own `isActive` (`shipping-methods/toggle-method/{id}`).
 
 - Credentials sent to `save-config` on any zone (`clientId`, `clientSecret`, `accountNumber`, `apiBaseUrl`, `wsKey`,
   `wsPassword`, `meterNumber`) update the store's one account; they apply to every zone. Sending none keeps the account.
-  New or changed credentials are **not connected** (`isConnected: false`, no FedEx rates) until FedEx verifies them:
-  call `test-connection/{methodId}` or `connect-account` after saving. Zones keep their `isActive` meanwhile.
+  New or changed credentials are **verified with FedEx before they are saved** (OAuth token request). Verified: they
+  are saved on the store account and `isConnected` becomes `true` (with the zones restored after a disconnect, below).
+  Rejected, incomplete or FedEx unreachable (timeout): `422` with
+  `{ "success": false, "message": "...", "errors": { "credentials": ["..."] } }`; nothing is saved (neither the
+  credentials nor the zone settings of that request) and the account keeps its previous state. Credentials sent again
+  unchanged need no new verification.
+- `clientSecret` is never returned (`null` in `get-config`, `save-config` and the zone list). A form may send it back
+  empty or `null`: empty credential values mean "unchanged".
 - `get-config` and the zone list's `fedexConfiguration` are unchanged in shape and types. `clientId`, `accountNumber`,
   `apiBaseUrl` show the store account, and `isConnected` is the account's connection state (the same for every zone).
 - New zones get a disabled FedEx method; connecting the account never enables a zone.
-- `test-connection/{methodId}` verifies the store account with FedEx. `disconnect/{methodId}` disconnects the store
-  account, for every zone. Both keep their `{ "success": bool, "message": string }` responses.
+- `test-connection/{methodId}` verifies the stored credentials with FedEx (a failure disconnects the account).
+  `disconnect/{methodId}` disconnects the store account, for every zone. Both keep their
+  `{ "success": bool, "message": string }` responses.
 
-**Disconnect and reconnect.** Disconnecting records which zones had FedEx enabled, disables FedEx in every zone, and sets
-`isConnected` to `false`. Zone settings are kept. Checkout returns no FedEx rates while disconnected. A repeated disconnect
-changes nothing, and so does disconnecting an account that is not connected. A successful reconnect (FedEx verified the credentials) enables FedEx again in exactly the recorded zones;
+**Disconnect and reconnect.** Disconnecting records which zones had FedEx enabled, disables FedEx in every zone, sets
+`isConnected` to `false` and **clears every stored credential** (client ID, secret, account number, API URL; the account
+record is kept, `hasCredentials: false`). Zone settings are kept. To connect again the merchant enters the credentials
+again. Checkout returns no FedEx rates while disconnected. A repeated disconnect
+keeps the recorded zones. A successful reconnect (FedEx verified the credentials) enables FedEx again in exactly the recorded zones;
 a failed reconnect changes nothing. Rules:
 
 - A zone whose FedEx you enable or disable while disconnected keeps your choice on reconnect.
@@ -905,4 +914,5 @@ Re-request rates whenever the country, state or postcode changes. A different po
   - Disabled zones and zones without methods behave as described in section 1.2.
 - **Deleting a zone also deletes its methods.** Before, they were left behind as orphaned rows.
 - **One FedEx account per store** (tenant migration `2026_12_12_000002_create_fedex_accounts_table.php`): creates `fedex_accounts` in each tenant database (never in the central database), makes the zone credential columns of `fedex_configurations` nullable, removes the existing per-zone FedEx credentials (they are not carried over) and gives every store of the tenant an empty, disconnected account. Zone settings and each method's `isActive` are kept; no FedEx rate is requested until new credentials are saved and verified. Running it again changes nothing. FedEx endpoints and response shapes are unchanged (section 2.12).
+- **FedEx disconnect clears credentials** (tenant migration `2026_12_12_000004_make_fedex_accounts_api_base_url_nullable.php`): `fedex_accounts.api_base_url` accepts NULL so a disconnect can clear it.
 - **Out of Delivery Zone message** (tenant migration `2026_12_12_000003_create_shipping_settings_table.php`): creates `shipping_settings` in each tenant database with the default message for its stores; new stores get it at provisioning. A saved message is never replaced.

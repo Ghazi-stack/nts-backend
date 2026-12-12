@@ -16,11 +16,16 @@ use Illuminate\Support\Facades\Schema;
  * FedexConfiguration's credential accessors); each zone keeps its own
  * settings. A zone's FedEx method is enabled with its own is_active.
  *
+ * Connect (save-config with credentials, connect-account, test-connection):
+ * is_connected becomes true only after FedEx verifies the credentials;
+ * unverified credentials are never saved as connected.
+ *
  * Disconnect: the FedEx methods enabled at that moment are recorded (the
- * activation snapshot, tied to the account's identity), then every FedEx
- * method of the store is disabled. Reconnect: only after FedEx verifies the
- * credentials, the recorded methods of the same account are enabled again
- * and the snapshot is cleared. A different account never inherits it.
+ * activation snapshot, tied to the account's identity), every FedEx method
+ * of the store is disabled, and all stored credentials are cleared (the
+ * account row stays). Reconnect with fresh credentials: only after FedEx
+ * verifies them, the recorded methods are enabled again (same account) and
+ * the snapshot is cleared. A different account never inherits it.
  *
  * Every query is scoped to one store (stores.legacy_store_id) in the current
  * tenant database. Scoped per request (AppServiceProvider): the lookups are
@@ -145,7 +150,9 @@ class FedexAccountService
             return $this->failure('Enter the FedEx Client ID, Client Secret and Account Number to connect.');
         }
 
-        $unchanged = $stored && $stored->is_connected;
+        // Credentials sent again unchanged (a settings save) need no new
+        // verification; test-connection (nothing sent) always verifies.
+        $unchanged = $credentials !== [] && $stored && $stored->is_connected;
         foreach ($credentials as $column => $value) {
             $unchanged = $unchanged && (string) $stored->{$column} === (string) $value;
         }
@@ -304,6 +311,11 @@ class FedexAccountService
 
         FedexConfiguration::query()
             ->whereIn('shipping_method_id', ShippingMethod::query()->where('store_id', $storeId)->select('id'))
+            ->where(function ($query) use ($columns) {
+                foreach ($columns as $column) {
+                    $query->orWhereNotNull($column);
+                }
+            })
             ->update(array_fill_keys($columns, null));
     }
 

@@ -1675,19 +1675,25 @@ class ShippingZonesModuleTest extends TestCase
         $ca = $this->fedexZone('CA', false);
         $settingsBefore = $this->fedexRows();
 
-        // Disconnect (existing per-method endpoint): every zone's FedEx is disabled.
+        // Disconnect (existing per-method endpoint): every zone's FedEx is
+        // disabled and every stored credential is cleared.
         $this->dashboard()->postJson("/api/dashboard/fedex-config/disconnect/{$gb->id}", [], $this->headers())
             ->assertOk()->assertExactJson(['success' => true, 'message' => 'FedEx disconnected successfully.']);
         $this->assertSame([], $this->activeFedexIds());
         $account = $this->account();
         $this->assertFalse((bool) $account->is_connected);
+        foreach (['client_id', 'client_secret', 'account_number', 'api_base_url', 'ws_key', 'ws_password', 'meter_number'] as $column) {
+            $this->assertNull($account->{$column}, "{$column} is cleared.");
+        }
         $this->assertSame(['methodIds' => [$us->id, $gb->id]], json_decode($account->activation_snapshot, true));
-        // Zone settings are untouched.
+        // Zone settings are untouched; the account row is kept.
         $this->assertSame($settingsBefore, $this->fedexRows());
+        $this->assertSame(1, DB::connection('tenant')->table('fedex_accounts')->where('store_id', self::STORE_ID)->count());
 
-        // isConnected false everywhere; the snapshot is never returned.
+        // isConnected false everywhere; no credentials or snapshot returned.
         $config = $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$us->id}", $this->headers())->assertOk()
-            ->assertJsonPath('data.isConnected', false)->assertJsonPath('data.enabledServices', ['FEDEX_2_DAY']);
+            ->assertJsonPath('data.isConnected', false)->assertJsonPath('data.clientId', null)->assertJsonPath('data.clientSecret', null)
+            ->assertJsonPath('data.enabledServices', ['FEDEX_2_DAY']);
         $this->assertStringNotContainsStringIgnoringCase('snapshot', $config->getContent());
         $this->assertStringNotContainsStringIgnoringCase('snapshot', $this->dashboard()->getJson('/api/dashboard/shipping-zones/get-zones', $this->headers())->getContent());
 
@@ -1700,27 +1706,36 @@ class ShippingZonesModuleTest extends TestCase
         // A zone created while disconnected; a repeated disconnect keeps the snapshot.
         $newZoneId = $this->newZone('DE');
         $this->dashboard()->postJson('/api/dashboard/fedex-config/disconnect-account', [], $this->headers())->assertOk()
-            ->assertJsonPath('data.isConnected', false);
+            ->assertJsonPath('data.isConnected', false)->assertJsonPath('data.hasCredentials', false);
         $this->assertSame(['methodIds' => [$us->id, $gb->id]], json_decode($this->account()->activation_snapshot, true));
 
-        // A failed reconnect restores nothing.
-        $this->fedexConnects = false;
+        // Nothing to verify without fresh credentials.
         $this->dashboard()->postJson("/api/dashboard/fedex-config/test-connection/{$us->id}", [], $this->headers())
-            ->assertOk()->assertExactJson(['success' => false, 'message' => 'Failed to connect. Please verify your credentials.']);
+            ->assertOk()->assertJsonPath('success', false);
+
+        // A failed reconnect with fresh credentials restores nothing and saves nothing.
+        $this->fedexConnects = false;
+        $this->connectAccount()->assertStatus(422)->assertJsonPath('success', false)
+            ->assertJsonPath('message', 'Failed to connect. Please verify your credentials.');
         $this->assertSame([], $this->activeFedexIds());
         $this->assertFalse((bool) $this->account()->is_connected);
+        $this->assertNull($this->account()->client_id);
         $this->assertNotNull($this->account()->activation_snapshot);
 
-        // A verified reconnect restores exactly the zones enabled before.
+        // A verified reconnect (save-config of any zone) restores exactly the zones enabled before.
         $this->fedexConnects = true;
-        $this->dashboard()->postJson("/api/dashboard/fedex-config/test-connection/{$ca->id}", [], $this->headers())
-            ->assertOk()->assertExactJson(['success' => true, 'message' => 'Successfully connected to FedEx API.']);
+        $this->dashboard()->postJson("/api/dashboard/fedex-config/save-config/{$ca->id}", ['clientId' => 'cid-1', 'clientSecret' => 'secret-1', 'accountNumber' => '111'], $this->headers())
+            ->assertOk()->assertJsonPath('data.isConnected', true)->assertJsonPath('data.clientSecret', null);
         $this->assertSame([$us->id, $gb->id], $this->activeFedexIds());
         $this->assertFalse((bool) $ca->fresh()->is_active);
         $this->assertFalse((bool) $this->methodOf($newZoneId, 'fedex_realtime')->is_active);
         $this->assertTrue((bool) $this->account()->is_connected);
         $this->assertNull($this->account()->activation_snapshot);
         $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$us->id}", $this->headers())->assertJsonPath('data.isConnected', true);
+
+        // test-connection verifies the stored credentials.
+        $this->dashboard()->postJson("/api/dashboard/fedex-config/test-connection/{$ca->id}", [], $this->headers())
+            ->assertOk()->assertExactJson(['success' => true, 'message' => 'Successfully connected to FedEx API.']);
 
         // Rates again, only from the restored zones.
         $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk();
@@ -1729,7 +1744,7 @@ class ShippingZonesModuleTest extends TestCase
 
         // A repeated reconnect enables nothing more.
         $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$gb->id}", [], $this->headers())->assertOk();
-        $this->connectAccount([])->assertOk();
+        $this->connectAccount()->assertOk();
         $this->assertSame([$us->id], $this->activeFedexIds());
     }
 
@@ -1749,7 +1764,7 @@ class ShippingZonesModuleTest extends TestCase
         $toggle($us->id);
         $this->assertSame(['methodIds' => [$gb->id]], json_decode($this->account()->activation_snapshot, true));
 
-        $this->connectAccount([])->assertOk();
+        $this->connectAccount()->assertOk();
         // Their choices stand: CA on, US off; GB restored from the snapshot.
         $this->assertSame([$gb->id, $ca->id], $this->activeFedexIds());
     }
@@ -1770,10 +1785,10 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertTrue((bool) $this->account()->is_connected);
         $this->assertFalse((bool) $us->fresh()->is_active);
 
-        // Rotating the secret of the same account is not a replacement.
+        // The same account with a new secret is not a replacement.
         $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$us->id}", [], $this->headers())->assertOk();
         $this->dashboard()->postJson('/api/dashboard/fedex-config/disconnect-account', [], $this->headers())->assertOk();
-        $this->connectAccount(['clientSecret' => 'secret-3'])->assertOk();
+        $this->connectAccount(['clientId' => 'cid-2', 'clientSecret' => 'secret-3', 'accountNumber' => '999'])->assertOk();
         $this->assertSame([$us->id], $this->activeFedexIds());
     }
 
@@ -1798,17 +1813,19 @@ class ShippingZonesModuleTest extends TestCase
             $this->assertSame('Simulated failure.', $e->getMessage());
         }
         $this->assertTrue((bool) $this->account()->is_connected);
+        $this->assertSame('cid-1', $this->account()->client_id);
         $this->assertNull($this->account()->activation_snapshot);
         $this->assertSame([$us->id], $this->activeFedexIds());
 
-        // Credentials replaced while FedEx verifies the previous ones: not connected, nothing restored.
+        // The stored account changes while FedEx verifies: not connected, nothing saved or restored.
         $this->dashboard()->postJson('/api/dashboard/fedex-config/disconnect-account', [], $this->headers())->assertOk();
         $this->duringVerification = function () {
             $this->duringVerification = null;
             DB::connection('tenant')->table('fedex_accounts')->where('store_id', self::STORE_ID)->update(['account_number' => '777']);
         };
-        $this->connectAccount([])->assertStatus(422)->assertJsonPath('success', false);
+        $this->connectAccount()->assertStatus(422)->assertJsonPath('success', false);
         $this->assertFalse((bool) $this->account()->is_connected);
+        $this->assertNull($this->account()->client_id);
         $this->assertSame([], $this->activeFedexIds());
         $this->assertNotNull($this->account()->activation_snapshot);
     }
@@ -1849,16 +1866,22 @@ class ShippingZonesModuleTest extends TestCase
         $other = $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$theirs->id}", $this->headers(self::OTHER_STORE_ID))->assertOk()->json('data');
         $this->assertNull($other['clientId']);
 
-        // Disconnecting this store leaves the other store's FedEx enabled.
-        $this->dashboard()->postJson('/api/dashboard/fedex-config/disconnect-account', [], $this->headers())->assertOk();
-        $this->assertSame([], $this->activeFedexIds());
-        $this->assertSame([$theirs->id], $this->activeFedexIds(self::OTHER_STORE_ID));
-
-        // The other store connects its own account; this store's snapshot is untouched.
+        // The other store connects its own account.
         $this->connectAccount(['clientId' => 'other', 'clientSecret' => 'x', 'accountNumber' => '555'], self::OTHER_STORE_ID)->assertOk();
-        $this->assertSame(['methodIds' => [$mine->id]], json_decode($this->account()->activation_snapshot, true));
         $this->assertSame('555', FedexConfiguration::where('shipping_method_id', $theirs->id)->first()->account_number);
         $this->assertSame('111', FedexConfiguration::where('shipping_method_id', $mine->id)->first()->account_number);
+
+        // Disconnecting this store clears only its credentials and disables only its FedEx.
+        $this->dashboard()->postJson('/api/dashboard/fedex-config/disconnect-account', [], $this->headers())->assertOk();
+        $this->assertSame([], $this->activeFedexIds());
+        $this->assertNull($this->account()->client_id);
+        $this->assertSame([$theirs->id], $this->activeFedexIds(self::OTHER_STORE_ID));
+        $theirAccount = $this->account(self::OTHER_STORE_ID);
+        $this->assertTrue((bool) $theirAccount->is_connected);
+        $this->assertSame('other', $theirAccount->client_id);
+        $this->assertSame('555', FedexConfiguration::where('shipping_method_id', $theirs->id)->first()->account_number);
+        $this->assertNull($theirAccount->activation_snapshot);
+        $this->assertSame(['methodIds' => [$mine->id]], json_decode($this->account()->activation_snapshot, true));
 
         // Accounts, secrets and activation snapshots live only in the tenant database.
         $this->assertSame('tenant', (new \App\Models\FedexAccount())->getConnectionName());
@@ -1918,11 +1941,12 @@ class ShippingZonesModuleTest extends TestCase
         $this->rates(['countryCode' => 'US', 'postalCode' => '10001'], self::OTHER_STORE_ID)->assertStatus(422);
         $this->assertSame([], $this->quotedConfigs);
 
-        // Disconnecting the never-connected account changes nothing.
+        // Disconnecting the never-connected account disables its FedEx zones
+        // and records them; it had no credentials, so any verified account restores them.
         $this->dashboard()->postJson('/api/dashboard/fedex-config/disconnect-account', [], $this->headers())->assertOk()
             ->assertJsonPath('data.isConnected', false);
-        $this->assertSame($activeBefore, ShippingMethod::orderBy('id')->pluck('is_active', 'id')->all());
-        $this->assertNull($this->account()->activation_snapshot);
+        $this->assertSame([], $this->activeFedexIds());
+        $this->assertSame(['methodIds' => [$a->id]], json_decode($this->account()->activation_snapshot, true));
 
         // New credentials, verified: the zones that were enabled quote again.
         $this->connectAccount()->assertOk()->assertJsonPath('data.isConnected', true);
@@ -1939,37 +1963,96 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertFalse(Schema::connection('central')->hasTable('fedex_accounts'));
     }
 
-    public function test_new_or_changed_credentials_quote_only_after_verification(): void
+    public function test_saving_credentials_connects_only_after_fedex_verifies_them(): void
     {
         $this->fakeFedex();
-        $us = $this->fedexZone('US', true, ['clientId' => 'cid-1', 'clientSecret' => 'secret-1', 'accountNumber' => '111']);
+        $method = $this->flat($this->zone(['name' => 'US', 'zone_type' => 'country', 'countries' => ['US']]), 'FedEx', 0, ['method_type' => 'fedex_realtime']);
+        $save = fn (array $body) => $this->dashboard()->postJson("/api/dashboard/fedex-config/save-config/{$method->id}", $body, $this->headers());
+        $settings = ['displayName' => 'FedEx US', 'packagingType' => 'FEDEX_BOX', 'enabledServices' => ['FEDEX_GROUND']];
 
-        // Saved but not verified.
-        $this->assertFalse((bool) $this->account()->is_connected);
-        $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$us->id}", $this->headers())->assertJsonPath('data.isConnected', false);
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertStatus(422);
-
-        // A failed verification keeps it disconnected.
+        // Rejected credentials: 422, nothing saved, not connected.
         $this->fedexConnects = false;
-        $this->connectAccount([])->assertStatus(422)->assertJsonPath('data.isConnected', false);
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertStatus(422);
-        $this->assertSame([], $this->quotedConfigs);
+        $save($settings + ['clientId' => 'bad', 'clientSecret' => 'bad', 'accountNumber' => '1'])->assertStatus(422)
+            ->assertJsonPath('success', false)->assertJsonPath('errors.credentials.0', 'Failed to connect. Please verify your credentials.');
+        $this->assertNull($this->account());
+        $this->assertNull(FedexConfiguration::where('shipping_method_id', $method->id)->first());
 
+        // Incomplete credentials are never verified or connected.
         $this->fedexConnects = true;
-        $this->connectAccount([])->assertOk()->assertJsonPath('data.isConnected', true);
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk();
-        $this->assertCount(1, $this->quotedConfigs);
+        $save(['clientId' => 'cid-1'])->assertStatus(422)->assertJsonPath('success', false);
+        $this->assertNull($this->account());
 
-        // Changed credentials disconnect until verified; the zone stays enabled.
-        $this->dashboard()->postJson("/api/dashboard/fedex-config/save-config/{$us->id}", ['accountNumber' => '222'], $this->headers())
-            ->assertOk()->assertJsonPath('data.isConnected', false);
-        $this->assertTrue((bool) $us->fresh()->is_active);
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertStatus(422);
-        $this->assertCount(1, $this->quotedConfigs);
-        // Settings only (no credentials) keep the connection.
-        $this->connectAccount([])->assertOk();
-        $this->dashboard()->postJson("/api/dashboard/fedex-config/save-config/{$us->id}", ['packagingType' => 'FEDEX_BOX'], $this->headers())
-            ->assertOk()->assertJsonPath('data.isConnected', true);
+        // Valid credentials: verified, saved on the store account, connected.
+        $saved = $save($settings + ['clientId' => 'cid-1', 'clientSecret' => 'secret-1', 'accountNumber' => '111', 'apiBaseUrl' => 'https://apis-sandbox.fedex.com'])
+            ->assertOk()->assertJsonPath('message', 'FedEx configuration saved successfully.')
+            ->assertJsonPath('data.isConnected', true)->assertJsonPath('data.clientId', 'cid-1')
+            ->assertJsonPath('data.clientSecret', null)->assertJsonPath('data.packagingType', 'FEDEX_BOX');
+        $this->assertStringNotContainsString('secret-1', $saved->getContent());
+        $account = $this->account();
+        $this->assertSame(1, (int) $account->is_connected);
+        $this->assertSame('cid-1', $account->client_id);
+        $this->assertNotSame('secret-1', $account->client_secret);
+        $this->assertSame('secret-1', \App\Models\FedexAccount::where('store_id', self::STORE_ID)->first()->client_secret);
+        $row = DB::connection('tenant')->table('fedex_configurations')->where('shipping_method_id', $method->id)->first();
+        $this->assertNull($row->client_id);
+        $this->assertSame('FedEx US', $row->display_name);
+        $this->assertStringNotContainsString('secret-1', $this->dashboard()->getJson('/api/dashboard/shipping-zones/get-zones', $this->headers())->getContent());
+        $this->assertStringNotContainsString('secret-1', $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$method->id}", $this->headers())->getContent());
+        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk();
+
+        // Settings saved again with the same credentials (or a blank secret, as
+        // a form sends it back) need no new verification.
+        $this->fedexConnects = false;
+        $save($settings + ['clientId' => 'cid-1', 'clientSecret' => '', 'accountNumber' => '111', 'rateType' => 'ACCOUNT'])
+            ->assertOk()->assertJsonPath('data.isConnected', true)->assertJsonPath('data.rateType', 'ACCOUNT');
+
+        // Changed credentials that FedEx rejects: 422; the verified account stays as it was.
+        $save(['accountNumber' => '222'])->assertStatus(422);
+        $this->assertSame('111', $this->account()->account_number);
+        $this->assertSame(1, (int) $this->account()->is_connected);
+        $this->assertSame('ACCOUNT', DB::connection('tenant')->table('fedex_configurations')->where('shipping_method_id', $method->id)->value('rate_type'));
+
+        // Changed credentials that FedEx accepts replace them.
+        $this->fedexConnects = true;
+        $save(['accountNumber' => '222'])->assertOk()->assertJsonPath('data.accountNumber', '222')->assertJsonPath('data.isConnected', true);
+    }
+
+    public function test_fedex_authentication_through_the_auth_service_valid_invalid_and_timeout(): void
+    {
+        // The real FedExAuthService / FedExRateService::testConnection, with the
+        // FedEx OAuth endpoint faked (no network).
+        $method = $this->flat($this->zone(['name' => 'US', 'zone_type' => 'country', 'countries' => ['US']]), 'FedEx', 0, ['method_type' => 'fedex_realtime']);
+        $connect = fn (string $secret) => $this->connectAccount(['clientId' => 'cid-1', 'clientSecret' => $secret, 'accountNumber' => '111']);
+        \Illuminate\Support\Facades\Cache::flush();
+        $mode = 'timeout';
+        Http::fake(['*/oauth/token' => function () use (&$mode) {
+            return match ($mode) {
+                'timeout' => throw new \Illuminate\Http\Client\ConnectionException('cURL error 28: Operation timed out'),
+                'rejected' => Http::response(['errors' => [['code' => 'NOT.AUTHORIZED.ERROR']]], 401),
+                default => Http::response(['access_token' => 'token-1', 'expires_in' => 3600]),
+            };
+        }]);
+
+        // Timeout: never connected.
+        $connect('slow')->assertStatus(422)->assertJsonPath('data', null);
+        $this->assertNull($this->account());
+
+        // Rejected by FedEx (401): never connected.
+        $mode = 'rejected';
+        $connect('wrong')->assertStatus(422)->assertJsonPath('success', false);
+        $this->assertNull($this->account());
+
+        // Accepted: connected.
+        $mode = 'ok';
+        $connect('right')->assertOk()->assertJsonPath('data.isConnected', true)->assertJsonPath('data.hasCredentials', true);
+        $this->assertSame(1, (int) $this->account()->is_connected);
+        Http::assertSent(fn ($request) => str_ends_with($request->url(), '/oauth/token') && $request['client_secret'] === 'right');
+
+        // A later failed re-verification of the stored credentials disconnects.
+        $mode = 'timeout';
+        $this->dashboard()->postJson("/api/dashboard/fedex-config/test-connection/{$method->id}", [], $this->headers())
+            ->assertOk()->assertJsonPath('success', false);
+        $this->assertSame(0, (int) $this->account()->is_connected);
     }
 
     public function test_deleting_a_zone_removes_its_methods_and_configuration_only(): void
@@ -2027,7 +2110,7 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertSame($accountBefore, $accountAfter);
 
         // The deleted methods give no rates, even when asked for by ID.
-        $this->connectAccount([])->assertOk();
+        $this->connectAccount()->assertOk();
         $this->assertSame([$gb->id], $this->activeFedexIds());
         $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE');
         $package = ['total_weight' => 2, 'weight_unit' => 'LB', 'item_count' => 1, 'order_total' => 50, 'total_value' => 50];
