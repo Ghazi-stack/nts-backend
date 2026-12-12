@@ -282,6 +282,60 @@ class LocalizationSettingsEnhancementTest extends TestCase
             ->assertJsonPath('data.physicalDimensions.weightUnit', 'lbs');
     }
 
+    public function test_only_the_sent_fields_are_updated(): void
+    {
+        $this->saveSettings(['dateFormat' => 'yyyy_mm_dd', 'extendedDateTimeFormat' => 'yyyy_mm_dd_time24'])->assertOk();
+
+        $this->putJson(self::URL, ['physicalDimensions' => ['weightUnit' => 'lbs']], ['storeId' => self::STORE_ID])->assertOk()
+            ->assertJsonPath('data.physicalDimensions.weightUnit', 'lbs')
+            ->assertJsonPath('data.physicalDimensions.lengthUnit', 'cm')
+            ->assertJsonPath('data.country.countryCode', 'PK')
+            ->assertJsonPath('data.dateTimezone.timezone', 'Asia/Karachi')
+            ->assertJsonPath('data.dateTimezone.dateFormat', 'Y-m-d');
+
+        $this->putJson(self::URL, ['dateTimezone' => ['timezone' => 'Europe/London']], ['storeId' => self::STORE_ID])->assertOk()
+            ->assertJsonPath('data.dateTimezone.timezone', 'Europe/London')
+            ->assertJsonPath('data.dateTimezone.dateFormatId', 'yyyy_mm_dd')
+            ->assertJsonPath('data.dateTimezone.dstEnabled', true)
+            ->assertJsonPath('data.physicalDimensions.weightUnit', 'lbs');
+
+        $this->putJson(self::URL, ['country' => ['countryCode' => 'gb']], ['storeId' => self::STORE_ID])->assertOk()
+            ->assertJsonPath('data.country.defaultCountry', 'Pakistan')
+            ->assertJsonPath('data.country.countryCode', 'GB');
+
+        $this->putJson(self::URL, ['dateTimezone' => ['dateFormatId' => 'dd_mm_yyyy_dot']], ['storeId' => self::STORE_ID])->assertOk()
+            ->assertJsonPath('data.dateTimezone.dateFormat', 'd.m.Y')
+            ->assertJsonPath('data.dateTimezone.extendedDateTimeFormatId', 'yyyy_mm_dd_time24');
+
+        $this->putJson(self::URL, ['physicalDimensions' => ['decimalToken' => ',']], ['storeId' => self::STORE_ID])
+            ->assertStatus(422)->assertJsonValidationErrors(['physicalDimensions.decimalToken']);
+        $this->putJson(self::URL, [], ['storeId' => self::STORE_ID])->assertStatus(422);
+    }
+
+    public function test_the_format_id_is_applied_when_the_get_response_is_sent_back_with_changes(): void
+    {
+        $data = $this->readSettings()->json('data'); // default: custom n/j/y
+        $data['country']['countryCode'] = 'PK';
+        $data['physicalDimensions']['weightUnit'] = 'kg';
+        $data['dateTimezone']['timezone'] = 'America/Anchorage';
+        $data['dateTimezone']['dateFormatId'] = 'yyyy_mm_dd';          // changed
+        $data['dateTimezone']['customDateFormat'] = '2026/12/12';      // not a format: ignored
+
+        $this->putJson(self::URL, $data, ['storeId' => self::STORE_ID])->assertOk()
+            ->assertJsonPath('data.country.countryCode', 'PK')
+            ->assertJsonPath('data.physicalDimensions.weightUnit', 'kg')
+            ->assertJsonPath('data.dateTimezone.timezone', 'America/Anchorage')
+            ->assertJsonPath('data.dateTimezone.dateFormatId', 'yyyy_mm_dd')
+            ->assertJsonPath('data.dateTimezone.dateFormat', 'Y-m-d');
+        $this->assertNotSame('2026/12/12', $this->stored()['custom_date_format'] ?? null);
+
+        // An older client changing the PHP format while echoing the id.
+        $data = $this->readSettings()->json('data');
+        $data['dateTimezone']['dateFormat'] = 'd/m/Y';
+        $this->putJson(self::URL, $data, ['storeId' => self::STORE_ID])->assertOk()
+            ->assertJsonPath('data.dateTimezone.dateFormatId', 'dd_mm_yyyy_slash');
+    }
+
     public function test_dates_use_the_store_timezone_with_daylight_saving(): void
     {
         $this->settings(['timezone' => 'America/New_York', 'dst_enabled' => true, 'date_format' => 'Y-m-d', 'extended_date_time_format' => 'Y-m-d H:i T']);

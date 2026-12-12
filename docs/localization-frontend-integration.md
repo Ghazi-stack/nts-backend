@@ -64,18 +64,23 @@ Notes:
 
 ## PUT request
 
-Same body as before. In `dateTimezone`:
+**Partial update.** Every section (`country`, `physicalDimensions`, `dateTimezone`) and every field inside it is optional. Only the fields you send are changed; the others keep their saved values. At least one section is required. For example, `{"physicalDimensions": {"weightUnit": "kg"}}` changes only the weight unit. Sending the full GET response back (with your changes) also works.
+
+In `dateTimezone`:
 
 | Key | Value |
 |---|---|
-| `dateFormat` | an option `value` (e.g. `dd_mm_yy_slash`), or `custom` |
-| `customDateFormat` | optional; the custom PHP date format. Required (or previously saved) when `dateFormat` is `custom` |
-| `extendedDateTimeFormat` | an option `value`, or `custom` |
+| `dateFormatId` | an option `value` (e.g. `dd_mm_yy_slash`), or `custom`. Preferred way to select the format |
+| `dateFormat` | same as `dateFormatId` (older key), or a PHP format string |
+| `customDateFormat` | optional; the custom PHP date format. Required (or previously saved) when the selection is `custom` |
+| `extendedDateTimeFormatId` / `extendedDateTimeFormat` | an option `value`, or `custom` |
 | `customExtendedDateTimeFormat` | optional; same rules, saved independently |
 
-- Sending a predefined option without a custom value keeps the saved custom value.
+- If both `dateFormatId` and `dateFormat` are sent, the one that differs from the saved selection is applied; if both differ, `dateFormatId` wins. The same applies to the extended format.
+- Sending only `customDateFormat` keeps the saved selection and updates the saved custom value (applied at once when the selection is `custom`).
+- Sending a predefined option without a custom value keeps the saved custom value. While a predefined option is selected, an invalid custom value is ignored (not saved) instead of failing the request.
 - Older clients may still send a PHP format string as `dateFormat`; it maps to the matching option, otherwise to `custom`.
-- The read-only keys of the GET response (`dropdownOptions`, `…Selection`, `…Id`, `timezoneLabel`) may be sent back; they are ignored.
+- The other read-only keys of the GET response (`dropdownOptions`, `…Selection`, `timezoneLabel`) may be sent back; they are ignored.
 - Send the options' `value`s. A dropdown label is mapped to its value before validation and saving, so only machine values are stored. For example, `"Pounds (LBS)"` is saved as `lbs`, `"Hawaii (GMT -10:00)"` as `Pacific/Honolulu`, `"24/07/20"` as `dd_mm_yy_slash`, and `"Custom format"` as `custom`.
 - A custom format that is a display label (for example `"July 24, 2020"`) is rejected with `422`, because it would render the wrong date.
 - The response is the same shape as the GET response.

@@ -59,33 +59,39 @@ class LocalizationController extends Controller
         }
     }
     
+    /**
+     * PUT: partial update. Only the sections and fields that are sent are
+     * changed; everything else keeps its saved value.
+     */
     public function update(Request $request)
     {
         $validator = Validator::make($this->dropdownValues($request->all()), [
-            'country' => 'required|array:defaultCountry,countryCode',
-            'country.defaultCountry' => 'required|string|max:100',
-            'country.countryCode' => 'required|string|size:2|alpha',
+            'country' => 'required_without_all:physicalDimensions,dateTimezone|array:defaultCountry,countryCode',
+            'country.defaultCountry' => 'sometimes|required|string|max:100',
+            'country.countryCode' => 'sometimes|required|string|size:2|alpha',
 
             // dropdownOptions (and the other read-only keys of the GET
             // response) are accepted so a client can send back what it
             // read; they are ignored.
-            'physicalDimensions' => 'required|array:weightUnit,lengthUnit,thousandsToken,decimalToken,decimalPlaces,factoringDimension,dropdownOptions,'
+            'physicalDimensions' => 'sometimes|array:weightUnit,lengthUnit,thousandsToken,decimalToken,decimalPlaces,factoringDimension,dropdownOptions,'
                 . 'weightUnitSelection,lengthUnitSelection,decimalPlacesSelection,factoringDimensionSelection',
-            'physicalDimensions.weightUnit' => 'required|in:oz,lbs,g,kg,tonnes',
-            'physicalDimensions.lengthUnit' => 'required|in:in,cm',
-            'physicalDimensions.thousandsToken' => 'required|string|size:1',
-            'physicalDimensions.decimalToken' => 'required|string|size:1|different:physicalDimensions.thousandsToken',
-            'physicalDimensions.decimalPlaces' => 'required|integer|between:0,4',
-            'physicalDimensions.factoringDimension' => 'required|in:product_depth,product_width,product_height',
+            'physicalDimensions.weightUnit' => 'sometimes|required|in:oz,lbs,g,kg,tonnes',
+            'physicalDimensions.lengthUnit' => 'sometimes|required|in:in,cm',
+            'physicalDimensions.thousandsToken' => 'sometimes|required|string|size:1',
+            'physicalDimensions.decimalToken' => 'sometimes|required|string|size:1',
+            'physicalDimensions.decimalPlaces' => 'sometimes|required|integer|between:0,4',
+            'physicalDimensions.factoringDimension' => 'sometimes|required|in:product_depth,product_width,product_height',
 
-            'dateTimezone' => 'required|array:timezone,dstEnabled,dateFormat,extendedDateTimeFormat,customDateFormat,customExtendedDateTimeFormat,'
+            'dateTimezone' => 'sometimes|array:timezone,dstEnabled,dateFormat,extendedDateTimeFormat,customDateFormat,customExtendedDateTimeFormat,'
                 . 'dropdownOptions,timezoneLabel,timezoneSelection,dateFormatId,extendedDateTimeFormatId,dateFormatSelection,extendedDateTimeFormatSelection',
-            'dateTimezone.timezone' => 'required|timezone',
-            'dateTimezone.dstEnabled' => 'required|boolean',
+            'dateTimezone.timezone' => 'sometimes|required|timezone',
+            'dateTimezone.dstEnabled' => 'sometimes|required|boolean',
             // A format identifier (dropdownOptions value), "custom", or -
             // for older clients - a PHP date format string.
-            'dateTimezone.dateFormat' => 'required|string|max:' . LocalizationOptions::EXTENDED_FORMAT_MAX,
-            'dateTimezone.extendedDateTimeFormat' => 'required|string|max:' . LocalizationOptions::EXTENDED_FORMAT_MAX,
+            'dateTimezone.dateFormat' => 'sometimes|required|string|max:' . LocalizationOptions::EXTENDED_FORMAT_MAX,
+            'dateTimezone.dateFormatId' => 'sometimes|required|string|max:' . LocalizationOptions::EXTENDED_FORMAT_MAX,
+            'dateTimezone.extendedDateTimeFormat' => 'sometimes|required|string|max:' . LocalizationOptions::EXTENDED_FORMAT_MAX,
+            'dateTimezone.extendedDateTimeFormatId' => 'sometimes|required|string|max:' . LocalizationOptions::EXTENDED_FORMAT_MAX,
             'dateTimezone.customDateFormat' => 'nullable|string|max:' . LocalizationOptions::DATE_FORMAT_MAX,
             'dateTimezone.customExtendedDateTimeFormat' => 'nullable|string|max:' . LocalizationOptions::EXTENDED_FORMAT_MAX,
         ]);
@@ -100,28 +106,75 @@ class LocalizationController extends Controller
 
         try {
             $input = $validator->validated();
+            $current = $this->localizationService->getSettings();
 
-            // Selected formats: predefined identifier or custom. A custom
-            // format is validated and kept separately for each field, also
-            // while a predefined option is selected.
-            $storedDateTimezone = $this->localizationService->getSettings()->date_timezone ?? [];
-            $date = LocalizationOptions::resolveInput(
-                'date',
-                (string) $input['dateTimezone']['dateFormat'],
-                $input['dateTimezone']['customDateFormat'] ?? null,
-                $storedDateTimezone
-            );
-            $extended = LocalizationOptions::resolveInput(
-                'extended',
-                (string) $input['dateTimezone']['extendedDateTimeFormat'],
-                $input['dateTimezone']['customExtendedDateTimeFormat'] ?? null,
-                $storedDateTimezone
-            );
+            // Country: merge the sent fields into the saved ones.
+            $country = $current->country ?? [];
+            $countryInput = $input['country'] ?? [];
+            if (array_key_exists('defaultCountry', $countryInput)) {
+                $country['default_country'] = $countryInput['defaultCountry'];
+            }
+            if (array_key_exists('countryCode', $countryInput)) {
+                $country['country_code'] = strtoupper($countryInput['countryCode']);
+            }
+
+            // Physical dimensions: explicit camelCase => column mapping.
+            $physical = $current->physical_dimensions ?? [];
+            $physicalInput = $input['physicalDimensions'] ?? [];
+            $physicalMap = [
+                'weightUnit' => 'weight_unit',
+                'lengthUnit' => 'length_unit',
+                'thousandsToken' => 'thousands_token',
+                'decimalToken' => 'decimal_token',
+                'decimalPlaces' => 'decimal_places',
+                'factoringDimension' => 'factoring_dimension',
+            ];
+            foreach ($physicalMap as $field => $column) {
+                if (array_key_exists($field, $physicalInput)) {
+                    $physical[$column] = $field === 'decimalPlaces'
+                        ? (int) $physicalInput[$field]
+                        : $physicalInput[$field];
+                }
+            }
+            if (($physical['decimal_token'] ?? null) !== null
+                && ($physical['decimal_token'] ?? null) === ($physical['thousands_token'] ?? null)) {
+                $field = array_key_exists('decimalToken', $physicalInput) ? 'decimalToken' : 'thousandsToken';
+
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Validation failed.',
+                    'errors' => ["physicalDimensions.{$field}" => ['The decimal token and thousands token must be different.']],
+                ], 422);
+            }
+
+            // Date and timezone: only the sent fields change. date_format /
+            // extended_date_time_format stay the PHP formats every reader
+            // uses; the selection and the custom formats are stored next
+            // to them.
+            $dateTimezone = $current->date_timezone ?? [];
+            $dateInput = $input['dateTimezone'] ?? [];
+            if (array_key_exists('timezone', $dateInput)) {
+                $dateTimezone['timezone'] = $dateInput['timezone'];
+            }
+            if (array_key_exists('dstEnabled', $dateInput)) {
+                $dateTimezone['dst_enabled'] = (bool) $dateInput['dstEnabled'];
+            }
+
             $formatErrors = [];
-            foreach ([$date, $extended] as $resolved) {
+            foreach (['date', 'extended'] as $kind) {
+                $resolved = $this->resolveFormatInput($kind, $dateInput, $current->date_timezone ?? []);
+                if ($resolved === null) {
+                    continue; // nothing sent for this format
+                }
                 if ($resolved['error'] !== null) {
                     $formatErrors['dateTimezone.' . $resolved['error']['field']] = [$resolved['error']['message']];
+
+                    continue;
                 }
+                [$formatKey, $idKey, $customKey] = LocalizationOptions::keys($kind);
+                $dateTimezone[$formatKey] = $resolved['format'];
+                $dateTimezone[$idKey] = $resolved['id'];
+                $dateTimezone[$customKey] = $resolved['customFormat'];
             }
             if ($formatErrors !== []) {
                 return response()->json([
@@ -131,41 +184,11 @@ class LocalizationController extends Controller
                 ], 422);
             }
 
-            // Convert camelCase request fields to snake_case
-            // for the existing service and database structure.
-            $validated = [
-                'country' => [
-                    'default_country' => $input['country']['defaultCountry'],
-                    'country_code' => strtoupper($input['country']['countryCode']),
-                ],
-
-                'physical_dimensions' => [
-                    'weight_unit' => $input['physicalDimensions']['weightUnit'],
-                    'length_unit' => $input['physicalDimensions']['lengthUnit'],
-                    'thousands_token' => $input['physicalDimensions']['thousandsToken'],
-                    'decimal_token' => $input['physicalDimensions']['decimalToken'],
-                    'decimal_places' => (int) $input['physicalDimensions']['decimalPlaces'],
-                    'factoring_dimension' => $input['physicalDimensions']['factoringDimension'],
-                ],
-
-                // date_format / extended_date_time_format stay the PHP
-                // formats every reader uses; the selection and the custom
-                // formats are stored next to them.
-                'date_timezone' => array_merge($storedDateTimezone, [
-                    'timezone' => $input['dateTimezone']['timezone'],
-                    'dst_enabled' => (bool) $input['dateTimezone']['dstEnabled'],
-                    'date_format' => $date['format'],
-                    'date_format_id' => $date['id'],
-                    'custom_date_format' => $date['customFormat'],
-                    'extended_date_time_format' => $extended['format'],
-                    'extended_date_time_format_id' => $extended['id'],
-                    'custom_extended_date_time_format' => $extended['customFormat'],
-                ]),
-            ];
-
-            $settings = $this->localizationService->updateAllSettings(
-                $validated
-            );
+            $settings = $this->localizationService->updateAllSettings([
+                'country' => $country,
+                'physical_dimensions' => $physical,
+                'date_timezone' => $dateTimezone,
+            ]);
 
             return $this->successResponse(
                 'Localization settings updated successfully.',
@@ -315,6 +338,55 @@ class LocalizationController extends Controller
         }
 
         return $dateTimezone;
+    }
+
+    /**
+     * Resolve the date ('date') or extended date/time ('extended') format
+     * from the sent fields, or null when none of them was sent.
+     *
+     * The selection comes from the *FormatId field, or from the *Format
+     * field (identifier, "custom" or a PHP format). When a client sends
+     * back both and only one of them differs from the saved selection,
+     * that one is the change. When only the custom format is sent, the
+     * saved selection is kept. An invalid custom format only fails while
+     * "custom" is the selection; otherwise it is ignored.
+     */
+    private function resolveFormatInput(string $kind, array $input, array $stored): ?array
+    {
+        [$formatField, $idField, $customField] = $kind === 'extended'
+            ? ['extendedDateTimeFormat', 'extendedDateTimeFormatId', 'customExtendedDateTimeFormat']
+            : ['dateFormat', 'dateFormatId', 'customDateFormat'];
+
+        $selectedId = isset($input[$idField]) ? (string) $input[$idField] : null;
+        $selectedFormat = isset($input[$formatField]) ? (string) $input[$formatField] : null;
+        $customSent = array_key_exists($customField, $input);
+        if ($selectedId === null && $selectedFormat === null && !$customSent) {
+            return null;
+        }
+
+        $currentSelection = LocalizationOptions::selection($kind, $stored);
+        $isCurrent = fn (string $value) => in_array($value, [$currentSelection['id'], $currentSelection['format']], true)
+            || LocalizationOptions::valueForLabel($kind, $value) === $currentSelection['id'];
+
+        if ($selectedId !== null && $selectedFormat !== null) {
+            $selected = (!$isCurrent($selectedFormat) && $isCurrent($selectedId)) ? $selectedFormat : $selectedId;
+        } else {
+            $selected = $selectedId ?? $selectedFormat ?? $currentSelection['id'];
+        }
+
+        $custom = $input[$customField] ?? null;
+        $value = (string) LocalizationOptions::valueForLabel($kind, $selected);
+        $catalog = LocalizationOptions::catalog($kind);
+        $isPredefined = isset($catalog[$value]) || in_array($value, $catalog, true);
+        if ($isPredefined && is_string($custom) && trim($custom) !== '') {
+            $max = $kind === 'extended' ? LocalizationOptions::EXTENDED_FORMAT_MAX : LocalizationOptions::DATE_FORMAT_MAX;
+            if (LocalizationOptions::customFormatError($custom, $max) !== null
+                || LocalizationOptions::valueForLabel($kind, $custom) !== $custom) {
+                $custom = null; // keep the saved custom format
+            }
+        }
+
+        return LocalizationOptions::resolveInput($kind, $selected, $custom, $stored);
     }
 
     /**
