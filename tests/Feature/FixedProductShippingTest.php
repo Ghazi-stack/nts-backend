@@ -254,7 +254,7 @@ class FixedProductShippingTest extends TestCase
         $byMethod = collect($response['rates'])->keyBy('method_id');
         $this->assertSame(4.5, $byMethod[$setup['flat']->id]['total_charge']);
         $this->assertSame(37.758578, $byMethod[$setup['fedex']->id]['total_charge']);
-        $this->assertNotContains('Fixed Shipping', array_column($response['rates'], 'display_name'));
+        $this->assertNotContains('Fixed shipping', array_column($response['rates'], 'display_name'));
     }
 
     // ------------------------------------------------- A: fixed-only cart
@@ -270,11 +270,14 @@ class FixedProductShippingTest extends TestCase
         $this->assertTrue($response['success']);
         $this->assertCount(1, $response['rates']);
         $rate = $response['rates'][0];
-        $this->assertSame('Fixed Shipping', $rate['display_name']);
-        $this->assertSame(11.3685, $rate['total_charge']);
+        $this->assertSame('Fixed shipping', $rate['display_name']);
+        $this->assertSame('fixed_shipping', $rate['method_type']);
+        $this->assertSame('flat_rate', $rate['service_type'], 'The carrying method, for selected-method quotes.');
+        // The fixed product charge plus the zone's fixed handling fee (3), once.
+        $this->assertSame(14.3685, $rate['total_charge']);
         $this->assertSame('GBP', $rate['currency']);
         $this->assertSame($setup['flat']->id, $rate['method_id'], 'Keyed to the first offering method of the zone.');
-        $this->assertSame(['method_charge' => 0.0, 'fixed_product_charge' => 11.3685, 'handling_fee' => 0.0], $rate['breakdown']);
+        $this->assertSame(['method_charge' => 0.0, 'fixed_product_charge' => 11.3685, 'handling_fee' => 3.0], $rate['breakdown']);
     }
 
     public function test_fixed_only_cart_sums_cost_times_quantity_at_six_decimals(): void
@@ -288,7 +291,7 @@ class FixedProductShippingTest extends TestCase
 
         $this->assertCount(1, $rates);
         $this->assertEqualsWithDelta(37.737, $rates[0]['total_charge'], 1e-9);
-        $this->assertSame('Fixed Shipping', $rates[0]['display_name']);
+        $this->assertSame('Fixed shipping', $rates[0]['display_name']);
     }
 
     public function test_fixed_only_cart_keeps_pickup_as_a_separate_choice(): void
@@ -301,7 +304,7 @@ class FixedProductShippingTest extends TestCase
         $rates = collect($this->rates([[$fixed, 1]])['rates'])->keyBy('method_id');
 
         $this->assertCount(2, $rates);
-        $this->assertSame('Fixed Shipping', $rates[$setup['flat']->id]['display_name']);
+        $this->assertSame('Fixed shipping', $rates[$setup['flat']->id]['display_name']);
         $this->assertSame(0.0, $rates[$pickup->id]['total_charge']);
     }
 
@@ -317,7 +320,7 @@ class FixedProductShippingTest extends TestCase
         $this->assertCount(1, $rates);
         $this->assertSame($fedex->id, $rates[0]['method_id']);
         $this->assertSame('fedex_realtime', $rates[0]['service_type']);
-        $this->assertSame('Fixed Shipping', $rates[0]['display_name']);
+        $this->assertSame('Fixed shipping', $rates[0]['display_name']);
         $this->assertSame(11.3685, $rates[0]['total_charge']);
     }
 
@@ -348,7 +351,7 @@ class FixedProductShippingTest extends TestCase
             $this->assertEqualsWithDelta($total, $carrier[$i]['total_charge'], 1e-9);
             $this->assertEqualsWithDelta(11.3685, $carrier[$i]['breakdown']['fixed_product_charge'], 1e-9);
         }
-        $this->assertNotContains('Fixed Shipping', array_column($response['rates'], 'display_name'));
+        $this->assertNotContains('Fixed shipping', array_column($response['rates'], 'display_name'));
 
         // Static methods charge for the normal product and add the fixed total too.
         $flat = collect($response['rates'])->firstWhere('method_id', $setup['flat']->id);
@@ -395,7 +398,7 @@ class FixedProductShippingTest extends TestCase
         $rates = $this->rates([[$free, 4], [$fixed, 3]])['rates'];
 
         $this->assertCount(1, $rates);
-        $this->assertSame('Fixed Shipping', $rates[0]['display_name']);
+        $this->assertSame('Fixed shipping', $rates[0]['display_name']);
         $this->assertSame(15.0, $rates[0]['total_charge']);
     }
 
@@ -413,7 +416,7 @@ class FixedProductShippingTest extends TestCase
         foreach ([false, true] as $onlySelected) {
             $quoted = $quoteService->quote(self::STORE_ID, 'GBP', $this->lines([[$a, 2], [$b, 3]]), self::GB, $listed['method_id'], $listed['service_type'], 0.0, $onlySelected);
             $this->assertSame($listed['total_charge'], $quoted['total_charge']);
-            $this->assertSame('Fixed Shipping', $quoted['display_name']);
+            $this->assertSame('Fixed shipping', $quoted['display_name']);
         }
     }
 
@@ -437,7 +440,7 @@ class FixedProductShippingTest extends TestCase
         $this->assertEqualsWithDelta(46.982221, $quotes[0]['total_charge'], 1e-9);
         $this->assertSame('FEDEX_EXPRESS_SAVER', $quotes[0]['service_type']);
         // The second destination holds only the fixed product: Fixed Shipping.
-        $this->assertSame('Fixed Shipping', $quotes[1]['display_name']);
+        $this->assertSame('Fixed shipping', $quotes[1]['display_name']);
         $this->assertEqualsWithDelta(22.737, $quotes[1]['total_charge'], 1e-9);
     }
 
@@ -611,7 +614,11 @@ class FixedProductShippingTest extends TestCase
 
             $this->assertCount(1, $rates, 'One option, no separate Fixed Shipping rate.');
             $this->assertSame($free->id, $rates[0]['method_id']);
-            $this->assertSame('Free Shipping', $rates[0]['display_name']);
+            // Excluded fixed-cost products keep their fixed charge: Fixed
+            // shipping, not the Free Shipping method's name.
+            $this->assertSame($exclude ? 'Fixed shipping' : 'Free Shipping', $rates[0]['display_name']);
+            $this->assertSame($exclude ? 'fixed_shipping' : 'free_shipping', $rates[0]['method_type']);
+            $this->assertSame('free_shipping', $rates[0]['service_type']);
             $this->assertEqualsWithDelta($expected, $rates[0]['total_charge'], 1e-9);
 
             // Placement quotes the selected method to the same amount.
@@ -631,8 +638,75 @@ class FixedProductShippingTest extends TestCase
 
         $this->assertCount(1, $rates);
         $this->assertSame($flat->id, $rates[0]['method_id']);
-        $this->assertSame('Fixed Shipping', $rates[0]['display_name']);
+        $this->assertSame('Fixed shipping', $rates[0]['display_name']);
         $this->assertSame(11.3685, $rates[0]['total_charge']);
+    }
+
+    // ------------------------------- fixed shipping with a zone handling fee
+
+    public function test_fixed_product_shipping_in_a_zone_with_free_shipping_is_fixed_shipping_plus_the_zone_fee(): void
+    {
+        // The reported case: a $50 fixed-shipping product, US zone with Free
+        // Shipping enabled (fixed-cost products excluded from it) and a fixed
+        // $10 zone handling fee shown separately; store currency USD.
+        DB::connection('tenant')->table('currencies')->update(['code' => 'USD', 'name' => 'USD', 'symbol' => '$', 'decimal_places' => 2]);
+        $us = ['country_code' => 'US', 'state' => 'NY', 'postal_code' => '10001', 'city' => 'New York'];
+        $zone = ShippingZone::create([
+            'store_id' => self::STORE_ID, 'name' => 'United States', 'zone_type' => 'country', 'countries' => ['US'], 'is_active' => true,
+            'handling_fee_type' => 'single', 'handling_fee_amount' => 10, 'handling_fee_amount_type' => 'fixed', 'show_handling_fee_separately' => true,
+        ]);
+        $free = $this->freeMethod($zone, ['display_name' => 'Free shipping', 'free_shipping_min_order' => 0, 'exclude_fixed_shipping_products' => true]);
+        $product = $this->product(['price' => 100, 'fixed_shipping_cost' => 50]);
+        $this->fedex->shouldNotReceive('getRates');
+        $quote = fn (array $lines) => app(ShippingRateService::class)->getCheckoutShippingRates(
+            $us, app(ShippingPackageBuilder::class)->build(self::STORE_ID, $this->lines($lines)), self::STORE_ID, self::ORIGIN, 'USD'
+        );
+
+        $rates = $quote([[$product, 1]])['rates'];
+
+        $this->assertCount(1, $rates);
+        $rate = $rates[0];
+        $this->assertSame('fixed_shipping', $rate['method_type']);
+        $this->assertSame('Fixed shipping', $rate['display_name']);
+        $this->assertSame('USD', $rate['currency']);
+        $this->assertSame(60.0, $rate['total_charge']);
+        $this->assertSame($free->id, $rate['method_id']);
+        $this->assertSame('free_shipping', $rate['service_type'], 'Placement quotes the carrying method.');
+        $this->assertSame(['method_charge' => 0.0, 'fixed_product_charge' => 50.0, 'handling_fee' => 10.0], $rate['breakdown']);
+        // As the checkout rates API returns it: the fee apart from the shipping charge, once.
+        $api = ShippingRateService::responseRate($rate);
+        $this->assertSame(50.0, $api['shippingCharge']);
+        $this->assertSame(10.0, $api['handlingFee']);
+        $this->assertTrue($api['showHandlingFeeSeparately']);
+        $this->assertSame(60.0, $api['totalCharge']);
+        $this->assertSame($api['totalCharge'], round($api['shippingCharge'] + $api['handlingFee'], 2));
+
+        // Placement (server quote of the selected method) charges the same 60.
+        $placed = app(CheckoutShippingQuoteService::class)->quote(self::STORE_ID, 'USD', $this->lines([[$product, 1]]), $us, $free->id, 'free_shipping', 0.0, true);
+        $this->assertSame(60.0, (float) $placed['total_charge']);
+
+        // Two of them: 2 x 50 + one handling fee.
+        $this->assertSame(110.0, $quote([[$product, 2]])['rates'][0]['total_charge']);
+
+        // Free shipping without a fixed-shipping product is unchanged: free, no fee.
+        $plain = $this->product(['price' => 100]);
+        $freeRate = $quote([[$plain, 1]])['rates'][0];
+        $this->assertSame('free_shipping', $freeRate['method_type']);
+        $this->assertSame('Free shipping', $freeRate['display_name']);
+        $this->assertSame(0.0, $freeRate['total_charge']);
+        $this->assertSame(0.0, $freeRate['breakdown']['handling_fee']);
+
+        // A Free Shipping method that also waives fixed costs: free, no fee.
+        $free->update(['exclude_fixed_shipping_products' => false]);
+        $waived = $quote([[$product, 1]])['rates'][0];
+        $this->assertSame('free_shipping', $waived['method_type']);
+        $this->assertSame(0.0, $waived['total_charge']);
+
+        // A percentage zone fee has no method charge to apply to (fixed
+        // product shipping is never a percentage base): fixed cost only.
+        $free->update(['exclude_fixed_shipping_products' => true]);
+        $zone->update(['handling_fee_amount_type' => 'percentage']);
+        $this->assertSame(50.0, $quote([[$product, 1]])['rates'][0]['total_charge']);
     }
 
     // ------------------------------------------------- response shape

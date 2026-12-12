@@ -196,7 +196,7 @@ class ShippingRateService
                     continue;
                 }
                 try {
-                    $productRate = $this->productRuleRate($method, $rules['fixed_charge'], $targetCurrency, $baseCurrency, $storeCurrencies, $separateHandling, $targetDecimals);
+                    $productRate = $this->productRuleRate($zone, $method, $rules['fixed_charge'], $targetCurrency, $baseCurrency, $storeCurrencies, $separateHandling, $targetDecimals);
                 } catch (\Throwable $e) {
                     Log::error('Fixed product shipping currency conversion failed', [
                         'method_id' => $method->id,
@@ -733,34 +733,62 @@ class ShippingRateService
 
     /**
      * The one option of a cart whose products all ship free or at their own
-     * fixed cost. No method charge, handling fee or carrier request:
-     *  - a qualifying Free Shipping method: its own name, 0, or the fixed
-     *    total when it makes fixed-cost products ineligible;
-     *  - otherwise "Fixed Shipping" (the sum of fixed cost x quantity), or
-     *    "Free Shipping" (0) when every product ships free.
-     * It keeps the method's method_id, method_type and service_type, so a
-     * checkout that quotes only that method gets this same rate.
+     * fixed cost. No method charge or carrier request:
+     *  - the products' fixed cost decides the charge (the sum of fixed cost x
+     *    quantity; a qualifying Free Shipping method that excludes fixed-cost
+     *    products does not waive it): "Fixed shipping", method_type
+     *    fixed_shipping, plus the zone handling fee as on any charged rate
+     *    (handlingFee() with no method charge: fixed amounts apply,
+     *    percentages of the method charge are 0 since fixed product shipping
+     *    is never a percentage base);
+     *  - a qualifying Free Shipping method that waives it: its own name, 0;
+     *  - every product ships free: "Free Shipping", 0.
+     * Free rates never carry a handling fee. The rate keeps the carrying
+     * method's method_id and service_type, so a checkout that quotes only
+     * that method (and service) gets this same rate.
      */
-    protected function productRuleRate(ShippingMethod $method, float $fixedChargeBase, string $targetCurrency, string $baseCurrency, array $storeCurrencies, bool $separateHandling, int $targetDecimals): array
+    protected function productRuleRate(ShippingZone $zone, ShippingMethod $method, float $fixedChargeBase, string $targetCurrency, string $baseCurrency, array $storeCurrencies, bool $separateHandling, int $targetDecimals): array
     {
         $isFreeMethod = $method->method_type === 'free_shipping';
         if ($isFreeMethod && !$method->chargesFixedProductShipping()) {
             $fixedChargeBase = 0.0;
         }
+        $isFixedShipping = $fixedChargeBase > 0;
+        $feeBase = $isFixedShipping ? $this->productRuleHandlingFee($zone, $method) : 0.0;
+
         $fixed = $this->convertExtra($fixedChargeBase, $targetCurrency, $baseCurrency, $storeCurrencies);
+        $fee = $this->convertExtra($feeBase, $targetCurrency, $baseCurrency, $storeCurrencies);
 
         return $this->withCharges([
             'method_id'     => $method->id,
-            'method_type'   => $method->method_type,
-            'display_name'  => $isFreeMethod
-                ? $method->display_name
-                : ($fixedChargeBase > 0 ? 'Fixed Shipping' : 'Free Shipping'),
+            'method_type'   => $isFixedShipping ? 'fixed_shipping' : $method->method_type,
+            'display_name'  => $isFixedShipping
+                ? 'Fixed shipping'
+                : ($isFreeMethod ? $method->display_name : 'Free Shipping'),
             'currency'      => $targetCurrency,
             'transit_days'  => null,
             'delivery_date' => null,
             'service_type'  => $method->method_type,
             'is_fedex'      => false,
-        ], $fixed, $fixed, 0.0, $separateHandling, $targetDecimals);
+        ], round($fixed + $fee, $targetDecimals), $fixed, $fee, $separateHandling, $targetDecimals);
+    }
+
+    /**
+     * Handling fee (store default currency) of a fixed-shipping rate: the
+     * zone's single fee, or in per-method mode the carrying method's own fee
+     * (a Free Shipping method has none). No method charge is a base.
+     */
+    protected function productRuleHandlingFee(ShippingZone $zone, ShippingMethod $method): float
+    {
+        $type = (string) $zone->getAttribute('handling_fee_type');
+        if ($type === 'none') {
+            return 0.0;
+        }
+        if ($type === 'single') {
+            return $zone->handlingFee(0.0);
+        }
+
+        return $method->handlingFee(0.0, $type);
     }
 
     /** The active UI mode selects one shared zone fee or independent method fees. */
