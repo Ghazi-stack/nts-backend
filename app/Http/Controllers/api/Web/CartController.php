@@ -172,6 +172,56 @@ class CartController extends Controller
     }
 
     /**
+     * When the current cart has no items left, remove the shopper's pending
+     * coupon for that cart (the coupon_usages rows GET my-coupon-usage
+     * returns: user_used = 0, not deleted), so a coupon applied to an
+     * emptied cart is not restored for products added later.
+     *
+     * Soft delete (is_delete = 1), as DELETE my-coupon-usage does. Rows of
+     * placed orders (user_used = 1) and other carts / drafts are untouched.
+     * Never fails the cart request: an error is only reported.
+     */
+    private function clearPendingCouponIfCartEmpty(int $storeId, $user, ?string $sessionId, ?string $quoteToken): void
+    {
+        try {
+            $hasItems = $this->applyCurrentCartContext(
+                $this->cartQuery($user, $sessionId, $storeId),
+                $quoteToken
+            )->exists();
+
+            if ($hasItems) {
+                return;
+            }
+
+            $usages = \App\Models\CouponUsage::query()
+                ->where('store_id', $storeId)
+                ->where('is_delete', 0)
+                ->where('user_used', 0);
+
+            if ($quoteToken) {
+                // Draft cart: only this draft's coupon.
+                $usages->where('is_draft', 1)->where('draft_token', $quoteToken);
+            } elseif ($user) {
+                $userEmail = strtolower(trim((string) ($user->email ?? '')));
+                $usages->where('is_draft', 0)->where(function ($q) use ($user, $userEmail) {
+                    $q->where('user_id', $user->id);
+                    if ($userEmail !== '') {
+                        $q->orWhereRaw('LOWER(email) = ?', [$userEmail]);
+                    }
+                });
+            } elseif ($sessionId) {
+                $usages->where('is_draft', 0)->whereIn('session_id', $this->guestSessionValues($sessionId));
+            } else {
+                return;
+            }
+
+            $usages->update(['is_delete' => 1]);
+        } catch (\Throwable $e) {
+            report($e);
+        }
+    }
+
+    /**
      * Synchronize the active draft order from its current cart.
      *
      * Cart is the source of truth while a draft is active.
@@ -997,6 +1047,12 @@ class CartController extends Controller
                 return $error;
             }
 
+            // First product of an empty cart: a coupon left over from an
+            // earlier, emptied cart is not carried over.
+            if (!$existingCartItem) {
+                $this->clearPendingCouponIfCartEmpty($storeId, $user, $sessionId, $quoteToken);
+            }
+
             if ($existingCartItem) {
 
                 $existingCartItem->increment(
@@ -1176,6 +1232,9 @@ class CartController extends Controller
             $cartItems = $currentCartQuery->get();
 
             if ($cartItems->isEmpty()) {
+                // A coupon left over from an earlier, emptied cart.
+                $this->clearPendingCouponIfCartEmpty($storeId, $user, $sessionId, $quoteToken);
+
                 return response()->json([
                     'status'  => true,
                     'message' => 'Cart is already empty.',
@@ -1314,6 +1373,9 @@ class CartController extends Controller
                     );
                 }
             });
+
+            // Empty cart: its applied coupon is removed too.
+            $this->clearPendingCouponIfCartEmpty($storeId, $user, $sessionId, $quoteToken);
 
             return response()->json([
                 'status'  => true,
@@ -1536,6 +1598,12 @@ class CartController extends Controller
             */
             if ($error = $this->stockError($product, $quantity + (int) ($existingCartItem?->quantity ?? 0))) {
                 return $error;
+            }
+
+            // First product of an empty cart: a coupon left over from an
+            // earlier, emptied cart is not carried over.
+            if (!$existingCartItem) {
+                $this->clearPendingCouponIfCartEmpty($storeId, $user, $sessionId, $quoteToken);
             }
 
             /*
@@ -2157,6 +2225,9 @@ class CartController extends Controller
                     );
                 }
             });
+
+            // Last item removed: the cart's applied coupon is removed too.
+            $this->clearPendingCouponIfCartEmpty($storeId, $user, $sessionId, $quoteToken);
 
             return response()->json([
                 'status'  => true,

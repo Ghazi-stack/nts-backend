@@ -1955,6 +1955,7 @@ A coupon is **applied** by sending `coupon.couponCode` to order-calculate and pl
 #### GET /api/web/coupons/get-couponcode
 - **Purpose:** Check that a coupon code exists, is enabled and not expired, and passes its product, category, minimum, usage-limit, location and shipping-method rules. **Read-only:** it creates no `coupon_usages` row and never changes a draft order.
 - **Applying a coupon:** `POST /api/web/coupons/apply-couponcode` (new; same parameters, checks and responses, `throttle:30,1`) additionally records the pending usage (`user_used = 0`, reused when one is pending) and, for an active draft, applies the coupon to the draft order. `GET /coupons/my-coupon-usage` returns that pending coupon; `DELETE /coupons/my-coupon-usage/{id?}` removes it.
+- **Empty cart removes the coupon:** when the cart becomes empty (`DELETE /web/cart/delete/{id}` of the last item, or `DELETE /web/cart/clear-all`), the backend removes that cart's pending coupon. When the first product is added to an empty cart (`add-cart`, `add-by-sku`), a pending coupon left over from an earlier cart is removed too. `GET my-coupon-usage` then returns `data: null`. A draft cart only loses its own draft's coupon. The storefront must not keep showing a coupon from its own local state after the cart was emptied: drop it, or re-read `GET my-coupon-usage`.
 - **Auth:** Optional. Bearer, or `X-Session-ID`. One of them is required (see errors).
 - **Headers:** `X-Store-Hash`, and `Authorization` or `X-Session-ID`.
 - **Rate limit:** `throttle:30,1` (30 requests per minute).
