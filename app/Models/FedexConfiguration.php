@@ -35,6 +35,20 @@ class FedexConfiguration extends Model
     public function getMeterNumberAttribute($value) { return $this->accountValue('meter_number', $value); }
     public function getIsConnectedAttribute($value) { $account = $this->globalAccount(); return $account ? (bool) $account->is_connected : (bool) $value; }
 
+    /**
+     * The client secret is never serialized (API responses, zone lists);
+     * the key stays for compatibility. Services read it with ->client_secret.
+     */
+    public function toArray()
+    {
+        $data = parent::toArray();
+        if (array_key_exists('client_secret', $data)) {
+            $data['client_secret'] = null;
+        }
+
+        return $data;
+    }
+
     /** The store's global FedEx account, when this configuration belongs to a store that has one. */
     public function globalAccount(): ?FedexAccount
     {

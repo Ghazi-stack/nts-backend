@@ -168,7 +168,7 @@ class ShippingZonesModuleTest extends TestCase
             $table->string('client_id')->nullable();
             $table->text('client_secret')->nullable();
             $table->string('account_number')->nullable();
-            $table->string('api_base_url')->default('https://apis-sandbox.fedex.com');
+            $table->string('api_base_url')->nullable(); // nullable since 2026_12_12_000004
             $table->string('ws_key')->nullable();
             $table->text('ws_password')->nullable();
             $table->string('meter_number')->nullable();
@@ -1371,6 +1371,7 @@ class ShippingZonesModuleTest extends TestCase
 
     public function test_fedex_config_api_uses_camel_case_and_keeps_service_codes(): void
     {
+        $this->fakeFedex();
         $z = $this->standardZones();
         $fedex = $this->flat($z['us'], 'FedEx', 0, ['method_type' => 'fedex_realtime']);
 
@@ -1380,6 +1381,8 @@ class ShippingZonesModuleTest extends TestCase
             'handlingFeeAmount' => 20, 'handlingFeeAmountType' => 'fixed',
         ], $this->headers())->assertOk()
             ->assertJsonPath('data.clientId', 'cid')
+            ->assertJsonPath('data.clientSecret', null)
+            ->assertJsonPath('data.isConnected', true)
             ->assertJsonPath('data.shippingMethodId', $fedex->id)
             ->assertJsonPath('data.enabledServices', ['FEDEX_GROUND'])
             ->assertJsonPath('data.handlingFeeAmount', '20.00')
@@ -1443,10 +1446,16 @@ class ShippingZonesModuleTest extends TestCase
             'apiBaseUrl' => 'https://apis-sandbox.fedex.com',
         ];
 
+        $fedexRates = Mockery::mock(FedExRateService::class);
+        // Saved credentials are verified with FedEx before they connect.
+        $fedexRates->shouldReceive('testConnection')->once()->andReturn(['success' => true, 'message' => 'Successfully connected to FedEx API.']);
+        $this->app->instance(FedExRateService::class, $fedexRates);
+
         $this->dashboard()->postJson($saveEndpoint, $baseConfiguration + [
             'handlingFeeAmount' => 20,
             'handlingFeeAmountType' => 'fixed',
         ], $this->headers())->assertOk()
+            ->assertJsonPath('data.isConnected', true)
             ->assertJsonPath('data.handlingFeeAmount', '20.00')
             ->assertJsonPath('data.handlingFeeAmountType', 'fixed')
             ->assertJsonPath('data.enabledServices', ['FEDEX_2_DAY', 'FIRST_OVERNIGHT']);
@@ -1455,9 +1464,6 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertSame(20.0, (float) $stored->handling_fee_amount);
         $this->assertSame('fixed', $stored->handling_fee_amount_type);
 
-        $fedexRates = Mockery::mock(FedExRateService::class);
-        // Saved credentials quote only once FedEx has verified them.
-        $fedexRates->shouldReceive('testConnection')->once()->andReturn(['success' => true, 'message' => 'Successfully connected to FedEx API.']);
         $fedexRates->shouldReceive('getRates')->times(4)->andReturn([
             'success' => true,
             'rates' => [[
@@ -1467,9 +1473,6 @@ class ShippingZonesModuleTest extends TestCase
                 'currency' => 'USD',
             ]],
         ]);
-        $this->app->instance(FedExRateService::class, $fedexRates);
-        $this->dashboard()->postJson("/api/dashboard/fedex-config/test-connection/{$method->id}", [], $this->headers())
-            ->assertOk()->assertJsonPath('success', true);
 
         $fixedRate = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
         $this->assertEquals(120, $fixedRate['total_charge']);
@@ -1802,7 +1805,7 @@ class ShippingZonesModuleTest extends TestCase
         $this->dashboard()->postJson('/api/dashboard/fedex-config/disconnect-account', [], $this->headers())->assertOk();
         $this->duringVerification = function () {
             $this->duringVerification = null;
-            app(\App\Services\FedEx\FedexAccountService::class)->saveCredentials(self::STORE_ID, ['account_number' => '777']);
+            DB::connection('tenant')->table('fedex_accounts')->where('store_id', self::STORE_ID)->update(['account_number' => '777']);
         };
         $this->connectAccount([])->assertStatus(422)->assertJsonPath('success', false);
         $this->assertFalse((bool) $this->account()->is_connected);

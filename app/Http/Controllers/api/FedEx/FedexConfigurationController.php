@@ -107,7 +107,7 @@ class FedexConfigurationController extends Controller
         [$method, $error] = $this->resolveMethod($methodId);
         if ($error) return $error;
 
-        $validated = validator(ApiCase::camelInput($request->all()), [
+        $validated = validator($this->credentialInput($request), [
             'clientId' => 'sometimes|required|string|max:255',
             'clientSecret' => 'sometimes|required|string|max:255',
             'accountNumber' => 'sometimes|required|string|max:50',
@@ -136,17 +136,25 @@ class FedexConfigurationController extends Controller
 
         // One FedEx account per store: credentials sent with any zone's
         // configuration are the store's global account; the zone saves only
-        // its own settings. Connection state is unchanged by a save (a
-        // reconnect is verified by test-connection).
+        // its own settings. New or changed credentials are verified with
+        // FedEx first: only verified credentials are saved and connect the
+        // account. When FedEx rejects them (or cannot be reached) nothing is
+        // saved and a 422 is returned.
         $credentialFields = array_intersect_key($configFields, array_flip(self::ACCOUNT_COLUMNS));
         $accounts = $this->accounts();
         $storeId = (int) $method->store_id;
-        $useGlobalAccount = $accounts->available()
-            && ($credentialFields !== [] || $accounts->forStore($storeId) !== null);
+        $useGlobalAccount = $accounts->available();
 
         if ($useGlobalAccount) {
             if ($credentialFields !== []) {
-                $accounts->saveCredentials($storeId, $credentialFields);
+                $connection = $accounts->connect($storeId, $credentialFields);
+                if (!$connection['success']) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => $connection['message'],
+                        'errors' => ['credentials' => [$connection['message']]],
+                    ], 422);
+                }
             }
             $configFields = array_diff_key($configFields, $credentialFields);
         }
@@ -186,6 +194,22 @@ class FedexConfigurationController extends Controller
         ]);
     }
 
+    /**
+     * Request input in camelCase; empty credential values (a form sending
+     * back the never-returned clientSecret as null or "") mean "unchanged".
+     */
+    private function credentialInput(Request $request): array
+    {
+        $input = ApiCase::camelInput($request->all());
+        foreach (['clientId', 'clientSecret', 'accountNumber', 'apiBaseUrl', 'wsKey', 'wsPassword', 'meterNumber'] as $key) {
+            if (array_key_exists($key, $input) && ($input[$key] === null || (is_string($input[$key]) && trim($input[$key]) === ''))) {
+                unset($input[$key]);
+            }
+        }
+
+        return $input;
+    }
+
     /** Account columns shared by every zone's FedEx configuration. */
     private const ACCOUNT_COLUMNS = ['client_id', 'client_secret', 'account_number', 'api_base_url', 'ws_key', 'ws_password', 'meter_number'];
 
@@ -205,6 +229,8 @@ class FedexConfigurationController extends Controller
     private function configurationData(FedexConfiguration $config, ShippingMethod $method): array
     {
         return array_merge(ApiCase::toCamel($config), [
+            // Never returned (the key is kept for compatibility).
+            'clientSecret' => null,
             'handlingFeeAmount' => $method->handling_fee_amount,
             'handlingFeeAmountType' => $method->handling_fee_amount_type,
         ]);
@@ -342,7 +368,7 @@ class FedexConfigurationController extends Controller
             return response()->json(['success' => false, 'message' => 'The store FedEx account is not available yet.'], 409);
         }
 
-        $validated = validator(ApiCase::camelInput($request->all()), [
+        $validated = validator($this->credentialInput($request), [
             'clientId' => 'sometimes|required|string|max:255',
             'clientSecret' => 'sometimes|required|string|max:255',
             'accountNumber' => 'sometimes|required|string|max:50',
@@ -353,11 +379,7 @@ class FedexConfigurationController extends Controller
         ])->validate();
 
         $credentials = ApiCase::toColumns($validated, array_intersect(self::FIELDS, self::ACCOUNT_COLUMNS));
-        if ($credentials !== []) {
-            $this->accounts()->saveCredentials((int) $storeId, $credentials);
-        }
-
-        $result = $this->accounts()->verifyAndConnect((int) $storeId);
+        $result = $this->accounts()->connect((int) $storeId, $credentials);
 
         return response()->json([
             'success' => $result['success'],

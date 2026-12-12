@@ -113,94 +113,86 @@ class FedexAccountService
     }
 
     /**
-     * Saves credentials sent with a FedEx configuration onto the store's
-     * account (creating it on the first save). New or changed credentials
-     * are not connected until FedEx verifies them (verifyAndConnect()); no
-     * rate is requested meanwhile. A different account (identity) keeps the
-     * earlier activation snapshot only until a reconnect, which never
-     * restores it.
-     */
-    public function saveCredentials(int $storeId, array $columns): FedexAccount
-    {
-        $columns = array_intersect_key($columns, array_flip(FedexAccount::CREDENTIAL_COLUMNS));
-
-        $account = DB::connection('tenant')->transaction(function () use ($storeId, $columns) {
-            $account = FedexAccount::query()->where('store_id', $storeId)->lockForUpdate()->first();
-
-            if (!$account) {
-                return FedexAccount::create($columns + [
-                    'store_id' => $storeId,
-                    'api_base_url' => $columns['api_base_url'] ?? FedexAccount::DEFAULT_API_BASE_URL,
-                    'is_connected' => false,
-                ]);
-            }
-
-            $previous = $account->asConfiguration();
-            $previousFingerprint = $account->fingerprint();
-            $previousSecret = (string) $account->client_secret;
-            $account->fill($columns);
-            if ($account->isDirty()) {
-                if ($account->fingerprint() !== $previousFingerprint || (string) $account->client_secret !== $previousSecret) {
-                    // Unverified credentials: connected again only after verification.
-                    $account->is_connected = false;
-                }
-                $account->save();
-                // The cached token belongs to the previous credentials.
-                app(FedExAuthService::class)->clearToken($previous);
-            }
-
-            return $account;
-        });
-
-        $this->forget();
-
-        return $account;
-    }
-
-    /**
-     * Connect / reconnect: FedEx verifies the credentials first (no database
-     * change while waiting for FedEx). On success, in one transaction, the
-     * account is marked connected, the FedEx methods enabled before the last
-     * disconnect of this same account are enabled again, the snapshot is
-     * cleared, and the zones' obsolete own credentials are removed. On
-     * failure the account is not connected and nothing is restored.
+     * Connect / reconnect: the one path that sets is_connected. The
+     * credentials sent (merged over the stored ones) are verified with FedEx
+     * (FedExRateService::testConnection, a fresh OAuth token) before anything
+     * is saved; no database change while waiting for FedEx. On success, in one
+     * transaction, the credentials are stored on the store's account, it is
+     * marked connected, the FedEx methods recorded at the last disconnect are
+     * enabled again (same account, or an account that had no credentials) and
+     * the snapshot is cleared; the zones' obsolete own credentials are removed.
+     * On failure (rejected, timeout, incomplete) the credentials sent are not
+     * saved, nothing is enabled, and the account is not marked connected.
+     * Unchanged credentials of a connected account need no new verification.
      *
+     * @param array<string, mixed> $credentials FedexAccount::CREDENTIAL_COLUMNS values
      * @return array{success: bool, message: string, restoredMethodIds: list<int>}
      */
-    public function verifyAndConnect(int $storeId): array
+    public function connect(int $storeId, array $credentials = []): array
     {
-        $account = FedexAccount::query()->where('store_id', $storeId)->first();
-        if (!$account || !$account->hasCredentials()) {
-            return ['success' => false, 'message' => 'No FedEx account is configured for this store.', 'restoredMethodIds' => []];
+        $credentials = array_filter(
+            array_intersect_key($credentials, array_flip(FedexAccount::CREDENTIAL_COLUMNS)),
+            fn ($value) => $value !== null && $value !== ''
+        );
+
+        $stored = FedexAccount::query()->where('store_id', $storeId)->first();
+        $storedFingerprint = $stored?->fingerprint();
+        $storedSecret = (string) $stored?->client_secret;
+
+        $candidate = $stored ? $stored->replicate() : new FedexAccount(['store_id' => $storeId]);
+        $candidate->fill($credentials);
+        if (!$candidate->hasCredentials()) {
+            return $this->failure('Enter the FedEx Client ID, Client Secret and Account Number to connect.');
         }
 
-        $verified = $account->asConfiguration();
-        $verifiedFingerprint = $account->fingerprint();
-        $verifiedSecret = (string) $account->client_secret;
+        $unchanged = $stored && $stored->is_connected;
+        foreach ($credentials as $column => $value) {
+            $unchanged = $unchanged && (string) $stored->{$column} === (string) $value;
+        }
+        if ($unchanged) {
+            return ['success' => true, 'message' => 'Successfully connected to FedEx API.', 'restoredMethodIds' => []];
+        }
 
-        app(FedExAuthService::class)->clearToken($verified);
-        $result = app(FedExRateService::class)->testConnection($verified);
-        $success = (bool) ($result['success'] ?? false);
+        $verifying = $candidate->asConfiguration();
+        $auth = app(FedExAuthService::class);
+        try {
+            $auth->clearToken($verifying);
+            $result = app(FedExRateService::class)->testConnection($verifying);
+        } catch (\Throwable $e) {
+            // Never log the credentials: only that the verification failed.
+            Log::warning('FedEx account verification failed.', ['store_id' => $storeId, 'error' => class_basename($e)]);
+            $result = ['success' => false];
+        }
+        $verified = (bool) ($result['success'] ?? false);
+        $message = (string) ($result['message'] ?? '') ?: 'Failed to connect. Please verify your credentials.';
 
-        $restored = DB::connection('tenant')->transaction(function () use ($storeId, $success, $verifiedFingerprint, $verifiedSecret) {
+        $restored = DB::connection('tenant')->transaction(function () use ($storeId, $credentials, $verified, $storedFingerprint, $storedSecret, $candidate) {
             $locked = FedexAccount::query()->where('store_id', $storeId)->lockForUpdate()->first();
-            if (!$locked) {
+
+            // The stored credentials changed while FedEx was verifying.
+            if ($locked?->fingerprint() !== $storedFingerprint || (string) $locked?->client_secret !== $storedSecret) {
                 return null;
             }
 
-            // Credentials changed while FedEx was verifying the old ones.
-            $sameCredentials = $locked->fingerprint() === $verifiedFingerprint
-                && (string) $locked->client_secret === $verifiedSecret;
-
-            if (!$success || !$sameCredentials) {
-                $locked->update(['is_connected' => false]);
+            if (!$verified) {
+                // The stored credentials themselves were rejected: no longer connected.
+                if ($locked && $credentials === [] && $locked->is_connected) {
+                    $locked->update(['is_connected' => false]);
+                }
 
                 return null;
+            }
+
+            $account = $locked ?? new FedexAccount(['store_id' => $storeId]);
+            $account->fill($credentials);
+            if (!$account->api_base_url) {
+                $account->api_base_url = FedexAccount::DEFAULT_API_BASE_URL;
             }
 
             $restoredIds = [];
-            $snapshot = $locked->activation_snapshot;
-            if (is_array($snapshot) && $locked->snapshot_fingerprint === $verifiedFingerprint) {
+            $snapshot = $account->activation_snapshot;
+            $snapshotOwner = $account->snapshot_fingerprint;
+            if (is_array($snapshot) && ($snapshotOwner === null || $snapshotOwner === $candidate->fingerprint())) {
                 $ids = array_values(array_filter(array_map('intval', (array) ($snapshot['methodIds'] ?? []))));
                 if ($ids !== []) {
                     $restoredIds = ShippingMethod::query()
@@ -218,19 +210,17 @@ class FedexAccountService
                 ]);
             }
 
-            $locked->update([
+            $account->fill([
                 'is_connected' => true,
                 'connected_at' => now(),
                 'disconnected_at' => null,
                 'activation_snapshot' => null,
                 'snapshot_fingerprint' => null,
-            ]);
+            ])->save();
 
             // The global account is verified: the zones' own credential
             // copies are obsolete. Their settings stay.
-            FedexConfiguration::query()
-                ->whereIn('shipping_method_id', ShippingMethod::query()->where('store_id', $storeId)->select('id'))
-                ->update(array_fill_keys($this->zoneCredentialColumns(), null));
+            $this->clearZoneCredentials($storeId);
 
             return $restoredIds;
         });
@@ -238,36 +228,36 @@ class FedexAccountService
         $this->forget();
 
         if ($restored === null) {
-            return [
-                'success' => false,
-                'message' => $success ? 'The FedEx credentials changed during verification. Please try again.' : (string) ($result['message'] ?? 'Failed to connect. Please verify your credentials.'),
-                'restoredMethodIds' => [],
-            ];
+            return $this->failure($verified ? 'The FedEx credentials changed during verification. Please try again.' : $message);
         }
 
         return ['success' => true, 'message' => (string) ($result['message'] ?? 'Successfully connected to FedEx API.'), 'restoredMethodIds' => $restored];
     }
 
+    /** Verifies the stored credentials (test-connection, reconnect). */
+    public function verifyAndConnect(int $storeId): array
+    {
+        return $this->connect($storeId);
+    }
+
     /**
-     * Global disconnect: records which FedEx methods are enabled, then
-     * disables every FedEx method of the store and disconnects the account,
-     * in one transaction. Disconnecting an account that is not connected
-     * (already disconnected, or never verified) changes nothing: the first
-     * snapshot, any change made since, and the zones' is_active are kept.
+     * Global disconnect, in one transaction:
+     * - records which FedEx methods are enabled (the activation snapshot),
+     *   unless a snapshot already exists (a repeated disconnect keeps it);
+     * - disables every FedEx method of the store (zone settings are kept);
+     * - clears every stored credential (account and zones) and marks the
+     *   account not connected. The account row itself is kept.
+     * The cached OAuth token of the old credentials is removed. The merchant
+     * enters fresh credentials to connect again.
      *
      * @return array{success: bool, message: string, disabledMethodIds: list<int>}
      */
     public function disconnect(int $storeId): array
     {
         $outcome = DB::connection('tenant')->transaction(function () use ($storeId) {
-            $locked = FedexAccount::query()->where('store_id', $storeId)->lockForUpdate()->first();
-            if (!$locked) {
-                return ['account' => null, 'disabled' => []];
-            }
-
-            if (!$locked->is_connected) {
-                return ['account' => $locked, 'disabled' => []];
-            }
+            $locked = FedexAccount::query()->where('store_id', $storeId)->lockForUpdate()->first()
+                ?? new FedexAccount(['store_id' => $storeId]);
+            $previous = $locked->exists && $locked->hasCredentials() ? $locked->asConfiguration() : null;
 
             $fedexMethods = ShippingMethod::query()
                 ->where('store_id', $storeId)
@@ -275,26 +265,52 @@ class FedexAccountService
             $enabled = (clone $fedexMethods)->where('is_active', true)->lockForUpdate()
                 ->pluck('id')->map(fn ($id) => (int) $id)->all();
 
-            $locked->update([
-                'is_connected' => false,
-                'disconnected_at' => now(),
-                'activation_snapshot' => ['methodIds' => $enabled],
-                'snapshot_fingerprint' => $locked->fingerprint(),
-            ]);
+            if (!is_array($locked->activation_snapshot)) {
+                $locked->activation_snapshot = ['methodIds' => $enabled];
+                // The account these activations belong to; none when it had
+                // no credentials (then any verified account restores them).
+                $locked->snapshot_fingerprint = $locked->hasCredentials() ? $locked->fingerprint() : null;
+            }
+
+            $locked->fill(array_fill_keys(FedexAccount::CREDENTIAL_COLUMNS, null));
+            $locked->is_connected = false;
+            $locked->disconnected_at = $locked->disconnected_at ?? now();
+            $locked->save();
 
             if ($enabled !== []) {
                 (clone $fedexMethods)->whereIn('id', $enabled)->update(['is_active' => false, 'updated_at' => now()]);
             }
 
-            return ['account' => $locked, 'disabled' => $enabled];
+            $this->clearZoneCredentials($storeId);
+
+            return ['previous' => $previous, 'disabled' => $enabled];
         });
 
-        if ($outcome['account']) {
-            app(FedExAuthService::class)->clearToken($outcome['account']->asConfiguration());
+        if ($outcome['previous']) {
+            app(FedExAuthService::class)->clearToken($outcome['previous']);
         }
         $this->forget();
 
         return ['success' => true, 'message' => 'FedEx disconnected successfully.', 'disabledMethodIds' => $outcome['disabled']];
+    }
+
+    /** Removes the zones' own credential copies (their settings stay). */
+    private function clearZoneCredentials(int $storeId): void
+    {
+        $columns = $this->zoneCredentialColumns();
+        if ($columns === []) {
+            return;
+        }
+
+        FedexConfiguration::query()
+            ->whereIn('shipping_method_id', ShippingMethod::query()->where('store_id', $storeId)->select('id'))
+            ->update(array_fill_keys($columns, null));
+    }
+
+    /** @return array{success: false, message: string, restoredMethodIds: list<int>} */
+    private function failure(string $message): array
+    {
+        return ['success' => false, 'message' => $message, 'restoredMethodIds' => []];
     }
 
     /**
