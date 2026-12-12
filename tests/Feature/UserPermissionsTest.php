@@ -162,8 +162,8 @@ class UserPermissionsTest extends TestCase
     public function test_role_presets_match_the_bigcommerce_groups(): void
     {
         $this->assertCount(21, \App\Models\Permission::idsForRole('sales_staff'));
-        $this->assertCount(47, \App\Models\Permission::idsForRole('sales_manager'));
-        $this->assertCount(62, \App\Models\Permission::idsForRole('store_administrator'));
+        $this->assertCount(43, \App\Models\Permission::idsForRole('sales_manager'));
+        $this->assertCount(58, \App\Models\Permission::idsForRole('store_administrator'));
         $this->assertNull(\App\Models\Permission::idsForRole('custom'));
     }
 
@@ -264,7 +264,7 @@ class UserPermissionsTest extends TestCase
     {
         (new PermissionSeeder())->run();
 
-        $this->assertCount(62, $this->storeUserPermissionIds($this->owner));
+        $this->assertCount(58, $this->storeUserPermissionIds($this->owner));
     }
 
     public function test_login_with_empty_email_and_password_is_a_validation_error_not_a_500(): void
@@ -281,7 +281,7 @@ class UserPermissionsTest extends TestCase
             'password' => 'secret123',
         ])->assertOk()->assertJsonPath('isOwner', true)->json('permissions');
 
-        $this->assertSame(62, collect($groups)->sum(fn ($g) => count($g['permissions'])));
+        $this->assertSame(58, collect($groups)->sum(fn ($g) => count($g['permissions'])));
     }
 
     public function test_staff_login_still_returns_no_permissions_until_a_store_is_selected(): void
@@ -381,7 +381,7 @@ class UserPermissionsTest extends TestCase
 
         (new PermissionSeeder())->run();
 
-        $this->assertSame(62, $central->table('permissions')->count());
+        $this->assertSame(58, $central->table('permissions')->count());
         $this->assertFalse($central->table('permissions')->where('id', $oldId)->exists());
         $this->assertFalse($central->table('user_permissions')->where('permission_id', $oldId)->exists());
         // Assignments of kept permissions stay.
@@ -396,7 +396,7 @@ class UserPermissionsTest extends TestCase
         $central = DB::connection('central');
 
         $this->assertSame(21, $central->table('permissions')->where('group', 'sales_staff')->count());
-        $this->assertSame(26, $central->table('permissions')->where('group', 'sales_manager')->count());
+        $this->assertSame(22, $central->table('permissions')->where('group', 'sales_manager')->count());
         $this->assertSame(15, $central->table('permissions')->where('group', 'system_admin')->count());
 
         $this->assertSame(
@@ -686,9 +686,12 @@ class UserPermissionsTest extends TestCase
         $names = collect($this->dashboard()->getJson('/api/dashboard/permissions', $this->headers())
             ->assertOk()->json('data'))->flatMap(fn ($g) => collect($g['permissions'])->pluck('name'))->all();
 
-        $this->assertCount(62, $names);
+        $this->assertCount(58, $names);
         $this->assertNotContains('real_time', $names);
-        $this->assertContains('blog', $names);
+        $this->assertNotContains('blog', $names);
+        $this->assertNotContains('google_xml_sitemap', $names);
+        $this->assertNotContains('analytics_store_overview', $names);
+        $this->assertNotContains('customers', $names);
         $this->assertContains('manage_order_settings', $names);
         $this->assertContains('manage_abandoned_cart_settings', $names);
         $this->assertSame([], array_values(array_intersect($names, \App\Models\Permission::HIDDEN_FROM_LIST)));
@@ -698,6 +701,49 @@ class UserPermissionsTest extends TestCase
         $this->seed(\Database\Seeders\PermissionSeeder::class);
         $this->assertTrue($central->table('permissions')->where('id', $realTimeId)->exists());
         $this->assertSame(200, $this->middleware($this->staff, 'real_time'));
+    }
+
+    public function test_removed_report_sitemap_and_news_permissions_are_not_given_to_the_owner(): void
+    {
+        $central = DB::connection('central');
+
+        // A live database still has these rows, and the owner holds them.
+        $ids = [];
+        foreach ([
+            ['name' => 'blog', 'label' => 'Manage News', 'slug' => '/manage/storefront/blog', 'sort_order' => 21],
+            ['name' => 'google_xml_sitemap', 'label' => 'Google XML Sitemap', 'slug' => '/manage/storefront/google-xml-sitemap', 'sort_order' => 23],
+            ['name' => 'analytics_store_overview', 'label' => 'Analytics Store Overview', 'slug' => '/manage/analytics/store-overview', 'sort_order' => 29],
+            ['name' => 'customers', 'label' => 'Customers Report', 'slug' => '/manage/analytics/customers', 'sort_order' => 47],
+        ] as $row) {
+            $ids[] = $id = $central->table('permissions')->insertGetId($row + ['group' => 'sales_manager']);
+            $central->table('user_permissions')->insert([
+                'user_id' => $this->owner->id, 'permission_id' => $id, 'store_id' => self::STORE_ID,
+            ]);
+        }
+
+        // Any other permission, hidden ones included, is still given to the owner.
+        $realTimeId = $central->table('permissions')->insertGetId([
+            'group' => 'sales_manager', 'name' => 'real_time', 'label' => 'Real Time Report',
+            'slug' => '/manage/analytics/real-time', 'sort_order' => 43,
+        ]);
+
+        // The seeder takes them away from the owner and gives the rest.
+        $this->seed(\Database\Seeders\PermissionSeeder::class);
+        $ownerIds = $this->storeUserPermissionIds($this->owner);
+        $this->assertSame([], array_values(array_intersect($ids, $ownerIds)));
+        $this->assertContains($realTimeId, $ownerIds);
+        $this->assertSame(4, $central->table('permissions')->whereIn('id', $ids)->count());
+        $this->assertSame(\App\Models\Permission::ownerIds(), collect($ownerIds)->sort()->values()->all());
+
+        // The owner's own permission list does not show them.
+        Sanctum::actingAs($this->owner, ['*'], 'sanctum');
+        $names = collect($this->dashboard()->getJson('/api/dashboard/permissions/my', $this->headers())
+            ->assertOk()->json('data'))->flatMap(fn ($g) => collect($g['permissions'])->pluck('name'))->all();
+        $this->assertNotContains('blog', $names);
+        $this->assertNotContains('google_xml_sitemap', $names);
+        $this->assertNotContains('analytics_store_overview', $names);
+        $this->assertNotContains('customers', $names);
+        $this->assertContains('real_time', $names);
     }
 
     public function test_my_permissions_returns_every_permission_for_the_owner(): void

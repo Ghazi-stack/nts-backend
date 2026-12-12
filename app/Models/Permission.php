@@ -51,8 +51,10 @@ class Permission extends Model
     }
 
     /**
-     * "Admin Permissions to Remove" document (Dec 9, 2026): 65 permissions
-     * (68 minus manage_order_settings, manage_abandoned_cart_settings and blog, restored)
+     * "Admin Permissions to Remove" document (Dec 9, 2026): 68 permissions
+     * (68 minus manage_order_settings and manage_abandoned_cart_settings, restored,
+     * plus google_xml_sitemap, analytics_store_overview and customers, hidden on
+     * 2026-12-11)
      * hidden from GET /dashboard/permissions. Their DB rows and existing user
      * assignments are kept (nothing is deleted), and route checks are not
      * changed. Commented out in PermissionSeeder as well (except the 3 stray
@@ -126,11 +128,38 @@ class Permission extends Model
         'view_locations',                     // 130
         'create_locations',                   // 131
         'edit_locations',                     // 132
-        // 'blog' ("Manage News") restored 2026-12-11 (sales_manager)
+        'blog',                               // 25  "Manage News" (hidden again 2026-12-11)
         'real_time',                          // 31
         'merchandising',                      // 32
         'orders',                             // 33  Orders Report
+
+        // Hidden 2026-12-11 at the team's request; not given to owners either.
+        'google_xml_sitemap',
+        'analytics_store_overview',
+        'customers',                          // Customers Report
     ];
+
+    /**
+     * Not given to store owners (registration, ownership transfer, seeder,
+     * owner permission lists). Every other permission, the hidden ones
+     * included, is still given to owners as before.
+     */
+    public const NOT_FOR_OWNER = [
+        'google_xml_sitemap',       // Google XML Sitemap
+        'blog',                     // Manage News
+        'analytics_store_overview', // Analytics Store Overview
+        'customers',                // Customers Report
+    ];
+
+    /** IDs of every permission a store owner gets. */
+    public static function ownerIds(): array
+    {
+        return static::whereNotIn('name', self::NOT_FOR_OWNER)
+            ->orderBy('id')
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+    }
 
     /** Role slug => userRole number (roles table, user_role_id). */
     public const ROLE_NUMBERS = [
@@ -171,10 +200,14 @@ class Permission extends Model
         return 'custom';
     }
 
-    /** Every permission, grouped the same way as the permission API responses. */
+    /**
+     * Every permission a store owner has (all but NOT_FOR_OWNER), grouped the
+     * same way as the permission API responses. Used for owner responses.
+     */
     public static function allGrouped()
     {
-        return static::orderBy('group')
+        return static::whereNotIn('name', self::NOT_FOR_OWNER)
+            ->orderBy('group')
             ->orderBy('sort_order')
             ->get()
             ->groupBy('group')

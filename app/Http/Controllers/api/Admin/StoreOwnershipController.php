@@ -215,8 +215,9 @@ class StoreOwnershipController extends Controller
                     'updated_at' => now(),
                 ]);
 
-                // New owner: every permission (as for every store owner).
-                $this->replacePermissions($target->id, $storeId, Permission::orderBy('id')->pluck('id')->all());
+                // New owner: every permission (as for every store owner),
+                // except Permission::NOT_FOR_OWNER.
+                $this->replacePermissions($target->id, $storeId, Permission::ownerIds());
                 $this->ensureActiveMembership($target->id, $storeId);
 
                 // Previous owner stays in the store as a Store Administrator.

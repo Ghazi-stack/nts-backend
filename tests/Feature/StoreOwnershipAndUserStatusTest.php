@@ -180,8 +180,8 @@ class StoreOwnershipAndUserStatusTest extends TestCase
 
         // Previous owner stays as a Store Administrator member of the store.
         $this->assertTrue($central->table('store_user')->where('user_id', $this->owner->id)->where('store_id', self::STORE_ID)->exists());
-        $this->assertCount(62, $this->permissionIds($this->owner));
-        $this->assertCount(62, $this->permissionIds($this->admin));
+        $this->assertCount(58, $this->permissionIds($this->owner));
+        $this->assertCount(58, $this->permissionIds($this->admin));
 
         // The code and the completion cannot be used twice.
         $this->dashboard()->postJson($this->transferUrl($this->admin) . '/confirm', ['code' => $code], $this->headers())

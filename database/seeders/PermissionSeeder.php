@@ -15,7 +15,8 @@ use App\Models\Permission;
  *
  * Safe to re-run: rows are upserted by `name`. Assignments of kept permissions
  * are not touched. Every store owner is given any permission they are missing
- * for the stores they own (rows are only added).
+ * for the stores they own, except Permission::NOT_FOR_OWNER, which is removed
+ * from owners.
  *
  * Run: php artisan db:seed --class=PermissionSeeder
  *
@@ -36,10 +37,13 @@ use App\Models\Permission;
  *   3 stray DB rows banners/logs/redirects. They are NOT in $removed, so the
  *   seeder does not delete their existing DB rows or user assignments; they
  *   are only hidden from GET /dashboard/permissions
- *   (Permission::HIDDEN_FROM_LIST). 62 permissions remain active.
+ *   (Permission::HIDDEN_FROM_LIST). 58 permissions remain active.
  * - manage_order_settings and manage_abandoned_cart_settings were restored
- *   (system_admin) on 2026-12-09 at the team's request; blog (sales_manager)
- *   was restored on 2026-12-11.
+ *   (system_admin) on 2026-12-09 at the team's request.
+ * - Lines marked "[Removed 2026-12-11]" (blog "Manage News", google_xml_sitemap,
+ *   analytics_store_overview, customers "Customers Report")
+ *   are hidden the same way and are not given to store owners
+ *   (Permission::NOT_FOR_OWNER); the seeder removes them from owners.
  */
 class PermissionSeeder extends Seeder
 {
@@ -99,15 +103,15 @@ class PermissionSeeder extends Seeder
             ['group' => 'sales_manager', 'name' => 'delete_customers', 'label' => 'Delete Customers', 'slug' => '/manage/customers/delete', 'sort_order' => 18],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'manage_customer_store_credit', 'label' => 'Manage Customer Store Credit', 'slug' => '/manage/customers/store-credit', 'sort_order' => 19],
             ['group' => 'sales_manager', 'name' => 'export_customers', 'label' => 'Export Customers', 'slug' => '/manage/customers/export', 'sort_order' => 20],
-            ['group' => 'sales_manager', 'name' => 'blog', 'label' => 'Manage News', 'slug' => '/manage/storefront/blog', 'sort_order' => 21],
+            // [Removed 2026-12-11] ['group' => 'sales_manager', 'name' => 'blog', 'label' => 'Manage News', 'slug' => '/manage/storefront/blog', 'sort_order' => 21],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'google_shopping_feed', 'label' => 'Google Shopping Feed', 'slug' => '/manage/marketing/google-shopping', 'sort_order' => 22], // Legacy / no effect
-            ['group' => 'sales_manager', 'name' => 'google_xml_sitemap', 'label' => 'Google XML Sitemap', 'slug' => '/manage/storefront/google-xml-sitemap', 'sort_order' => 23],
+            // [Removed 2026-12-11] ['group' => 'sales_manager', 'name' => 'google_xml_sitemap', 'label' => 'Google XML Sitemap', 'slug' => '/manage/storefront/google-xml-sitemap', 'sort_order' => 23],
             ['group' => 'sales_manager', 'name' => 'brands', 'label' => 'Manage Brands', 'slug' => '/manage/products/brands', 'sort_order' => 24],
             ['group' => 'sales_manager', 'name' => 'add_brands', 'label' => 'Add Brands', 'slug' => '/manage/products/brands/add', 'sort_order' => 25],
             ['group' => 'sales_manager', 'name' => 'edit_brands', 'label' => 'Edit Brands', 'slug' => '/manage/products/brands/edit', 'sort_order' => 26],
             ['group' => 'sales_manager', 'name' => 'delete_brands', 'label' => 'Delete Brands', 'slug' => '/manage/products/brands/delete', 'sort_order' => 27],
             ['group' => 'sales_manager', 'name' => 'export_subscribers', 'label' => 'Export Subscribers', 'slug' => '/manage/marketing/export-subscribers', 'sort_order' => 28], // Legacy / no effect
-            ['group' => 'sales_manager', 'name' => 'analytics_store_overview', 'label' => 'Analytics Store Overview', 'slug' => '/manage/analytics/store-overview', 'sort_order' => 29],
+            // [Removed 2026-12-11] ['group' => 'sales_manager', 'name' => 'analytics_store_overview', 'label' => 'Analytics Store Overview', 'slug' => '/manage/analytics/store-overview', 'sort_order' => 29],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'product_statistics', 'label' => 'Product Statistics', 'slug' => '/manage/analytics/product-statistics', 'sort_order' => 30],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'order_statistics', 'label' => 'Order Statistics', 'slug' => '/manage/analytics/order-statistics', 'sort_order' => 31],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'customer_statistics', 'label' => 'Customer Statistics', 'slug' => '/manage/analytics/customer-statistics', 'sort_order' => 32],
@@ -125,7 +129,7 @@ class PermissionSeeder extends Seeder
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'merchandising', 'label' => 'Merchandising Report', 'slug' => '/manage/analytics/merchandising', 'sort_order' => 44],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'marketing_report', 'label' => 'Marketing Report', 'slug' => '/manage/analytics/marketing', 'sort_order' => 45],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'orders', 'label' => 'Orders Report', 'slug' => '/manage/analytics/orders', 'sort_order' => 46],
-            ['group' => 'sales_manager', 'name' => 'customers', 'label' => 'Customers Report', 'slug' => '/manage/analytics/customers', 'sort_order' => 47],
+            // [Removed 2026-12-11] ['group' => 'sales_manager', 'name' => 'customers', 'label' => 'Customers Report', 'slug' => '/manage/analytics/customers', 'sort_order' => 47],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'purchase_funnel_report', 'label' => 'Purchase Funnel Report', 'slug' => '/manage/analytics/purchase-funnel', 'sort_order' => 48],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'abandoned_carts_report', 'label' => 'Abandoned Carts Report', 'slug' => '/manage/analytics/abandoned-carts', 'sort_order' => 49],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'dashboard_insights_report', 'label' => 'Insights Report', 'slug' => '/manage/dashboard/insights', 'sort_order' => 50],
@@ -226,7 +230,8 @@ class PermissionSeeder extends Seeder
     /**
      * BigCommerce: the store owner has every permission. New owners get every
      * permission at registration; this gives existing owners any they are
-     * missing for each store they own. Only adds rows, never removes any.
+     * missing for each store they own, and removes Permission::NOT_FOR_OWNER
+     * from them. No other row is removed.
      */
     private function grantAllToStoreOwners(): void
     {
@@ -236,13 +241,24 @@ class PermissionSeeder extends Seeder
             return;
         }
 
-        $allIds = Permission::pluck('id')->map(fn ($id) => (int) $id)->all();
+        $allIds = Permission::ownerIds();
+
+        // Permissions owners must not have (Permission::NOT_FOR_OWNER).
+        $notForOwnerIds = Permission::whereIn('name', Permission::NOT_FOR_OWNER)->pluck('id')->all();
 
         $stores = $central->table('stores')
             ->whereNotNull('user_id')
             ->get(['id', 'user_id']);
 
         foreach ($stores as $store) {
+            if ($notForOwnerIds) {
+                $central->table('user_permissions')
+                    ->where('user_id', $store->user_id)
+                    ->where('store_id', $store->id)
+                    ->whereIn('permission_id', $notForOwnerIds)
+                    ->delete();
+            }
+
             $existing = $central->table('user_permissions')
                 ->where('user_id', $store->user_id)
                 ->where('store_id', $store->id)

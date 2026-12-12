@@ -911,8 +911,9 @@ class AuthController extends Controller
                 ]);
             }
 
-            // Assign all central permissions to the owner for this store.
-            $allPermissions = Permission::on('central')->get();
+            // Assign all central permissions to the owner for this store
+            // (except Permission::NOT_FOR_OWNER).
+            $allPermissions = Permission::on('central')->whereNotIn('name', Permission::NOT_FOR_OWNER)->get();
 
             $permissionRows = [];
 
