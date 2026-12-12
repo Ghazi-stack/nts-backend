@@ -260,7 +260,9 @@ class ShippingMethod extends Model
 
     public function handlingFee(float $shippingCharge, string $zoneFeeType): float
     {
-        if (in_array($this->method_type, ['free_shipping', 'custom_label'], true)) {
+        // Ship on my own has no fee. Free Shipping charges its own fee in
+        // per-method mode like any other method.
+        if ($this->isNoChargeMethod()) {
             return 0.0;
         }
 

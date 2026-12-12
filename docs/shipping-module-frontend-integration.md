@@ -698,13 +698,37 @@ Product settings (Products API `freeShipping`, `fixedShippingCost`):
 Precedence per product: `freeShipping: true` first (any fixed cost is ignored), then `fixedShippingCost > 0`, then the method.
 
 If every product is free-shipping or fixed-cost, no method calculates anything and FedEx is not called. The zone then returns **one** rate, in the usual rate shape:
-- if the zone has a Free Shipping method whose minimum the order meets: that method's rate, under its own `display_name`. `total_charge` is `0`, or the sum of `fixedShippingCost x quantity` when the method has `excludeFixedShippingProducts`;
-- otherwise `display_name: "Fixed Shipping"`, with `total_charge` = the sum of `fixedShippingCost x quantity`, when any product has a fixed cost;
-- otherwise `display_name: "Free Shipping"`, `total_charge: 0`, when every product ships free.
+- when the products' fixed costs are charged: `method_type: "fixed_shipping"`, `display_name: "Fixed shipping"` (changed: before, `"Fixed Shipping"`, or the Free Shipping method's own name and type when that method excludes fixed-cost products). The shipping charge is the sum of `fixedShippingCost x quantity`, plus the zone's handling fee (new): `shippingCharge` = the fixed total, `handlingFee` = the fee, `total_charge`/`totalCharge` = both, `showHandlingFeeSeparately` as configured. The fee follows the zone's mode: `single` uses the zone fee, `per_method` the carrying method's own fee (a Free Shipping method's own fee too), `none` none. A fixed fee applies once per rate; a percentage fee is 0, because fixed product shipping is never a percentage base (as on every other rate);
+- when a qualifying Free Shipping method waives them (no `excludeFixedShippingProducts`): that method's rate, under its own `display_name` and `method_type`, `shippingCharge: 0`, plus the zone handling fee (changed: before, no fee);
+- when every product ships free: `display_name: "Free Shipping"`, `shippingCharge: 0`, plus the zone handling fee (changed: before, no fee).
 
-That rate carries no method charge or handling fee. Its `method_id`, `method_type` and `service_type` are those of the method chosen above: the qualifying Free Shipping method, else the zone's first offering method (for a FedEx method, `serviceType: "fedex_realtime"`). Select it like any other rate. Pickup in Store and Ship on my own are still listed as separate choices.
+That rate carries no method charge. Its `method_id` and `service_type` are those of the carrying method: the zone's Free Shipping method whose minimum the order meets, else the zone's first offering method (for a FedEx method, `serviceType: "fedex_realtime"`). Select it like any other rate (cart save-rate and order placement match `method_id` + `service_type`). Pickup in Store and Ship on my own are still listed as separate choices.
+
+Example: a $50 fixed-cost product, a US zone with Free Shipping (excluding fixed-cost products) and a fixed $10 zone handling fee shown separately:
+
+```json
+{ "method_type": "fixed_shipping", "display_name": "Fixed shipping", "service_type": "free_shipping", "currency": "USD",
+  "total_charge": 60, "totalCharge": 60, "shippingCharge": 50, "handlingFee": 10, "showHandlingFeeSeparately": true }
+```
 
 In a mixed cart, fixed-cost and free-shipping products are left out of the FedEx request (weight, and declared value when enabled). The fixed total is added to every FedEx service and every charging static method. No separate "Fixed Shipping" rate is returned.
+
+A Free Shipping method with `excludeFixedShippingProducts` charges only that fixed total in a mixed cart. Its rate is therefore returned as `method_type: "fixed_shipping"`, `display_name: "Fixed shipping"` (changed: before, the method's own `free_shipping` type and name), keeping the method's `method_id` and `service_type: "free_shipping"` for selection. Without a fixed-cost product in the cart, or when the method waives fixed costs, it stays a free rate under its own name. Every rate carries the zone handling fee once, including Free Shipping and Fixed shipping rates.
+
+Example: a $25 fixed-cost product and a regular product, US zone with Free Shipping (excluding fixed-cost products), FedEx, and a fixed $10 single zone fee shown separately:
+
+| Rate | `shippingCharge` | `handlingFee` | `totalCharge` |
+| --- | ---: | ---: | ---: |
+| Fixed shipping (`method_id` of the Free Shipping method, `service_type: "free_shipping"`) | 25 | 10 | 35 |
+| FedEx Ground | 49.77 | 10 | 59.77 |
+| FedEx Express | 93.24 | 10 | 103.24 |
+
+```json
+{ "method_id": 8, "method_type": "fixed_shipping", "display_name": "Fixed shipping", "service_type": "free_shipping", "currency": "USD",
+  "shippingCharge": 25, "handlingFee": 10, "total_charge": 35, "totalCharge": 35, "showHandlingFeeSeparately": true }
+```
+
+With only regular products, the same Free Shipping rate is `free_shipping` / its own name with `shippingCharge: 0`, `handlingFee: 10`, `totalCharge: 10`.
 
 Method settings:
 
@@ -727,7 +751,7 @@ Zone handling fee (zone settings):
 | `single` | the amount, on every eligible method | that % of each method's own shipping charge |
 | `per_method` | each method's own `handlingFeeAmount` | each method's own percentage of its shipping charge |
 
-`none` disables every handling fee in the zone, including fixed, percentage and Pickup method amounts. `single` uses the zone amount and does not add method amounts. `per_method` uses the selected method fee and does not stack the zone amount. Existing shared `per_method` fees are copied to eligible methods by the tenant migration. Fees apply once per shipment (once per destination for multi-address orders). Free-shipping methods and Ship on My Own never receive handling fees. Pickup uses only its own fixed amount when zone handling is enabled. A missing or zero amount adds nothing.
+`none` disables every handling fee in the zone, including fixed, percentage and Pickup method amounts. `single` uses the zone amount and does not add method amounts. `per_method` uses the selected method fee and does not stack the zone amount. Existing shared `per_method` fees are copied to eligible methods by the tenant migration. Fees apply once per shipment (once per destination for multi-address orders). Free Shipping rates receive the fee like every other rate (changed: before, free-shipping methods never received one); a percentage fee on a free rate is 0, since its method charge is 0. Ship on My Own never receives a handling fee. Pickup uses only its own fixed amount when zone handling is enabled. A missing or zero amount adds nothing.
 
 The checkout rate response retains legacy `total_charge` (the final combined amount) and adds camelCase `shippingCharge`, `handlingFee`, and `showHandlingFeeSeparately`. When separate display is enabled, `shippingCharge + handlingFee = total_charge`; when disabled, `shippingCharge = total_charge` and `handlingFee = 0`. The final payable amount is identical either way. `order-calculate.matchedRate` returns the same fields; placed-order snapshots retain their existing internal breakdown.
 
@@ -905,7 +929,7 @@ Re-request rates whenever the country, state or postcode changes. A different po
 - **Existing response keys:** dashboard shipping responses use camelCase. Checkout rates preserve established snake_case response fields (section 3.2) and add camelCase `shippingCharge`, `handlingFee`, and `showHandlingFeeSeparately` fields. Requests accept both spellings. Existing snake_case response fields remain available.
 - **Not changed:** database columns, stored enum values, endpoints, and the Orders and Cart API **responses** (`/web/orders/*`, `/web/cart/*shipping-by-rate`). Those still use their existing keys. The cart save-rate request also accepts the camelCase rate keys (section 3.5).
 - **Shipping settings now affect the charge** (section 3.4): zone and method handling fees, free-shipping eligibility, and fixed product shipping are authoritative. Existing `total_charge` remains the final amount; checkout rates add camelCase split fields for optional separate display.
-- **Shipping rule corrections:** percentage fees use the method's own charge, excluding fixed product shipping; free-shipping methods never receive handling fees; `none` suppresses all zone and method handling fees, while Pickup has its own fixed fee under other zone modes.
+- **Shipping rule corrections:** percentage fees use the method's own charge, excluding fixed product shipping; free-shipping methods never received handling fees (superseded: Free Shipping and Fixed shipping rates now carry the zone or method fee like every other rate); `none` suppresses all zone and method handling fees, while Pickup has its own fixed fee under other zone modes.
 - **Validation errors:** dashboard endpoints key them by the camelCase field (`zoneType`, `zipCodes`, `displayName`, `ranges.0.upTo`, `addressLine1`, …) even when legacy snake_case keys were sent. Checkout rates key them in snake_case (`destination.country_code`).
 - **Checkout when no shipping is available:** now HTTP 422 with `status: false` and `errorCode`, instead of HTTP 200 with `status: true` and `data.rates.success: false`. Success responses also gained `data.rates.zone.type`.
 - **Matching:**

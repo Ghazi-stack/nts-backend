@@ -385,7 +385,9 @@ class FixedProductShippingTest extends TestCase
 
         $this->assertCount(1, $rates);
         $this->assertSame('Free Shipping', $rates[0]['display_name']);
-        $this->assertSame(0.0, $rates[0]['total_charge']);
+        // Free shipping, plus the zone handling fee like every other rate.
+        $this->assertSame(3.0, $rates[0]['total_charge']);
+        $this->assertSame(['method_charge' => 0.0, 'fixed_product_charge' => 0.0, 'handling_fee' => 3.0], $rates[0]['breakdown']);
     }
 
     public function test_free_and_fixed_only_cart_charges_only_the_fixed_products(): void
@@ -688,25 +690,182 @@ class FixedProductShippingTest extends TestCase
         // Two of them: 2 x 50 + one handling fee.
         $this->assertSame(110.0, $quote([[$product, 2]])['rates'][0]['total_charge']);
 
-        // Free shipping without a fixed-shipping product is unchanged: free, no fee.
+        // Free shipping without a fixed-shipping product stays Free shipping:
+        // no shipping charge, plus the zone fee.
         $plain = $this->product(['price' => 100]);
         $freeRate = $quote([[$plain, 1]])['rates'][0];
         $this->assertSame('free_shipping', $freeRate['method_type']);
         $this->assertSame('Free shipping', $freeRate['display_name']);
-        $this->assertSame(0.0, $freeRate['total_charge']);
-        $this->assertSame(0.0, $freeRate['breakdown']['handling_fee']);
+        $this->assertSame(10.0, $freeRate['total_charge']);
+        $this->assertSame(['method_charge' => 0.0, 'fixed_product_charge' => 0.0, 'handling_fee' => 10.0], $freeRate['breakdown']);
 
-        // A Free Shipping method that also waives fixed costs: free, no fee.
+        // A Free Shipping method that also waives fixed costs: free, plus the fee.
         $free->update(['exclude_fixed_shipping_products' => false]);
         $waived = $quote([[$product, 1]])['rates'][0];
         $this->assertSame('free_shipping', $waived['method_type']);
-        $this->assertSame(0.0, $waived['total_charge']);
+        $this->assertSame('Free shipping', $waived['display_name']);
+        $this->assertSame(10.0, $waived['total_charge']);
+        $this->assertSame(0.0, $waived['breakdown']['fixed_product_charge']);
 
         // A percentage zone fee has no method charge to apply to (fixed
         // product shipping is never a percentage base): fixed cost only.
         $free->update(['exclude_fixed_shipping_products' => true]);
         $zone->update(['handling_fee_amount_type' => 'percentage']);
         $this->assertSame(50.0, $quote([[$product, 1]])['rates'][0]['total_charge']);
+    }
+
+    // ------------------- mixed cart: fixed shipping and fees on every rate
+
+    private const US = ['country_code' => 'US', 'state' => 'TX', 'postal_code' => '78232', 'city' => 'San Antonio'];
+
+    /** USD store, US zone (fee settings given), Free Shipping excluding fixed-cost products, FedEx. */
+    private function usZone(array $zoneAttrs): array
+    {
+        DB::connection('tenant')->table('currencies')->update(['code' => 'USD', 'name' => 'USD', 'symbol' => '$', 'decimal_places' => 2]);
+        $zone = ShippingZone::create(array_merge([
+            'store_id' => self::STORE_ID, 'name' => 'United States', 'zone_type' => 'country', 'countries' => ['US'], 'is_active' => true,
+        ], $zoneAttrs));
+
+        return [
+            'zone' => $zone,
+            'free' => $this->freeMethod($zone, ['display_name' => 'Free shipping', 'free_shipping_min_order' => 0, 'exclude_fixed_shipping_products' => true, 'sort_order' => 1]),
+            'fedex' => $this->fedexMethod($zone),
+        ];
+    }
+
+    private function usCarrier(): void
+    {
+        // Carrier charges of the regular product; the $25 fixed cost is added.
+        $this->fedex->shouldReceive('getRates')->andReturn(['success' => true, 'rates' => [
+            ['service_type' => 'FEDEX_GROUND', 'display_name' => 'FedEx Ground', 'total_charge' => 24.77, 'currency' => 'USD'],
+            ['service_type' => 'FEDEX_EXPRESS_SAVER', 'display_name' => 'FedEx Express', 'total_charge' => 68.24, 'currency' => 'USD'],
+        ]]);
+    }
+
+    private function usRates(array $lines): array
+    {
+        $package = app(ShippingPackageBuilder::class)->build(self::STORE_ID, $this->lines($lines));
+        $rates = app(ShippingRateService::class)->getCheckoutShippingRates(self::US, $package, self::STORE_ID, self::ORIGIN, 'USD')['rates'];
+
+        return collect($rates)->keyBy(fn ($r) => $r['method_id'].'|'.$r['service_type'])->all();
+    }
+
+    private function usQuote(array $lines, int $methodId, string $serviceType): float
+    {
+        return (float) app(CheckoutShippingQuoteService::class)->quote(self::STORE_ID, 'USD', $this->lines($lines), self::US, $methodId, $serviceType, 0.0, true)['total_charge'];
+    }
+
+    public function test_mixed_cart_fixed_charge_under_free_shipping_is_fixed_shipping_and_every_rate_gets_the_fee_once(): void
+    {
+        // The reported case: a $25 fixed-cost product and a regular product,
+        // US / TX / 78232, single fixed $10 zone fee shown separately.
+        $setup = $this->usZone(['handling_fee_type' => 'single', 'handling_fee_amount' => 10, 'handling_fee_amount_type' => 'fixed', 'show_handling_fee_separately' => true]);
+        $this->usCarrier();
+        $fixed = $this->product(['price' => 40, 'fixed_shipping_cost' => 25]);
+        $regular = $this->product(['price' => 30, 'weight' => 2]);
+        $cart = [[$fixed, 1], [$regular, 1]];
+
+        $rates = $this->usRates($cart);
+        $this->assertCount(3, $rates);
+
+        $fixedRate = $rates[$setup['free']->id.'|free_shipping'];
+        $this->assertSame('fixed_shipping', $fixedRate['method_type']);
+        $this->assertSame('Fixed shipping', $fixedRate['display_name']);
+        $this->assertSame(['method_charge' => 0.0, 'fixed_product_charge' => 25.0, 'handling_fee' => 10.0], $fixedRate['breakdown']);
+        $api = ShippingRateService::responseRate($fixedRate);
+        $this->assertSame([
+            'methodId' => $setup['free']->id, 'methodType' => 'fixed_shipping', 'displayName' => 'Fixed shipping', 'currency' => 'USD',
+            'transitDays' => null, 'deliveryDate' => null, 'serviceType' => 'free_shipping', 'isFedex' => false,
+            'totalCharge' => 35.0, 'shippingCharge' => 25.0, 'handlingFee' => 10.0, 'showHandlingFeeSeparately' => true,
+        ], $api);
+
+        // FedEx keeps its fee: carrier charge + fixed cost + $10.
+        $ground = ShippingRateService::responseRate($rates[$setup['fedex']->id.'|FEDEX_GROUND']);
+        $express = ShippingRateService::responseRate($rates[$setup['fedex']->id.'|FEDEX_EXPRESS_SAVER']);
+        $this->assertSame([49.77, 10.0, 59.77], [$ground['shippingCharge'], $ground['handlingFee'], $ground['totalCharge']]);
+        $this->assertSame([93.24, 10.0, 103.24], [$express['shippingCharge'], $express['handlingFee'], $express['totalCharge']]);
+
+        // Exactly once on every rate: total = shipping + one fee.
+        foreach ($rates as $rate) {
+            $this->assertSame(10.0, $rate['breakdown']['handling_fee']);
+            $this->assertSame($rate['total_charge'], round($rate['shipping_charge'] + $rate['handling_fee'], 2));
+        }
+
+        // Cart save-rate and order placement quote the selected rate to the same amount.
+        $this->assertSame(35.0, $this->usQuote($cart, $setup['free']->id, 'free_shipping'));
+        $this->assertSame(59.77, $this->usQuote($cart, $setup['fedex']->id, 'FEDEX_GROUND'));
+
+        // A per-shipment fee is not multiplied by quantity.
+        $this->assertSame(85.0, $this->usRates([[$fixed, 3], [$regular, 1]])[$setup['free']->id.'|free_shipping']['total_charge']);
+
+        // Without the fixed-cost product the Free Shipping rate is genuinely
+        // free: its own label, $0 shipping + $10 fee.
+        $free = ShippingRateService::responseRate($this->usRates([[$regular, 1]])[$setup['free']->id.'|free_shipping']);
+        $this->assertSame(['free_shipping', 'Free shipping', 0.0, 10.0, 10.0], [$free['methodType'], $free['displayName'], $free['shippingCharge'], $free['handlingFee'], $free['totalCharge']]);
+
+        // A Free Shipping method that waives fixed costs stays free (+ fee).
+        $setup['free']->update(['exclude_fixed_shipping_products' => false]);
+        $waived = $this->usRates($cart)[$setup['free']->id.'|free_shipping'];
+        $this->assertSame(['free_shipping', 'Free shipping', 10.0, 0.0], [$waived['method_type'], $waived['display_name'], $waived['total_charge'], $waived['breakdown']['fixed_product_charge']]);
+    }
+
+    public function test_per_method_fees_apply_each_methods_own_fee_including_free_shipping(): void
+    {
+        $setup = $this->usZone(['handling_fee_type' => 'per_method', 'show_handling_fee_separately' => true]);
+        $setup['free']->update(['handling_fee_amount' => 4, 'handling_fee_amount_type' => 'fixed']);
+        $flat = $this->method($setup['zone'], ['method_type' => 'flat_rate', 'display_name' => 'Flat', 'flat_rate_amount' => 20, 'flat_rate_type' => 'per_order', 'sort_order' => 3,
+            'handling_fee_amount' => 10, 'handling_fee_amount_type' => 'percentage']);
+        FedexConfiguration::query()->update(['is_connected' => false]);
+        $fixed = $this->product(['price' => 40, 'fixed_shipping_cost' => 25]);
+        $regular = $this->product(['price' => 30]);
+        $cart = [[$fixed, 1], [$regular, 1]];
+
+        $rates = $this->usRates($cart);
+        $fixedRate = $rates[$setup['free']->id.'|free_shipping'];
+        $this->assertSame('fixed_shipping', $fixedRate['method_type']);
+        $this->assertSame(['method_charge' => 0.0, 'fixed_product_charge' => 25.0, 'handling_fee' => 4.0], $fixedRate['breakdown']);
+        // Percentage of the method's own charge (20), never of the fixed cost.
+        $this->assertSame(['method_charge' => 20.0, 'fixed_product_charge' => 25.0, 'handling_fee' => 2.0], $rates[$flat->id.'|flat_rate']['breakdown']);
+        $this->assertSame(29.0, $this->usQuote($cart, $setup['free']->id, 'free_shipping'));
+
+        // Fixed-only cart: the one Fixed shipping option carries the free method's own fee.
+        $only = $this->usRates([[$fixed, 1]]);
+        $this->assertCount(1, $only);
+        $this->assertSame(['fixed_shipping', 'Fixed shipping', 29.0], [current($only)['method_type'], current($only)['display_name'], current($only)['total_charge']]);
+
+        // A percentage fee on Free Shipping has no method charge to apply to.
+        $setup['free']->update(['handling_fee_amount_type' => 'percentage']);
+        $this->assertSame(0.0, $this->usRates([[$regular, 1]])[$setup['free']->id.'|free_shipping']['total_charge']);
+    }
+
+    public function test_none_suppresses_every_fee_and_pickup_and_ship_on_my_own_keep_their_rules(): void
+    {
+        $setup = $this->usZone(['handling_fee_type' => 'none', 'handling_fee_amount' => 10, 'handling_fee_amount_type' => 'fixed']);
+        $setup['free']->update(['handling_fee_amount' => 4, 'handling_fee_amount_type' => 'fixed']);
+        $pickup = $this->method($setup['zone'], ['method_type' => 'pickup_in_store', 'display_name' => 'Pickup', 'sort_order' => 4, 'handling_fee_amount' => 1.5, 'handling_fee_amount_type' => 'fixed']);
+        $label = $this->method($setup['zone'], ['method_type' => 'custom_label', 'display_name' => 'Ship on my own', 'sort_order' => 5, 'handling_fee_amount' => 3, 'handling_fee_amount_type' => 'fixed']);
+        $this->usCarrier();
+        $fixed = $this->product(['price' => 40, 'fixed_shipping_cost' => 25]);
+        $regular = $this->product(['price' => 30]);
+        $cart = [[$fixed, 1], [$regular, 1]];
+
+        $rates = $this->usRates($cart);
+        foreach ($rates as $rate) {
+            $this->assertSame(0.0, $rate['breakdown']['handling_fee'], $rate['display_name']);
+        }
+        $this->assertSame(['fixed_shipping', 25.0], [$rates[$setup['free']->id.'|free_shipping']['method_type'], $rates[$setup['free']->id.'|free_shipping']['total_charge']]);
+        $this->assertSame(49.77, $rates[$setup['fedex']->id.'|FEDEX_GROUND']['total_charge']);
+
+        // Single mode: the zone fee on Free Shipping and FedEx; Pickup keeps
+        // its own fixed fee, Ship on my own charges nothing.
+        $setup['zone']->update(['handling_fee_type' => 'single']);
+        $rates = $this->usRates($cart);
+        $this->assertSame(35.0, $rates[$setup['free']->id.'|free_shipping']['total_charge']);
+        $this->assertSame(59.77, $rates[$setup['fedex']->id.'|FEDEX_GROUND']['total_charge']);
+        $this->assertSame(1.5, $rates[$pickup->id.'|pickup_in_store']['breakdown']['handling_fee']);
+        $this->assertSame('pickup_in_store', $rates[$pickup->id.'|pickup_in_store']['method_type']);
+        $this->assertSame(0.0, $rates[$label->id.'|custom_label']['total_charge']);
+        $this->assertSame('custom_label', $rates[$label->id.'|custom_label']['method_type']);
     }
 
     // ------------------------------------------------- response shape

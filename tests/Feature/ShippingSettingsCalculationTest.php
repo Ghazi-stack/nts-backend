@@ -344,7 +344,10 @@ class ShippingSettingsCalculationTest extends TestCase
         $this->assertSame(7.5, $rate['shipping_charge']);
         $this->assertSame(3.0, $rate['handling_fee']);
         $this->assertTrue($rate['show_handling_fee_separately']);
-        $this->assertSame(0.0, $this->rateFor($response, $free->id)['total_charge'], 'Free shipping never receives a handling fee.');
+        $freeRate = $this->rateFor($response, $free->id);
+        $this->assertSame(3.0, $freeRate['total_charge'], 'Free shipping receives the zone handling fee too.');
+        $this->assertSame(0.0, $freeRate['shipping_charge']);
+        $this->assertSame(3.0, $freeRate['handling_fee']);
 
         // Included in the shipping amount: same total, no separate fee.
         $zone->update(['show_handling_fee_separately' => false]);
@@ -660,7 +663,8 @@ class ShippingSettingsCalculationTest extends TestCase
 
         // The server total (fee included) is returned; clients send only ids.
         $this->assertSame(9.5, $quote->quote(self::STORE_ID, 'USD', [['product_id' => $p, 'quantity' => 2]], ['countryCode' => 'US'], $flat->id)['total_charge']);
-        $this->assertSame(0.0, $quote->quote(self::STORE_ID, 'USD', [['product_id' => $p, 'quantity' => 2]], ['countryCode' => 'US'], $free->id)['total_charge']);
+        // Free shipping: no shipping charge, the zone fee only.
+        $this->assertSame(2.0, $quote->quote(self::STORE_ID, 'USD', [['product_id' => $p, 'quantity' => 2]], ['countryCode' => 'US'], $free->id)['total_charge']);
 
         // A merchandise discount can make the discounted-subtotal method unavailable.
         $this->expectException(RuntimeException::class);
