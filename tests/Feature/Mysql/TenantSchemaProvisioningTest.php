@@ -183,7 +183,26 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
                 $this->assertNotNull($usd->rate_updated_at);
                 $this->assertNull($usd->rate_last_attempt_at);
                 $this->assertNull($usd->rate_last_error);
+
+                $this->assertDefaultShipping($store);
+                $this->assertDefaultEmailTemplates($store);
             }
+
+            // Never created in the central database.
+            $centralHasTemplates = $this->scalar(
+                "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'transactional_email_templates'",
+                [self::CENTRAL_DB]
+            ) > 0;
+            if ($centralHasTemplates) {
+                $this->assertSame(0, $this->scalar(
+                    'SELECT COUNT(*) FROM `' . self::CENTRAL_DB . '`.`transactional_email_templates` WHERE store_id IN (?, ?)',
+                    array_map(fn ($store) => (int) $store->legacy_store_id, array_values($stores))
+                ));
+            }
+
+            // Re-running both seeders on a configured tenant changes nothing.
+            // The tenant connection still points at the last provisioned store.
+            $this->assertSeedersKeepTenantConfiguration($b);
 
             // Never created in the central database.
             $centralHasCurrencies = $this->scalar(
@@ -201,6 +220,103 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
             $this->dropProvisionedResources($created);
             $this->setEnv('TENANT_CREDENTIALS_KEY', $previousKey === false ? null : $previousKey);
         }
+    }
+
+    /** One disabled United States zone; every default method in it, disabled. */
+    private function assertDefaultShipping(object $store): void
+    {
+        $db = $store->tenant_database;
+        $storeId = (int) $store->legacy_store_id;
+
+        $zones = $this->rows("SELECT * FROM `{$db}`.`shipping_zones`");
+        $this->assertCount(1, $zones, "{$db}: exactly one default shipping zone.");
+        $zone = $zones[0];
+        $this->assertSame($storeId, (int) $zone->store_id);
+        $this->assertSame('United States', $zone->name);
+        $this->assertSame('country', $zone->zone_type);
+        $this->assertSame(['US'], json_decode($zone->countries, true));
+        $this->assertSame(0, (int) $zone->is_active);
+        $this->assertSame(0, $this->scalar("SELECT COUNT(*) FROM `{$db}`.`shipping_zones` WHERE zone_type = 'rest_of_world' OR name = 'Rest of the World'"));
+
+        $methods = $this->rows("SELECT * FROM `{$db}`.`shipping_methods` ORDER BY sort_order, id");
+        $this->assertSame(
+            ['free_shipping', 'custom_label', 'flat_rate_weight', 'flat_rate_weight', 'flat_rate', 'fedex_realtime', 'pickup_in_store'],
+            array_map(fn ($m) => $m->method_type, $methods)
+        );
+        foreach ($methods as $method) {
+            $this->assertSame((int) $zone->id, (int) $method->shipping_zone_id, "{$db}: {$method->display_name} is in the US zone.");
+            $this->assertSame($storeId, (int) $method->store_id);
+            $this->assertSame(0, (int) $method->is_active, "{$db}: {$method->display_name} is disabled.");
+        }
+
+        // Existing names, descriptions and configuration are preserved.
+        $byName = [];
+        foreach ($methods as $method) {
+            $byName[$method->display_name] = $method;
+        }
+        $this->assertSame('Use free shipping to improve checkout conversion, increase average order value and reduce abandoned carts.', $byName['Free shipping']->custom_description);
+        $this->assertSame('I will provide the shipping label/others (Mentions the details on below comments box)', $byName['Ship on my own/company shipping account (mention shipping account on order comments)']->custom_description);
+        $this->assertEquals(10.0, (float) $byName['Flat Rate for under 10 LBS']->weight_threshold);
+        $this->assertEquals(10.0, (float) $byName['Flat Rate for under 10 LBS']->weight_rate_amount);
+        $this->assertSame('Calculate shipping cost based on order value or the total weight of items.', $byName['Estimated Freight Cost']->custom_description);
+        $this->assertEquals(0.0, (float) $byName['Estimated Freight Cost']->weight_rate_amount);
+        $this->assertSame('per_order', $byName['Flat rate']->flat_rate_type);
+        $this->assertSame('Charge a fixed shipping cost per order or per item.', $byName['Flat rate']->custom_description);
+        $this->assertSame('Let customers collect their order from your store at no shipping cost.', $byName['Pickup in store']->custom_description);
+        $this->assertSame(6, (int) $byName['FedEx']->sort_order);
+    }
+
+    /** Every default template (with its phrases) exists for this store only. */
+    private function assertDefaultEmailTemplates(object $store): void
+    {
+        $db = $store->tenant_database;
+        $expected = array_column((new \Database\Seeders\TransactionalEmailTemplateSeeder())->legacyTemplates(), 'key');
+        sort($expected);
+
+        $keys = $this->column("SELECT `key` FROM `{$db}`.`transactional_email_templates` WHERE store_id = ? ORDER BY `key`", [(int) $store->legacy_store_id]);
+        $this->assertSame($expected, $keys, "{$db}: default transactional email templates.");
+        $this->assertSame(0, $this->scalar("SELECT COUNT(*) FROM `{$db}`.`transactional_email_templates` WHERE store_id <> ?", [(int) $store->legacy_store_id]));
+        $this->assertGreaterThan(0, $this->scalar("SELECT COUNT(*) FROM `{$db}`.`transactional_email_phrases`"));
+        $this->assertSame(0, $this->scalar("SELECT COUNT(*) FROM (SELECT `key` FROM `{$db}`.`transactional_email_templates` GROUP BY store_id, `key` HAVING COUNT(*) > 1) d"));
+    }
+
+    private function assertSeedersKeepTenantConfiguration(object $store): void
+    {
+        $db = $store->tenant_database;
+        $storeId = (int) $store->legacy_store_id;
+        $tenant = DB::connection('tenant');
+        $this->assertSame($db, $tenant->getDatabaseName());
+
+        // The merchant configures the store.
+        $tenant->table('shipping_zones')->update(['is_active' => 1]);
+        $tenant->table('shipping_methods')->where('method_type', 'flat_rate')->update(['is_active' => 1, 'flat_rate_amount' => 7.5]);
+        $tenant->table('transactional_email_templates')->where('key', 'password_reset')->update(['subject' => 'Owner subject', 'body_html' => '<p>Owner</p>', 'enabled' => 0]);
+        $templateId = $tenant->table('transactional_email_templates')->where('key', 'password_reset')->value('id');
+        $tenant->table('transactional_email_phrases')->where('template_id', $templateId)->where('phrase_name', 'title')->update(['phrase_value' => 'Owner title']);
+        // A template the store deleted is restored; nothing else is added.
+        $tenant->table('transactional_email_templates')->where('key', 'account_created')->delete();
+
+        $snapshot = fn () => [
+            $this->rows("SELECT * FROM `{$db}`.`shipping_zones` ORDER BY id"),
+            $this->rows("SELECT * FROM `{$db}`.`shipping_methods` ORDER BY id"),
+            $this->rows("SELECT * FROM `{$db}`.`transactional_email_templates` WHERE `key` <> 'account_created' ORDER BY id"),
+            $this->rows("SELECT * FROM `{$db}`.`transactional_email_phrases` WHERE template_id IN (SELECT id FROM `{$db}`.`transactional_email_templates` WHERE `key` <> 'account_created') ORDER BY id"),
+        ];
+        $before = $snapshot();
+        $templateCount = $this->scalar("SELECT COUNT(*) FROM `{$db}`.`transactional_email_templates`");
+
+        $shipping = app(\Database\Seeders\ShippingSeeder::class)->run($storeId);
+        $this->assertFalse($shipping['zones']);
+        $this->assertSame(0, $shipping['default_methods']);
+        $this->assertSame(1, (new \Database\Seeders\TransactionalEmailTemplateSeeder())->run($storeId));
+        $this->assertSame(0, (new \Database\Seeders\TransactionalEmailTemplateSeeder())->run($storeId));
+
+        $this->assertEquals($before, $snapshot());
+        $this->assertSame($templateCount + 1, $this->scalar("SELECT COUNT(*) FROM `{$db}`.`transactional_email_templates`"));
+        $this->assertSame(1, $this->scalar("SELECT COUNT(*) FROM `{$db}`.`transactional_email_templates` WHERE `key` = 'account_created'"));
+        $this->assertSame('Owner subject', $tenant->table('transactional_email_templates')->where('key', 'password_reset')->value('subject'));
+        $this->assertSame('Owner title', $tenant->table('transactional_email_phrases')->where('template_id', $templateId)->where('phrase_name', 'title')->value('phrase_value'));
+        $this->assertSame(1, (int) $tenant->table('shipping_zones')->value('is_active'));
     }
 
     private function assertTenantSchemaIsComplete(string $schema): void

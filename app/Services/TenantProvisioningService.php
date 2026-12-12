@@ -14,6 +14,7 @@ use Database\Seeders\DefaultCurrencySeeder;
 use Database\Seeders\DefaultUrlSettingsSeeder;
 use Database\Seeders\DefaultMiscellaneousSettingsSeeder;
 use Database\Seeders\DefaultLocalizationSettingsSeeder;
+use Database\Seeders\TransactionalEmailTemplateSeeder;
 
 class TenantProvisioningService
 {
@@ -28,7 +29,8 @@ class TenantProvisioningService
         private DefaultCurrencySeeder $defaultCurrencySeeder,
         private DefaultUrlSettingsSeeder $defaultUrlSettingsSeeder,
         private DefaultMiscellaneousSettingsSeeder $defaultMiscellaneousSettingsSeeder,
-        private DefaultLocalizationSettingsSeeder $defaultLocalizationSettingsSeeder
+        private DefaultLocalizationSettingsSeeder $defaultLocalizationSettingsSeeder,
+        private TransactionalEmailTemplateSeeder $transactionalEmailTemplateSeeder
     ) {}
 
     public function provisionDatabase(int $registryStoreId): object
@@ -250,6 +252,32 @@ class TenantProvisioningService
                     'Tenant schema has no currencies table; the default currency was not created.'
                 );
             }
+
+            // Default transactional email templates, after the import for the
+            // same reason: templates imported for this store are kept, only
+            // missing ones are added. Runs on the `tenant` connection, which
+            // points at this new database (checked above), for this store's
+            // tenant ID. Required: provisioning fails without them.
+            try {
+                $templatesCreated = $this->transactionalEmailTemplateSeeder->run($tenantStoreId);
+            } catch (Throwable $emailException) {
+                logger()->error('Default transactional email templates could not be seeded.', [
+                    'registry_store_id' => $registryStoreId,
+                    'legacy_store_id' => $tenantStoreId,
+                    'error' => $emailException->getMessage(),
+                ]);
+
+                throw new RuntimeException(
+                    'Default transactional email templates could not be seeded.',
+                    0,
+                    $emailException
+                );
+            }
+            logger()->info('Default transactional email templates ensured.', [
+                'registry_store_id' => $registryStoreId,
+                'legacy_store_id' => $tenantStoreId,
+                'created_templates' => $templatesCreated,
+            ]);
 
             // Default shipping runs after the import: the importer refuses
             // tables that already contain data, and a store whose legacy data

@@ -9,31 +9,50 @@ use App\Models\Store;
 
 class TransactionalEmailTemplateSeeder extends Seeder
 {
-    public function run(): void
+    /**
+     * Adds the default templates (and their phrases) missing from the
+     * current `tenant` connection. Existing templates and phrases, including
+     * ones the store owner edited, are never changed, so running it again
+     * creates nothing new.
+     *
+     * @param int|null $storeId tenant store ID (stores.legacy_store_id); when
+     *                          null it is resolved from the central store
+     *                          registered for the current tenant database.
+     * @return int number of templates created
+     */
+    public function run(?int $storeId = null): int
     {
         $dbName = config('database.connections.tenant.database');
 
-        $store = Store::on('central')
-            ->where('tenant_database', $dbName)
-            ->first();
+        if ($storeId === null) {
+            $store = Store::on('central')
+                ->where('tenant_database', $dbName)
+                ->first();
 
-        // ECOMAPI-29: fail loudly (callers count failures) and never fall
-        // back to the central registry ID for tenant rows.
-        if (!$store) {
-            throw new \RuntimeException('No central store is registered for the current tenant database.');
+            // ECOMAPI-29: fail loudly (callers count failures) and never fall
+            // back to the central registry ID for tenant rows.
+            if (!$store) {
+                throw new \RuntimeException('No central store is registered for the current tenant database.');
+            }
+
+            if (empty($store->legacy_store_id)) {
+                throw new \RuntimeException('The store has no legacy_store_id.');
+            }
+
+            $storeId = (int) $store->legacy_store_id;
         }
 
-        if (empty($store->legacy_store_id)) {
-            throw new \RuntimeException('The store has no legacy_store_id.');
+        if ($storeId < 1) {
+            throw new \RuntimeException('Tenant store ID is required for transactional email seeding.');
         }
 
-        $storeId = (int) $store->legacy_store_id;
-        $this->command->info("Seeding for Store ID: {$storeId} | DB: {$dbName}");
+        $this->command?->info("Seeding for Store ID: {$storeId} | DB: {$dbName}");
 
         $templates = $this->getTemplates();
+        $created = 0;
 
         foreach ($templates as $item) {
-            $template = TransactionalEmailTemplate::updateOrCreate(
+            $template = TransactionalEmailTemplate::firstOrCreate(
                 ['store_id' => $storeId, 'key' => $item['key']],
                 [
                     'name' => $item['name'],
@@ -44,9 +63,13 @@ class TransactionalEmailTemplateSeeder extends Seeder
                 ]
             );
 
+            if ($template->wasRecentlyCreated) {
+                $created++;
+            }
+
             if (!empty($item['phrases'])) {
                 foreach ($item['phrases'] as $phrase) {
-                    TransactionalEmailPhrase::updateOrCreate(
+                    TransactionalEmailPhrase::firstOrCreate(
                         ['template_id' => $template->id, 'phrase_name' => $phrase['phrase_name']],
                         ['phrase_value' => $phrase['phrase_value'], 'is_system' => $phrase['is_system'] ?? false]
                     );
@@ -54,7 +77,9 @@ class TransactionalEmailTemplateSeeder extends Seeder
             }
         }
 
-        $this->command->info('Transactional emails seeded successfully for store ' . $storeId);
+        $this->command?->info("Transactional emails seeded successfully for store {$storeId} ({$created} template(s) added).");
+
+        return $created;
     }
 
     /**

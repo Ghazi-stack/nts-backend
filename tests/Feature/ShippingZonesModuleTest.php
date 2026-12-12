@@ -957,7 +957,7 @@ class ShippingZonesModuleTest extends TestCase
 
     // ---------------------------------------------------------- default seeder
 
-    public function test_shipping_seeder_creates_store_scoped_defaults_that_checkout_uses(): void
+    public function test_shipping_seeder_creates_one_disabled_us_zone_with_disabled_default_methods(): void
     {
         config(['services.fedex' => ['client_id' => null, 'client_secret' => null, 'account_number' => null]]);
 
@@ -966,30 +966,54 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertArrayNotHasKey('address', $result);
         $this->assertTrue($result['zones']);
         $this->assertFalse($result['fedex']);
-        $this->assertSame(2, ShippingZone::where('store_id', self::STORE_ID)->count());
         $this->assertSame(0, ShippingZone::whereNull('store_id')->count());
         $this->assertSame(0, ShippingMethod::whereNull('store_id')->count());
         // The origin address is left for the merchant to add.
         $this->assertSame(0, DB::connection('tenant')->table('store_shipping_address')->count());
 
+        // Exactly one zone: United States, country ["US"], disabled. No Rest of the World.
+        $zones = ShippingZone::where('store_id', self::STORE_ID)->get();
+        $this->assertCount(1, $zones);
+        $zone = $zones->first();
+        $this->assertSame('United States', $zone->name);
+        $this->assertSame(ShippingZone::TYPE_COUNTRY, $zone->zone_type);
+        $this->assertSame(['US'], $zone->countries);
+        $this->assertFalse((bool) $zone->is_active);
+        $this->assertSame(0, ShippingZone::where('zone_type', ShippingZone::TYPE_REST_OF_WORLD)->count());
+
+        // Every default method is in the US zone, for this store, and disabled.
+        $methods = ShippingMethod::where('store_id', self::STORE_ID)->orderBy('sort_order')->orderBy('id')->get();
+        $this->assertTrue($methods->every(fn ($m) => (int) $m->shipping_zone_id === (int) $zone->id));
+        $this->assertTrue($methods->every(fn ($m) => (bool) $m->is_active === false));
+        $this->assertEqualsCanonicalizing(
+            ['free_shipping', 'custom_label', 'flat_rate_weight', 'flat_rate_weight', 'flat_rate', 'fedex_realtime', 'pickup_in_store'],
+            $methods->pluck('method_type')->all()
+        );
+
+        // Names, descriptions, sort orders and configuration are unchanged.
+        $byName = $methods->keyBy('display_name');
+        $this->assertSame(1, (int) $byName['Free shipping']->sort_order);
+        $this->assertSame('Use free shipping to improve checkout conversion, increase average order value and reduce abandoned carts.', $byName['Free shipping']->custom_description);
+        $this->assertSame(2, (int) $byName['Ship on my own/company shipping account (mention shipping account on order comments)']->sort_order);
+        $this->assertEquals(10.0, (float) $byName['Flat Rate for under 10 LBS']->weight_threshold);
+        $this->assertEquals(10.0, (float) $byName['Flat Rate for under 10 LBS']->weight_rate_amount);
+        $this->assertSame('Calculate shipping cost based on order value or the total weight of items.', $byName['Estimated Freight Cost']->custom_description);
+        $this->assertSame('per_order', $byName['Flat rate']->flat_rate_type);
+        $this->assertSame('Charge a fixed shipping cost per order or per item.', $byName['Flat rate']->custom_description);
+        $this->assertSame(6, (int) $byName['FedEx']->sort_order);
+
         // No FedEx credentials: method exists but is off and unconnected.
-        $fedex = ShippingMethod::where('method_type', 'fedex_realtime')->firstOrFail();
-        $this->assertFalse($fedex->is_active);
         $this->assertSame(0, DB::connection('tenant')->table('fedex_configurations')->count());
 
-        // The seeded zones are visible to the dashboard and matched at checkout.
+        // Visible to the dashboard for configuration; nothing offered at checkout.
         $this->dashboard()->getJson('/api/dashboard/shipping-zones/get-zones', $this->headers())->assertOk()
-            ->assertJsonCount(2, 'data');
-        $this->assertSame('rest_of_world', $this->matcher()->match(self::STORE_ID, 'JP')->matchType());
-        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk()
-            ->assertJsonPath('data.rates.zone.name', 'United States')
-            ->assertJsonPath('data.rates.zone.type', 'country');
-        $this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->assertOk()
-            ->assertJsonPath('data.rates.zone.name', 'Rest of the World')
-            ->assertJsonPath('data.rates.zone.type', 'rest_of_world');
+            ->assertJsonCount(1, 'data');
+        $this->assertNull($this->matcher()->match(self::STORE_ID, 'US'));
+        $this->assertNull($this->matcher()->match(self::STORE_ID, 'JP'));
 
         // Other stores in the same database are not affected.
         $this->assertNull($this->matcher()->match(self::OTHER_STORE_ID, 'US'));
+        $this->assertSame(0, ShippingZone::where('store_id', self::OTHER_STORE_ID)->count());
     }
 
     public function test_shipping_seeder_is_idempotent_and_keeps_existing_store_configuration(): void
@@ -1022,8 +1046,9 @@ class ShippingZonesModuleTest extends TestCase
         $result = app(ShippingSeeder::class)->run(self::STORE_ID);
         $this->assertTrue($result['fedex']);
 
+        // Connected from config, but disabled until the merchant enables it.
         $fedex = ShippingMethod::where('method_type', 'fedex_realtime')->firstOrFail();
-        $this->assertTrue($fedex->is_active);
+        $this->assertFalse($fedex->is_active);
         $config = DB::connection('tenant')->table('fedex_configurations')->where('shipping_method_id', $fedex->id)->first();
         $this->assertSame('cfg-client', $config->client_id);
         $this->assertSame('123456789', $config->account_number);

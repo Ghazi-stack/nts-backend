@@ -9,9 +9,11 @@ use App\Models\ShippingMethod;
 use App\Models\FedexConfiguration;
 
 /**
- * Default shipping setup for one tenant store: a United States zone with
- * its methods and a Rest of the World zone. The pickup/origin address is
- * not seeded; the merchant adds it from the dashboard.
+ * Default shipping setup for one tenant store: one United States zone with
+ * its default methods, the zone and every method disabled until the
+ * merchant enables them. No Rest of the World zone is created. The
+ * pickup/origin address is not seeded; the merchant adds it from the
+ * dashboard.
  *
  * Runs against the current `tenant` connection and must receive the tenant
  * store ID (stores.legacy_store_id). Safe to run repeatedly: a store that
@@ -19,8 +21,9 @@ use App\Models\FedexConfiguration;
  * methods (disabled) are added to its zones.
  *
  * FedEx credentials come from config('services.fedex') (FEDEX_* env values).
- * Without them the FedEx method is created disabled and unconnected, so the
- * merchant can connect it from the dashboard.
+ * With them the FedEx method is created connected (still disabled); without
+ * them it is created disabled and unconnected, so the merchant can connect
+ * it from the dashboard.
  *
  * Usage: php artisan tenants:seed-shipping [--store-hash=...]
  */
@@ -86,7 +89,8 @@ class ShippingSeeder extends Seeder
             'countries'  => ['US'],
             'states'     => null,
             'zip_ranges' => null,
-            'is_active'  => true,
+            // Off until the merchant enables it.
+            'is_active'  => false,
             'sort_order' => 1,
         ]);
 
@@ -107,7 +111,7 @@ class ShippingSeeder extends Seeder
             'shipping_zone_id'   => $usZone->id,
             'method_type'        => 'flat_rate_weight',
             'display_name'       => 'Flat Rate for under 10 LBS',
-            'is_active'          => true,
+            'is_active'          => false,
             'sort_order'         => 3,
             'weight_threshold'   => 10.00,
             'weight_rate_amount' => 10.00,
@@ -119,7 +123,7 @@ class ShippingSeeder extends Seeder
             'shipping_zone_id'   => $usZone->id,
             'method_type'        => 'flat_rate_weight',
             'display_name'       => 'Estimated Freight Cost',
-            'is_active'          => true,
+            'is_active'          => false,
             'sort_order'         => 4,
             'custom_description' => 'Calculate shipping cost based on order value or the total weight of items.',
             'weight_threshold'   => 10.00,
@@ -144,7 +148,7 @@ class ShippingSeeder extends Seeder
             'shipping_zone_id'   => $usZone->id,
             'method_type'        => 'custom_label',
             'display_name'       => 'Ship on my own/company shipping account (mention shipping account on order comments)',
-            'is_active'          => true,
+            'is_active'          => false,
             'sort_order'         => 2,
             'custom_description' => 'I will provide the shipping label/others (Mentions the details on below comments box)',
         ]);
@@ -156,8 +160,9 @@ class ShippingSeeder extends Seeder
             'shipping_zone_id' => $usZone->id,
             'method_type'      => 'fedex_realtime',
             'display_name'     => 'FedEx',
-            // Without credentials the method stays off until connected.
-            'is_active'        => $fedex !== null,
+            // Off until the merchant enables it (connected when FEDEX_*
+            // credentials are configured).
+            'is_active'        => false,
             'sort_order'       => 6,
         ]);
 
@@ -179,28 +184,6 @@ class ShippingSeeder extends Seeder
                 'is_connected'          => true,
             ]);
         }
-
-        // ── Zone 2: Rest of the World ──
-        $rowZone = ShippingZone::create([
-            'store_id'   => $storeId,
-            'name'       => 'Rest of the World',
-            'zone_type'  => ShippingZone::TYPE_REST_OF_WORLD,
-            'countries'  => ['*'],
-            'states'     => null,
-            'zip_ranges' => null,
-            'is_active'  => true,
-            'sort_order' => 2,
-        ]);
-
-        ShippingMethod::create([
-            'store_id'           => $storeId,
-            'shipping_zone_id'   => $rowZone->id,
-            'method_type'        => 'custom_label',
-            'display_name'       => 'FedEx - I will provide the shipping label/others',
-            'is_active'          => true,
-            'sort_order'         => 1,
-            'custom_description' => 'I will provide the shipping label/others (Mentions the details on below comments box)',
-        ]);
 
         return true;
     }
