@@ -518,6 +518,15 @@ Route::prefix('dashboard')->middleware([
         Route::post('/import-csv', 'importCSV');
         Route::post('/cancel-import', 'cancelImport');
         Route::get('/import-progress/{progressKey}', 'importProgress');
+
+        // Import wizard (BigCommerce-style): upload + options, field map, start.
+        Route::get('/import/progress/{progressKey}', 'importProgress');
+        Route::post('/import/cancel', 'cancelImport');
+    });
+    Route::prefix('products/import')->middleware(['store.hash', 'tenant.dashboard', 'permission:import_products'])->controller(\App\Http\Controllers\api\Admin\ProductImportController::class)->group(function () {
+        Route::get('/fields', 'fields');
+        Route::post('/upload', 'upload');
+        Route::post('/start', 'start');
     });
 
     // Products — Export
@@ -632,6 +641,14 @@ Route::prefix('dashboard')->middleware([
     Route::prefix('customers')->middleware(['store.hash', 'tenant.dashboard', 'permission:import_customers'])->group(function () {
         Route::post('/import', [CustomerController::class, 'importCSV']);
     });
+    // Import wizard (BigCommerce-style): upload + options, field map, start, progress, cancel.
+    Route::prefix('customers/import')->middleware(['store.hash', 'tenant.dashboard', 'permission:import_customers'])->controller(\App\Http\Controllers\api\Admin\CustomerImportController::class)->group(function () {
+        Route::get('/fields', 'fields');
+        Route::post('/upload', 'upload');
+        Route::post('/start', 'start');
+        Route::get('/progress/{progressKey}', 'progress');
+        Route::post('/cancel', 'cancel');
+    });
 
     // Customers — Export
     Route::prefix('customers')->middleware(['store.hash', 'tenant.dashboard', 'permission:export_customers'])->group(function () {
@@ -678,6 +695,15 @@ Route::prefix('dashboard')->middleware([
         Route::post('/update-carousel/{id}', 'update');
         Route::delete('/delete-carousel/{id}', 'destroy');
     });
+
+    // ===================== STOREFRONT — SOCIAL MEDIA LINKS =====================
+    Route::prefix('social-media-links')
+        ->middleware(['store.hash', 'tenant.dashboard', 'permission:store_design', 'staff.settings.log:Social media links'])
+        ->controller(\App\Http\Controllers\api\Admin\SocialMediaLinkController::class)
+        ->group(function () {
+            Route::get('/', 'index');
+            Route::put('/', 'update');
+        });
 
     // ===================== STOREFRONT — SCRIPTS =====================
     Route::prefix('scripts')->middleware(['store.hash', 'tenant.dashboard', 'permission:script_manager'])->controller(ScriptController::class)->group(function () {
@@ -977,6 +1003,30 @@ Route::prefix('dashboard')->middleware([
         });
     });
 
+    // Marketing > Abandoned cart emails (abandoned cart saver emails).
+    Route::prefix('abandoned-cart-emails')
+        ->middleware(['store.hash', 'tenant.dashboard', 'permission:manage_abandoned_cart_settings', 'staff.settings.log:Abandoned cart emails'])
+        ->controller(\App\Http\Controllers\api\Admin\AbandonedCartEmailController::class)
+        ->group(function () {
+            Route::get('/', 'index');
+            Route::put('/settings', 'updateSettings');
+            Route::get('/variables', 'variables');
+            Route::get('/coupons', 'coupons');
+            Route::post('/preview', 'preview');
+            Route::post('/send-test', 'sendTest')->middleware('throttle:10,1');
+
+            Route::post('/templates', 'store');
+            Route::get('/templates/{id}', 'show')->whereNumber('id');
+            Route::put('/templates/{id}', 'update')->whereNumber('id');
+            Route::delete('/templates/{id}', 'destroy')->whereNumber('id');
+            Route::post('/templates/{id}/duplicate', 'duplicate')->whereNumber('id');
+            Route::patch('/templates/{id}/status', 'updateStatus')->whereNumber('id');
+            Route::post('/templates/{id}/reset', 'reset')->whereNumber('id');
+            Route::post('/templates/{id}/preview', 'preview')->whereNumber('id');
+            Route::post('/templates/{id}/send-test', 'sendTest')->whereNumber('id')->middleware('throttle:10,1');
+            Route::delete('/templates/{id}/phrases/{phraseId}', 'deletePhrase')->whereNumber(['id', 'phraseId']);
+        });
+
     // BigCommerce: Manage Banners is its own permission (not Manage Settings).
     Route::middleware([
         'store.hash',
@@ -1258,6 +1308,14 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
             Route::get('/get', 'index');
         });
 
+    // "Complete Your Order" link of abandoned cart saver emails.
+    Route::get('/abandoned-cart/recover', [\App\Http\Controllers\api\Web\AbandonedCartRecoveryController::class, 'recover'])
+        ->middleware('throttle:30,1');
+    // Checkout email step (as in BigCommerce): a guest's email is kept for
+    // abandoned cart emails as soon as it is entered.
+    Route::post('/abandoned-cart/guest-email', [CheckoutFormDataController::class, 'rememberGuest'])
+        ->middleware('throttle:30,1');
+
     Route::prefix('carousels')->controller(CarouselController::class)->group(function () {
         Route::get('/get-carousel', 'index');
         Route::get('/get-single/{id}', 'show');
@@ -1267,6 +1325,9 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         Route::get('/get-logos', 'index');          // Paginated list
         Route::get('/get-logo/{id}', 'showById');   // Get single logo by ID
     });
+
+    // Live social media links (Storefront > Social media links), in display order.
+    Route::get('/social-media-links', [\App\Http\Controllers\api\Web\SocialMediaLinkController::class, 'index']);
 
     Route::prefix('email-marketings')->controller(EmailMarketingController::class)->group(function () {
         Route::get('/get-email-marketing', 'show');

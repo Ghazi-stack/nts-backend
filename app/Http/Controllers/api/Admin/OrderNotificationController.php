@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Log;
 use App\Http\Controllers\Controller;
 use App\Models\OrderNotificationSetting;
 use App\Http\Resources\OrderNotificationSettingResource;
+use App\Services\OrderStatusNotificationService;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Validation\ValidationException;
 
@@ -75,16 +76,42 @@ class OrderNotificationController extends Controller
                 ], 400);
             }
 
+            // The address is needed only while "Email message" is on (the
+            // default when emailEnabled is not sent, as before). As in
+            // BigCommerce it may hold several addresses separated by commas.
+            $emailEnabled = $request->boolean('emailEnabled', true);
             $request->validate([
-                'emailAddress'      => 'required|email|max:255',
+                'emailAddress'      => [
+                    $emailEnabled ? 'required' : 'nullable',
+                    'string',
+                    'max:255',
+                    function ($attribute, $value, $fail) {
+                        if (trim((string) $value) === '') {
+                            return;
+                        }
+                        foreach (explode(',', (string) $value) as $address) {
+                            if (!filter_var(trim($address), FILTER_VALIDATE_EMAIL)) {
+                                $fail('The email address field must contain valid email addresses, separated by commas.');
+
+                                return;
+                            }
+                        }
+                    },
+                ],
                 'emailEnabled'      => 'nullable|boolean',
                 'notifyOnStatuses'  => 'nullable|array',
                 'notifyOnStatuses.*' => 'string|in:' . implode(',', $this->allowedStatuses),
             ]);
 
+            $emailAddress = implode(',', OrderStatusNotificationService::emailList($request->emailAddress));
+            if ($emailAddress === '') {
+                // Turned off with the field left blank: keep the saved address.
+                $emailAddress = OrderNotificationSetting::where('store_id', $storeId)->value('email_address');
+            }
+
             $data = [
-                'email_address'      => $request->emailAddress,
-                'email_enabled'      => $request->boolean('emailEnabled', true),
+                'email_address'      => $emailAddress,
+                'email_enabled'      => $emailEnabled,
                 'notify_on_statuses' => $request->notifyOnStatuses ?? [],
             ];
 
@@ -131,7 +158,8 @@ class OrderNotificationController extends Controller
 
             $setting = OrderNotificationSetting::where('store_id', $storeId)->first();
 
-            if (!$setting || empty($setting->email_address)) {
+            $recipients = $setting ? OrderStatusNotificationService::emailList($setting->email_address) : [];
+            if ($recipients === []) {
                 return response()->json([
                     'status'  => false,
                     'message' => 'Email address not configured. Please save settings first.',
@@ -140,15 +168,15 @@ class OrderNotificationController extends Controller
 
             Mail::raw(
                 "This is a test order notification email from your store.\n\nIf you received this, email notifications are working correctly.",
-                function ($message) use ($setting) {
-                    $message->to($setting->email_address)
+                function ($message) use ($recipients) {
+                    $message->to($recipients)
                         ->subject('Test Order Notification');
                 }
             );
 
             return response()->json([
                 'status'  => true,
-                'message' => "A sample email message has been sent to {$setting->email_address}. It should appear in your inbox within the next minute or two.",
+                'message' => "A sample email message has been sent to " . implode(', ', $recipients) . ". It should appear in your inbox within the next minute or two.",
             ], 200);
         } catch (\Exception $e) {
             Log::error('Error sending test notification: ' . $e->getMessage());

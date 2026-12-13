@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Web;
 
 use App\Http\Controllers\Controller;
+use App\Models\AbandonedCartGuestEmail;
 use App\Models\CheckoutFormData;
 use App\Services\CartContextService;
 use App\Support\ApiCase;
@@ -167,6 +168,11 @@ class CheckoutFormDataController extends Controller
             $checkout->update($values);
         } else {
             $checkout = CheckoutFormData::create($conditions + $values);
+        }
+
+        // Guests: remember the checkout email for abandoned cart saver emails.
+        if (!$user) {
+            $this->rememberGuestEmail($request, (int) $storeId, $sessionId, $validated);
         }
 
         return response()->json([
@@ -337,5 +343,89 @@ class CheckoutFormDataController extends Controller
             'status' => true,
             'data' => $this->formResponse($checkout)
         ]);
+    }
+
+    /**
+     * POST /api/web/abandoned-cart/guest-email {email, acceptsAbandonedCartEmails?}
+     *
+     * The checkout email step: keeps a guest's email (and consent) for
+     * abandoned cart emails as soon as it is entered, as BigCommerce does,
+     * without touching the saved checkout form. Signed-in shoppers need
+     * nothing: their account email is used.
+     */
+    public function rememberGuest(Request $request)
+    {
+        $storeId = (int) current_store_id();
+        if ($storeId < 1) {
+            return response()->json(['status' => false, 'message' => 'Store not selected or token invalid.'], 400);
+        }
+
+        $validator = Validator::make(ApiCase::camelInput($request->all()), [
+            'email' => 'required|string|email|max:255',
+            'acceptsAbandonedCartEmails' => 'nullable|boolean',
+        ]);
+        if ($validator->fails()) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Validation failed.',
+                'errors' => $validator->errors(),
+            ], 422);
+        }
+
+        if (auth('sanctum')->user()) {
+            return response()->json(['status' => true, 'message' => 'Signed-in shoppers use their account email.']);
+        }
+
+        $sessionId = GuestSession::fromRequest($request);
+        if (!$sessionId) {
+            return response()->json(['status' => false, 'message' => 'Session ID is required for guest user.'], 422);
+        }
+
+        $this->rememberGuestEmail($request, $storeId, $sessionId, []);
+
+        return response()->json(['status' => true, 'message' => 'Email saved.']);
+    }
+
+    /**
+     * Stores a guest's checkout email (top-level "email", else
+     * billingFormData.email, else shippingFormData.email) and consent for
+     * abandoned cart saver emails.
+     * Kept in abandoned_cart_guest_emails because checkout_form_data rows
+     * are deleted after 24 hours. Optional and lenient: invalid values are
+     * ignored, never rejected, and the form save never fails because of it.
+     */
+    private function rememberGuestEmail(Request $request, int $storeId, string $sessionId, array $validated): void
+    {
+        try {
+            $email = $request->input('email');
+            if (!is_string($email) || trim($email) === '') {
+                $email = data_get($validated, 'billingFormData.email');
+            }
+            // The storefront sends the shopper's email in shippingFormData.
+            if (!is_string($email) || trim($email) === '') {
+                $email = data_get($validated, 'shippingFormData.email');
+            }
+            $email = is_string($email) ? trim($email) : '';
+            if ($email === '' || strlen($email) > 255 || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                return;
+            }
+
+            $consent = $request->input('acceptsAbandonedCartEmails')
+                ?? data_get($validated, 'billingFormData.acceptsAbandonedCartEmails')
+                ?? data_get($validated, 'shippingFormData.acceptsAbandonedCartEmails');
+
+            $values = ['email' => strtolower($email)];
+            $consent = is_scalar($consent) ? filter_var($consent, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) : null;
+            if ($consent !== null) {
+                $values['marketing_consent'] = $consent;
+            }
+
+            AbandonedCartGuestEmail::updateOrCreate(
+                ['store_id' => $storeId, 'session_id' => $sessionId],
+                $values
+            );
+        } catch (\Throwable $e) {
+            report($e);
+        }
     }
 }

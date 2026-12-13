@@ -34,6 +34,10 @@ class AppServiceProvider extends ServiceProvider
     {
         Sanctum::usePersonalAccessTokenModel(PersonalAccessToken::class);
 
+        // Settings > Order notifications: email the customer when an order's
+        // status changes to a checked status, whatever code path changed it.
+        \App\Models\Order::observe(\App\Observers\OrderStatusNotificationObserver::class);
+
         // Queued import chunk jobs read only their own rows of an .xlsx
         // instead of the whole sheet (IC-03). Other reads are unchanged.
         \PhpOffice\PhpSpreadsheet\IOFactory::registerReader(
