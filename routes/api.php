@@ -156,7 +156,7 @@ Route::prefix('web')->middleware([
     Route::get('/stripe/saved-payment-methods', [\App\Http\Controllers\api\Web\StripeSavedPaymentMethodController::class, 'index']);
     Route::delete('/stripe/saved-payment-methods/{paymentMethodId}', [\App\Http\Controllers\api\Web\StripeSavedPaymentMethodController::class, 'destroy']);
 });
- 
+
 
 
 // Credential, reset and one-time-code endpoints are rate limited per client.
@@ -207,14 +207,23 @@ Route::prefix('dashboard')->middleware([
 
     // Store membership + Manage Payments: these routes read and change
     // Stripe credentials, OAuth, webhook configuration and payment methods.
-    Route::middleware(['auth:sanctum', 'tenant.dashboard', 'permission:manage_payments', 'staff.settings.log:Payments'])->prefix('payment-settings')->group(function () {
+    Route::middleware(['auth:sanctum', 'tenant.dashboard', 'staff.settings.log:Payments'])->prefix('payment-settings')->group(function () {
 
-        Route::get('/catalog', [PaymentSettingsController::class, 'catalog']);
         // Retrieve all payment methods.
         Route::get('/', [
             PaymentSettingsController::class,
             'index'
         ]);
+    });
+
+    Route::middleware(['auth:sanctum', 'tenant.dashboard', 'permission:manage_payments', 'staff.settings.log:Payments'])->prefix('payment-settings')->group(function () {
+
+        Route::get('/catalog', [PaymentSettingsController::class, 'catalog']);
+        // Retrieve all payment methods.
+        // Route::get('/', [
+        //     PaymentSettingsController::class,
+        //     'index'
+        // ]);
 
         Route::prefix('stripe')
             ->controller(\App\Http\Controllers\api\Admin\StripePaymentSettingsController::class)
@@ -539,7 +548,7 @@ Route::prefix('dashboard')->middleware([
         Route::get('/slug/{slug}', 'showBySlug');
     });
     Route::prefix('categories')->middleware(['store.hash', 'tenant.dashboard'])->controller(CategoryController::class)->group(function () {
-        Route::get('/list-categories', 'listCategory'); 
+        Route::get('/list-categories', 'listCategory');
     });
 
     // Products — Reviews
@@ -616,7 +625,7 @@ Route::prefix('dashboard')->middleware([
         Route::put('/update/{id}', 'updateMessage');
         Route::post('/delete', 'deleteMessages');
     });
- 
+
     // Customers — Add
     Route::prefix('customers')->middleware(['store.hash', 'tenant.dashboard', 'permission:add_customer'])->group(function () {
         Route::post('/add-customer', [CustomerController::class, 'store']);
@@ -787,7 +796,7 @@ Route::prefix('dashboard')->middleware([
         Route::get('/options', [CurrencyController::class, 'options']);
         Route::get('/countries', [CurrencyController::class, 'countries']);
         Route::get('/current-rate', [CurrencyController::class, 'getCurrentRate']);
-        
+
         Route::get('/convert-preview', [CurrencyController::class, 'convertPreview']);
         Route::post('/refresh-rates', [CurrencyController::class, 'refreshRates']);
 
