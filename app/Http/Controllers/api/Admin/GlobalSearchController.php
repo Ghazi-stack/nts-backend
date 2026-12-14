@@ -71,7 +71,6 @@ class GlobalSearchController extends Controller
                   ->orWhere('customers.last_name', 'like', "%{$query}%")
                   ->orWhere('customers.phone', 'like', "%{$query}%")
                   ->orWhere('customers.email', 'like', "%{$query}%")
-                  ->orWhere('orders.email', 'like', "%{$query}%")
                   ->orWhere('orders.order_number', 'like', "%{$query}%")
                   ->orWhere('orders.status', 'like', "%{$query}%");
             });
