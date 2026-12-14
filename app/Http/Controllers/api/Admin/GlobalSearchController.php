@@ -34,44 +34,55 @@ class GlobalSearchController extends Controller
         $limit = self::RESULT_LIMIT;
     
         // 🔍 Search Products
-        $products = Product::where('store_id', $storeId)
+        $productQuery = Product::where('store_id', $storeId)
             ->where(function ($q) use ($query) {
                 $q->where('name', 'like', "%{$query}%")
                   ->orWhere('sku', 'like', "%{$query}%")
                   ->orWhere('slug', 'like', "%{$query}%");
-            })
+            });
+        $productTotal = (clone $productQuery)->count();
+        $products = $productQuery
             ->with(['brand', 'categories']) // Optional: only if relations exist
             ->orderByDesc('id')
             ->limit($limit)
             ->get();
-        
+
         // 🔍 Search Customers
-        $customers = Customer::where('store_id', $storeId)
+        $customerQuery = Customer::where('store_id', $storeId)
             ->where(function ($q) use ($query) {
                 $q->where('first_name', 'like', "%{$query}%")
                   ->orWhere('last_name', 'like', "%{$query}%")
                   ->orWhere('email', 'like', "%{$query}%")
                   ->orWhere('phone', 'like', "%{$query}%");
-            })
+            });
+        $customerTotal = (clone $customerQuery)->count();
+        $customers = $customerQuery
             ->orderByDesc('id')
             ->limit($limit)
             ->get();
-        
-        // 🔍 Search Orders — join with customers to search by customer info too
-        $orders = Order::select('orders.*')
-            ->join('customers', 'orders.customer_id', '=', 'customers.id')
+
+        // 🔍 Search Orders — left join with customers to search by customer info too
+        // (left join keeps guest orders, which have no customer record).
+        $orderQuery = Order::select('orders.*')
+            ->leftJoin('customers', 'orders.customer_id', '=', 'customers.id')
             ->where('orders.store_id', $storeId)
             ->where(function ($q) use ($query) {
                 $q->where('customers.first_name', 'like', "%{$query}%")
                   ->orWhere('customers.last_name', 'like', "%{$query}%")
                   ->orWhere('customers.phone', 'like', "%{$query}%")
+                  ->orWhere('customers.email', 'like', "%{$query}%")
+                  ->orWhere('orders.email', 'like', "%{$query}%")
                   ->orWhere('orders.order_number', 'like', "%{$query}%")
                   ->orWhere('orders.status', 'like', "%{$query}%");
-            })
+            });
+        $orderTotal = (clone $orderQuery)->count('orders.id');
+        $orders = $orderQuery
             ->orderByDesc('orders.id')
             ->limit($limit)
             ->get();
-        
+
+        $navigation = $this->searchNavigation((string) $query);
+
         return response()->json([
             'status' => true,
             'message' => 'Global search results.',
@@ -79,7 +90,14 @@ class GlobalSearchController extends Controller
                 'products'  => ProductResource::collection($products),
                 'orders'    => OrderResource::collection($orders),
                 'customers' => CustomerResource::collection($customers),
-                'navigation' => $this->searchNavigation((string) $query),
+                'navigation' => $navigation,
+                // Full match counts per section ("Products (156)"); the lists above hold at most RESULT_LIMIT items.
+                'totals' => [
+                    'products' => $productTotal,
+                    'orders' => $orderTotal,
+                    'customers' => $customerTotal,
+                    'navigation' => count($navigation),
+                ],
             ]
         ]);
     }
