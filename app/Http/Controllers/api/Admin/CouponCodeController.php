@@ -93,7 +93,7 @@ class CouponCodeController extends Controller
                         }
                     },
                 ],
-                'minimumPurchase'       => 'nullable|numeric|min:0',
+                'minimumPurchase'       => 'required|numeric|min:0',
                 'expiration'            => 'nullable|date',
 
                 'enabled'               => 'nullable|boolean',
