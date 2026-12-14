@@ -6,6 +6,8 @@ use App\Models\ShippingMethod;
 use App\Models\ShippingZone;
 use App\Models\FedexConfiguration;
 use App\Services\FedEx\FedExRateService;
+use App\Services\FedEx\ShippingRateService;
+use App\Services\Shipping\ShippingPackageBuilder;
 use App\Services\Shipping\ShippingZoneMatcher;
 use Database\Seeders\ShippingSeeder;
 use Illuminate\Database\Schema\Blueprint;
@@ -465,15 +467,15 @@ class ShippingZonesModuleTest extends TestCase
     public function test_method_states_drive_checkout_quotes(): void
     {
         $zone = $this->newZone('JP');
-        $rates = fn () => collect($this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->json('data.rates.rates') ?? []);
+        $rates = fn () => collect($this->rates(['countryCode' => 'JP', 'state' => '13', 'postalCode' => '100-0001'])->json('data.rates.rates') ?? []);
 
         // Only disabled defaults: shipping is blocked, as for any zone without active methods.
-        $this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->assertStatus(422)->assertJsonPath('errorCode', 'SHIPPING_NOT_AVAILABLE');
+        $this->rates(['countryCode' => 'JP', 'state' => '13', 'postalCode' => '100-0001'])->assertStatus(422)->assertJsonPath('errorCode', 'SHIPPING_NOT_AVAILABLE');
 
         // An enabled flat rate without an amount is not offered (never a silent free rate).
         $flat = $this->methodOf($zone, 'flat_rate');
         $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$flat->id}", [], $this->headers())->assertOk();
-        $this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
+        $this->rates(['countryCode' => 'JP', 'state' => '13', 'postalCode' => '100-0001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
 
         $this->dashboard()->putJson("/api/dashboard/shipping-methods/update-method/{$flat->id}", ['flatRateAmount' => 5], $this->headers())->assertOk();
         $copy = $this->dashboard()->postJson("/api/dashboard/shipping-methods/duplicate-method/{$flat->id}", [], $this->headers())->json('data.id');
@@ -674,7 +676,7 @@ class ShippingZonesModuleTest extends TestCase
         $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk()
             ->assertJsonPath('data.rates.zone.type', 'country')
             ->assertJsonPath('data.rates.rates.0.display_name', 'US Standard');
-        $this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->assertOk()
+        $this->rates(['countryCode' => 'JP', 'state' => '13', 'postalCode' => '100-0001'])->assertOk()
             ->assertJsonPath('data.rates.zone.type', 'rest_of_world')
             ->assertJsonPath('data.rates.rates.0.display_name', 'International');
     }
@@ -706,7 +708,7 @@ class ShippingZonesModuleTest extends TestCase
             'display_name' => 'Free over 100', 'free_shipping_min_order' => 100, 'is_active' => true,
         ]);
 
-        $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'])
+        $this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001'])
             ->assertStatus(422)
             ->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE')
             // Out of delivery zone: the store's message (default when not saved).
@@ -739,6 +741,73 @@ class ShippingZonesModuleTest extends TestCase
             ->assertJsonPath('data.rates.zone.name', 'California')
             ->assertJsonPath('data.rates.rates.0.display_name', 'California Standard')
             ->assertJsonPath('data.package.item_count', 2);
+    }
+
+    /** Dashboard or storefront get-shipping-rates for a 2-unit cart / order line. */
+    private function destinationRates(string $route, array $destination)
+    {
+        $productId = DB::connection('tenant')->table('products')->where('name', 'Mug')->value('id')
+            ?? DB::connection('tenant')->table('products')->insertGetId(['store_id' => self::STORE_ID, 'name' => 'Mug', 'price' => 12, 'weight' => 1.5]);
+        if (!DB::connection('tenant')->table('carts')->where('session_id', 'guest-1')->exists()) {
+            DB::connection('tenant')->table('carts')->insert(['store_id' => self::STORE_ID, 'session_id' => 'guest-1', 'product_id' => $productId, 'quantity' => 2]);
+        }
+
+        return $route === 'dashboard'
+            ? $this->dashboard()->postJson('/api/dashboard/checkout/get-shipping-rates', [
+                'destination' => $destination, 'currency' => 'USD', 'products' => [['product_id' => $productId, 'quantity' => 2]],
+            ], $this->headers())
+            : $this->dashboard()->postJson('/api/web/checkout/get-shipping-rates', [
+                'destination' => $destination, 'currency' => 'USD',
+            ], $this->headers() + ['X-Session-ID' => 'guest-1']);
+    }
+
+    public function test_shipping_rates_are_not_retrieved_without_country_state_and_postal_code(): void
+    {
+        $this->standardZones();
+        $prefix = 'There was a problem retrieving your shipping quote. Please enter a valid ';
+        // No package, zone, rate or carrier work at all.
+        $this->app->instance(ShippingPackageBuilder::class, Mockery::mock(ShippingPackageBuilder::class)->shouldNotReceive('build')->getMock());
+        $this->app->instance(ShippingRateService::class, Mockery::mock(ShippingRateService::class)->shouldNotReceive('getCheckoutShippingRates')->getMock());
+        $this->app->instance(FedExRateService::class, Mockery::mock(FedExRateService::class)->shouldNotReceive('getRates')->getMock());
+
+        foreach (['dashboard', 'storefront'] as $route) {
+            // Country only (blank values count as missing): both fields.
+            foreach ([['countryCode' => 'US'], ['countryCode' => 'US', 'state' => ' ', 'postalCode' => '']] as $destination) {
+                $this->destinationRates($route, $destination)->assertStatus(422)
+                    ->assertJsonPath('status', false)
+                    ->assertJsonPath('errorCode', 'SHIPPING_DESTINATION_INCOMPLETE')
+                    ->assertJsonPath('message', $prefix . 'state/province and postal code.')
+                    ->assertJsonPath('errors', [
+                        'destination.state' => [$prefix . 'state/province.'],
+                        'destination.postal_code' => [$prefix . 'postal code.'],
+                    ]);
+            }
+            // Country + state: the postal code.
+            $this->destinationRates($route, ['countryCode' => 'US', 'state' => 'CA'])->assertStatus(422)
+                ->assertJsonPath('message', $prefix . 'postal code.')
+                ->assertJsonPath('errors', ['destination.postal_code' => [$prefix . 'postal code.']]);
+            // Country + postal code (snake_case keys too): the state/province.
+            $this->destinationRates($route, ['country_code' => 'US', 'postal_code' => '94105'])->assertStatus(422)
+                ->assertJsonPath('message', $prefix . 'state/province.')
+                ->assertJsonPath('errors', ['destination.state' => [$prefix . 'state/province.']]);
+            // No country: the existing validation error.
+            $this->destinationRates($route, ['state' => 'CA', 'postalCode' => '94105'])->assertStatus(422)
+                ->assertJsonPath('message', 'Validation failed.')
+                ->assertJsonValidationErrors('destination.country_code');
+        }
+    }
+
+    public function test_shipping_rates_are_retrieved_with_country_state_and_postal_code(): void
+    {
+        $this->standardZones();
+
+        foreach (['dashboard', 'storefront'] as $route) {
+            $this->destinationRates($route, ['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '94105'])->assertOk()
+                ->assertJsonPath('status', true)
+                ->assertJsonPath('data.rates.zone.name', 'California')
+                ->assertJsonPath('data.rates.rates.0.display_name', 'California Standard')
+                ->assertJsonPath('data.package.item_count', 2);
+        }
     }
 
     public function test_shipping_rate_service_used_by_order_creation_matches_zone(): void
@@ -787,7 +856,7 @@ class ShippingZonesModuleTest extends TestCase
 
         // Store 10 never matches store 11's zone (falls to its own ROW).
         $this->assertSame('Rest of World', $this->matcher()->match(self::STORE_ID, 'FR')->name);
-        $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'])->assertOk()
+        $this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001'])->assertOk()
             ->assertJsonPath('data.rates.rates.0.display_name', 'International');
         // Store 11 only sees its own zone.
         $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'], self::OTHER_STORE_ID)
@@ -1282,7 +1351,7 @@ class ShippingZonesModuleTest extends TestCase
 
         // Failure: same envelope with status false, errorCode and the snake_case data;
         // out of delivery zone appends its two keys.
-        $fail = $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'], self::OTHER_STORE_ID)->assertStatus(422)->json();
+        $fail = $this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001'], self::OTHER_STORE_ID)->assertStatus(422)->json();
         $this->assertSame(['status', 'message', 'errorCode', 'data', 'outOfDeliveryZone', 'outOfDeliveryZoneMessage'], array_keys($fail));
         $this->assertFalse($fail['status']);
         $this->assertSame('NO_SHIPPING_ZONE', $fail['errorCode']);
@@ -1514,7 +1583,7 @@ class ShippingZonesModuleTest extends TestCase
             ]],
         ]);
 
-        $fixedRate = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
+        $fixedRate = $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
         $this->assertEquals(120, $fixedRate['total_charge']);
         $this->assertEquals(100, $fixedRate['shippingCharge']);
         $this->assertEquals(20, $fixedRate['handlingFee']);
@@ -1525,7 +1594,7 @@ class ShippingZonesModuleTest extends TestCase
         ], $this->headers())->assertOk()
             ->assertJsonPath('data.handlingFeeAmount', '10.00')
             ->assertJsonPath('data.handlingFeeAmountType', 'percentage');
-        $percentageRate = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
+        $percentageRate = $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
         $this->assertEquals(110, $percentageRate['total_charge']);
         $this->assertEquals(10, $percentageRate['handlingFee']);
 
@@ -1545,7 +1614,7 @@ class ShippingZonesModuleTest extends TestCase
         ], $this->headers())->assertOk()
             ->assertJsonPath('data.handlingFeeAmount', '0.00')
             ->assertJsonPath('data.handlingFeeAmountType', 'fixed');
-        $zero = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
+        $zero = $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
         $this->assertEquals(100, $zero['total_charge']);
         $this->assertEquals(0, $zero['handlingFee']);
 
@@ -1554,7 +1623,7 @@ class ShippingZonesModuleTest extends TestCase
             'handlingFeeAmountType' => 'fixed',
         ], $this->headers())->assertOk();
         DB::connection('tenant')->table('shipping_zones')->where('id', $zone->id)->update(['handling_fee_type' => 'none']);
-        $noneRate = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
+        $noneRate = $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
         $this->assertEquals(100, $noneRate['total_charge']);
         $this->assertEquals(0, $noneRate['handlingFee']);
 
@@ -1668,8 +1737,8 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertSame(['FEDEX_GROUND', 'FEDEX_2_DAY'], $listed['enabledServices']);
 
         // Checkout: both zones quote with the store account and their own settings.
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk()->assertJsonPath('data.rates.rates.0.is_fedex', true);
-        $this->rates(['countryCode' => 'GB', 'postalCode' => 'SW1A 1AA'])->assertOk();
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk()->assertJsonPath('data.rates.rates.0.is_fedex', true);
+        $this->rates(['countryCode' => 'GB', 'state' => 'ENG', 'postalCode' => 'SW1A 1AA'])->assertOk();
         $this->assertSame([
             ['methodId' => $us->id, 'clientId' => 'cid-1', 'accountNumber' => '111', 'services' => ['FEDEX_GROUND', 'FEDEX_2_DAY'], 'packagingType' => 'FEDEX_BOX'],
             ['methodId' => $gb->id, 'clientId' => 'cid-1', 'accountNumber' => '111', 'services' => ['INTERNATIONAL_PRIORITY'], 'packagingType' => 'YOUR_PACKAGING'],
@@ -1739,7 +1808,7 @@ class ShippingZonesModuleTest extends TestCase
 
         // No FedEx quote from any zone while disconnected, even a zone enabled again.
         DB::connection('tenant')->table('shipping_methods')->where('id', $us->id)->update(['is_active' => true]);
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
         $this->assertSame([], $this->quotedConfigs);
         DB::connection('tenant')->table('shipping_methods')->where('id', $us->id)->update(['is_active' => false]);
 
@@ -1778,8 +1847,8 @@ class ShippingZonesModuleTest extends TestCase
             ->assertOk()->assertExactJson(['success' => true, 'message' => 'Successfully connected to FedEx API.']);
 
         // Rates again, only from the restored zones.
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk();
-        $this->rates(['countryCode' => 'CA', 'postalCode' => 'M5V 2T6'])->assertStatus(422);
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk();
+        $this->rates(['countryCode' => 'CA', 'state' => 'ON', 'postalCode' => 'M5V 2T6'])->assertStatus(422);
         $this->assertSame([$us->id], array_column($this->quotedConfigs, 'methodId'));
 
         // A repeated reconnect enables nothing more.
@@ -1888,7 +1957,7 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertNull($row->client_id);
         $this->assertNull($row->client_secret);
         $this->assertSame('["FEDEX_GROUND"]', $row->enabled_services);
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk();
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk();
         $this->assertSame('cid-1', $this->quotedConfigs[0]['clientId']);
     }
 
@@ -1977,8 +2046,8 @@ class ShippingZonesModuleTest extends TestCase
         $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$a->id}", $this->headers())->assertOk()
             ->assertJsonPath('data.isConnected', false)->assertJsonPath('data.clientId', null)
             ->assertJsonPath('data.packagingType', 'FEDEX_BOX')->assertJsonPath('data.enabledServices', ['FEDEX_2_DAY']);
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'], self::OTHER_STORE_ID)->assertStatus(422);
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'], self::OTHER_STORE_ID)->assertStatus(422);
         $this->assertSame([], $this->quotedConfigs);
 
         // Disconnecting the never-connected account disables its FedEx zones
@@ -1990,7 +2059,7 @@ class ShippingZonesModuleTest extends TestCase
 
         // New credentials, verified: the zones that were enabled quote again.
         $this->connectAccount()->assertOk()->assertJsonPath('data.isConnected', true);
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk();
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk();
         $this->assertSame([['methodId' => $a->id, 'clientId' => 'cid-1', 'accountNumber' => '111', 'services' => ['FEDEX_2_DAY'], 'packagingType' => 'FEDEX_BOX']], $this->quotedConfigs);
         $this->assertFalse((bool) $b->fresh()->is_active);
 
@@ -2038,7 +2107,7 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertSame('FedEx US', $row->display_name);
         $this->assertStringNotContainsString('secret-1', $this->dashboard()->getJson('/api/dashboard/shipping-zones/get-zones', $this->headers())->getContent());
         $this->assertStringNotContainsString('secret-1', $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$method->id}", $this->headers())->getContent());
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk();
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk();
 
         // Settings saved again with the same credentials (or a blank secret, as
         // a form sends it back) need no new verification.
@@ -2152,7 +2221,7 @@ class ShippingZonesModuleTest extends TestCase
         // The deleted methods give no rates, even when asked for by ID.
         $this->connectAccount()->assertOk();
         $this->assertSame([$gb->id], $this->activeFedexIds());
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE');
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE');
         $package = ['total_weight' => 2, 'weight_unit' => 'LB', 'item_count' => 1, 'order_total' => 50, 'total_value' => 50];
         foreach ([$us->id, $usFlat->id] as $deletedId) {
             $quote = app(\App\Services\FedEx\ShippingRateService::class)->getCheckoutShippingRates(
@@ -2207,20 +2276,20 @@ class ShippingZonesModuleTest extends TestCase
             ->assertJsonPath('outOfDeliveryZoneMessage', 'We only ship within the US.');
 
         // 1. No zone covers the address.
-        $outOfZone($this->rates(['countryCode' => 'FR', 'postalCode' => '75001']))->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE');
+        $outOfZone($this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001']))->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE');
 
         // 2. Rest of the World is active but has no active method.
         $row = $this->zone(['name' => 'Rest of World', 'zone_type' => 'rest_of_world', 'countries' => ['*']]);
-        $outOfZone($this->rates(['countryCode' => 'FR', 'postalCode' => '75001']))->assertJsonPath('errorCode', 'SHIPPING_NOT_AVAILABLE');
+        $outOfZone($this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001']))->assertJsonPath('errorCode', 'SHIPPING_NOT_AVAILABLE');
 
         // 3. Rest of the World has methods, but none applies to this order.
         ShippingMethod::create(['store_id' => self::STORE_ID, 'shipping_zone_id' => $row->id, 'method_type' => 'free_shipping',
             'display_name' => 'Free over 500', 'free_shipping_min_order' => 500, 'is_active' => true]);
-        $outOfZone($this->rates(['countryCode' => 'FR', 'postalCode' => '75001']))->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
+        $outOfZone($this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001']))->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
 
         // 4. Rest of the World with an eligible method: normal rates.
         $this->flat($row, 'International', 40);
-        $ok = $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'])->assertOk()
+        $ok = $this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001'])->assertOk()
             ->assertJsonPath('message', 'Shipping rates retrieved successfully.')
             ->assertJsonPath('data.rates.rates.0.total_charge', 40)
             ->json();
@@ -2228,16 +2297,16 @@ class ShippingZonesModuleTest extends TestCase
 
         // 5. A matching country zone: normal rates; with no eligible rate it
         // keeps its own error (not out of delivery zone).
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk()->assertJsonPath('data.rates.rates.0.total_charge', 10);
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk()->assertJsonPath('data.rates.rates.0.total_charge', 10);
         ShippingMethod::where('shipping_zone_id', $us->id)->update(['method_type' => 'free_shipping', 'free_shipping_min_order' => 500]);
-        $countryFail = $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertStatus(422)
+        $countryFail = $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertStatus(422)
             ->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES')
             ->assertJsonPath('message', 'No shipping method is available for this destination and order.')
             ->json();
         $this->assertArrayNotHasKey('outOfDeliveryZone', $countryFail);
 
         // Each store's own message.
-        $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'], self::OTHER_STORE_ID)->assertStatus(422)
+        $this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001'], self::OTHER_STORE_ID)->assertStatus(422)
             ->assertJsonPath('outOfDeliveryZoneMessage', 'Other store message.');
     }
 

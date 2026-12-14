@@ -1185,11 +1185,11 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         }
         // Flat 12.50 + fixed 3.00 = 15.50 USD = 13.95 EUR.
         $this->assertEquals(13.95, $byMethod[self::FLAT]['total_charge']);
-        // The fixed-cost mug is not weighed: weight 1 -> default 5.00 + range
-        // [0, 2) 2.00 = 7.00, handling 10% = 0.70, fixed 3.00: 10.70 USD =
-        // 9.63 EUR, the fee once.
-        $this->assertEquals(9.63, $byMethod[46]['total_charge']);
-        $this->assertEquals(0.63, $byMethod[46]['handlingFee']);
+        // The fixed-cost mug is not weighed: weight 1 -> range 0 – 2 = 2.00
+        // (the default 5.00 only when no range matches), handling 10% = 0.20,
+        // fixed 3.00: 5.20 USD = 4.68 EUR, the fee once (0.18 EUR).
+        $this->assertEquals(4.68, $byMethod[46]['total_charge']);
+        $this->assertEquals(0.18, $byMethod[46]['handlingFee']);
     }
 
     /**

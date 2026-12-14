@@ -306,7 +306,7 @@ Request fields (`add-method`; `update-method` takes the same fields except `meth
 | `excludeFixedShippingProducts` | `exclude_fixed_shipping_products` | boolean |
 | `handlingFeeAmount` | `handling_fee_amount` | number ≥0; method-owned fee used in `per_method` zone mode; fixed Pickup amount when zone handling is not `none` |
 | `handlingFeeAmountType` | `handling_fee_amount_type` | `fixed` \| `percentage`; Pickup always uses fixed and rejects percentage |
-| `ranges` | | array of `{ "from", "upTo", "cost" }` (legacy `up_to`), numbers ≥0 |
+| `ranges` | | array of `{ "from", "upTo", "cost" }` (legacy `up_to`), numbers ≥0, `from` ≤ `upTo`, no overlapping ranges (422 `ranges.N.upTo` / `ranges.N.from`). Ranges may be sent in any order, may leave gaps, and may touch (one `upTo` equal to the next `from`: that value belongs to the lower range). Weight ranges are in the store's Localization → Physical Dimensions weight unit; order-total ranges and costs in the store's default currency |
 
 ```json
 { "methodType": "flat_rate", "displayName": "Standard", "flatRateAmount": 7.5, "flatRateType": "per_order" }
@@ -632,12 +632,19 @@ The response is the same on both endpoints (storefront and dashboard): every sna
 `totalCharge` is the amount checkout charges for the rate, and the amount order calculation and placement charge. It includes fixed product shipping charges and the selected zone or method handling fee (section 3.4). It is always split as `shippingCharge + handlingFee = totalCharge`:
 
 - `handlingFee`: the handling fee actually applied (fixed, or a percentage of the method's charge), 0 when none applies.
-- `shippingCharge`: everything else. For **Ship by weight or order total** it is the **default shipping cost + the cost of the matching range** (plus any fixed product shipping charges).
+- `shippingCharge`: everything else. For **Ship by weight or order total** it is the **cost of the matching range, or the default shipping cost when no range matches** (plus any fixed product shipping charges).
 - `showHandlingFeeSeparately` only says how to display them: `true` = show `shippingCharge` and `handlingFee` as two lines; `false` = show `totalCharge` as one shipping line.
 
 The detailed internal breakdown is stored with the order (section 3.6).
 
-**Ship by weight or order total** (`flat_rate_weight`): the cart's total weight (`chargeShippingBy: by_weight`) or the order subtotal (`by_order_total`) selects **one** range, `from` ≤ value < `upTo` ("Up to, but not including"). The charge is `defaultShippingCost` (a percentage of the subtotal with `rateDisplayType: percentage`) **plus** that range's `cost`. When no range matches, the default shipping cost alone is charged; without a default cost the method is not offered. Example: default $15, matching range $0, fixed handling fee $222 → `shippingCharge` 15, `handlingFee` 222, `totalCharge` 237. With a matching range of $10 → 25 + 222 = 247.
+**Ship by weight or order total** (`flat_rate_weight`, "Estimated Freight Cost") (changed):
+- **By Order Total** (`chargeShippingBy: by_order_total`): the value is the order subtotal, after merchandise discounts (coupon item discount, manual discount) when `useDiscountedSubtotal` is on, else before them. The subtotal is in the store's default currency, as configured ranges are, whatever the checkout currency.
+- **By Weight** (`by_weight`): the value is the total weight of the products the method charges for (not free-shipping or fixed-cost products; a missing weight counts as 0), in the store's weight unit (Localization → Physical Dimensions: kg, lbs, …). A dashboard package that names another unit is converted to the store unit for range matching. Weights are compared at 2 decimals. `useDiscountedSubtotal` does not apply.
+- The value selects **one** range: `from` ≤ value ≤ `upTo`, both inclusive (before: `upTo` exclusive). Ranges are tried in ascending `from`, so a value equal to one range's `upTo` and the next one's `from` belongs to the lower range. The charge is **that range's `cost` only** (before: `defaultShippingCost` + the range cost).
+- When no range matches (below or above every range, in a gap between ranges, or no ranges at all), the charge is `defaultShippingCost`: a fixed amount, or with `rateDisplayType: percentage` that percentage of the order subtotal: in By Order Total the subtotal chosen by `useDiscountedSubtotal`; in By Weight the regular subtotal (never a percentage of the weight). Without a default cost the method is not offered.
+- The handling fee is added once per rate like every other method (`none`, `single`, `per_method`; a percentage fee is a percentage of the freight charge, excluding fixed product shipping).
+
+Example (By Order Total, ranges 1,000–5,000 → $10, 5,001–10,000 → $20, default 5%): subtotal 5,000 → $10; 5,001 → $20; 20,500 (above every range) → 5% = $1,025; 8,000 with ranges 1,000–5,000 only → 5% = $400. With a fixed $3 single zone fee: `shippingCharge` 10, `handlingFee` 3, `totalCharge` 13.
 
 `data.rates.zone.type` is `zip` | `state` | `country` | `rest_of_world`. FedEx rates also carry `serviceName`, `deliveryDay`, `surcharges` and `rateType`. For a display-only currency, rates also carry `chargeTotal` and `chargeCurrency`, and `data.rates.isDisplayOnlyCurrency` is `true` (these three keys were camelCase in the established contract too).
 
@@ -736,9 +743,9 @@ Method settings:
 | --- | --- |
 | `freeShippingMinOrder` | Free shipping is offered only when the order subtotal (see below) reaches it: the threshold is inclusive (a subtotal equal to the minimum qualifies). |
 | `flatRateType` | `per_order`: charged once; `per_item`: multiplied by the number of method-charged items. |
-| `chargeShippingBy` + `ranges` | Range matched on the method-charged weight (`by_weight`) or the order subtotal (`by_order_total`). A range matches `from <= value < upTo` ("up to, but not including"). Ranges without a numeric `upTo`/`cost`, or with `upTo <= from`, are ignored. |
-| `defaultShippingCost` + `rateDisplayType` | Used when no range matches: a fixed amount, or with `rateDisplayType: "percentage"` that percentage of the order subtotal. Without it the method is not offered when no range matches. |
-| `useDiscountedSubtotal` | The order subtotal used above is after the merchandise discount (coupon item discount and manual discount; never a shipping discount). |
+| `chargeShippingBy` + `ranges` | Range matched on the method-charged weight in the store's weight unit (`by_weight`) or the order subtotal (`by_order_total`). A range matches `from <= value <= upTo` (both inclusive; touching ranges: the lower one). Only that range's cost is charged. Stored ranges without a numeric `upTo`/`cost`, with negative values, or with `upTo < from`, are ignored. |
+| `defaultShippingCost` + `rateDisplayType` | Used only when no range matches (or there are no ranges): a fixed amount, or with `rateDisplayType: "percentage"` that percentage of the order subtotal (By Weight: the regular subtotal). Without it the method is not offered when no range matches. |
+| `useDiscountedSubtotal` | The order subtotal used above is after the merchandise discount (coupon item discount and manual discount; never a shipping discount). For Ship by weight or order total it applies to By Order Total only. |
 | `excludeFixedShippingProducts` | Free-shipping methods only: fixed-shipping-cost products are excluded from free shipping and still pay their fixed cost. Their prices still count toward `freeShippingMinOrder`. Without it, the free method ships the whole cart free. Requests may also send it as `excludeFixedShippingProductsFromFreeShipping`; responses keep `excludeFixedShippingProducts`. |
 
 `custom_label` ("ship on my own") is always `0`, with no fixed product charge or handling fee. `pickup_in_store` is offered only when active; its base shipping and fixed-product charges are zero, and its own `handlingFeeAmount` (fixed only) is the pickup charge when the zone handling mode is not `none`. The order subtotal is never added to any rate.
@@ -930,6 +937,7 @@ Re-request rates whenever the country, state or postcode changes. A different po
 - **Not changed:** database columns, stored enum values, endpoints, and the Orders and Cart API **responses** (`/web/orders/*`, `/web/cart/*shipping-by-rate`). Those still use their existing keys. The cart save-rate request also accepts the camelCase rate keys (section 3.5).
 - **Shipping settings now affect the charge** (section 3.4): zone and method handling fees, free-shipping eligibility, and fixed product shipping are authoritative. Existing `total_charge` remains the final amount; checkout rates add camelCase split fields for optional separate display.
 - **Shipping rule corrections:** percentage fees use the method's own charge, excluding fixed product shipping; free-shipping methods never received handling fees (superseded: Free Shipping and Fixed shipping rates now carry the zone or method fee like every other rate); `none` suppresses all zone and method handling fees, while Pickup has its own fixed fee under other zone modes.
+- **Ship by weight or order total (Estimated Freight Cost) corrections:** a matching range now charges its own `cost` only (before: `defaultShippingCost` + the range cost); the default applies only when no range matches. `upTo` is now inclusive (before: "up to, but not including"); where ranges touch, the shared value belongs to the lower range. Saving ranges rejects `upTo < from` and overlapping ranges (422). By Weight ignores `useDiscountedSubtotal` (a percentage default uses the regular subtotal), and a package weight in another unit is converted to the store's weight unit. Dashboard: label the range limits as inclusive ("From" / "Up to") and the weight unit from Localization → Physical Dimensions; existing ranges need no migration.
 - **Validation errors:** dashboard endpoints key them by the camelCase field (`zoneType`, `zipCodes`, `displayName`, `ranges.0.upTo`, `addressLine1`, …) even when legacy snake_case keys were sent. Checkout rates key them in snake_case (`destination.country_code`).
 - **Checkout when no shipping is available:** now HTTP 422 with `status: false` and `errorCode`, instead of HTTP 200 with `status: true` and `data.rates.success: false`. Success responses also gained `data.rates.zone.type`.
 - **Matching:**

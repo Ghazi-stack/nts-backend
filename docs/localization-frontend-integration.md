@@ -60,7 +60,7 @@ Notes:
 
 ## Standard (country) defaults
 
-`standard-date-timezone` and `standard-physical-dimensions` return a country's preset in the same shape as the matching section of the GET response. The raw keys are unchanged and still come first. The response also includes the selections and the custom formats. It has no `dropdownOptions`: only `GET /api/dashboard/settings/localization` returns the option lists. Most country presets use date formats that match no option, for example US `n/j/y`. Those are reported as `custom`, with the format in `customDateFormat` / `customExtendedDateTimeFormat`. To apply a preset, send these values back in the PUT body. An unknown country returns `422`.
+`standard-date-timezone` and `standard-physical-dimensions` return a country's preset in the same shape as the matching section of the GET response. The raw keys are unchanged and still come first. The response also includes the selections and the custom formats. It has no `dropdownOptions`: only `GET /api/dashboard/settings/localization` returns the option lists. Most country presets use date formats that match no option, for example AU `j/n/y`. Those are reported as `custom`, with the format in `customDateFormat` / `customExtendedDateTimeFormat`. To apply a preset, send these values back in the PUT body. An unknown country returns `422`.
 
 ## PUT request
 
@@ -96,6 +96,9 @@ General rules:
 - Date filters (`today`, `last 7 days`, a custom `from`/`to`, a single day) mean store-local days. The backend converts their boundaries to UTC. Rolling windows such as "last 24 hours" stay rolling.
 - Measurements are stored in the store's units and never converted on save or on display. FedEx gets one conversion to LB/KG and IN/CM in `FedExRateService`.
 - Settings are per store (`store_id`). A store never uses another store's settings. A store without saved settings uses the defaults.
+- **United States defaults (changed):** the US preset (`standard-physical-dimensions?country=US`, `standard-date-timezone?country=US`) and the settings of newly provisioned stores are `weightUnit: "oz"` (Ounces), `lengthUnit: "in"` (Inches), `dateFormat: "M jS Y"` (`month_day_ordinal_year`, "Jul 24th 2020") and `extendedDateTimeFormat: "M jS Y @ g:i A"` (`month_day_ordinal_year_time`, "Jul 24th 2020 @ 3:49 AM"), both predefined selections; timezone `America/New_York` with DST, unchanged. Before: `lbs`, and `n/j/y` / `n/j/y \ @ g:i A` (custom). Existing stores are not changed: their saved settings stay as they are, and a missing setting of an existing store still reads as the previous values (`lbs`, `cm`, `n/j/y`), because product weights and dimensions are stored in the store's units. No migration.
+- **United Kingdom preset (changed):** `standard-physical-dimensions?country=GB` and `standard-date-timezone?country=GB` return `weightUnit: "kg"` (Kilograms (KGS)), `lengthUnit: "cm"` (Centimeters), `thousandsToken: ","`, `decimalToken: "."`, `decimalPlaces: 2`, `factoringDimension: "product_depth"`; `timezone: "Europe/London"` (the existing option "Western Europe Time, London, Lisbon, Casablanca (GMT)"), `dstEnabled: false`, `dateFormat: "jS M Y"` (`day_ordinal_month_year`, "24th Jul 2020") and `extendedDateTimeFormat: "jS M Y @ g:i A"` (`day_ordinal_month_year_time`, "24th Jul 2020 @ 3:49 AM"). Before: `lbs`, `in`, DST on, `d/m/Y` and a custom extended format.
+- Presets depend only on the requested `country`, never on the requesting store, and reading them saves nothing. A store's settings change only when the dashboard sends the preset back with `PUT /api/dashboard/settings/localization`; product weights and dimensions are never converted.
 
 ### Dates and times
 

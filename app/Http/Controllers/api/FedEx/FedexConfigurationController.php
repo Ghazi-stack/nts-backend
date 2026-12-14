@@ -318,7 +318,7 @@ class FedexConfigurationController extends Controller
         $storeDimensions = \App\Models\LocalizationSetting::forStore((int) $method->store_id)['physical_dimensions'] ?? [];
         $weightUnit = \App\Services\Shipping\ShippingPackageBuilder::storeWeightUnit((int) $method->store_id);
         $lengthUnit = \App\Support\MeasurementUnits::lengthLabel($storeDimensions['length_unit'] ?? null)
-            ?? \App\Support\MeasurementUnits::lengthLabel(\App\Models\LocalizationSetting::defaultSettings()['physical_dimensions']['length_unit']);
+            ?? \App\Support\MeasurementUnits::lengthLabel(\App\Models\LocalizationSetting::fallbackSettings()['physical_dimensions']['length_unit']);
 
         $shipmentData = [
             'origin_postal_code'       => $originPostal,

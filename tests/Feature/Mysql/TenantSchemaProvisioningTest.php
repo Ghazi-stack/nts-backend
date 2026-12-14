@@ -169,6 +169,11 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
                 $this->assertEquals(\App\Models\LocalizationSetting::defaultSettings()['country'], json_decode($localization[0]->country, true));
                 $this->assertEquals(\App\Models\LocalizationSetting::defaultSettings()['physical_dimensions'], json_decode($localization[0]->physical_dimensions, true));
                 $this->assertEquals(\App\Models\LocalizationSetting::defaultSettings()['date_timezone'], json_decode($localization[0]->date_timezone, true));
+                // New tenants: the United States standard (ounces, inches, ordinal-day formats).
+                $physical = json_decode($localization[0]->physical_dimensions, true);
+                $dateTimezone = json_decode($localization[0]->date_timezone, true);
+                $this->assertSame(['oz', 'in'], [$physical['weight_unit'], $physical['length_unit']]);
+                $this->assertSame(['M jS Y', 'M jS Y @ g:i A', 'America/New_York', true], [$dateTimezone['date_format'], $dateTimezone['extended_date_time_format'], $dateTimezone['timezone'], $dateTimezone['dst_enabled']]);
 
                 // Default USD currency in this tenant, for its own store ID (legacy_store_id, not stores.id).
                 $currencies = $this->rows("SELECT * FROM `{$store->tenant_database}`.`currencies`");

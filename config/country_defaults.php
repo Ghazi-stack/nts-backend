@@ -1547,8 +1547,8 @@ return [
             'country_code' => 'GB',
         ],
         'physical_dimensions' => [
-            'weight_unit' => 'lbs',
-            'length_unit' => 'in',
+            'weight_unit' => 'kg',
+            'length_unit' => 'cm',
             'thousands_token' => ',',
             'decimal_token' => '.',
             'decimal_places' => 2,
@@ -1556,9 +1556,12 @@ return [
         ],
         'date_timezone' => [
             'timezone' => 'Europe/London',
-            'dst_enabled' => true,
-            'date_format' => 'd/m/Y',
-            'extended_date_time_format' => 'd/m/Y \\ \\@\\  H:i',
+            'dst_enabled' => false,
+            // LocalizationOptions day_ordinal_month_year(_time): "24th Jul 2020"
+            // and "24th Jul 2020 @ 3:49 AM"; Europe/London is the "Western
+            // Europe Time, London, Lisbon, Casablanca (GMT)" option.
+            'date_format' => 'jS M Y',
+            'extended_date_time_format' => 'jS M Y @ g:i A',
         ],
     ],
     'GE' => [
@@ -4527,7 +4530,7 @@ return [
             'country_code' => 'US',
         ],
         'physical_dimensions' => [
-            'weight_unit' => 'lbs',
+            'weight_unit' => 'oz',
             'length_unit' => 'in',
             'thousands_token' => ',',
             'decimal_token' => '.',
@@ -4537,8 +4540,10 @@ return [
         'date_timezone' => [
             'timezone' => 'America/New_York',
             'dst_enabled' => true,
-            'date_format' => 'n/j/y',
-            'extended_date_time_format' => 'n/j/y \\ \\@\\  g:i A',
+            // LocalizationOptions month_day_ordinal_year(_time): "Jul 24th 2020"
+            // and "Jul 24th 2020 @ 3:49 AM".
+            'date_format' => 'M jS Y',
+            'extended_date_time_format' => 'M jS Y @ g:i A',
         ],
     ],
     'UZ' => [

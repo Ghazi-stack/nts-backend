@@ -37,7 +37,7 @@ class Localization
     public function weightUnit(): string
     {
         return $this->settings()['physical_dimensions']['weight_unit']
-            ?? LocalizationSetting::defaultSettings()['physical_dimensions']['weight_unit'];
+            ?? LocalizationSetting::fallbackSettings()['physical_dimensions']['weight_unit'];
     }
 
     /**
@@ -46,7 +46,7 @@ class Localization
     public function lengthUnit(): string
     {
         return $this->settings()['physical_dimensions']['length_unit']
-            ?? LocalizationSetting::defaultSettings()['physical_dimensions']['length_unit'];
+            ?? LocalizationSetting::fallbackSettings()['physical_dimensions']['length_unit'];
     }
 
     /**

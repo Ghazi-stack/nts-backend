@@ -21,6 +21,7 @@ use Tests\TestCase;
 class DefaultLocalizationSettingsTest extends TestCase
 {
     private const COUNTRY = ['country_code' => 'US', 'default_country' => 'United States'];
+    /** Existing stores (backfill, read fallback): the values they were always served. */
     private const PHYSICAL = [
         'length_unit' => 'cm', 'weight_unit' => 'lbs', 'decimal_token' => '.',
         'decimal_places' => 2, 'thousands_token' => ',', 'factoring_dimension' => 'product_depth',
@@ -28,6 +29,15 @@ class DefaultLocalizationSettingsTest extends TestCase
     private const DATE = [
         'timezone' => 'America/New_York', 'date_format' => 'n/j/y',
         'dst_enabled' => true, 'extended_date_time_format' => 'n/j/y \\ @ g:i A',
+    ];
+    /** Newly provisioned stores: the United States standard. */
+    private const NEW_PHYSICAL = [
+        'length_unit' => 'in', 'weight_unit' => 'oz', 'decimal_token' => '.',
+        'decimal_places' => 2, 'thousands_token' => ',', 'factoring_dimension' => 'product_depth',
+    ];
+    private const NEW_DATE = [
+        'timezone' => 'America/New_York', 'date_format' => 'M jS Y',
+        'dst_enabled' => true, 'extended_date_time_format' => 'M jS Y @ g:i A',
     ];
 
     /** @var string[] */
@@ -146,11 +156,79 @@ class DefaultLocalizationSettingsTest extends TestCase
 
     public function test_the_defaults_are_the_requested_values(): void
     {
+        // New stores: ounces, inches, "Jul 24th 2020" / "Jul 24th 2020 @ 3:49 AM".
+        $this->assertSame([
+            'country' => self::COUNTRY,
+            'physical_dimensions' => self::NEW_PHYSICAL,
+            'date_timezone' => self::NEW_DATE,
+        ], LocalizationSetting::defaultSettings());
+        // The same as the United States standard presets.
+        foreach (self::NEW_PHYSICAL + self::NEW_DATE as $key => $value) {
+            $this->assertSame($value, config('country_defaults.US.physical_dimensions.' . $key) ?? config('country_defaults.US.date_timezone.' . $key), $key);
+        }
+        // Existing stores keep what they were served.
         $this->assertSame([
             'country' => self::COUNTRY,
             'physical_dimensions' => self::PHYSICAL,
             'date_timezone' => self::DATE,
-        ], LocalizationSetting::defaultSettings());
+        ], LocalizationSetting::fallbackSettings());
+    }
+
+    public function test_a_newly_provisioned_store_receives_the_united_states_defaults(): void
+    {
+        $database = $this->tenantDatabase();
+        $this->useTenant($database);
+
+        $result = app(DefaultLocalizationSettingsSeeder::class)->run(510, true);
+
+        $this->assertSame(['status' => 'processed', 'created' => LocalizationSetting::CATEGORIES, 'existing' => []], $result);
+        $row = $this->rows($database)[0];
+        $this->assertSame(self::COUNTRY, $row['country']);
+        $this->assertSame(self::NEW_PHYSICAL, $row['physical_dimensions']);
+        $this->assertSame(self::NEW_DATE, $row['date_timezone']);
+
+        // Repeated provisioning runs change nothing.
+        $this->assertSame(['status' => 'processed', 'created' => [], 'existing' => LocalizationSetting::CATEGORIES], app(DefaultLocalizationSettingsSeeder::class)->run(510, true));
+        $this->assertSame([$row], $this->rows($database));
+    }
+
+    public function test_existing_stores_are_never_changed_by_the_new_defaults(): void
+    {
+        $database = $this->tenantDatabase();
+        // A store on the previous defaults and a customized store.
+        $customPhysical = ['weight_unit' => 'kg', 'length_unit' => 'cm'] + self::PHYSICAL;
+        $customDate = ['date_format' => 'd/m/Y', 'timezone' => 'Asia/Karachi'] + self::DATE;
+        $this->insert($database, 520, self::COUNTRY, self::PHYSICAL, self::DATE);
+        $this->insert($database, 521, ['country_code' => 'PK', 'default_country' => 'Pakistan'], $customPhysical, $customDate);
+        // An existing store that never had settings, and one missing a category.
+        $this->insert($database, 523, self::COUNTRY, self::PHYSICAL, null);
+        $this->useTenant($database);
+        $before = collect($this->rows($database))->keyBy('store_id')->all();
+
+        // Backfill / tenant migrations (and even a provisioning re-run) leave saved categories alone.
+        foreach ([520, 521] as $storeId) {
+            app(DefaultLocalizationSettingsSeeder::class)->run($storeId);
+            app(DefaultLocalizationSettingsSeeder::class)->run($storeId, true);
+        }
+        app(DefaultLocalizationSettingsSeeder::class)->run(522);
+        app(DefaultLocalizationSettingsSeeder::class)->run(523);
+        $after = collect($this->rows($database))->keyBy('store_id')->all();
+
+        foreach ([520, 521] as $storeId) {
+            $this->assertSame($before[$storeId], $after[$storeId], "store {$storeId}");
+        }
+        // Missing settings of existing stores get the values they were already served.
+        $this->assertSame(self::PHYSICAL, $after[522]['physical_dimensions']);
+        $this->assertSame(self::DATE, $after[522]['date_timezone']);
+        $this->assertSame(self::PHYSICAL, $after[523]['physical_dimensions']);
+        $this->assertSame(self::DATE, $after[523]['date_timezone']);
+
+        // Reads of a store without settings: the previous values (product
+        // weights stay in pounds, dimensions in centimetres).
+        $read = LocalizationSetting::forStore(530);
+        $this->assertSame(self::PHYSICAL, $read['physical_dimensions']);
+        $this->assertSame(self::DATE, $read['date_timezone']);
+        $this->assertSame('LB', \App\Services\Shipping\ShippingPackageBuilder::storeWeightUnit(530));
     }
 
     public function test_a_new_store_receives_all_three_categories(): void

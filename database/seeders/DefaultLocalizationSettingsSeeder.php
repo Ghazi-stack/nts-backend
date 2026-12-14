@@ -16,6 +16,12 @@ use RuntimeException;
  *  - a row missing a category (NULL or empty JSON): only that category is
  *    set;
  *  - a category the store already has is never changed.
+ *
+ * Values: a newly provisioned store ($newStore, TenantProvisioningService)
+ * gets LocalizationSetting::defaultSettings() (the United States standard);
+ * an existing store (backfill commands, tenant migrations) gets
+ * fallbackSettings(), the values it was already served, so a change of the
+ * new-store defaults never changes an existing store.
  */
 class DefaultLocalizationSettingsSeeder extends Seeder
 {
@@ -25,7 +31,7 @@ class DefaultLocalizationSettingsSeeder extends Seeder
      * @return array{status: string, created: array<int, string>, existing: array<int, string>}
      *         created/existing: category names (country, physical_dimensions, date_timezone)
      */
-    public function run(?int $storeId = null): array
+    public function run(?int $storeId = null, bool $newStore = false): array
     {
         if (!$storeId || $storeId < 1) {
             throw new RuntimeException('Tenant store ID (legacy_store_id) is required for localization settings initialization.');
@@ -36,7 +42,7 @@ class DefaultLocalizationSettingsSeeder extends Seeder
         }
 
         $connection = DB::connection('tenant');
-        $defaults = LocalizationSetting::defaultSettings();
+        $defaults = $newStore ? LocalizationSetting::defaultSettings() : LocalizationSetting::fallbackSettings();
         $now = now();
 
         $row = ['store_id' => $storeId, 'created_at' => $now, 'updated_at' => $now];
