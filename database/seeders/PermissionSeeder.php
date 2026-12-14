@@ -33,14 +33,15 @@ use App\Models\Permission;
  * - "Legacy / no effect" entries exist for BigCommerce parity only and are not
  *   enforced anywhere yet.
  * - Lines marked "[Removed 2026-12-09]" are commented out per the
- *   "Admin Permissions to Remove" document (Dec 9, 2026): 60 here, plus the
+ *   "Admin Permissions to Remove" document (Dec 9, 2026): 59 here, plus the
  *   3 stray DB rows banners/logs/redirects. They are NOT in $removed, so the
  *   seeder does not delete their existing DB rows or user assignments; they
  *   are only hidden from GET /dashboard/permissions
- *   (Permission::HIDDEN_FROM_LIST). 60 permissions remain active.
+ *   (Permission::HIDDEN_FROM_LIST). 61 permissions remain active.
  * - manage_order_settings and manage_abandoned_cart_settings were restored
  *   (system_admin) on 2026-12-09 at the team's request; delete_orders_restorable
- *   and delete_orders_permanently (sales_manager) on 2026-12-12.
+ *   and delete_orders_permanently (sales_manager) on 2026-12-12;
+ *   analytics_store_overview_report (sales_manager) on 2026-12-14.
  * - Lines marked "[Removed 2026-12-11]" (blog "Manage News", google_xml_sitemap,
  *   analytics_store_overview, customers "Customers Report")
  *   are hidden the same way and are not given to store owners
@@ -125,7 +126,7 @@ class PermissionSeeder extends Seeder
             ['group' => 'sales_manager', 'name' => 'view_inventory', 'label' => 'View Inventory', 'slug' => '/manage/products/inventory', 'sort_order' => 39],
             ['group' => 'sales_manager', 'name' => 'edit_inventory', 'label' => 'Edit Inventory', 'slug' => '/manage/products/inventory/edit', 'sort_order' => 40],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'manage_price_lists', 'label' => 'Manage Price Lists', 'slug' => '/manage/settings/price-lists', 'sort_order' => 41],
-            // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'analytics_store_overview_report', 'label' => 'Analytics Store Overview Report', 'slug' => '/manage/analytics/store-overview-report', 'sort_order' => 42],
+            ['group' => 'sales_manager', 'name' => 'analytics_store_overview_report', 'label' => 'Analytics Store Overview Report', 'slug' => '/manage/analytics/store-overview-report', 'sort_order' => 42],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'real_time', 'label' => 'Real Time Report', 'slug' => '/manage/analytics/real-time', 'sort_order' => 43],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'merchandising', 'label' => 'Merchandising Report', 'slug' => '/manage/analytics/merchandising', 'sort_order' => 44],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'marketing_report', 'label' => 'Marketing Report', 'slug' => '/manage/analytics/marketing', 'sort_order' => 45],
