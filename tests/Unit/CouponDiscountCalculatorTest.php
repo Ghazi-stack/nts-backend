@@ -392,6 +392,42 @@ class CouponDiscountCalculatorTest extends TestCase
         $this->assertTrue($this->calculator()->calculate($this->coupon(['currencyCode' => 'GBP', 'minimumPurchase' => '90']), $this->cart(), $context + ['decimals' => 2])['valid']);
     }
 
+    public function test_apply_asks_for_the_missing_shipping_address(): void
+    {
+        $calc = $this->calculator();
+        // New York only (state required).
+        $ny = $this->coupon(['limitByLocation' => true, 'allowedLocations' => [['countryCode' => 'US', 'states' => ['NY'], 'zipCodes' => []]]]);
+
+        $this->assertSame(CouponDiscountCalculator::MSG_ADDRESS_REQUIRED, $calc->missingDestinationMessage($ny, []));
+        $this->assertSame(CouponDiscountCalculator::MSG_ADDRESS_REQUIRED, $calc->missingDestinationMessage($ny, ['countryCode' => 'US']));
+        $this->assertNull($calc->missingDestinationMessage($ny, ['countryCode' => 'US', 'state' => 'NY']));
+        // Known and not allowed: calculate()'s own message, not "missing".
+        $this->assertNull($calc->missingDestinationMessage($ny, ['countryCode' => 'US', 'state' => 'CA']));
+
+        // Whole country allowed: the country is enough.
+        $us = $this->coupon(['limitByLocation' => true, 'allowedLocations' => [['countryCode' => 'US', 'states' => [], 'zipCodes' => []]]]);
+        $this->assertNull($calc->missingDestinationMessage($us, ['countryCode' => 'US']));
+
+        // ZIP list: the ZIP is needed.
+        $zip = $this->coupon(['limitByLocation' => true, 'allowedLocations' => [['countryCode' => 'US', 'states' => [], 'zipCodes' => ['900*']]]]);
+        $this->assertSame(CouponDiscountCalculator::MSG_ADDRESS_REQUIRED, $calc->missingDestinationMessage($zip, ['countryCode' => 'US', 'state' => 'CA']));
+        $this->assertNull($calc->missingDestinationMessage($zip, ['countryCode' => 'US', 'postalCode' => '90001']));
+
+        // No location limit: nothing is needed.
+        $this->assertNull($calc->missingDestinationMessage($this->coupon([]), []));
+    }
+
+    public function test_apply_asks_for_the_missing_shipping_method(): void
+    {
+        $calc = $this->calculator();
+        $coupon = $this->coupon(['limitByShipping' => true, 'allowedShippingMethodIds' => [13]]);
+
+        $this->assertSame(CouponDiscountCalculator::MSG_SHIPPING_REQUIRED, $calc->missingDestinationMessage($coupon, ['countryCode' => 'US']));
+        $this->assertNull($calc->missingDestinationMessage($coupon, ['shippingMethodId' => 13]));
+        // Switch off: the stored list is ignored.
+        $this->assertNull($calc->missingDestinationMessage($this->coupon(['limitByShipping' => false, 'allowedShippingMethodIds' => [13]]), []));
+    }
+
     public function test_minimum_purchase_message_shows_the_currency_symbol(): void
     {
         // Currency with 6 decimals: all of them are shown, as before.

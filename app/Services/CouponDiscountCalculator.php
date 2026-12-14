@@ -50,6 +50,8 @@ class CouponDiscountCalculator
     public const MSG_LOCATION          = 'This coupon is not available for your shipping address.';
     public const MSG_SHIPPING          = 'This coupon is not available for the selected shipping method.';
     public const MSG_CURRENCY          = 'This coupon can only be used for orders in %s.';
+    public const MSG_ADDRESS_REQUIRED  = 'Please enter your shipping address to use this coupon.';
+    public const MSG_SHIPPING_REQUIRED = 'Please select a shipping method to use this coupon.';
 
     /**
      * @param array<int, array{product_id: int, quantity: int, price?: float, category_ids?: int[]}> $items
@@ -246,6 +248,35 @@ class CouponDiscountCalculator
                 && $this->countCustomerUses($coupon, $userId ? (int) $userId : null, $email ?: null) >= $maxPerCustomer) {
                 return self::MSG_CUSTOMER_LIMIT;
             }
+        }
+
+        return null;
+    }
+
+    /**
+     * For applying a coupon (apply-couponcode): the coupon limits the
+     * location or the shipping method, and the shipping address / method it
+     * needs was not given. Null when nothing is missing.
+     *
+     * Call it after calculate() passed: an address that is known and not
+     * allowed is calculate()'s MSG_LOCATION. This only reports what is
+     * missing: no country, or the state / ZIP an allowed location of that
+     * country requires; no shipping method id for a shipping-method limit.
+     *
+     * @param array{countryCode?: ?string, state?: ?string, postalCode?: ?string, shippingMethodId?: ?int} $context
+     */
+    public function missingDestinationMessage(CouponCode $coupon, array $context): ?string
+    {
+        // Lenient passes (checked by calculate) but strict fails: something
+        // the allowed locations need was not given.
+        if ($this->locationError($coupon, $context + ['requireDestination' => false]) === null
+            && $this->locationError($coupon, ['requireDestination' => true] + $context) !== null) {
+            return self::MSG_ADDRESS_REQUIRED;
+        }
+
+        $methodIds = $this->jsonList($coupon->allowedShippingMethodIds);
+        if ($this->bool($coupon->limitByShipping) && !empty($methodIds) && empty($context['shippingMethodId'])) {
+            return self::MSG_SHIPPING_REQUIRED;
         }
 
         return null;
