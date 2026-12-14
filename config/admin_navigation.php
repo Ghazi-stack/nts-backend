@@ -32,7 +32,7 @@ return [
     ['title' => '301 Redirects', 'section' => 'Settings', 'group' => 'Domain', 'description' => '301 redirect tells search engines that a page on your website has moved', 'path' => '/manage/settings/redirects', 'keywords' => ['redirect', '301', 'domain']],
 
     // Settings → Advanced
-    ['title' => 'Store logs', 'section' => 'Settings', 'group' => 'Advanced', 'description' => 'System logs and staff action logs rules', 'path' => '/manage/settings/store-logs', 'keywords' => ['logs', 'staff logs', 'system logs', 'activity']],
+    ['title' => 'Store logs', 'section' => 'Settings', 'group' => 'Advanced', 'description' => 'System logs and staff action logs rules', 'path' => '/manage/settings/logs', 'keywords' => ['logs', 'staff logs', 'system logs', 'activity']],
     ['title' => 'Users', 'section' => 'Settings', 'group' => 'Advanced', 'description' => 'Providing access to the administration area of your store', 'path' => '/manage/settings/users', 'keywords' => ['user', 'users', 'staff', 'admin', 'roles', 'permissions', 'team']],
     ['title' => 'Settings', 'section' => 'Settings', 'group' => 'Settings', 'description' => 'All store settings', 'path' => '/manage/settings', 'keywords' => ['settings', 'configuration']],
 ];
