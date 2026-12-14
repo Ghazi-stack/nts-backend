@@ -13,6 +13,9 @@ use App\Http\Resources\CustomerResource;
 
 class GlobalSearchController extends Controller
 {
+    /** Most results returned per section (products, orders, customers). */
+    private const RESULT_LIMIT = 10;
+
     public function search(Request $request)
     {
         $storeId = current_store_id();
@@ -25,6 +28,10 @@ class GlobalSearchController extends Controller
         ]);
     
         $query = $request->input('query');
+
+        // Quick search (BigCommerce style): only the newest matches per section.
+        // Unlimited results made broad queries such as "pro" time out (502).
+        $limit = self::RESULT_LIMIT;
     
         // 🔍 Search Products
         $products = Product::where('store_id', $storeId)
@@ -34,6 +41,8 @@ class GlobalSearchController extends Controller
                   ->orWhere('slug', 'like', "%{$query}%");
             })
             ->with(['brand', 'categories']) // Optional: only if relations exist
+            ->orderByDesc('id')
+            ->limit($limit)
             ->get();
         
         // 🔍 Search Customers
@@ -44,6 +53,8 @@ class GlobalSearchController extends Controller
                   ->orWhere('email', 'like', "%{$query}%")
                   ->orWhere('phone', 'like', "%{$query}%");
             })
+            ->orderByDesc('id')
+            ->limit($limit)
             ->get();
         
         // 🔍 Search Orders — join with customers to search by customer info too
@@ -57,6 +68,8 @@ class GlobalSearchController extends Controller
                   ->orWhere('orders.order_number', 'like', "%{$query}%")
                   ->orWhere('orders.status', 'like', "%{$query}%");
             })
+            ->orderByDesc('orders.id')
+            ->limit($limit)
             ->get();
         
         return response()->json([
