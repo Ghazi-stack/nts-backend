@@ -66,8 +66,62 @@ class GlobalSearchController extends Controller
                 'products'  => ProductResource::collection($products),
                 'orders'    => OrderResource::collection($orders),
                 'customers' => CustomerResource::collection($customers),
+                'navigation' => $this->searchNavigation((string) $query),
             ]
         ]);
+    }
+
+    /**
+     * Admin pages (e.g. Settings → Users) whose title or keywords match the
+     * query, so the dashboard search can jump straight to that page.
+     * Title-prefix matches come first, then other title matches, then keywords.
+     */
+    private function searchNavigation(string $query): array
+    {
+        $needle = mb_strtolower(trim($query));
+        if ($needle === '') {
+            return [];
+        }
+
+        $matches = [];
+        foreach ((array) config('admin_navigation', []) as $entry) {
+            $title = mb_strtolower((string) ($entry['title'] ?? ''));
+            $keywords = array_map(fn ($keyword) => mb_strtolower((string) $keyword), (array) ($entry['keywords'] ?? []));
+
+            if (str_starts_with($title, $needle)) {
+                $rank = 0;
+            } elseif (str_contains($title, $needle)) {
+                $rank = 1;
+            } else {
+                $rank = null;
+                foreach ($keywords as $keyword) {
+                    if (str_contains($keyword, $needle)) {
+                        $rank = 2;
+                        break;
+                    }
+                }
+            }
+
+            if ($rank === null) {
+                continue;
+            }
+
+            $matches[] = [
+                'rank' => $rank,
+                'item' => [
+                    'title' => $entry['title'] ?? '',
+                    'section' => $entry['section'] ?? '',
+                    'group' => $entry['group'] ?? '',
+                    'description' => $entry['description'] ?? '',
+                    'path' => $entry['path'] ?? '',
+                    'type' => 'page',
+                ],
+            ];
+        }
+
+        usort($matches, fn ($a, $b) => $a['rank'] <=> $b['rank']);
+
+        return array_values(array_map(fn ($match) => $match['item'], $matches));
     }
 
 }
