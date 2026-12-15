@@ -740,6 +740,9 @@ Route::prefix('dashboard')->middleware([
 
     Route::prefix('coupons')->middleware(['store.hash', 'tenant.dashboard', 'permission:coupon_codes'])->controller(CouponCodeController::class)->group(function () {
         Route::get('/get-couponcode-dashboard', 'showDashboardCouponCode');
+        // Same apply as get-couponcode-dashboard, with a JSON body (the
+        // dashboard order-calculate payload: products, destination, methodId...).
+        Route::post('/apply-couponcode-dashboard', 'showDashboardCouponCode');
         Route::post('/coupon-usage/draft', 'updateMyCouponDraft');
         Route::delete('/coupon-usage/remove', 'deleteCouponUsageByEmail');
     });

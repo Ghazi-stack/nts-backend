@@ -1669,9 +1669,12 @@ class CouponCodeController extends Controller
 
             $productIds = $this->normalizeIds($request->input('productIds', $request->input('product_id')));
 
-            if (empty($productIds) && $request->filled('cart')) {
-                foreach ((array) $request->input('cart') as $item) {
-                    if (isset($item['productId']) || isset($item['product_id'])) {
+            // `cart`, else order-calculate's `products` (same line shape), so
+            // the dashboard can send its order-calculate payload as is.
+            $lines = $request->input('cart') ?: $request->input('products');
+            if (empty($productIds) && !empty($lines) && is_array($lines)) {
+                foreach ($lines as $item) {
+                    if (is_array($item) && (isset($item['productId']) || isset($item['product_id']))) {
                         $productIds[] = (int) ($item['productId'] ?? $item['product_id']);
                     }
                 }
@@ -1739,9 +1742,34 @@ class CouponCodeController extends Controller
                 $coupon->applicableProductIds = $matchedProductIds;
             }
 
-            $rules = $this->checkCouponRules($coupon, $storeId, $productIds, $request, [
-                'email' => $email,
-            ]);
+            // As the storefront apply: checked against the order's shipping
+            // address / method (countryCode / state / postalCode /
+            // shippingMethodId, or order-calculate's destination + methodId /
+            // method_id, or every destinations[] row), so the errors
+            // order-calculate would give come from here. A coupon limited by
+            // location / shipping, or a free / discounted shipping coupon,
+            // needs them: without them the BigCommerce "Estimate Shipping &
+            // Tax" message is returned. The dashboard has no cart, so no
+            // saved cart shipping is read (no user / session given).
+            $calculator = app(\App\Services\CouponDiscountCalculator::class);
+            $rules = null;
+            foreach ($this->couponDestinations($request, $storeId, null, null, null) as $destination) {
+                $result = $this->checkCouponRules($coupon, $storeId, $productIds, $request, [
+                    'email'          => $email,
+                    'manualDiscount' => is_numeric($request->input('manualDiscount')) ? max(0.0, (float) $request->input('manualDiscount')) : 0.0,
+                ], $destination);
+                if ($result['valid']) {
+                    $missing = $calculator->missingDestinationMessage($coupon, $destination);
+                    if ($missing !== null) {
+                        $result = ['valid' => false, 'message' => $missing] + $result;
+                    }
+                }
+                $rules ??= $result;
+                if (!$result['valid']) {
+                    $rules = $result;
+                    break;
+                }
+            }
 
             if (!$rules['valid']) {
                 return response()->json([
