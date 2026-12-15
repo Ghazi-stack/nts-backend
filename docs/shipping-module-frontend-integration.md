@@ -90,7 +90,7 @@ X-Store-Hash: {STORE_HASH}
 Accept: application/json
 ```
 
-Requires the `settings` permission. Writes are recorded in staff settings logs ("Shipping zones" or "Shipping methods").
+Requires the `manage_shipping` permission (the store owner always has it). Writes are recorded in staff settings logs ("Shipping zones" or "Shipping methods").
 
 Common errors:
 
@@ -573,13 +573,15 @@ message shown above (new stores at provisioning, existing stores by the tenant m
 
 ### 2.14 Country list strategy (new)
 
+Full guide with cURL, Postman, every error response and a frontend example: [shipping-country-state-api.md](shipping-country-state-api.md).
+
 Which countries the storefront shipping address dropdown lists (section 3.7). One value per store, independent of every other
 shipping setting. Base: `/api/dashboard/shipping-settings` (permission `manage_shipping`).
 
 | Method | Path | Body |
 |---|---|---|
-| GET | `get-country-list-strategy` | |
-| POST | `update-country-list-strategy` | `{ "countryListStrategy": "DISPLAY_ONLY_SHIPPABLE_COUNTRIES" }` |
+| GET | `country-list` | |
+| POST | `country-list` | `{ "countryListStrategy": "DISPLAY_ONLY_SHIPPABLE_COUNTRIES" }` |
 
 | Value | Dashboard label |
 |---|---|
@@ -856,6 +858,8 @@ FedEx currency: FedEx is asked for rates in the order currency. When the FedEx a
 Dashboard order creation: when a method is selected and the server quotes it, the server quote is charged, including a free (0) quote. The `shippingMethod.cost` sent by the dashboard is used only when no server rate matches (custom shipping). Explicit dashboard options: `shippingMethod: {"method": "custom", "name": "...", "cost": 250}` charges that cost without quoting any method (saved as `shippingMethod: "custom"`, `shippingData`: the name), and `shippingMethod: {"method": "none"}` places the order without shipping (`shippingMethod: "none"`, `shippingData: "No Shipping Method"`). See `FRONTEND-ORDER-PAYMENT-INTEGRATION.md`.
 
 ### 3.7 Country and state dropdowns (new)
+
+Full guide with cURL, Postman, every error response and a frontend example: [shipping-country-state-api.md](shipping-country-state-api.md).
 
 Public, with the `X-Store-Hash` header. Every `label` and `value` comes from the npm package `country-state-city`.
 
