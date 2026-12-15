@@ -222,6 +222,54 @@ class CartController extends Controller
     }
 
     /**
+     * When the current cart has no items left, delete the shopper's saved
+     * checkout form for that cart (checkout_form_data, the row GET
+     * /api/web/checkout-form/get returns), so the billing/shipping details of
+     * an emptied cart are not restored for products added later.
+     *
+     * Same scope as the cart: the signed-in user (user_id) or the guest
+     * session (every spelling), and only the current context: the open
+     * draft's form (its quote_token) or the normal cart's form (no
+     * quote_token). Other drafts and other shoppers are untouched.
+     * Never fails the cart request: an error is only reported.
+     */
+    private function clearCheckoutFormIfCartEmpty(int $storeId, $user, ?string $sessionId, ?string $quoteToken): void
+    {
+        try {
+            $hasItems = $this->applyCurrentCartContext(
+                $this->cartQuery($user, $sessionId, $storeId),
+                $quoteToken
+            )->exists();
+
+            if ($hasItems) {
+                return;
+            }
+
+            $forms = \App\Models\CheckoutFormData::query()->where('store_id', $storeId);
+
+            if ($user) {
+                $forms->where('user_id', $user->id);
+            } elseif ($sessionId) {
+                $forms->whereNull('user_id')->whereIn('session_id', $this->guestSessionValues($sessionId));
+            } else {
+                return;
+            }
+
+            if ($quoteToken) {
+                $forms->where('quote_token', $quoteToken);
+            } else {
+                $forms->where(function ($q) {
+                    $q->whereNull('quote_token')->orWhere('quote_token', '');
+                });
+            }
+
+            $forms->delete();
+        } catch (\Throwable $e) {
+            report($e);
+        }
+    }
+
+    /**
      * Synchronize the active draft order from its current cart.
      *
      * Cart is the source of truth while a draft is active.
@@ -1232,8 +1280,9 @@ class CartController extends Controller
             $cartItems = $currentCartQuery->get();
 
             if ($cartItems->isEmpty()) {
-                // A coupon left over from an earlier, emptied cart.
+                // A coupon and checkout form left over from an earlier, emptied cart.
                 $this->clearPendingCouponIfCartEmpty($storeId, $user, $sessionId, $quoteToken);
+                $this->clearCheckoutFormIfCartEmpty($storeId, $user, $sessionId, $quoteToken);
 
                 return response()->json([
                     'status'  => true,
@@ -1374,8 +1423,9 @@ class CartController extends Controller
                 }
             });
 
-            // Empty cart: its applied coupon is removed too.
+            // Empty cart: its applied coupon and saved checkout form are removed too.
             $this->clearPendingCouponIfCartEmpty($storeId, $user, $sessionId, $quoteToken);
+            $this->clearCheckoutFormIfCartEmpty($storeId, $user, $sessionId, $quoteToken);
 
             return response()->json([
                 'status'  => true,
@@ -2226,8 +2276,9 @@ class CartController extends Controller
                 }
             });
 
-            // Last item removed: the cart's applied coupon is removed too.
+            // Last item removed: the cart's applied coupon and saved checkout form are removed too.
             $this->clearPendingCouponIfCartEmpty($storeId, $user, $sessionId, $quoteToken);
+            $this->clearCheckoutFormIfCartEmpty($storeId, $user, $sessionId, $quoteToken);
 
             return response()->json([
                 'status'  => true,
@@ -3470,6 +3521,9 @@ class CartController extends Controller
                     'message' => 'No matching cart items found.',
                 ], 404);
             }
+
+            // Last items removed: the cart's saved checkout form is removed too.
+            $this->clearCheckoutFormIfCartEmpty($storeId, $user, $sessionId, $quoteToken);
 
             /*
             |--------------------------------------------------------------------------

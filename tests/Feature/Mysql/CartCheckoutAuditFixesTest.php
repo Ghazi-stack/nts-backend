@@ -246,9 +246,25 @@ class CartCheckoutAuditFixesTest extends MysqlIntegrationTestCase
         ], ['X-Session-ID' => 'guest-f']));
         $this->assertSame(['firstName' => 'Bob'], $form('guest-f')['data']['billingFormData']);
 
+        // Signed-in shopper: removing the last product deletes the saved form
+        // right away (before any GET).
+        Sanctum::actingAs($this->shopper);
+        DB::table('carts')->insert([
+            'store_id' => self::STORE_ID, 'user_id' => $this->shopper->id, 'product_id' => $this->productId,
+            'quantity' => 1, 'isdraftcart' => 0, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        app(CheckoutFormDataController::class)->store($this->request('POST', '/x', [
+            'billingFormData' => ['billingFirstName' => 'Aroz'], 'shippingFormData' => ['country' => 'DE'],
+        ]));
+        $this->assertSame(1, DB::table('checkout_form_data')->where('user_id', $this->shopper->id)->count());
+        $removed = app(CartController::class)->removeProduct($this->request('POST', '/x', ['product_id' => $this->productId]));
+        $this->assertSame(200, $removed->status(), $removed->getContent());
+        $this->assertSame(0, DB::table('checkout_form_data')->where('user_id', $this->shopper->id)->count());
+        $this->assertSame(1, DB::table('checkout_form_data')->where('session_id', 'guest-f')->count(), 'Other shoppers keep theirs.');
+        $this->assertNull(app(CheckoutFormDataController::class)->index($this->request('GET', '/x'))->getData(true)['data']);
+
         // Signed-in shopper with an open draft: the draft's items count, not the
         // (empty) normal cart.
-        Sanctum::actingAs($this->shopper);
         app(CartContextService::class)->setCurrentDraft(self::STORE_ID, $this->shopper, null, 'quote-e');
         DB::table('carts')->insert([
             'store_id' => self::STORE_ID, 'user_id' => $this->shopper->id, 'product_id' => $this->productId,
