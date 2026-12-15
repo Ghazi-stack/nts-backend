@@ -571,6 +571,29 @@ The update adds `"message": "Out of delivery zone message saved successfully."`.
 at most 1000 characters (`422` validation errors keyed `outOfDeliveryZoneMessage`). Every store starts with the default
 message shown above (new stores at provisioning, existing stores by the tenant migration, which never replaces a saved message).
 
+### 2.14 Country list strategy (new)
+
+Which countries the storefront shipping address dropdown lists (section 3.7). One value per store, independent of every other
+shipping setting. Base: `/api/dashboard/shipping-settings` (permission `manage_shipping`).
+
+| Method | Path | Body |
+|---|---|---|
+| GET | `get-country-list-strategy` | |
+| POST | `update-country-list-strategy` | `{ "countryListStrategy": "DISPLAY_ONLY_SHIPPABLE_COUNTRIES" }` |
+
+| Value | Dashboard label |
+|---|---|
+| `DISPLAY_ALL_COUNTRIES` (default) | Display all countries |
+| `DISPLAY_ONLY_SHIPPABLE_COUNTRIES` | Display only countries when a shipping method is available |
+
+Both return the saved value; the update adds `"message": "Country list strategy saved successfully."`:
+
+```json
+{ "success": true, "data": { "countryListStrategy": "DISPLAY_ALL_COUNTRIES" } }
+```
+
+A missing or other value returns `422` with the error keyed `countryListStrategy`.
+
 ## 3. Checkout: shipping rates
 
 | Context | Route | Headers |
@@ -832,6 +855,33 @@ FedEx currency: FedEx is asked for rates in the order currency. When the FedEx a
 
 Dashboard order creation: when a method is selected and the server quotes it, the server quote is charged, including a free (0) quote. The `shippingMethod.cost` sent by the dashboard is used only when no server rate matches (custom shipping). Explicit dashboard options: `shippingMethod: {"method": "custom", "name": "...", "cost": 250}` charges that cost without quoting any method (saved as `shippingMethod: "custom"`, `shippingData`: the name), and `shippingMethod: {"method": "none"}` places the order without shipping (`shippingMethod: "none"`, `shippingData: "No Shipping Method"`). See `FRONTEND-ORDER-PAYMENT-INTEGRATION.md`.
 
+### 3.7 Country and state dropdowns (new)
+
+Public, with the `X-Store-Hash` header. Every `label` and `value` comes from the npm package `country-state-city`.
+
+**`GET /api/web/shipping/countries`**: the countries of the store's country list strategy (section 2.14), in the package's order.
+
+```json
+{ "success": true, "message": "Shipping countries retrieved successfully.", "data": [ { "label": "Canada", "value": "CA" }, { "label": "United States", "value": "US" } ] }
+```
+
+With `DISPLAY_ONLY_SHIPPABLE_COUNTRIES`, a country is listed when at least one **enabled** zone covering it (country, state or ZIP
+zone) has at least one **enabled** method. An enabled FedEx method counts only while the store's FedEx account is connected. An
+enabled Rest of World zone with such a method lists every country. With nothing to ship, `data` is `[]`. Order conditions (minimum
+subtotal, weight ranges) are not checked here, so `get-shipping-rates` can still answer that nothing is available.
+
+**`GET /api/web/shipping/states?country=US`**: the states/provinces of one country, whatever the store's strategy.
+
+```json
+{ "success": true, "message": "States retrieved successfully.", "data": [ { "label": "California", "value": "CA" }, { "label": "Texas", "value": "TX" } ] }
+```
+
+- A country without states returns `"data": []`. Show a free-text state/province field then: `get-shipping-rates` still requires a non-empty `destination.state`.
+- A missing, malformed or unknown country returns `422` `{"success": false, "message": "Validation failed.", "errors": {"country": [...]}}`.
+
+Flow: load the countries, load the states each time the country changes, then send the two `value`s as `destination.country_code`
+and `destination.state` to `get-shipping-rates` as before.
+
 ---
 
 ## 4. Frontend examples
@@ -948,3 +998,4 @@ Re-request rates whenever the country, state or postcode changes. A different po
 - **One FedEx account per store** (tenant migration `2026_12_12_000002_create_fedex_accounts_table.php`): creates `fedex_accounts` in each tenant database (never in the central database), makes the zone credential columns of `fedex_configurations` nullable, removes the existing per-zone FedEx credentials (they are not carried over) and gives every store of the tenant an empty, disconnected account. Zone settings and each method's `isActive` are kept; no FedEx rate is requested until new credentials are saved and verified. Running it again changes nothing. FedEx endpoints and response shapes are unchanged (section 2.12).
 - **FedEx disconnect clears credentials** (tenant migration `2026_12_12_000004_make_fedex_accounts_api_base_url_nullable.php`): `fedex_accounts.api_base_url` accepts NULL so a disconnect can clear it.
 - **Out of Delivery Zone message** (tenant migration `2026_12_12_000003_create_shipping_settings_table.php`): creates `shipping_settings` in each tenant database with the default message for its stores; new stores get it at provisioning. A saved message is never replaced.
+- **Country list strategy** (tenant migration `2026_12_15_000001_add_country_list_strategy_to_shipping_settings_table.php`): adds `shipping_settings.country_list_strategy`, `DISPLAY_ALL_COUNTRIES` for every store without a value. A saved choice is never replaced. The country and state endpoints (section 3.7) need Node and the production npm packages (`npm ci --omit=dev`) on the server; set `NODE_BINARY` when `node` is not on the web server's PATH.

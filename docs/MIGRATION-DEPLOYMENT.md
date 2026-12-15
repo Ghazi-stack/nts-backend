@@ -39,6 +39,32 @@ Raw `php artisan migrate`, `migrate:fresh`, `migrate:refresh`, `migrate:reset`, 
 
 Do not run `tenant:provision` for an existing active store. It is for a pending store that has no tenant database.
 
+## Node.js on the production server
+
+The storefront country and state APIs (`/api/web/shipping/countries`, `/api/web/shipping/states`) run `scripts/country-state-data.cjs` with Node, which reads the npm package `country-state-city`. `deploy-production.yml` installs the production npm packages on the GitHub runner and ships `node_modules` inside the release archive, so the server does not run `npm`. It does need:
+
+1. **Node.js** (the workflow tests with version 22), installed system-wide, not with nvm in one user's home directory. The PHP-FPM user must be able to execute it.
+2. **`NODE_BINARY`** in the server's `.env`, set to the full path (`command -v node`, usually `/usr/bin/node`). PHP-FPM often has a shorter PATH than a shell. Afterwards run `php artisan config:cache` if configuration is cached, and reload PHP-FPM.
+3. **`proc_open`** not listed in `disable_functions` of the PHP-FPM `php.ini`. With `open_basedir`, the release directory must be allowed.
+4. **`node_modules` kept by the `ecom-deploy-api` SSM document** when it unpacks the archive. That document is not in this repository: check that it neither excludes nor deletes the directory.
+
+Check as the PHP-FPM user from the live release directory (replace `www-data` and the path as needed):
+
+```
+sudo -u www-data /usr/bin/node scripts/country-state-data.cjs states US
+sudo -u www-data php artisan tinker --execute="echo count(app(App\\Services\\Shipping\\CountryStateProvider::class)->countries());"
+php-fpm -i | grep disable_functions
+```
+
+The command line can differ from PHP-FPM, so finish with a request through the web server. Both must return 200:
+
+```
+curl -H "X-Store-Hash: <store-hash>" "https://<api-host>/api/web/shipping/countries"
+curl -H "X-Store-Hash: <store-hash>" "https://<api-host>/api/web/shipping/states?country=US"
+```
+
+The workflow makes these two requests after each deploy when the repository variables `SMOKE_API_URL` and `SMOKE_STORE_HASH` are set (GitHub > Settings > Secrets and variables > Actions > Variables). A failure marks the run as failed but does not undo the release. Results are cached for 30 days per package version, so a success can come from the cache when Node has stopped working since; run the `sudo -u` check after changing Node. Failures are never cached and are written to the Laravel log.
+
 ## History, reruns, and recovery
 
 Central migrations use the standard `migrations` table on `central`. Each tenant uses `tenant_migrations`. For an existing tenant that has a `migrations` table, migration records are copied if absent; no history row or old table is deleted. Re-running migration commands is safe under Laravel's migration repository because already-recorded files are skipped. A failed tenant remains eligible for an operator retry; successful stores are not rolled back when a different store fails.
