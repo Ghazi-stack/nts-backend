@@ -434,6 +434,28 @@ class CouponDiscountCalculatorTest extends TestCase
         $this->assertNull($calc->missingDestinationMessage($this->coupon(['limitByShipping' => false, 'allowedShippingMethodIds' => [13]]), []));
     }
 
+    public function test_free_or_discounted_shipping_needs_shipping_estimated_first(): void
+    {
+        $calc = $this->calculator();
+        $bigCommerce = "Please click 'Estimate Shipping & Tax' before applying a coupon code with free/discounted shipping.";
+
+        foreach (['free_shipping', 'shipping_discount'] as $type) {
+            $coupon = $this->coupon(['discountType' => $type]);
+            $this->assertSame($bigCommerce, $calc->missingDestinationMessage($coupon, []), $type);
+            $this->assertSame($bigCommerce, $calc->missingDestinationMessage($coupon, ['countryCode' => 'US', 'state' => 'CA']), $type);
+            $this->assertNull($calc->missingDestinationMessage($coupon, ['shippingMethodId' => 13]), $type);
+        }
+
+        // Product coupons without limits need no shipping.
+        foreach (['per_item_discount', 'percentage_discount', 'per_total_discount'] as $type) {
+            $this->assertNull($calc->missingDestinationMessage($this->coupon(['discountType' => $type]), []), $type);
+        }
+
+        // Location / shipping limits missing their value: the same message.
+        $this->assertSame($bigCommerce, CouponDiscountCalculator::MSG_ADDRESS_REQUIRED);
+        $this->assertSame($bigCommerce, CouponDiscountCalculator::MSG_SHIPPING_REQUIRED);
+    }
+
     public function test_shipping_type_matches_that_kind_of_method_in_every_zone(): void
     {
         $calc = $this->calculator();

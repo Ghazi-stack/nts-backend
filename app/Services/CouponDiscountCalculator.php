@@ -50,8 +50,11 @@ class CouponDiscountCalculator
     public const MSG_LOCATION          = 'This coupon is not available for your shipping address.';
     public const MSG_SHIPPING          = 'This coupon is not available for the selected shipping method.';
     public const MSG_CURRENCY          = 'This coupon can only be used for orders in %s.';
-    public const MSG_ADDRESS_REQUIRED  = 'Please enter your shipping address to use this coupon.';
-    public const MSG_SHIPPING_REQUIRED = 'Please select a shipping method to use this coupon.';
+    // Applying a coupon before shipping is estimated (BigCommerce's message):
+    // the address or the shipping method the coupon needs is missing.
+    public const MSG_ESTIMATE_SHIPPING = "Please click 'Estimate Shipping & Tax' before applying a coupon code with free/discounted shipping.";
+    public const MSG_ADDRESS_REQUIRED  = self::MSG_ESTIMATE_SHIPPING;
+    public const MSG_SHIPPING_REQUIRED = self::MSG_ESTIMATE_SHIPPING;
 
     /**
      * @param array<int, array{product_id: int, quantity: int, price?: float, category_ids?: int[]}> $items
@@ -261,7 +264,10 @@ class CouponDiscountCalculator
      * Call it after calculate() passed: an address that is known and not
      * allowed is calculate()'s MSG_LOCATION. This only reports what is
      * missing: no country, or the state / ZIP an allowed location of that
-     * country requires; no shipping method id for a shipping-method limit.
+     * country requires; no shipping method id for a shipping-method limit;
+     * no shipping method id for a shipping_discount / free_shipping coupon
+     * (its discount is off a shipping cost not estimated yet). All return
+     * MSG_ESTIMATE_SHIPPING, as BigCommerce does.
      *
      * @param array{countryCode?: ?string, state?: ?string, postalCode?: ?string, shippingMethodId?: ?int} $context
      */
@@ -277,6 +283,12 @@ class CouponDiscountCalculator
         $methodIds = $this->jsonList($coupon->allowedShippingMethodIds);
         if ($this->bool($coupon->limitByShipping) && !empty($methodIds) && empty($context['shippingMethodId'])) {
             return self::MSG_SHIPPING_REQUIRED;
+        }
+
+        // Free / discounted shipping needs the shipping estimated first.
+        if (in_array((string) $coupon->discountType, ['shipping_discount', 'free_shipping'], true)
+            && empty($context['shippingMethodId'])) {
+            return self::MSG_ESTIMATE_SHIPPING;
         }
 
         return null;
