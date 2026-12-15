@@ -64,6 +64,51 @@ class FedexConfiguration extends Model
         return $account ? $account->{$column} : $value;
     }
 
+    /**
+     * Settings of a zone that has not saved its own yet: the column defaults
+     * of fedex_configurations, with no delivery service selected.
+     */
+    public const DEFAULT_SETTINGS = [
+        'display_name' => 'FedEx',
+        'dropoff_type' => 'DROPOFF_AT_FEDEX_LOCATION',
+        'packaging_type' => 'YOUR_PACKAGING',
+        'packing_method' => 'ALL_IN_ONE',
+        'rate_type' => 'LIST',
+        'include_package_value' => true,
+        'destination_type' => 'COMMERCIAL',
+        'enabled_services' => '[]',
+    ];
+
+    /**
+     * The default configuration of a FedEx method without a saved one. Never
+     * saved: it has the attributes of a stored row (same order), so it
+     * serializes exactly like one, with id and timestamps null. Credentials
+     * and connection state come from the store's global account (accessors);
+     * $connected applies only to a tenant without fedex_accounts.
+     */
+    public static function defaultsFor(ShippingMethod $method, bool $connected = false): self
+    {
+        $config = new self();
+        $config->setConnection($method->getConnectionName());
+        $config->setRawAttributes([
+            'id' => null,
+            'shipping_method_id' => $method->id,
+            'client_id' => null,
+            'client_secret' => null,
+            'account_number' => null,
+            'api_base_url' => FedexAccount::DEFAULT_API_BASE_URL,
+            'ws_key' => null,
+            'ws_password' => null,
+            'meter_number' => null,
+        ] + self::DEFAULT_SETTINGS + [
+            'is_connected' => $connected,
+            'created_at' => null,
+            'updated_at' => null,
+        ]);
+
+        return $config;
+    }
+
     public function shippingMethod() { return $this->belongsTo(ShippingMethod::class); }
     public function quoteLogs() { return $this->hasMany(FedexQuoteLog::class, 'fedex_configuration_id'); }
 

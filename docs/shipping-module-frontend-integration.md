@@ -346,7 +346,7 @@ Every zone has these methods, BigCommerce-style. Static methods:
 | `flat_rate_weight` | Ship by weight or order total | `chargeShippingBy: by_weight`, no ranges: not offered until ranges, a default shipping cost (or a weight rate) are set. |
 | `pickup_in_store` | Pickup in store | No shipping charge. |
 
-Real-time carrier: one `fedex_realtime` method, **FedEx**, with `fedexConfiguration: null` (not connected). It returns rates only after it is connected through the FedEx configuration endpoints (section 2.12) and enabled. No credentials are ever created by default.
+Real-time carrier: one `fedex_realtime` method, **FedEx**, with `fedexConfiguration: null` (no saved settings). It returns rates only after the store's account is connected through the FedEx configuration endpoints (section 2.12) and enabled. No credentials are ever created by default.
 
 - All defaults are created **disabled** (`isActive: false`), so a new zone offers no shipping until the merchant enables a method, as before.
 - They are created with the zone, in the same transaction (`add-zone`'s `data.shippingMethods` lists them).
@@ -420,8 +420,74 @@ Base: `/api/dashboard/fedex-config`. Endpoints: `get-config/{methodId}`, `save-c
 
 `get-config` returns `data` (configuration with camelCase keys), `allServices`, `pickupTypes` and
 `enabledServices`. These three are maps keyed by FedEx code (`FEDEX_GROUND`, `USE_SCHEDULED_PICKUP`). The codes are not converted.
-For a method with no configuration yet, `data` is `null` and the response adds `connectedAccountAvailable` (boolean, new):
-`true` when another zone of the store already has a connected FedEx account.
+
+**`methodId` is the zone's FedEx shipping method ID, never the zone ID.** Get it from the selected zone's methods:
+
+```js
+const { data: methods } = await api.get(`/api/dashboard/shipping-methods/get-methods/${zoneId}`);
+const fedexMethod = methods.find((method) => method.methodType === 'fedex_realtime');
+if (fedexMethod) {
+  const config = await api.get(`/api/dashboard/fedex-config/get-config/${fedexMethod.id}`);
+}
+```
+
+(`api` stands for your HTTP client, returning the JSON body.) A zone has no FedEx method after the merchant deletes it,
+until the zone is next listed or opened.
+
+Errors of `get-config` and `save-config`:
+
+| Status | When | Body |
+|---|---|---|
+| `422` | The ID is a method of this store that is not `fedex_realtime` (for example, a zone ID was sent) | `{ "success": false, "message": "This shipping method is not a FedEx method. ...", "errors": { "methodId": ["..."] } }` |
+| `404` | Unknown ID, or a method of another store | `{ "success": false, "message": "Shipping method not found." }` |
+
+**No saved configuration yet.** For a new zone, or an older one never configured, `get-config` returns the default
+settings in the same `data` shape, so the form can always be shown. Nothing is stored until `save-config`, and FedEx is
+not enabled. `data` was `null` here before. Differences from a saved configuration:
+
+- `data.id`, `data.createdAt` and `data.updatedAt` are `null`. Use `data.id === null` to detect an unsaved configuration.
+- Two more top-level keys, as before: `message` (`"No FedEx configuration found."`, informational) and
+  `connectedAccountAvailable` (boolean, the same as `data.isConnected`: the store's FedEx account is connected).
+
+```json
+{
+  "success": true,
+  "data": {
+    "id": null, "shippingMethodId": 35,
+    "clientId": "your-client-id", "clientSecret": null, "accountNumber": "123456789",
+    "apiBaseUrl": "https://apis-sandbox.fedex.com", "wsKey": null, "meterNumber": null,
+    "displayName": "FedEx", "dropoffType": "DROPOFF_AT_FEDEX_LOCATION", "packagingType": "YOUR_PACKAGING",
+    "packingMethod": "ALL_IN_ONE", "rateType": "LIST", "includePackageValue": true, "destinationType": "COMMERCIAL",
+    "enabledServices": [], "isConnected": true, "createdAt": null, "updatedAt": null,
+    "handlingFeeAmount": null, "handlingFeeAmountType": null
+  },
+  "allServices": { "FEDEX_GROUND": "FedEx Ground", "...": "..." },
+  "pickupTypes": { "USE_SCHEDULED_PICKUP": "Use Scheduled Pickup", "...": "..." },
+  "enabledServices": [],
+  "message": "No FedEx configuration found.",
+  "connectedAccountAvailable": true
+}
+```
+
+**Connected is not enabled.** `data.isConnected` is the store's one FedEx account, the same for every zone. Read it for the
+connection status of any zone, saved or not. The zone's own on/off state is the FedEx method's `isActive` from
+`get-methods`. A zone offers FedEx rates only when the account is connected, the zone and its FedEx method are enabled,
+and its configuration is saved with at least one delivery service available for the destination.
+
+**Shared and zone values in `data`.** Show the shared ones as connected / read-only in every zone, and leave them out of a
+settings save:
+
+| Source | Keys |
+|---|---|
+| The store's FedEx account, the same in every zone | `clientId`, `clientSecret` (always `null`), `accountNumber`, `apiBaseUrl`, `wsKey`, `meterNumber`, `isConnected` |
+| This zone only | `displayName`, `dropoffType`, `packagingType`, `packingMethod`, `rateType`, `includePackageValue`, `destinationType`, `enabledServices`, `handlingFeeAmount`, `handlingFeeAmountType` |
+
+Sending the shared values back unchanged is harmless. Changed credentials change the one account for **every** zone, after
+FedEx verifies them. `enabledServices` is `null` for a zone saved without services (for example, one used only to enter the
+credentials): treat it as an empty list. `apiBaseUrl` alone never connects an account that has no credentials.
+
+`fedexConfiguration: null` in `get-zones` and `get-methods` means only that the zone has no saved settings. It does **not**
+mean that FedEx is disconnected.
 
 **One FedEx account per store (new).** A store has one FedEx account, shared by all its zones. Each zone keeps its own
 settings: `displayName`, `dropoffType`, `packagingType`, `packingMethod`, `rateType`, `includePackageValue`,
@@ -449,7 +515,7 @@ own `isActive` (`shipping-methods/toggle-method/{id}`).
 `isConnected` to `false` and **clears every stored credential** (client ID, secret, account number, API URL; the account
 record is kept, `hasCredentials: false`). Zone settings are kept. To connect again the merchant enters the credentials
 again. Checkout returns no FedEx rates while disconnected. A repeated disconnect
-keeps the recorded zones. A successful reconnect (FedEx verified the credentials) enables FedEx again in exactly the recorded zones;
+keeps the recorded zones and adds any zone enabled since. A successful reconnect (FedEx verified the credentials) enables FedEx again in exactly the recorded zones;
 a failed reconnect changes nothing. Rules:
 
 - A zone whose FedEx you enable or disable while disconnected keeps your choice on reconnect.
