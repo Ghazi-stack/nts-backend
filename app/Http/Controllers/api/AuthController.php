@@ -907,6 +907,11 @@ class AuthController extends Controller
                     'password'     => bcrypt($request->password),
                     'userRole'     => 1,
                     'phone_number' => $request->phoneNumber,
+                    // A new owner has email OTP two-factor on by default.
+                    // Confirming an authenticator app (POST /api/2fa/confirm/authenticator)
+                    // replaces it, since only one 2FA type is active at a time.
+                    'two_factor_enabled' => true,
+                    'two_factor_type'    => 'email',
                 ]);
             }
 

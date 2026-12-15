@@ -103,9 +103,13 @@ class TwoFactorController extends Controller
             ], 422);
         }
 
+        // The authenticator replaces email OTP: only one type is active,
+        // so any email code still pending is cleared.
         $user->update([
-            'two_factor_enabled' => true,
-            'two_factor_type'    => 'authenticator',
+            'two_factor_enabled'        => true,
+            'two_factor_type'           => 'authenticator',
+            'two_factor_otp'            => null,
+            'two_factor_otp_expires_at' => null,
         ]);
 
         return response()->json([

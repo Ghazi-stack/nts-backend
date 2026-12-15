@@ -207,14 +207,48 @@ class CouponCodeController extends Controller
     }
 
     /**
-     * The store's shipping methods (all zones) for the coupon
-     * "Limit by shipping" list. `id` is what the coupon saves in
-     * allowedShippingMethodIds and what checkout sends as method_id.
+     * The coupon "Limit by shipping" list: shipping types, the same for every
+     * country / zone (BigCommerce style). `id` is the type key the coupon
+     * saves in allowedShippingMethodIds; the coupon then applies to that kind
+     * of method in any zone. `isActive`: at least one enabled method of the
+     * type exists; `methodIds`: those methods. activeOnly=1 lists only active
+     * types. perMethod=1 returns the previous per-zone method list.
      */
     public function shippingMethods(Request $request)
     {
         try {
             $storeId = $this->getStoreId();
+
+            if (!$request->boolean('perMethod')) {
+                $byType = [];
+                foreach (\App\Models\ShippingMethod::query()
+                    ->where('store_id', $storeId)
+                    ->get(['id', 'method_type', 'flat_rate_type', 'charge_shipping_by', 'is_active']) as $method) {
+                    $key = \App\Support\CouponShippingTypes::keyFor($method);
+                    if ($key === null) {
+                        continue;
+                    }
+                    $byType[$key]['methodIds'][] = (int) $method->id;
+                    $byType[$key]['isActive'] = ($byType[$key]['isActive'] ?? false) || (bool) $method->is_active;
+                }
+
+                $types = collect(\App\Support\CouponShippingTypes::TYPES)
+                    ->map(fn ($name, $key) => [
+                        'id'         => $key,
+                        'name'       => $name,
+                        'methodType' => \App\Support\CouponShippingTypes::METHOD_TYPES[$key],
+                        'isActive'   => (bool) ($byType[$key]['isActive'] ?? false),
+                        'methodIds'  => $byType[$key]['methodIds'] ?? [],
+                    ])
+                    ->when($request->boolean('activeOnly'), fn ($c) => $c->filter(fn ($t) => $t['isActive']))
+                    ->values();
+
+                return response()->json([
+                    'status'  => true,
+                    'message' => 'Shipping methods fetched successfully',
+                    'data'    => $types,
+                ]);
+            }
 
             $methods = \App\Models\ShippingMethod::query()
                 ->where('store_id', $storeId)
@@ -280,9 +314,20 @@ class CouponCodeController extends Controller
             'allowedLocations.*.zipCodes' => ['nullable', 'array'],
             'allowedLocations.*.zipCodes.*' => ['string', 'max:20', 'regex:/^[A-Za-z0-9 \-\*\?]+$/'],
             'allowedShippingMethodIds'   => [...$sometimes, 'nullable', 'array'],
+            // A shipping type key from GET coupons/shipping-methods (fedex,
+            // flat_rate_per_order, ...), or a shipping method id of this
+            // store (coupons saved before types).
             'allowedShippingMethodIds.*' => [
-                'integer',
-                Rule::exists('shipping_methods', 'id')->where(fn($q) => $q->where('store_id', $storeId)),
+                function ($attribute, $value, $fail) use ($storeId) {
+                    if (\App\Support\CouponShippingTypes::isKey($value)) {
+                        return;
+                    }
+                    $isId = is_int($value) || (is_string($value) && ctype_digit($value));
+                    if ($isId && \App\Models\ShippingMethod::where('store_id', $storeId)->whereKey((int) $value)->exists()) {
+                        return;
+                    }
+                    $fail('Please select a valid shipping method.');
+                },
             ],
         ];
     }
@@ -341,7 +386,9 @@ class CouponCodeController extends Controller
                     ->all();
                 $value = $value ?: null;
             } elseif ($field === 'allowedShippingMethodIds') {
-                $value = $this->normalizeIds($value) ?: null;
+                // Type keys first (as listed), then legacy method ids.
+                $split = \App\Support\CouponShippingTypes::split((array) $value);
+                $value = array_merge($split['types'], $split['ids']) ?: null;
             } else {
                 $value = $value === null || $value === '' ? null : (int) $value;
             }
