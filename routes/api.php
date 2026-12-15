@@ -937,10 +937,12 @@ Route::prefix('dashboard')->middleware([
             Route::post('/duplicate-method/{id}', 'duplicate');
         });
 
-        // Store-wide shipping settings (Out of Delivery Zone message)
+        // Store-wide shipping settings (Out of Delivery Zone message, country list strategy)
         Route::prefix('shipping-settings')->middleware('staff.settings.log:Shipping settings')->controller(\App\Http\Controllers\api\FedEx\ShippingSettingsController::class)->group(function () {
             Route::get('/get-out-of-delivery-zone-message', 'showOutOfDeliveryZoneMessage');
             Route::put('/update-out-of-delivery-zone-message', 'updateOutOfDeliveryZoneMessage');
+            Route::get('/get-country-list-strategy', 'showCountryListStrategy');
+            Route::post('/update-country-list-strategy', 'updateCountryListStrategy');
         });
 
         // FedEx Configuration
@@ -1115,6 +1117,12 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         \App\Http\Controllers\api\Web\StorefrontPaymentMethodController::class,
         'index',
     ]);
+
+    // Country and state/province dropdowns of the shipping address
+    Route::prefix('shipping')->controller(\App\Http\Controllers\api\Web\StorefrontShippingLocationController::class)->group(function () {
+        Route::get('/countries', 'countries');
+        Route::get('/states', 'states');
+    });
 
     Route::middleware('auth:sanctum')->get('/customer-profile', [AuthController::class, 'getCustomerProfile']);
     Route::post('/customer/check-token', [AuthController::class, 'checkCustomerToken']);

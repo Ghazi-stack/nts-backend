@@ -363,10 +363,11 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
         $accountBefore = $this->rows("SELECT * FROM `{$db}`.`fedex_accounts`");
 
         // Default message for this store only, from provisioning.
-        $messages = $this->rows("SELECT store_id, out_of_delivery_zone_message FROM `{$db}`.`shipping_settings`");
+        $messages = $this->rows("SELECT store_id, out_of_delivery_zone_message, country_list_strategy FROM `{$db}`.`shipping_settings`");
         $this->assertCount(1, $messages);
         $this->assertSame($storeId, (int) $messages[0]->store_id);
         $this->assertSame(\App\Models\ShippingSetting::DEFAULT_OUT_OF_DELIVERY_ZONE_MESSAGE, $messages[0]->out_of_delivery_zone_message);
+        $this->assertSame('DISPLAY_ALL_COUNTRIES', $messages[0]->country_list_strategy);
 
         // A zone holding its own credentials from before the global account, enabled.
         $methodId = (int) $tenant->table('shipping_methods')->where('method_type', 'fedex_realtime')->value('id');
@@ -378,11 +379,11 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
             'created_at' => now(), 'updated_at' => now(),
         ]);
         $tenant->table('shipping_methods')->where('id', $methodId)->update(['is_active' => 1]);
-        $tenant->table('shipping_settings')->where('store_id', $storeId)->update(['out_of_delivery_zone_message' => 'Custom message.']);
+        $tenant->table('shipping_settings')->where('store_id', $storeId)->update(['out_of_delivery_zone_message' => 'Custom message.', 'country_list_strategy' => 'DISPLAY_ONLY_SHIPPABLE_COUNTRIES']);
 
         // Run both migrations again (twice), as a deployment would on an existing tenant.
         foreach ([1, 2] as $run) {
-            foreach (['2026_12_12_000002_create_fedex_accounts_table', '2026_12_12_000003_create_shipping_settings_table'] as $name) {
+            foreach (['2026_12_12_000002_create_fedex_accounts_table', '2026_12_12_000003_create_shipping_settings_table', '2026_12_15_000001_add_country_list_strategy_to_shipping_settings_table'] as $name) {
                 (require database_path("migrations/tenant/{$name}.php"))->up();
             }
         }
@@ -400,6 +401,7 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
         // Not connected: the zone reports it and is not quoted.
         $this->assertFalse((bool) \App\Models\FedexConfiguration::where('shipping_method_id', $methodId)->first()->is_connected);
         $this->assertSame('Custom message.', $tenant->table('shipping_settings')->where('store_id', $storeId)->value('out_of_delivery_zone_message'));
+        $this->assertSame('DISPLAY_ONLY_SHIPPABLE_COUNTRIES', $tenant->table('shipping_settings')->where('store_id', $storeId)->value('country_list_strategy'));
         $this->assertSame(1, $this->scalar("SELECT COUNT(*) FROM `{$db}`.`shipping_settings`"));
         $this->assertSame(['accountsCreated' => 0, 'zoneCredentialsCleared' => 0], app(\App\Services\FedEx\FedexAccountMigrator::class)->migrate());
 

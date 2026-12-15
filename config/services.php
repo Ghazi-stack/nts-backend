@@ -89,6 +89,14 @@ return [
         'fallback_url' => env('DRAFT_QUOTE_FALLBACK_URL'),
     ],
 
+    // Node runs scripts/country-state-data.cjs, which reads the npm package
+    // country-state-city (shipping address countries and states). Set
+    // NODE_BINARY to the full path when node is not on the web server's PATH.
+    'node' => [
+        'binary' => env('NODE_BINARY') ?: 'node',
+        'timeout' => (int) env('NODE_TIMEOUT', 10),
+    ],
+
     // Default FedEx account used only by ShippingSeeder (tenants:seed-shipping)
     // when creating a store's default FedEx method. Leave empty to create the
     // method disabled so each store connects its own account.
