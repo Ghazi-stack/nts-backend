@@ -2,9 +2,11 @@
 
 namespace Tests\Feature;
 
+use App\Models\CentralUser;
 use App\Models\ShippingMethod;
 use App\Models\ShippingSetting;
 use App\Models\ShippingZone;
+use App\Services\StoreUserStatus;
 use App\Services\TenantCredentialResolver;
 use App\Services\TenantDatabaseManager;
 use App\Services\TenantMigrationHistory;
@@ -32,8 +34,8 @@ class ShippingCountryListTest extends TestCase
 
     private const ALL = 'DISPLAY_ALL_COUNTRIES';
     private const SHIPPABLE = 'DISPLAY_ONLY_SHIPPABLE_COUNTRIES';
-    private const GET_URL = '/api/dashboard/shipping-settings/get-country-list-strategy';
-    private const POST_URL = '/api/dashboard/shipping-settings/update-country-list-strategy';
+    private const GET_URL = '/api/dashboard/shipping-settings/country-list';
+    private const POST_URL = '/api/dashboard/shipping-settings/country-list';
 
     private const MIGRATION = '2026_12_15_000001_add_country_list_strategy_to_shipping_settings_table';
 
@@ -385,6 +387,127 @@ class ShippingCountryListTest extends TestCase
         $this->assertSame($existing, $middleware('GET', self::GET_URL));
         $this->assertSame($existing, $middleware('POST', self::POST_URL));
         $this->postJson(self::POST_URL, ['countryListStrategy' => self::ALL], ['X-Store-Hash' => self::STORES[self::STORE_ID]])->assertUnauthorized();
+    }
+
+    public function test_country_list_is_the_only_dashboard_route_of_the_setting(): void
+    {
+        $routes = collect(Route::getRoutes()->getRoutes())
+            ->filter(fn ($route) => in_array($route->getActionMethod(), ['showCountryListStrategy', 'updateCountryListStrategy'], true))
+            ->map(fn ($route) => $route->methods()[0] . ' /' . $route->uri())
+            ->sort()->values()->all();
+        $this->assertSame(['GET ' . self::GET_URL, 'POST ' . self::POST_URL], $routes);
+
+        // The earlier paths are gone, without aliases.
+        $headers = ['X-Store-Hash' => self::STORES[self::STORE_ID]];
+        $this->getJson('/api/dashboard/shipping-settings/get-country-list-strategy', $headers)->assertNotFound();
+        $this->postJson('/api/dashboard/shipping-settings/update-country-list-strategy', ['countryListStrategy' => self::ALL], $headers)->assertNotFound();
+    }
+
+    public function test_dashboard_routes_enforce_the_store_the_token_and_manage_shipping(): void
+    {
+        $tokens = $this->createStaff();
+        $call = function (string $method, ?string $user, ?string $hash = self::STORES[self::STORE_ID]) use ($tokens) {
+            $this->app['auth']->forgetGuards();
+            $this->flushHeaders();
+            DB::setDefaultConnection('central');
+
+            return $this->json($method, self::GET_URL, $method === 'POST' ? ['countryListStrategy' => self::SHIPPABLE] : [], array_filter([
+                'X-Store-Hash' => $hash,
+                'Authorization' => $user === null ? null : 'Bearer ' . ($tokens[$user] ?? $user),
+            ]));
+        };
+
+        try {
+            foreach (['GET', 'POST'] as $method) {
+                $call($method, null)->assertUnauthorized()->assertExactJson(['message' => 'Unauthenticated.']);
+                $call($method, 'not-a-token')->assertUnauthorized();
+                $call($method, 'owner', null)->assertStatus(400)->assertJsonPath('message', 'The store-hash header is required.');
+                $call($method, 'owner', 'abc')->assertStatus(400)->assertJsonPath('message', 'The store-hash format is invalid.');
+                $call($method, 'owner', 'store-cccccccccccc')->assertNotFound()->assertJsonPath('message', 'Store not found.');
+                $call($method, 'noPermission')->assertForbidden()->assertJsonPath('message', 'You do not have permission to access this resource.');
+                // "settings" alone, or manage_shipping of another store, is not enough.
+                $call($method, 'settingsOnly')->assertForbidden()->assertJsonPath('message', 'You do not have permission to access this resource.');
+                $call($method, 'shipping', self::STORES[self::OTHER_STORE_ID])->assertForbidden()->assertJsonPath('message', 'You do not have access to this store.');
+                $call($method, 'inactive')->assertForbidden()->assertJsonPath('message', 'Your account is inactive for this store.');
+                $call($method, 'customer')->assertForbidden()->assertJsonPath('message', 'Unauthorized dashboard access.');
+            }
+            $this->assertSame(0, $this->settings()->count(), 'a rejected request saves nothing');
+
+            foreach (['owner', 'shipping'] as $user) {
+                $call('POST', $user)->assertOk()->assertJsonPath('data.countryListStrategy', self::SHIPPABLE);
+                $call('GET', $user)->assertOk()->assertJsonPath('data.countryListStrategy', self::SHIPPABLE);
+            }
+        } finally {
+            StoreUserStatus::flush();
+        }
+    }
+
+    /** @return array<string, string> user => Bearer token */
+    private function createStaff(): array
+    {
+        $schema = Schema::connection('central');
+        $schema->table('stores', fn (Blueprint $table) => $table->unsignedBigInteger('user_id')->nullable());
+        $schema->create('users', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('email');
+            $table->integer('userRole');
+            $table->string('password');
+            $table->timestamps();
+        });
+        $schema->create('store_user', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('user_id');
+            $table->unsignedBigInteger('store_id');
+            $table->boolean('is_active')->default(true);
+            $table->timestamps();
+        });
+        $schema->create('permissions', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->timestamps();
+        });
+        $schema->create('user_permissions', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('user_id');
+            $table->unsignedBigInteger('permission_id');
+            $table->unsignedBigInteger('store_id');
+            $table->timestamps();
+        });
+        foreach (['central', 'tenant'] as $connection) {
+            Schema::connection($connection)->create('personal_access_tokens', function (Blueprint $table) {
+                $table->id();
+                $table->morphs('tokenable');
+                $table->string('name');
+                $table->string('token', 64)->unique();
+                $table->text('abilities')->nullable();
+                $table->timestamp('last_used_at')->nullable();
+                $table->timestamp('expires_at')->nullable();
+                $table->timestamps();
+            });
+        }
+        StoreUserStatus::flush();
+
+        $central = DB::connection('central');
+        $central->table('permissions')->insert([['id' => 1, 'name' => 'manage_shipping'], ['id' => 2, 'name' => 'settings']]);
+        DB::setDefaultConnection('central');
+
+        $tokens = [];
+        foreach (['owner' => null, 'shipping' => 1, 'inactive' => 1, 'settingsOnly' => 2, 'noPermission' => null, 'customer' => null] as $name => $permission) {
+            $user = new CentralUser();
+            $user->forceFill(['name' => $name, 'email' => "{$name}@example.test", 'userRole' => $name === 'customer' ? 2 : 3, 'password' => 'x'])->save();
+            $tokens[$name] = $user->createToken('test')->plainTextToken;
+            if ($name === 'owner') {
+                $central->table('stores')->where('id', 1)->update(['user_id' => $user->id]);
+                continue;
+            }
+            $central->table('store_user')->insert(['user_id' => $user->id, 'store_id' => 1, 'is_active' => $name !== 'inactive']);
+            if ($permission !== null) {
+                $central->table('user_permissions')->insert(['user_id' => $user->id, 'permission_id' => $permission, 'store_id' => 1]);
+            }
+        }
+
+        return $tokens;
     }
 
     // ------------------------------------------------------ storefront countries

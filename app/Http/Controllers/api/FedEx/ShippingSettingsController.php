@@ -60,7 +60,7 @@ class ShippingSettingsController extends Controller
         ]);
     }
 
-    /** GET /api/dashboard/shipping-settings/get-country-list-strategy */
+    /** GET /api/dashboard/shipping-settings/country-list */
     public function showCountryListStrategy(): JsonResponse
     {
         $storeId = current_store_id();
@@ -74,7 +74,7 @@ class ShippingSettingsController extends Controller
         ]);
     }
 
-    /** POST /api/dashboard/shipping-settings/update-country-list-strategy */
+    /** POST /api/dashboard/shipping-settings/country-list */
     public function updateCountryListStrategy(Request $request): JsonResponse
     {
         $storeId = current_store_id();

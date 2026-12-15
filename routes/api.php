@@ -941,8 +941,8 @@ Route::prefix('dashboard')->middleware([
         Route::prefix('shipping-settings')->middleware('staff.settings.log:Shipping settings')->controller(\App\Http\Controllers\api\FedEx\ShippingSettingsController::class)->group(function () {
             Route::get('/get-out-of-delivery-zone-message', 'showOutOfDeliveryZoneMessage');
             Route::put('/update-out-of-delivery-zone-message', 'updateOutOfDeliveryZoneMessage');
-            Route::get('/get-country-list-strategy', 'showCountryListStrategy');
-            Route::post('/update-country-list-strategy', 'updateCountryListStrategy');
+            Route::get('/country-list', 'showCountryListStrategy');
+            Route::post('/country-list', 'updateCountryListStrategy');
         });
 
         // FedEx Configuration
