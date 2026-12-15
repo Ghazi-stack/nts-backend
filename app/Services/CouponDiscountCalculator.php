@@ -367,8 +367,10 @@ class CouponDiscountCalculator
 
     private function shippingMethodError(CouponCode $coupon, array $context): ?string
     {
-        $methodIds = array_map('intval', $this->jsonList($coupon->allowedShippingMethodIds));
-        if (!$this->bool($coupon->limitByShipping) || empty($methodIds)) {
+        // Shipping types (fedex, flat_rate_per_order, ...: any zone's method
+        // of that kind) and, for coupons saved before types, method ids.
+        $allowed = \App\Support\CouponShippingTypes::split($this->jsonList($coupon->allowedShippingMethodIds));
+        if (!$this->bool($coupon->limitByShipping) || (empty($allowed['types']) && empty($allowed['ids']))) {
             return null;
         }
 
@@ -379,7 +381,27 @@ class CouponDiscountCalculator
             return null;
         }
 
-        return in_array((int) $methodId, $methodIds, true) ? null : self::MSG_SHIPPING;
+        if (in_array((int) $methodId, $allowed['ids'], true)) {
+            return null;
+        }
+
+        if (!empty($allowed['types']) && in_array($this->shippingTypeOf((int) $methodId), $allowed['types'], true)) {
+            return null;
+        }
+
+        return self::MSG_SHIPPING;
+    }
+
+    /** Coupon shipping type key of a shipping method id (null when unknown). */
+    protected function shippingTypeOf(int $methodId): ?string
+    {
+        try {
+            return \App\Support\CouponShippingTypes::keyForId($methodId);
+        } catch (\Throwable $e) {
+            report($e);
+
+            return null;
+        }
     }
 
     // ------------------------------------------------------------ items
