@@ -271,7 +271,7 @@ class ShippingPackageBuilder
         $unit = app(\App\Services\StoreLocalization::class)->settings($storeId)['physical_dimensions']['weight_unit'] ?? null;
 
         return MeasurementUnits::weightLabel($unit)
-            ?? MeasurementUnits::weightLabel(LocalizationSetting::defaultSettings()['physical_dimensions']['weight_unit']);
+            ?? MeasurementUnits::weightLabel(LocalizationSetting::fallbackSettings()['physical_dimensions']['weight_unit']);
     }
 
     /**

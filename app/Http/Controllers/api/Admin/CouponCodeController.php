@@ -93,7 +93,7 @@ class CouponCodeController extends Controller
                         }
                     },
                 ],
-                'minimumPurchase'       => 'nullable|numeric|min:0',
+                'minimumPurchase'       => 'required|numeric|min:0',
                 'expiration'            => 'nullable|date',
 
                 'enabled'               => 'nullable|boolean',
@@ -110,6 +110,9 @@ class CouponCodeController extends Controller
             ] + $this->advancedSettingsRules($storeId), [
                 'couponCode.unique' => 'This coupon code already exists.',
                 'couponName.unique' => 'This coupon name already exists.',
+                'minimumPurchase.required' => 'Minimum purchase is required. Enter 0 for no minimum.',
+                'minimumPurchase.numeric'  => 'Minimum purchase must be a number.',
+                'minimumPurchase.min'      => 'Minimum purchase cannot be negative.',
                 'allowedLocations.*.states.*.regex'   => 'Use state codes such as CA or ON, not full state names.',
                 'allowedLocations.*.zipCodes.*.regex' => 'ZIP/postal codes may only contain letters, numbers, spaces, -, * and ?.',
             ]);
@@ -204,14 +207,48 @@ class CouponCodeController extends Controller
     }
 
     /**
-     * The store's shipping methods (all zones) for the coupon
-     * "Limit by shipping" list. `id` is what the coupon saves in
-     * allowedShippingMethodIds and what checkout sends as method_id.
+     * The coupon "Limit by shipping" list: shipping types, the same for every
+     * country / zone (BigCommerce style). `id` is the type key the coupon
+     * saves in allowedShippingMethodIds; the coupon then applies to that kind
+     * of method in any zone. `isActive`: at least one enabled method of the
+     * type exists; `methodIds`: those methods. activeOnly=1 lists only active
+     * types. perMethod=1 returns the previous per-zone method list.
      */
     public function shippingMethods(Request $request)
     {
         try {
             $storeId = $this->getStoreId();
+
+            if (!$request->boolean('perMethod')) {
+                $byType = [];
+                foreach (\App\Models\ShippingMethod::query()
+                    ->where('store_id', $storeId)
+                    ->get(['id', 'method_type', 'flat_rate_type', 'charge_shipping_by', 'is_active']) as $method) {
+                    $key = \App\Support\CouponShippingTypes::keyFor($method);
+                    if ($key === null) {
+                        continue;
+                    }
+                    $byType[$key]['methodIds'][] = (int) $method->id;
+                    $byType[$key]['isActive'] = ($byType[$key]['isActive'] ?? false) || (bool) $method->is_active;
+                }
+
+                $types = collect(\App\Support\CouponShippingTypes::TYPES)
+                    ->map(fn ($name, $key) => [
+                        'id'         => $key,
+                        'name'       => $name,
+                        'methodType' => \App\Support\CouponShippingTypes::METHOD_TYPES[$key],
+                        'isActive'   => (bool) ($byType[$key]['isActive'] ?? false),
+                        'methodIds'  => $byType[$key]['methodIds'] ?? [],
+                    ])
+                    ->when($request->boolean('activeOnly'), fn ($c) => $c->filter(fn ($t) => $t['isActive']))
+                    ->values();
+
+                return response()->json([
+                    'status'  => true,
+                    'message' => 'Shipping methods fetched successfully',
+                    'data'    => $types,
+                ]);
+            }
 
             $methods = \App\Models\ShippingMethod::query()
                 ->where('store_id', $storeId)
@@ -277,9 +314,20 @@ class CouponCodeController extends Controller
             'allowedLocations.*.zipCodes' => ['nullable', 'array'],
             'allowedLocations.*.zipCodes.*' => ['string', 'max:20', 'regex:/^[A-Za-z0-9 \-\*\?]+$/'],
             'allowedShippingMethodIds'   => [...$sometimes, 'nullable', 'array'],
+            // A shipping type key from GET coupons/shipping-methods (fedex,
+            // flat_rate_per_order, ...), or a shipping method id of this
+            // store (coupons saved before types).
             'allowedShippingMethodIds.*' => [
-                'integer',
-                Rule::exists('shipping_methods', 'id')->where(fn($q) => $q->where('store_id', $storeId)),
+                function ($attribute, $value, $fail) use ($storeId) {
+                    if (\App\Support\CouponShippingTypes::isKey($value)) {
+                        return;
+                    }
+                    $isId = is_int($value) || (is_string($value) && ctype_digit($value));
+                    if ($isId && \App\Models\ShippingMethod::where('store_id', $storeId)->whereKey((int) $value)->exists()) {
+                        return;
+                    }
+                    $fail('Please select a valid shipping method.');
+                },
             ],
         ];
     }
@@ -338,7 +386,9 @@ class CouponCodeController extends Controller
                     ->all();
                 $value = $value ?: null;
             } elseif ($field === 'allowedShippingMethodIds') {
-                $value = $this->normalizeIds($value) ?: null;
+                // Type keys first (as listed), then legacy method ids.
+                $split = \App\Support\CouponShippingTypes::split((array) $value);
+                $value = array_merge($split['types'], $split['ids']) ?: null;
             } else {
                 $value = $value === null || $value === '' ? null : (int) $value;
             }
@@ -404,10 +454,113 @@ class CouponCodeController extends Controller
      * limits, location and shipping method (when the request sends them).
      * The discount itself is calculated at checkout (orders/order-calculate).
      */
-    private function checkCouponRules(CouponCode $coupon, $storeId, array $productIds, Request $request, array $context): array
+    /**
+     * Shipping destinations a coupon is checked against when the shopper
+     * applies it (location and shipping-method limits), so those errors come
+     * from apply-couponcode instead of first from order-calculate. The first
+     * source that names an address or a method is used:
+     *  1. countryCode / state / postalCode / shippingMethodId (existing keys);
+     *  2. order-calculate's keys: destination {country_code, state,
+     *     postal_code} (camelCase accepted) and method_id / methodId;
+     *  3. destinations[] (multi-address): each row's destination (or its
+     *     country / state / zip) and methodId / method_id, each checked;
+     *  4. the shipping chosen for this cart (cart_shipping_rates).
+     * One empty entry when none is known: the limits are then checked by
+     * order-calculate / place-order, as before.
+     *
+     * @return array<int, array{countryCode: ?string, state: ?string, postalCode: ?string, shippingMethodId: ?int}>
+     */
+    private function couponDestinations(Request $request, $storeId, $user, ?string $sessionId, ?string $draftToken): array
+    {
+        $entry = fn ($country, $state, $postal, $method) => [
+            'countryCode'      => \App\Services\CouponDiscountCalculator::countryCode($country),
+            'state'            => ($state !== null && $state !== '') ? (string) $state : null,
+            'postalCode'       => ($postal !== null && $postal !== '') ? (string) $postal : null,
+            'shippingMethodId' => is_numeric($method) && (int) $method > 0 ? (int) $method : null,
+        ];
+        $known = fn (array $e) => $e['countryCode'] !== null || $e['shippingMethodId'] !== null;
+
+        // 1. Existing keys.
+        $existing = $entry($request->input('countryCode'), $request->input('state'), $request->input('postalCode'), $request->input('shippingMethodId'));
+        if ($known($existing)) {
+            return [$existing];
+        }
+
+        // 2. order-calculate's single destination.
+        $to = $request->input('destination');
+        $to = is_array($to) ? $to : [];
+        $single = $entry(
+            $to['country_code'] ?? $to['countryCode'] ?? null,
+            $to['state'] ?? null,
+            $to['postal_code'] ?? $to['postalCode'] ?? $to['zip'] ?? null,
+            $request->input('method_id', $request->input('methodId'))
+        );
+        if ($known($single)) {
+            return [$single];
+        }
+
+        // 3. Multi-address destinations.
+        $rows = [];
+        foreach ((array) $request->input('destinations', []) as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $rowTo = is_array($row['destination'] ?? null) ? $row['destination'] : [];
+            $e = $entry(
+                $rowTo['country_code'] ?? $rowTo['countryCode'] ?? $row['countryCode'] ?? $row['country'] ?? null,
+                ($rowTo['state'] ?? null) ?: ($row['state'] ?? null),
+                ($rowTo['postal_code'] ?? $rowTo['postalCode'] ?? null) ?: ($row['zip'] ?? $row['postalCode'] ?? null),
+                $row['methodId'] ?? $row['method_id'] ?? $row['shippingMethodId'] ?? null
+            );
+            if ($known($e)) {
+                $rows[] = $e;
+            }
+        }
+        if ($rows) {
+            return $rows;
+        }
+
+        // 4. The shipping chosen for this cart.
+        try {
+            $saved = \App\Models\CartShippingRate::query()
+                ->where('store_id', $storeId)
+                ->when($user, fn ($q) => $q->where('user_id', $user->id))
+                ->when(!$user, fn ($q) => $q->whereNull('user_id')
+                    ->whereIn('session_id', GuestSession::spellings($sessionId, [$request->header('X-Session-ID')])))
+                ->when(
+                    !empty($draftToken),
+                    fn ($q) => $q->where('quote_token', $draftToken),
+                    fn ($q) => $q->where(fn ($w) => $w->whereNull('quote_token')->orWhere('quote_token', ''))
+                )
+                ->latest('id')
+                ->first();
+        } catch (\Throwable $e) {
+            report($e);
+            $saved = null;
+        }
+        if ($saved && ($user || $sessionId)) {
+            $fromCart = $entry($saved->country, $saved->state, $saved->zip, $saved->shipping_method_id);
+            if ($known($fromCart)) {
+                return [$fromCart];
+            }
+        }
+
+        return [$entry(null, null, null, null)];
+    }
+
+    /**
+     * @param  array|null  $destination  countryCode / state / postalCode /
+     *   shippingMethodId to check (couponDestinations); null reads the
+     *   request's countryCode / state / postalCode / shippingMethodId, as before.
+     */
+    private function checkCouponRules(CouponCode $coupon, $storeId, array $productIds, Request $request, array $context, ?array $destination = null): array
     {
         $quantities = [];
-        foreach ((array) $request->input('cart', []) as $line) {
+        // `cart`; for the storefront apply / check (it passes $destination)
+        // also order-calculate's `products` (same line shape). The dashboard
+        // draft caller reads `cart` only, as before.
+        $lines = $request->input('cart') ?: ($destination !== null ? $request->input('products', []) : []);
+        foreach ((array) $lines as $line) {
             $productId = (int) ($line['productId'] ?? $line['product_id'] ?? 0);
             if ($productId > 0) {
                 $quantities[$productId] = ($quantities[$productId] ?? 0) + max(1, (int) ($line['quantity'] ?? 1));
@@ -421,7 +574,7 @@ class CouponCodeController extends Controller
         // Optional shopper currency (charge currency): prices and shipping are
         // converted into it, so the discount is in that currency and a coupon
         // of another currency is rejected. Without it: default currency, as before.
-        $chargeCurrency = $this->couponChargeCurrency($storeId, $request);
+        $chargeCurrency = $this->couponChargeCurrency($storeId, $request, $destination !== null);
         $converter = app(\App\Services\CurrencyConverter::class);
         $toCharge = function (float $amount) use ($chargeCurrency, $converter): float {
             if (!$chargeCurrency) {
@@ -449,10 +602,10 @@ class CouponCodeController extends Controller
             'decimals'         => $chargeCurrency ? $converter->decimals($chargeCurrency) : null,
             // Optional (default currency): lets the response show a shipping / free shipping discount.
             'shippingCost'     => $toCharge($shippingCost),
-            'countryCode'      => $request->input('countryCode'),
-            'state'            => $request->input('state'),
-            'postalCode'       => $request->input('postalCode'),
-            'shippingMethodId' => $request->input('shippingMethodId'),
+            'countryCode'      => $destination !== null ? $destination['countryCode'] : $request->input('countryCode'),
+            'state'            => $destination !== null ? $destination['state'] : $request->input('state'),
+            'postalCode'       => $destination !== null ? $destination['postalCode'] : $request->input('postalCode'),
+            'shippingMethodId' => $destination !== null ? $destination['shippingMethodId'] : $request->input('shippingMethodId'),
         ]);
     }
 
@@ -462,9 +615,13 @@ class CouponCodeController extends Controller
      * charged in the store default currency. Null when not sent, unknown or
      * without a valid rate (the calculator then uses the store default currency).
      */
-    private function couponChargeCurrency($storeId, Request $request): ?\App\Models\Currency
+    private function couponChargeCurrency($storeId, Request $request, bool $acceptSelectedCurrency = false): ?\App\Models\Currency
     {
         $currencyId   = $request->input('currencyId');
+        // Storefront apply / check: also order-calculate's selectedCurrency.id.
+        if (empty($currencyId) && $acceptSelectedCurrency && is_array($request->input('selectedCurrency'))) {
+            $currencyId = $request->input('selectedCurrency.id');
+        }
         $currencyCode = strtoupper(trim((string) $request->input('currencyCode', '')));
         if (empty($currencyId) && $currencyCode === '') {
             return null;
@@ -982,10 +1139,18 @@ class CouponCodeController extends Controller
             */
             $query = CouponCode::where('store_id', $storeId);
 
+            // order-calculate's payload names the coupon as coupon.couponCode / coupon.id.
+            $nested = $request->input('coupon');
+            $nested = is_array($nested) ? $nested : [];
+
             if ($request->filled('couponCode')) {
                 $query->where('couponCode', $request->couponCode);
             } elseif ($id) {
                 $query->where('id', $id);
+            } elseif (!empty($nested['couponCode']) && is_string($nested['couponCode'])) {
+                $query->where('couponCode', $nested['couponCode']);
+            } elseif (!empty($nested['id']) && is_numeric($nested['id'])) {
+                $query->where('id', (int) $nested['id']);
             } else {
                 return response()->json([
                     'status'  => false,
@@ -1076,8 +1241,11 @@ class CouponCodeController extends Controller
                 )
             );
 
-            if (empty($productIds) && $request->filled('cart')) {
-                foreach ((array) $request->input('cart') as $item) {
+            // `cart`, else order-calculate's `products` (same line shape),
+            // so the storefront can send the order-calculate payload as is.
+            $cartLines = $request->input('cart') ?: $request->input('products');
+            if (empty($productIds) && !empty($cartLines) && is_array($cartLines)) {
+                foreach ($cartLines as $item) {
                     if (
                         isset($item['productId']) ||
                         isset($item['product_id'])
@@ -1186,10 +1354,36 @@ class CouponCodeController extends Controller
             | ADVANCED RULES (minimum purchase, usage limits, location, shipping)
             |--------------------------------------------------------------------------
             */
-            $rules = $this->checkCouponRules($coupon, $storeId, $productIds, $request, [
-                'userId' => $userId,
-                'email'  => $user->email ?? null,
-            ]);
+            // Checked against the shopper's shipping address / method (sent
+            // like order-calculate sends them, else the shipping chosen for
+            // the cart), each destination of a multi-address cart included,
+            // so "not available for your shipping address" comes from here.
+            $rules = null;
+            foreach ($this->couponDestinations($request, $storeId, $user, $sessionId, $draftToken) as $destination) {
+                $result = $this->checkCouponRules($coupon, $storeId, $productIds, $request, [
+                    'userId' => $userId,
+                    'email'  => $user->email ?? null,
+                    // As order-calculate reads it: "Exclude cart-level
+                    // discounts" fails here too when a manual discount is sent.
+                    'manualDiscount' => is_numeric($request->input('manualDiscount')) ? max(0.0, (float) $request->input('manualDiscount')) : 0.0,
+                ], $destination);
+                // A coupon limited by location / shipping method needs the
+                // shipping address / method when it is applied: without it
+                // the shopper is asked for it here (the other rules, checked
+                // above, report first).
+                if ($result['valid']) {
+                    $missing = app(\App\Services\CouponDiscountCalculator::class)->missingDestinationMessage($coupon, $destination);
+                    if ($missing !== null) {
+                        $result = ['valid' => false, 'message' => $missing] + $result;
+                    }
+                }
+                // The first destination's discount is shown; any failure wins.
+                $rules ??= $result;
+                if (!$result['valid']) {
+                    $rules = $result;
+                    break;
+                }
+            }
 
             if (!$rules['valid']) {
                 return response()->json([
@@ -1419,7 +1613,11 @@ class CouponCodeController extends Controller
                 $admin = $token?->tokenable;
             }
 
-            if (!$admin || (int) $admin->userRole !== 1) {
+            // Any dashboard user: the store owner, or staff whom the route's
+            // permission middleware let through (add_order / coupon_codes),
+            // whatever their role. Only a customer account (userRole 2) is
+            // refused.
+            if (!$admin || (int) $admin->userRole === 2) {
                 return response()->json([
                     'status'  => false,
                     'message' => 'Unauthorized. Admin token required.',
@@ -1475,9 +1673,12 @@ class CouponCodeController extends Controller
 
             $productIds = $this->normalizeIds($request->input('productIds', $request->input('product_id')));
 
-            if (empty($productIds) && $request->filled('cart')) {
-                foreach ((array) $request->input('cart') as $item) {
-                    if (isset($item['productId']) || isset($item['product_id'])) {
+            // `cart`, else order-calculate's `products` (same line shape), so
+            // the dashboard can send its order-calculate payload as is.
+            $lines = $request->input('cart') ?: $request->input('products');
+            if (empty($productIds) && !empty($lines) && is_array($lines)) {
+                foreach ($lines as $item) {
+                    if (is_array($item) && (isset($item['productId']) || isset($item['product_id']))) {
                         $productIds[] = (int) ($item['productId'] ?? $item['product_id']);
                     }
                 }
@@ -1545,9 +1746,34 @@ class CouponCodeController extends Controller
                 $coupon->applicableProductIds = $matchedProductIds;
             }
 
-            $rules = $this->checkCouponRules($coupon, $storeId, $productIds, $request, [
-                'email' => $email,
-            ]);
+            // As the storefront apply: checked against the order's shipping
+            // address / method (countryCode / state / postalCode /
+            // shippingMethodId, or order-calculate's destination + methodId /
+            // method_id, or every destinations[] row), so the errors
+            // order-calculate would give come from here. A coupon limited by
+            // location / shipping, or a free / discounted shipping coupon,
+            // needs them: without them the BigCommerce "Estimate Shipping &
+            // Tax" message is returned. The dashboard has no cart, so no
+            // saved cart shipping is read (no user / session given).
+            $calculator = app(\App\Services\CouponDiscountCalculator::class);
+            $rules = null;
+            foreach ($this->couponDestinations($request, $storeId, null, null, null) as $destination) {
+                $result = $this->checkCouponRules($coupon, $storeId, $productIds, $request, [
+                    'email'          => $email,
+                    'manualDiscount' => is_numeric($request->input('manualDiscount')) ? max(0.0, (float) $request->input('manualDiscount')) : 0.0,
+                ], $destination);
+                if ($result['valid']) {
+                    $missing = $calculator->missingDestinationMessage($coupon, $destination);
+                    if ($missing !== null) {
+                        $result = ['valid' => false, 'message' => $missing] + $result;
+                    }
+                }
+                $rules ??= $result;
+                if (!$result['valid']) {
+                    $rules = $result;
+                    break;
+                }
+            }
 
             if (!$rules['valid']) {
                 return response()->json([
@@ -2805,7 +3031,9 @@ class CouponCodeController extends Controller
                         }
                     },
                 ],
-                'minimumPurchase'       => 'sometimes|nullable|numeric|min:0',
+                // Required for every coupon type (0 = no minimum); not sent
+                // keeps the stored value, an empty value is refused.
+                'minimumPurchase'       => 'sometimes|required|numeric|min:0',
                 'expiration'            => 'sometimes|nullable|date',
                 'enabled'               => 'sometimes|boolean',
                 'excludeCartDiscounts'  => 'sometimes|boolean',
@@ -2820,6 +3048,9 @@ class CouponCodeController extends Controller
             ] + $this->advancedSettingsRules($storeId, true), [
                 'couponCode.unique' => 'This coupon code already exists.',
                 'couponName.unique' => 'This coupon name already exists.',
+                'minimumPurchase.required' => 'Minimum purchase is required. Enter 0 for no minimum.',
+                'minimumPurchase.numeric'  => 'Minimum purchase must be a number.',
+                'minimumPurchase.min'      => 'Minimum purchase cannot be negative.',
                 'allowedLocations.*.states.*.regex'   => 'Use state codes such as CA or ON, not full state names.',
                 'allowedLocations.*.zipCodes.*.regex' => 'ZIP/postal codes may only contain letters, numbers, spaces, -, * and ?.',
             ]);

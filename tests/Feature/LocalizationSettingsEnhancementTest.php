@@ -10,6 +10,7 @@ use App\Models\StaffLog;
 use App\Models\SystemLog;
 use App\Services\StoreLocalization;
 use App\Support\LocalizationOptions;
+use Carbon\Carbon;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -95,9 +96,10 @@ class LocalizationSettingsEnhancementTest extends TestCase
         return LocalizationSetting::query()->where('store_id', self::STORE_ID)->firstOrFail()->date_timezone;
     }
 
+    /** An existing store's settings (the values existing stores are served), with changes. */
     private function settings(array $dateTimezone = [], array $physical = []): void
     {
-        $defaults = LocalizationSetting::defaultSettings();
+        $defaults = LocalizationSetting::fallbackSettings();
         LocalizationSetting::query()->updateOrCreate(['store_id' => self::STORE_ID], [
             'country' => $defaults['country'],
             'physical_dimensions' => array_merge($defaults['physical_dimensions'], $physical),
@@ -435,5 +437,218 @@ class LocalizationSettingsEnhancementTest extends TestCase
 
         $this->assertSame('1.000,500 tonnes', app(StoreLocalization::class)->formatMeasurement(1000.5, 'weight', self::STORE_ID));
         $this->assertSame('product_width', LocalizationSetting::forStore(self::STORE_ID)['physical_dimensions']['factoring_dimension']);
+    }
+
+    // ---- United States standard defaults ----
+
+    private function standard(string $kind, string $country): \Illuminate\Testing\TestResponse
+    {
+        return $this->getJson(self::URL . "/standard-{$kind}?country={$country}", ['storeId' => self::STORE_ID])->assertOk();
+    }
+
+    public function test_united_states_standard_physical_dimensions_are_ounces_and_inches(): void
+    {
+        $json = $this->standard('physical-dimensions', 'US')->json();
+
+        $this->assertSame(['success' => true, 'message' => 'Standard physical dimensions retrieved successfully.'], array_intersect_key($json, ['success' => 0, 'message' => 0]));
+        $this->assertSame([
+            'weightUnit' => 'oz',
+            'lengthUnit' => 'in',
+            'thousandsToken' => ',',
+            'decimalToken' => '.',
+            'decimalPlaces' => 2,
+            'factoringDimension' => 'product_depth',
+            'weightUnitSelection' => ['label' => 'Ounces', 'value' => 'oz'],
+            'lengthUnitSelection' => ['label' => 'Inches', 'value' => 'in'],
+            'decimalPlacesSelection' => ['label' => '2', 'value' => 2],
+            'factoringDimensionSelection' => ['label' => 'Product depth', 'value' => 'product_depth'],
+        ], $json['data']);
+        // Same keys, types and nesting as any other country.
+        $other = $this->standard('physical-dimensions', 'DE')->json();
+        $this->assertSame(array_keys($other), array_keys($json));
+        $this->assertSame(array_keys($other['data']), array_keys($json['data']));
+    }
+
+    public function test_united_states_standard_date_formats_render_with_ordinal_days(): void
+    {
+        $json = $this->standard('date-timezone', 'US')->json();
+        $data = $json['data'];
+
+        $this->assertSame('America/New_York', $data['timezone']);
+        $this->assertTrue($data['dstEnabled']);
+        $this->assertSame('M jS Y', $data['dateFormat']);
+        $this->assertSame('M jS Y @ g:i A', $data['extendedDateTimeFormat']);
+        $this->assertSame('month_day_ordinal_year', $data['dateFormatId']);
+        $this->assertSame('month_day_ordinal_year_time', $data['extendedDateTimeFormatId']);
+        $this->assertSame(['type' => 'predefined', 'id' => 'month_day_ordinal_year', 'value' => 'M jS Y', 'displayValue' => 'Jul 24th 2020', 'label' => 'Jul 24th 2020'], $data['dateFormatSelection']);
+        $this->assertSame(['type' => 'predefined', 'id' => 'month_day_ordinal_year_time', 'value' => 'M jS Y @ g:i A', 'displayValue' => 'Jul 24th 2020 @ 3:49 AM', 'label' => 'Jul 24th 2020 @ 3:49 AM'], $data['extendedDateTimeFormatSelection']);
+        $this->assertNull($data['customDateFormat']);
+        $this->assertNull($data['customExtendedDateTimeFormat']);
+        $this->assertSame(LocalizationOptions::timezoneLabel('America/New_York'), $data['timezoneLabel']);
+
+        // Same keys, types and nesting as any other country.
+        $other = $this->standard('date-timezone', 'DE')->json();
+        $this->assertSame(array_keys($other), array_keys($json));
+        $this->assertSame(array_keys($other['data']), array_keys($data));
+        foreach (['timezoneSelection', 'dateFormatSelection', 'extendedDateTimeFormatSelection'] as $key) {
+            $this->assertSame(array_keys($other['data'][$key]), array_keys($data[$key]), $key);
+        }
+    }
+
+    public function test_new_store_formats_render_through_the_store_formatter_with_dst(): void
+    {
+        // A newly provisioned store's settings.
+        $defaults = LocalizationSetting::defaultSettings();
+        LocalizationSetting::query()->create(['store_id' => self::STORE_ID] + $defaults);
+        app(StoreLocalization::class)->forget();
+
+        // 07:49 UTC in July = 3:49 AM EDT (DST); in January 08:49 UTC = 3:49 AM EST.
+        $this->assertSame('Jul 24th 2020', \App\Support\StoreFormat::date(Carbon::parse('2020-07-24 07:49:00', 'UTC'), self::STORE_ID));
+        $this->assertSame('Jul 24th 2020 @ 3:49 AM', \App\Support\StoreFormat::dateTime(Carbon::parse('2020-07-24 07:49:00', 'UTC'), self::STORE_ID));
+        $this->assertSame('Jan 1st 2021 @ 3:49 AM', \App\Support\StoreFormat::dateTime(Carbon::parse('2021-01-01 08:49:00', 'UTC'), self::STORE_ID));
+        $this->assertSame('Aug 2nd 2020', \App\Support\StoreFormat::date(Carbon::parse('2020-08-02 12:00:00', 'UTC'), self::STORE_ID));
+    }
+
+    public function test_other_countries_standard_defaults_are_unchanged(): void
+    {
+        $nnbsp = "\u{202F}";
+        $expected = [
+            'DE' => [['kg', 'cm', '.', ',', 2, 'product_depth'], ['Europe/Berlin', true, 'd/m/Y', "d/m/Y \\ \\@\\  H:i"]],
+            'AU' => [['kg', 'cm', ',', '.', 2, 'product_depth'], ['Australia/Sydney', true, 'j/n/y', "j/n/y \\ \\@\\  g:i{$nnbsp}A"]],
+            'CA' => [['kg', 'cm', ',', '.', 2, 'product_depth'], ['America/Toronto', true, 'Y-m-d', "Y-m-d \\ \\@\\  g:i{$nnbsp}A"]],
+            'PK' => [['kg', 'cm', ',', '.', 2, 'product_depth'], ['Asia/Karachi', false, 'd/m/Y', "d/m/Y \\ \\@\\  g:i{$nnbsp}A"]],
+        ];
+        foreach ($expected as $country => [$physicalValues, [$timezone, $dst, $date, $extended]]) {
+            $physical = $this->standard('physical-dimensions', $country)->json('data');
+            $this->assertSame($physicalValues, [$physical['weightUnit'], $physical['lengthUnit'], $physical['thousandsToken'], $physical['decimalToken'], $physical['decimalPlaces'], $physical['factoringDimension']], $country);
+            $this->assertSame(['label' => 'Kilograms (KGS)', 'value' => 'kg'], $physical['weightUnitSelection'], $country);
+            $this->assertSame(['label' => 'Centimeters', 'value' => 'cm'], $physical['lengthUnitSelection'], $country);
+            $dateTimezone = $this->standard('date-timezone', $country)->json('data');
+            $this->assertSame([$timezone, $dst, $date, $extended], [$dateTimezone['timezone'], $dateTimezone['dstEnabled'], $dateTimezone['dateFormat'], $dateTimezone['extendedDateTimeFormat']], $country);
+            $this->assertSame(LocalizationOptions::timezoneSelection($timezone), $dateTimezone['timezoneSelection'], $country);
+        }
+        // Selection metadata of two of them.
+        $de = $this->standard('date-timezone', 'DE')->json('data');
+        $this->assertSame(['type' => 'predefined', 'id' => 'dd_mm_yyyy_slash', 'value' => 'd/m/Y', 'displayValue' => '24/07/2020', 'label' => '24/07/2020'], $de['dateFormatSelection']);
+        $this->assertSame('custom', $de['extendedDateTimeFormatId']);
+        $this->assertSame("d/m/Y \\ \\@\\  H:i", $de['customExtendedDateTimeFormat']);
+        $au = $this->standard('date-timezone', 'AU')->json('data');
+        $this->assertSame(['type' => 'custom', 'id' => 'custom', 'value' => 'j/n/y', 'displayValue' => '24/7/20', 'label' => 'Custom format'], $au['dateFormatSelection']);
+        $this->assertSame('Eastern Australia, Guam, Vladivostok (GMT +10:00)', $au['timezoneLabel']);
+
+        // A country without a preset: still 422 (no US or UK fallback).
+        foreach (['physical-dimensions', 'date-timezone'] as $kind) {
+            $this->getJson(self::URL . "/standard-{$kind}?country=ZZ", ['storeId' => self::STORE_ID])
+                ->assertStatus(422)->assertJsonPath('success', false);
+        }
+    }
+
+    public function test_united_kingdom_standard_defaults(): void
+    {
+        $physical = $this->standard('physical-dimensions', 'GB')->json();
+        $this->assertSame([
+            'weightUnit' => 'kg',
+            'lengthUnit' => 'cm',
+            'thousandsToken' => ',',
+            'decimalToken' => '.',
+            'decimalPlaces' => 2,
+            'factoringDimension' => 'product_depth',
+            'weightUnitSelection' => ['label' => 'Kilograms (KGS)', 'value' => 'kg'],
+            'lengthUnitSelection' => ['label' => 'Centimeters', 'value' => 'cm'],
+            'decimalPlacesSelection' => ['label' => '2', 'value' => 2],
+            'factoringDimensionSelection' => ['label' => 'Product depth', 'value' => 'product_depth'],
+        ], $physical['data']);
+
+        $json = $this->standard('date-timezone', 'GB')->json();
+        $data = $json['data'];
+        // The existing "Western Europe Time, London, Lisbon, Casablanca (GMT)" option.
+        $this->assertContains(['Western Europe Time, London, Lisbon, Casablanca (GMT)', 'Europe/London'], LocalizationOptions::TIMEZONES);
+        $this->assertSame('Europe/London', $data['timezone']);
+        $this->assertSame('Western Europe Time, London, Lisbon, Casablanca (GMT)', $data['timezoneLabel']);
+        $this->assertSame(['label' => 'Western Europe Time, London, Lisbon, Casablanca (GMT)', 'value' => 'Europe/London', 'listed' => true], $data['timezoneSelection']);
+        $this->assertFalse($data['dstEnabled']);
+        $this->assertSame('jS M Y', $data['dateFormat']);
+        $this->assertSame('jS M Y @ g:i A', $data['extendedDateTimeFormat']);
+        $this->assertSame(['type' => 'predefined', 'id' => 'day_ordinal_month_year', 'value' => 'jS M Y', 'displayValue' => '24th Jul 2020', 'label' => '24th Jul 2020'], $data['dateFormatSelection']);
+        $this->assertSame(['type' => 'predefined', 'id' => 'day_ordinal_month_year_time', 'value' => 'jS M Y @ g:i A', 'displayValue' => '24th Jul 2020 @ 3:49 AM', 'label' => '24th Jul 2020 @ 3:49 AM'], $data['extendedDateTimeFormatSelection']);
+        $this->assertSame(['day_ordinal_month_year', null, 'day_ordinal_month_year_time', null], [$data['dateFormatId'], $data['customDateFormat'], $data['extendedDateTimeFormatId'], $data['customExtendedDateTimeFormat']]);
+
+        // Same keys, types and nesting as another country.
+        $other = $this->standard('date-timezone', 'DE')->json();
+        $this->assertSame(array_keys($other), array_keys($json));
+        $this->assertSame(array_keys($other['data']), array_keys($data));
+        foreach (['timezoneSelection', 'dateFormatSelection', 'extendedDateTimeFormatSelection'] as $key) {
+            $this->assertSame(array_keys($other['data'][$key]), array_keys($data[$key]), $key);
+        }
+    }
+
+    public function test_united_kingdom_formats_render_through_the_store_formatter_without_dst(): void
+    {
+        // A store that applied the UK preset: London time without the DST correction.
+        LocalizationSetting::query()->create(['store_id' => self::STORE_ID] + LocalizationSetting::defaultSettings());
+        $this->putJson(self::URL, ['dateTimezone' => ['timezone' => 'Europe/London', 'dstEnabled' => false, 'dateFormatId' => 'day_ordinal_month_year', 'extendedDateTimeFormatId' => 'day_ordinal_month_year_time']], ['storeId' => self::STORE_ID])->assertOk();
+        app(StoreLocalization::class)->forget();
+
+        $this->assertSame('24th Jul 2020', \App\Support\StoreFormat::date(Carbon::parse('2020-07-24 03:49:00', 'UTC'), self::STORE_ID));
+        // July: GMT, no +1 hour summer correction.
+        $this->assertSame('24th Jul 2020 @ 3:49 AM', \App\Support\StoreFormat::dateTime(Carbon::parse('2020-07-24 03:49:00', 'UTC'), self::STORE_ID));
+    }
+
+    public function test_standard_defaults_are_the_same_for_every_store_and_never_change_saved_settings(): void
+    {
+        $schema = Schema::connection('tenant');
+        $schema->create('products', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('store_id');
+            $table->decimal('weight', 10, 2)->nullable();
+            $table->longText('dimensions')->nullable();
+        });
+        $productRow = ['store_id' => self::STORE_ID, 'weight' => 12.5, 'dimensions' => json_encode(['weight' => 12.5, 'depth' => 30, 'width' => 20, 'height' => 10])];
+        $productId = DB::connection('tenant')->table('products')->insertGetId($productRow);
+
+        $row = fn () => (array) DB::connection('tenant')->table('localization_settings')->where('store_id', self::STORE_ID)->first();
+        $responses = [];
+        foreach ([
+            'existing store (previous defaults)' => LocalizationSetting::fallbackSettings(),
+            'new store' => LocalizationSetting::defaultSettings(),
+            'customized store' => ['country' => ['country_code' => 'PK', 'default_country' => 'Pakistan'],
+                'physical_dimensions' => ['weight_unit' => 'g', 'length_unit' => 'cm'] + LocalizationSetting::fallbackSettings()['physical_dimensions'],
+                'date_timezone' => ['timezone' => 'Asia/Karachi', 'date_format' => 'Y-m-d'] + LocalizationSetting::fallbackSettings()['date_timezone']],
+        ] as $label => $settings) {
+            LocalizationSetting::query()->updateOrCreate(['store_id' => self::STORE_ID], $settings);
+            $before = $row();
+            foreach (['US', 'GB'] as $country) {
+                foreach (['physical-dimensions', 'date-timezone'] as $kind) {
+                    $responses[$country][$kind][$label] = $this->standard($kind, $country)->json('data');
+                }
+            }
+            $this->assertSame($before, $row(), "{$label}: reading presets saves nothing");
+        }
+        foreach ($responses as $country => $kinds) {
+            foreach ($kinds as $kind => $byStore) {
+                $this->assertCount(1, array_unique(array_map('serialize', $byStore)), "{$country} {$kind} depends only on the country");
+            }
+        }
+        $this->assertSame('oz', $responses['US']['physical-dimensions']['new store']['weightUnit']);
+        $this->assertSame('kg', $responses['GB']['physical-dimensions']['existing store (previous defaults)']['weightUnit']);
+
+        // Applying the UK preset (the dashboard sends it back with PUT) changes
+        // only the sent sections; the country and the products stay as they are.
+        $this->putJson(self::URL, [
+            'physicalDimensions' => $responses['GB']['physical-dimensions']['new store'],
+            'dateTimezone' => $responses['GB']['date-timezone']['new store'],
+        ], ['storeId' => self::STORE_ID])->assertOk();
+        $saved = LocalizationSetting::query()->where('store_id', self::STORE_ID)->first();
+        $this->assertSame(['country_code' => 'PK', 'default_country' => 'Pakistan'], $saved->country);
+        $this->assertSame(['kg', 'cm', ',', '.', 2, 'product_depth'], [
+            $saved->physical_dimensions['weight_unit'], $saved->physical_dimensions['length_unit'], $saved->physical_dimensions['thousands_token'],
+            $saved->physical_dimensions['decimal_token'], (int) $saved->physical_dimensions['decimal_places'], $saved->physical_dimensions['factoring_dimension'],
+        ]);
+        $this->assertSame(['Europe/London', false, 'jS M Y', 'jS M Y @ g:i A'], [
+            $saved->date_timezone['timezone'], $saved->date_timezone['dst_enabled'], $saved->date_timezone['date_format'], $saved->date_timezone['extended_date_time_format'],
+        ]);
+        $product = (array) DB::connection('tenant')->table('products')->find($productId);
+        $this->assertEquals(12.5, $product['weight']);
+        $this->assertSame($productRow['dimensions'], $product['dimensions'], 'Product values are never converted.');
     }
 }

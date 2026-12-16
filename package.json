@@ -16,6 +16,7 @@
     },
     "dependencies": {
         "country-json": "^2.3.0",
+        "country-state-city": "3.2.1",
         "tz-lookup": "^6.1.25",
         "world-countries": "^5.1.0"
     }

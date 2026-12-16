@@ -45,8 +45,9 @@ class ShippingSeeder extends Seeder
         $result = DB::connection('tenant')->transaction(function () use ($storeId) {
             $zonesCreated = $this->seedZones($storeId);
 
-            // Store-wide shipping settings (Out of Delivery Zone message):
-            // the default row, never replacing a saved message.
+            // Store-wide shipping settings (Out of Delivery Zone message,
+            // country list strategy): the default row, never replacing
+            // saved values.
             \App\Models\ShippingSetting::ensureDefaults($storeId);
 
             // The store's one FedEx account (tenant fedex_accounts): created

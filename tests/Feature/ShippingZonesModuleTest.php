@@ -6,6 +6,8 @@ use App\Models\ShippingMethod;
 use App\Models\ShippingZone;
 use App\Models\FedexConfiguration;
 use App\Services\FedEx\FedExRateService;
+use App\Services\FedEx\ShippingRateService;
+use App\Services\Shipping\ShippingPackageBuilder;
 use App\Services\Shipping\ShippingZoneMatcher;
 use Database\Seeders\ShippingSeeder;
 use Illuminate\Database\Schema\Blueprint;
@@ -465,15 +467,15 @@ class ShippingZonesModuleTest extends TestCase
     public function test_method_states_drive_checkout_quotes(): void
     {
         $zone = $this->newZone('JP');
-        $rates = fn () => collect($this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->json('data.rates.rates') ?? []);
+        $rates = fn () => collect($this->rates(['countryCode' => 'JP', 'state' => '13', 'postalCode' => '100-0001'])->json('data.rates.rates') ?? []);
 
         // Only disabled defaults: shipping is blocked, as for any zone without active methods.
-        $this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->assertStatus(422)->assertJsonPath('errorCode', 'SHIPPING_NOT_AVAILABLE');
+        $this->rates(['countryCode' => 'JP', 'state' => '13', 'postalCode' => '100-0001'])->assertStatus(422)->assertJsonPath('errorCode', 'SHIPPING_NOT_AVAILABLE');
 
         // An enabled flat rate without an amount is not offered (never a silent free rate).
         $flat = $this->methodOf($zone, 'flat_rate');
         $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$flat->id}", [], $this->headers())->assertOk();
-        $this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
+        $this->rates(['countryCode' => 'JP', 'state' => '13', 'postalCode' => '100-0001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
 
         $this->dashboard()->putJson("/api/dashboard/shipping-methods/update-method/{$flat->id}", ['flatRateAmount' => 5], $this->headers())->assertOk();
         $copy = $this->dashboard()->postJson("/api/dashboard/shipping-methods/duplicate-method/{$flat->id}", [], $this->headers())->json('data.id');
@@ -674,7 +676,7 @@ class ShippingZonesModuleTest extends TestCase
         $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk()
             ->assertJsonPath('data.rates.zone.type', 'country')
             ->assertJsonPath('data.rates.rates.0.display_name', 'US Standard');
-        $this->rates(['countryCode' => 'JP', 'postalCode' => '100-0001'])->assertOk()
+        $this->rates(['countryCode' => 'JP', 'state' => '13', 'postalCode' => '100-0001'])->assertOk()
             ->assertJsonPath('data.rates.zone.type', 'rest_of_world')
             ->assertJsonPath('data.rates.rates.0.display_name', 'International');
     }
@@ -706,7 +708,7 @@ class ShippingZonesModuleTest extends TestCase
             'display_name' => 'Free over 100', 'free_shipping_min_order' => 100, 'is_active' => true,
         ]);
 
-        $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'])
+        $this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001'])
             ->assertStatus(422)
             ->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE')
             // Out of delivery zone: the store's message (default when not saved).
@@ -739,6 +741,73 @@ class ShippingZonesModuleTest extends TestCase
             ->assertJsonPath('data.rates.zone.name', 'California')
             ->assertJsonPath('data.rates.rates.0.display_name', 'California Standard')
             ->assertJsonPath('data.package.item_count', 2);
+    }
+
+    /** Dashboard or storefront get-shipping-rates for a 2-unit cart / order line. */
+    private function destinationRates(string $route, array $destination)
+    {
+        $productId = DB::connection('tenant')->table('products')->where('name', 'Mug')->value('id')
+            ?? DB::connection('tenant')->table('products')->insertGetId(['store_id' => self::STORE_ID, 'name' => 'Mug', 'price' => 12, 'weight' => 1.5]);
+        if (!DB::connection('tenant')->table('carts')->where('session_id', 'guest-1')->exists()) {
+            DB::connection('tenant')->table('carts')->insert(['store_id' => self::STORE_ID, 'session_id' => 'guest-1', 'product_id' => $productId, 'quantity' => 2]);
+        }
+
+        return $route === 'dashboard'
+            ? $this->dashboard()->postJson('/api/dashboard/checkout/get-shipping-rates', [
+                'destination' => $destination, 'currency' => 'USD', 'products' => [['product_id' => $productId, 'quantity' => 2]],
+            ], $this->headers())
+            : $this->dashboard()->postJson('/api/web/checkout/get-shipping-rates', [
+                'destination' => $destination, 'currency' => 'USD',
+            ], $this->headers() + ['X-Session-ID' => 'guest-1']);
+    }
+
+    public function test_shipping_rates_are_not_retrieved_without_country_state_and_postal_code(): void
+    {
+        $this->standardZones();
+        $prefix = 'There was a problem retrieving your shipping quote. Please enter a valid ';
+        // No package, zone, rate or carrier work at all.
+        $this->app->instance(ShippingPackageBuilder::class, Mockery::mock(ShippingPackageBuilder::class)->shouldNotReceive('build')->getMock());
+        $this->app->instance(ShippingRateService::class, Mockery::mock(ShippingRateService::class)->shouldNotReceive('getCheckoutShippingRates')->getMock());
+        $this->app->instance(FedExRateService::class, Mockery::mock(FedExRateService::class)->shouldNotReceive('getRates')->getMock());
+
+        foreach (['dashboard', 'storefront'] as $route) {
+            // Country only (blank values count as missing): both fields.
+            foreach ([['countryCode' => 'US'], ['countryCode' => 'US', 'state' => ' ', 'postalCode' => '']] as $destination) {
+                $this->destinationRates($route, $destination)->assertStatus(422)
+                    ->assertJsonPath('status', false)
+                    ->assertJsonPath('errorCode', 'SHIPPING_DESTINATION_INCOMPLETE')
+                    ->assertJsonPath('message', $prefix . 'state/province and postal code.')
+                    ->assertJsonPath('errors', [
+                        'destination.state' => [$prefix . 'state/province.'],
+                        'destination.postal_code' => [$prefix . 'postal code.'],
+                    ]);
+            }
+            // Country + state: the postal code.
+            $this->destinationRates($route, ['countryCode' => 'US', 'state' => 'CA'])->assertStatus(422)
+                ->assertJsonPath('message', $prefix . 'postal code.')
+                ->assertJsonPath('errors', ['destination.postal_code' => [$prefix . 'postal code.']]);
+            // Country + postal code (snake_case keys too): the state/province.
+            $this->destinationRates($route, ['country_code' => 'US', 'postal_code' => '94105'])->assertStatus(422)
+                ->assertJsonPath('message', $prefix . 'state/province.')
+                ->assertJsonPath('errors', ['destination.state' => [$prefix . 'state/province.']]);
+            // No country: the existing validation error.
+            $this->destinationRates($route, ['state' => 'CA', 'postalCode' => '94105'])->assertStatus(422)
+                ->assertJsonPath('message', 'Validation failed.')
+                ->assertJsonValidationErrors('destination.country_code');
+        }
+    }
+
+    public function test_shipping_rates_are_retrieved_with_country_state_and_postal_code(): void
+    {
+        $this->standardZones();
+
+        foreach (['dashboard', 'storefront'] as $route) {
+            $this->destinationRates($route, ['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '94105'])->assertOk()
+                ->assertJsonPath('status', true)
+                ->assertJsonPath('data.rates.zone.name', 'California')
+                ->assertJsonPath('data.rates.rates.0.display_name', 'California Standard')
+                ->assertJsonPath('data.package.item_count', 2);
+        }
     }
 
     public function test_shipping_rate_service_used_by_order_creation_matches_zone(): void
@@ -787,7 +856,7 @@ class ShippingZonesModuleTest extends TestCase
 
         // Store 10 never matches store 11's zone (falls to its own ROW).
         $this->assertSame('Rest of World', $this->matcher()->match(self::STORE_ID, 'FR')->name);
-        $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'])->assertOk()
+        $this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001'])->assertOk()
             ->assertJsonPath('data.rates.rates.0.display_name', 'International');
         // Store 11 only sees its own zone.
         $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'], self::OTHER_STORE_ID)
@@ -1282,7 +1351,7 @@ class ShippingZonesModuleTest extends TestCase
 
         // Failure: same envelope with status false, errorCode and the snake_case data;
         // out of delivery zone appends its two keys.
-        $fail = $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'], self::OTHER_STORE_ID)->assertStatus(422)->json();
+        $fail = $this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001'], self::OTHER_STORE_ID)->assertStatus(422)->json();
         $this->assertSame(['status', 'message', 'errorCode', 'data', 'outOfDeliveryZone', 'outOfDeliveryZoneMessage'], array_keys($fail));
         $this->assertFalse($fail['status']);
         $this->assertSame('NO_SHIPPING_ZONE', $fail['errorCode']);
@@ -1514,7 +1583,7 @@ class ShippingZonesModuleTest extends TestCase
             ]],
         ]);
 
-        $fixedRate = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
+        $fixedRate = $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
         $this->assertEquals(120, $fixedRate['total_charge']);
         $this->assertEquals(100, $fixedRate['shippingCharge']);
         $this->assertEquals(20, $fixedRate['handlingFee']);
@@ -1525,7 +1594,7 @@ class ShippingZonesModuleTest extends TestCase
         ], $this->headers())->assertOk()
             ->assertJsonPath('data.handlingFeeAmount', '10.00')
             ->assertJsonPath('data.handlingFeeAmountType', 'percentage');
-        $percentageRate = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
+        $percentageRate = $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
         $this->assertEquals(110, $percentageRate['total_charge']);
         $this->assertEquals(10, $percentageRate['handlingFee']);
 
@@ -1545,7 +1614,7 @@ class ShippingZonesModuleTest extends TestCase
         ], $this->headers())->assertOk()
             ->assertJsonPath('data.handlingFeeAmount', '0.00')
             ->assertJsonPath('data.handlingFeeAmountType', 'fixed');
-        $zero = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
+        $zero = $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
         $this->assertEquals(100, $zero['total_charge']);
         $this->assertEquals(0, $zero['handlingFee']);
 
@@ -1554,7 +1623,7 @@ class ShippingZonesModuleTest extends TestCase
             'handlingFeeAmountType' => 'fixed',
         ], $this->headers())->assertOk();
         DB::connection('tenant')->table('shipping_zones')->where('id', $zone->id)->update(['handling_fee_type' => 'none']);
-        $noneRate = $this->rates(['countryCode' => 'US', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
+        $noneRate = $this->rates(['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '90210'])->assertOk()->json('data.rates.rates.0');
         $this->assertEquals(100, $noneRate['total_charge']);
         $this->assertEquals(0, $noneRate['handlingFee']);
 
@@ -1668,8 +1737,8 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertSame(['FEDEX_GROUND', 'FEDEX_2_DAY'], $listed['enabledServices']);
 
         // Checkout: both zones quote with the store account and their own settings.
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk()->assertJsonPath('data.rates.rates.0.is_fedex', true);
-        $this->rates(['countryCode' => 'GB', 'postalCode' => 'SW1A 1AA'])->assertOk();
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk()->assertJsonPath('data.rates.rates.0.is_fedex', true);
+        $this->rates(['countryCode' => 'GB', 'state' => 'ENG', 'postalCode' => 'SW1A 1AA'])->assertOk();
         $this->assertSame([
             ['methodId' => $us->id, 'clientId' => 'cid-1', 'accountNumber' => '111', 'services' => ['FEDEX_GROUND', 'FEDEX_2_DAY'], 'packagingType' => 'FEDEX_BOX'],
             ['methodId' => $gb->id, 'clientId' => 'cid-1', 'accountNumber' => '111', 'services' => ['INTERNATIONAL_PRIORITY'], 'packagingType' => 'YOUR_PACKAGING'],
@@ -1684,6 +1753,403 @@ class ShippingZonesModuleTest extends TestCase
             ->assertOk()->assertJsonPath('data.accountNumber', '222');
         $this->assertSame('222', FedexConfiguration::where('shipping_method_id', $us->id)->first()->account_number);
         $this->assertSame(1, DB::connection('tenant')->table('fedex_accounts')->count());
+    }
+
+    private function getConfig(int $methodId, int $storeId = self::STORE_ID)
+    {
+        return $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$methodId}", $this->headers($storeId));
+    }
+
+    /** Key => JSON type, at every level of the response. */
+    private function shapeOf(array $json): array
+    {
+        return array_map(fn ($value) => is_array($value) && !array_is_list($value) ? $this->shapeOf($value) : gettype($value), $json);
+    }
+
+    public function test_existing_and_new_zones_without_a_saved_configuration_return_defaults(): void
+    {
+        $this->fakeFedex();
+        // A zone from before the default methods, whose FedEx method was never configured.
+        $existing = $this->flat($this->zone(['name' => 'Existing', 'zone_type' => 'country', 'countries' => ['US']]), 'FedEx', 0,
+            ['method_type' => 'fedex_realtime', 'is_active' => false]);
+        $this->connectAccount()->assertOk();
+        $new = $this->methodOf($this->newZone('DE'), 'fedex_realtime');
+
+        foreach ([$existing, $new] as $method) {
+            $response = $this->getConfig($method->id)->assertOk()
+                ->assertJsonPath('success', true)
+                ->assertJsonPath('message', 'No FedEx configuration found.')
+                ->assertJsonPath('connectedAccountAvailable', true)
+                ->assertJsonPath('enabledServices', [])
+                ->assertJsonPath('allServices.FEDEX_GROUND', 'FedEx Ground')
+                ->assertJsonPath('pickupTypes.USE_SCHEDULED_PICKUP', 'Use Scheduled Pickup');
+            $this->assertEquals([
+                'id' => null, 'shippingMethodId' => $method->id,
+                'clientId' => 'cid-1', 'clientSecret' => null, 'accountNumber' => '111', 'apiBaseUrl' => 'https://apis-sandbox.fedex.com',
+                'wsKey' => null, 'meterNumber' => null,
+                'displayName' => 'FedEx', 'dropoffType' => 'DROPOFF_AT_FEDEX_LOCATION', 'packagingType' => 'YOUR_PACKAGING',
+                'packingMethod' => 'ALL_IN_ONE', 'rateType' => 'LIST', 'includePackageValue' => true, 'destinationType' => 'COMMERCIAL',
+                'enabledServices' => [], 'isConnected' => true, 'createdAt' => null, 'updatedAt' => null,
+                'handlingFeeAmount' => null, 'handlingFeeAmountType' => null,
+            ], $response->json('data'));
+            $this->assertStringNotContainsString('secret-1', $response->getContent());
+            $this->assertNoSnakeKeys($response->json());
+            $this->assertFalse((bool) $method->fresh()->is_active);
+        }
+        $this->assertSame([], $this->fedexRows(), 'Reading the defaults never creates a row.');
+
+        // The first save stores exactly what the defaults showed, without
+        // credentials, and does not enable the zone.
+        $shown = $this->getConfig($new->id)->json('data');
+        $saved = $this->dashboard()->postJson("/api/dashboard/fedex-config/save-config/{$new->id}", \Illuminate\Support\Arr::only($shown, [
+            'displayName', 'dropoffType', 'packagingType', 'packingMethod', 'rateType', 'includePackageValue', 'destinationType', 'enabledServices',
+        ]), $this->headers())->assertOk()->json('data');
+        $generated = ['id' => 0, 'createdAt' => 0, 'updatedAt' => 0, 'wsKey' => 0, 'meterNumber' => 0];
+        $this->assertEqualsCanonicalizing(array_keys(array_diff_key($shown, $generated)), array_keys(array_diff_key($saved, $generated)));
+        foreach (array_diff_key($shown, $generated) as $key => $value) {
+            $this->assertSame($value, $saved[$key], $key);
+        }
+        $this->assertCount(1, $this->fedexRows());
+        $this->assertNull($this->fedexRows()[0]['client_id']);
+        $this->assertNull($this->fedexRows()[0]['client_secret']);
+        $this->assertNull($this->fedexRows()[0]['account_number']);
+        $this->assertFalse((bool) $new->fresh()->is_active);
+        $this->getConfig($existing->id)->assertJsonPath('data.id', null);
+    }
+
+    public function test_default_configuration_reports_the_account_and_activation_state(): void
+    {
+        $this->fakeFedex();
+        $saved = $this->fedexZone('US', true);
+        // A row from before the global account still holding its old flag.
+        DB::connection('tenant')->table('fedex_configurations')->update(['is_connected' => true]);
+        $unsaved = $this->methodOf($this->newZone('DE'), 'fedex_realtime');
+
+        // No account yet.
+        $this->getConfig($unsaved->id)->assertOk()->assertJsonPath('connectedAccountAvailable', false)
+            ->assertJsonPath('data.isConnected', false)->assertJsonPath('data.clientId', null);
+
+        $this->connectAccount()->assertOk();
+        $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$unsaved->id}", [], $this->headers())->assertOk();
+        $this->getConfig($unsaved->id)->assertJsonPath('connectedAccountAvailable', true)->assertJsonPath('data.isConnected', true);
+        $this->assertTrue((bool) $unsaved->fresh()->is_active);
+
+        // Disconnected: the old flag of the other zone's row is not the account's state.
+        $rows = $this->fedexRows();
+        $this->dashboard()->postJson('/api/dashboard/fedex-config/disconnect-account', [], $this->headers())->assertOk();
+        $this->getConfig($unsaved->id)->assertOk()->assertJsonPath('connectedAccountAvailable', false)
+            ->assertJsonPath('data.isConnected', false)->assertJsonPath('data.clientId', null);
+        $this->getConfig($saved->id)->assertOk()->assertJsonPath('data.isConnected', false)->assertJsonPath('data.enabledServices', ['FEDEX_GROUND']);
+        $this->assertSame($rows, $this->fedexRows(), 'Zone settings are kept.');
+
+        // The reconnect restores both zones, with or without a saved configuration.
+        $this->connectAccount()->assertOk();
+        $this->assertSame([$saved->id, $unsaved->id], $this->activeFedexIds());
+    }
+
+    public function test_saved_configuration_response_contract_is_unchanged(): void
+    {
+        $this->fakeFedex();
+        $this->connectAccount()->assertOk();
+        $method = $this->fedexZone('US', false, [
+            'displayName' => 'FedEx US', 'dropoffType' => 'USE_SCHEDULED_PICKUP', 'packagingType' => 'FEDEX_BOX', 'packingMethod' => 'INDIVIDUAL',
+            'rateType' => 'ACCOUNT', 'includePackageValue' => false, 'destinationType' => 'RESIDENTIAL', 'enabledServices' => ['FEDEX_2_DAY'],
+            'handlingFeeAmount' => 5, 'handlingFeeAmountType' => 'fixed',
+        ]);
+        $rows = $this->fedexRows();
+
+        $json = $this->getConfig($method->id)->assertOk()->json();
+
+        $this->assertSame(['success', 'data', 'allServices', 'pickupTypes', 'enabledServices'], array_keys($json));
+        $this->assertSame([
+            'id' => 'integer', 'shippingMethodId' => 'integer', 'clientId' => 'string', 'clientSecret' => 'NULL', 'accountNumber' => 'string',
+            'apiBaseUrl' => 'string', 'displayName' => 'string', 'dropoffType' => 'string', 'packagingType' => 'string', 'packingMethod' => 'string',
+            'rateType' => 'string', 'includePackageValue' => 'boolean', 'destinationType' => 'string', 'isConnected' => 'boolean',
+            'enabledServices' => 'array', 'createdAt' => 'string', 'updatedAt' => 'string',
+            'handlingFeeAmount' => 'string', 'handlingFeeAmountType' => 'string',
+        ], $this->shapeOf($json['data']));
+        $this->assertSame(['FedEx US', 'USE_SCHEDULED_PICKUP', 'FEDEX_BOX', 'INDIVIDUAL', 'ACCOUNT', false, 'RESIDENTIAL', ['FEDEX_2_DAY'], '5.00', 'fixed'], array_map(
+            fn ($key) => $json['data'][$key],
+            ['displayName', 'dropoffType', 'packagingType', 'packingMethod', 'rateType', 'includePackageValue', 'destinationType', 'enabledServices', 'handlingFeeAmount', 'handlingFeeAmountType']
+        ));
+        $this->assertSame(['FEDEX_2_DAY' => 'FedEx 2 Day'], $json['enabledServices']);
+        $this->assertSame($rows, $this->fedexRows(), 'Reading changes nothing.');
+
+        // Unsaved defaults: the same data keys, and the same top level keys plus the unsaved-only ones.
+        $default = $this->getConfig($this->methodOf($this->newZone('DE'), 'fedex_realtime')->id)->json();
+        $this->assertSame([], array_diff(array_keys($json['data']), array_keys($default['data'])));
+        $this->assertSame(array_merge(array_keys($json), ['message', 'connectedAccountAvailable']), array_keys($default));
+    }
+
+    public function test_zone_configuration_requires_a_fedex_method_of_the_store(): void
+    {
+        $this->fakeFedex();
+        $this->connectAccount()->assertOk();
+        $zoneId = $this->newZone('US');
+        $fedex = $this->methodOf($zoneId, 'fedex_realtime');
+        $save = fn (int $id, int $storeId = self::STORE_ID) => $this->dashboard()
+            ->postJson("/api/dashboard/fedex-config/save-config/{$id}", ['enabledServices' => ['FEDEX_GROUND']], $this->headers($storeId));
+
+        foreach (['free_shipping', 'flat_rate', 'flat_rate_weight', 'pickup_in_store'] as $type) {
+            $id = $this->methodOf($zoneId, $type)->id;
+            foreach ([$this->getConfig($id), $save($id)] as $response) {
+                $response->assertStatus(422)->assertJsonPath('success', false)->assertJsonMissingPath('data');
+                $this->assertSame($response->json('message'), $response->json('errors.methodId.0'));
+            }
+        }
+        // The zone's own ID is the ID of another method here, not of its FedEx method.
+        $this->assertNotSame($zoneId, $fedex->id);
+        $this->getConfig($zoneId)->assertStatus(422);
+
+        // Another store's method, of any type, and an unknown one: not found.
+        foreach ([$fedex->id, $this->methodOf($zoneId, 'flat_rate')->id, 9999] as $id) {
+            $this->getConfig($id, self::OTHER_STORE_ID)->assertNotFound()->assertExactJson(['success' => false, 'message' => 'Shipping method not found.']);
+            $save($id, self::OTHER_STORE_ID)->assertNotFound();
+        }
+        $this->assertSame([], $this->fedexRows());
+
+        $save($fedex->id)->assertOk();
+        $this->assertCount(1, $this->fedexRows());
+    }
+
+    public function test_disabled_zones_and_zones_without_services_have_no_fedex_rates(): void
+    {
+        // The real rate service: any request to FedEx is recorded.
+        Http::fake(['*' => Http::response(['access_token' => 'token', 'expires_in' => 3600])]);
+        $this->connectAccount()->assertOk();
+        $disabled = $this->fedexZone('US', false);
+        $unsaved = $this->methodOf($this->newZone('DE'), 'fedex_realtime');
+        $unsaved->update(['is_active' => true]);
+        $noServices = $this->fedexZone('FR', true, ['enabledServices' => []]);
+        Http::assertSentCount(1); // The account verification.
+
+        foreach ([['US', 'NY', '10001'], ['DE', 'BE', '10115'], ['FR', 'IDF', '75001']] as [$country, $state, $postalCode]) {
+            $this->rates(['countryCode' => $country, 'state' => $state, 'postalCode' => $postalCode])->assertStatus(422)->assertJsonMissingPath('data.rates.rates.0');
+        }
+
+        Http::assertSentCount(1);
+        $this->assertSame([$unsaved->id, $noServices->id], $this->activeFedexIds());
+        $this->assertFalse((bool) $disabled->fresh()->is_active);
+    }
+
+    /** @return array<string, ShippingMethod> the FedEx method of a new zone per country (zones created through the API) */
+    private function fedexMethodsOfNewZones(array $countries): array
+    {
+        $methods = [];
+        foreach ($countries as $country) {
+            $methods[$country] = $this->methodOf($this->newZone($country), 'fedex_realtime');
+        }
+
+        return $methods;
+    }
+
+    public function test_multi_zone_lifecycle_connect_disconnect_and_reconnect_from_any_zone(): void
+    {
+        $this->fakeFedex();
+        $credentials = ['clientId' => 'cid-1', 'clientSecret' => 'secret-1', 'accountNumber' => '111'];
+        $fedexApi = fn (string $action, ShippingMethod $method, array $body = []) => $this->dashboard()
+            ->postJson("/api/dashboard/fedex-config/{$action}/{$method->id}", $body, $this->headers())->assertOk();
+        $toggle = fn (ShippingMethod $method) => $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$method->id}", [], $this->headers())->assertOk();
+        $address = ['US' => ['NY', '10001'], 'GB' => ['ENG', 'SW1A 1AA'], 'CA' => ['ON', 'M5V 2T6'], 'AU' => ['NSW', '2000'], 'DE' => ['BE', '10115']];
+        $quotes = function (string $country) use ($address) {
+            $this->quotedConfigs = [];
+            $response = $this->rates(['countryCode' => $country, 'state' => $address[$country][0], 'postalCode' => $address[$country][1]]);
+
+            return $response->status() === 200 ? array_column($this->quotedConfigs, 'methodId') : [];
+        };
+
+        // Four zones, each with its own FedEx method ID; AU never saves settings.
+        $m = $this->fedexMethodsOfNewZones(['US', 'GB', 'CA', 'AU']);
+        $this->assertCount(4, array_unique(array_map(fn ($method) => $method->id, $m)));
+        $connectedEverywhere = function (bool $expected) use (&$m) {
+            foreach ($m as $country => $method) {
+                $this->getConfig($method->id)->assertOk()->assertJsonPath('data.isConnected', $expected)
+                    ->assertJsonPath('data.accountNumber', $expected ? '111' : null)->assertJsonPath('data.shippingMethodId', $method->id);
+            }
+        };
+
+        // Connected from the GB zone: one account, connected for every zone, none enabled.
+        $fedexApi('save-config', $m['GB'], $credentials + ['enabledServices' => ['INTERNATIONAL_PRIORITY'], 'rateType' => 'ACCOUNT']);
+        $connectedEverywhere(true);
+        $this->assertSame([], $this->activeFedexIds());
+        $fedexApi('save-config', $m['US'], ['enabledServices' => ['FEDEX_GROUND'], 'packagingType' => 'FEDEX_BOX']);
+        $fedexApi('save-config', $m['CA'], ['enabledServices' => ['FEDEX_2_DAY'], 'destinationType' => 'RESIDENTIAL']);
+        $this->assertSame(1, DB::connection('tenant')->table('fedex_accounts')->count());
+
+        // Changing the US zone changes neither the other zones nor the account.
+        $othersOf = fn () => array_values(array_filter($this->fedexRows(), fn ($row) => (int) $row['shipping_method_id'] !== $m['US']->id));
+        [$others, $account] = [$othersOf(), (array) $this->account()];
+        $fedexApi('save-config', $m['US'], ['packagingType' => 'FEDEX_PAK', 'displayName' => 'FedEx US']);
+        $this->assertSame($others, $othersOf());
+        $this->assertSame($account, (array) $this->account());
+
+        // US and GB enabled; CA and AU stay disabled.
+        $toggle($m['US']);
+        $toggle($m['GB']);
+        $settings = $this->fedexRows();
+        $this->assertSame([$m['US']->id], $quotes('US'));
+        $this->assertSame([], $quotes('CA'));
+
+        for ($cycle = 1; $cycle <= 2; $cycle++) {
+            // Disconnected from the CA zone (itself disabled): the whole store is disconnected.
+            $fedexApi('disconnect', $m['CA']);
+            $connectedEverywhere(false);
+            $this->assertSame([], $this->activeFedexIds());
+            $this->assertNotNull($this->account()->disconnected_at);
+            $this->assertSame(['methodIds' => [$m['US']->id, $m['GB']->id]], json_decode($this->account()->activation_snapshot, true));
+            $this->assertNotNull($this->account()->snapshot_fingerprint);
+            foreach (['US', 'GB', 'CA', 'AU'] as $country) {
+                $this->assertSame([], $quotes($country), "{$country} gives no FedEx rate while disconnected.");
+            }
+            $this->assertSame($settings, $this->fedexRows(), 'Every zone keeps its settings.');
+
+            // Disconnecting again, from another zone, changes nothing.
+            $fedexApi('disconnect', $m['US']);
+            $this->assertSame(['methodIds' => [$m['US']->id, $m['GB']->id]], json_decode($this->account()->activation_snapshot, true));
+            if ($cycle === 1) {
+                $m += $this->fedexMethodsOfNewZones(['DE']); // Created while disconnected.
+            }
+
+            // Reconnected with the same account: exactly US and GB are enabled again (not CA, AU or the new DE).
+            $this->dashboard()->postJson('/api/dashboard/fedex-config/connect-account', $credentials, $this->headers())->assertOk();
+            $connectedEverywhere(true);
+            $this->assertSame([$m['US']->id, $m['GB']->id], $this->activeFedexIds());
+            $this->assertNull($this->account()->activation_snapshot);
+            $this->assertNull($this->account()->snapshot_fingerprint);
+            $this->assertNull($this->account()->disconnected_at);
+            $this->assertNotNull($this->account()->connected_at);
+            $this->assertSame($settings, $this->fedexRows());
+            $this->assertSame([$m['US']->id], $quotes('US'));
+            $this->assertSame([$m['GB']->id], $quotes('GB'));
+            $this->assertSame([], $quotes('DE'));
+
+            // Connecting again enables nothing more.
+            $this->connectAccount($credentials)->assertOk();
+            $this->assertSame([$m['US']->id, $m['GB']->id], $this->activeFedexIds());
+        }
+
+        // Reconnected through another zone's save-config: GB restores US too.
+        $fedexApi('disconnect', $m['US']);
+        $fedexApi('save-config', $m['GB'], $credentials);
+        $this->assertSame([$m['US']->id, $m['GB']->id], $this->activeFedexIds());
+
+        // A different account restores no zone.
+        $fedexApi('disconnect', $m['GB']);
+        $fedexApi('save-config', $m['US'], ['clientId' => 'cid-2', 'clientSecret' => 'secret-2', 'accountNumber' => '222']);
+        $this->assertSame([], $this->activeFedexIds());
+        $this->assertNull($this->account()->activation_snapshot);
+        $this->assertSame(1, DB::connection('tenant')->table('fedex_accounts')->count());
+        $this->assertSame(0, DB::connection('tenant')->table('fedex_configurations')
+            ->where(fn ($query) => $query->whereNotNull('client_id')->orWhereNotNull('client_secret')->orWhereNotNull('account_number'))->count());
+    }
+
+    public function test_the_account_connected_in_one_zone_serves_the_form_of_every_zone(): void
+    {
+        $this->fakeFedex();
+        $m = new \ArrayObject($this->fedexMethodsOfNewZones(['US', 'GB', 'CA']));
+        $load = fn (string $zone) => $this->getConfig($m[$zone]->id)->assertOk()->json('data');
+        // The dashboard form: everything loaded is sent back with the changes.
+        $submit = fn (string $zone, array $changes = []) => $this->dashboard()->postJson(
+            "/api/dashboard/fedex-config/save-config/{$m[$zone]->id}", array_merge($load($zone), $changes), $this->headers());
+        $shared = fn (array $data) => \Illuminate\Support\Arr::only($data, ['clientId', 'clientSecret', 'accountNumber', 'apiBaseUrl', 'isConnected']);
+
+        // Before any connection (the empty account every migrated store has)
+        // the settings can be saved; nothing is connected by it.
+        app(\App\Services\FedEx\FedexAccountService::class)->ensureAccount(self::STORE_ID);
+        $submit('CA', ['packagingType' => 'FEDEX_TUBE'])->assertOk()->assertJsonPath('data.isConnected', false);
+        $this->assertFalse((bool) $this->account()->is_connected);
+
+        // Connected in the US zone with the credentials only.
+        $this->dashboard()->postJson("/api/dashboard/fedex-config/save-config/{$m['US']->id}",
+            ['clientId' => 'cid-1', 'clientSecret' => 'secret-1', 'accountNumber' => '111'], $this->headers())->assertOk();
+        $m['DE'] = $this->fedexMethodsOfNewZones(['DE'])['DE']; // A zone created afterwards.
+
+        // Every zone, saved or not, old or new, shows the same connected account.
+        foreach (array_keys($m->getArrayCopy()) as $zone) {
+            $this->assertEquals(['clientId' => 'cid-1', 'clientSecret' => null, 'accountNumber' => '111',
+                'apiBaseUrl' => 'https://apis-sandbox.fedex.com', 'isConnected' => true], $shared($load($zone)), $zone);
+        }
+        $this->assertSame('FEDEX_TUBE', $load('CA')['packagingType']);
+        $this->assertSame([], $load('DE')['enabledServices']);
+        $this->assertSame([], $this->activeFedexIds());
+
+        // Each zone saves its own settings from its form, without entering
+        // credentials or verifying again; the account is not touched.
+        $this->fedexConnects = false;
+        $account = (array) $this->account();
+        $submit('US')->assertOk(); // enabledServices is still null here.
+        $submit('US', ['enabledServices' => ['FEDEX_GROUND'], 'handlingFeeAmount' => 5, 'handlingFeeAmountType' => 'fixed'])->assertOk();
+        $before = [$load('US'), $load('CA'), $load('DE')];
+        $submit('GB', ['displayName' => 'FedEx UK', 'rateType' => 'ACCOUNT', 'enabledServices' => ['INTERNATIONAL_PRIORITY'],
+            'handlingFeeAmount' => 10, 'handlingFeeAmountType' => 'percentage'])->assertOk()->assertJsonPath('data.isConnected', true);
+        $this->assertSame($before, [$load('US'), $load('CA'), $load('DE')]);
+        $this->assertSame(['FedEx UK', 'ACCOUNT', ['INTERNATIONAL_PRIORITY'], '10.00', 'percentage'], array_map(fn ($key) => $load('GB')[$key],
+            ['displayName', 'rateType', 'enabledServices', 'handlingFeeAmount', 'handlingFeeAmountType']));
+        $this->assertSame($account, (array) $this->account());
+        $this->assertSame([], $this->activeFedexIds());
+
+        // Disconnected: every form still loads and saves; the account stays disconnected.
+        $this->dashboard()->postJson("/api/dashboard/fedex-config/disconnect/{$m['DE']->id}", [], $this->headers())->assertOk();
+        foreach (array_keys($m->getArrayCopy()) as $zone) {
+            $this->assertFalse($load($zone)['isConnected']);
+            $submit($zone, ['apiBaseUrl' => 'https://apis-sandbox.fedex.com'])->assertOk()->assertJsonPath('data.isConnected', false);
+        }
+        $this->assertFalse((bool) $this->account()->is_connected);
+        $this->assertNull($this->account()->client_id);
+
+        $this->assertSame(1, DB::connection('tenant')->table('fedex_accounts')->count());
+        foreach ($this->fedexRows() as $row) {
+            $this->assertSame([null, null, null], [$row['client_id'], $row['client_secret'], $row['account_number']]);
+        }
+    }
+
+    public function test_a_repeated_disconnect_keeps_a_zone_enabled_while_disconnected(): void
+    {
+        $this->fakeFedex();
+        $this->connectAccount()->assertOk();
+        $us = $this->fedexZone('US', true);
+        $gb = $this->fedexZone('GB', true);
+        $ca = $this->fedexZone('CA', false);
+        $disconnect = fn () => $this->dashboard()->postJson('/api/dashboard/fedex-config/disconnect-account', [], $this->headers())->assertOk();
+        $toggle = fn ($method) => $this->dashboard()->patchJson("/api/dashboard/shipping-methods/toggle-method/{$method->id}", [], $this->headers())->assertOk();
+        $disconnect();
+
+        // While disconnected: CA is enabled; US is enabled, then disabled.
+        $toggle($ca);
+        $toggle($us);
+        $toggle($us);
+        $disconnect();
+        $disconnect();
+
+        // Both choices survive the repeated disconnects.
+        $this->connectAccount()->assertOk();
+        $this->assertSame([$gb->id, $ca->id], $this->activeFedexIds());
+    }
+
+    public function test_a_store_without_an_account_row_is_disconnected_for_every_zone(): void
+    {
+        $this->fakeFedex();
+        $methods = [];
+        foreach (['US', 'GB'] as $country) {
+            $methods[$country] = $this->flat($this->zone(['name' => $country, 'zone_type' => 'country', 'countries' => [$country]]), 'FedEx', 0, ['method_type' => 'fedex_realtime']);
+            FedexConfiguration::create(['shipping_method_id' => $methods[$country]->id, 'client_id' => 'old', 'client_secret' => 'old-secret',
+                'account_number' => '000', 'enabled_services' => ['FEDEX_GROUND'], 'is_connected' => true]);
+        }
+        $this->assertNull($this->account());
+
+        $this->dashboard()->postJson("/api/dashboard/fedex-config/disconnect/{$methods['US']->id}", [], $this->headers())
+            ->assertOk()->assertExactJson(['success' => true, 'message' => 'FedEx disconnected successfully.']);
+
+        $this->assertSame([], $this->activeFedexIds());
+        foreach ($methods as $method) {
+            $this->getConfig($method->id)->assertJsonPath('data.isConnected', false)->assertJsonPath('data.clientId', null)
+                ->assertJsonPath('data.enabledServices', ['FEDEX_GROUND']);
+        }
+        $this->rates(['countryCode' => 'GB', 'state' => 'ENG', 'postalCode' => 'SW1A 1AA'])->assertStatus(422);
+        $this->assertSame([], $this->quotedConfigs);
+
+        $this->connectAccount()->assertOk();
+        $this->assertSame([$methods['US']->id, $methods['GB']->id], $this->activeFedexIds());
     }
 
     public function test_zone_activation_is_per_zone_and_new_zones_start_disabled(): void
@@ -1739,7 +2205,7 @@ class ShippingZonesModuleTest extends TestCase
 
         // No FedEx quote from any zone while disconnected, even a zone enabled again.
         DB::connection('tenant')->table('shipping_methods')->where('id', $us->id)->update(['is_active' => true]);
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
         $this->assertSame([], $this->quotedConfigs);
         DB::connection('tenant')->table('shipping_methods')->where('id', $us->id)->update(['is_active' => false]);
 
@@ -1778,8 +2244,8 @@ class ShippingZonesModuleTest extends TestCase
             ->assertOk()->assertExactJson(['success' => true, 'message' => 'Successfully connected to FedEx API.']);
 
         // Rates again, only from the restored zones.
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk();
-        $this->rates(['countryCode' => 'CA', 'postalCode' => 'M5V 2T6'])->assertStatus(422);
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk();
+        $this->rates(['countryCode' => 'CA', 'state' => 'ON', 'postalCode' => 'M5V 2T6'])->assertStatus(422);
         $this->assertSame([$us->id], array_column($this->quotedConfigs, 'methodId'));
 
         // A repeated reconnect enables nothing more.
@@ -1888,7 +2354,7 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertNull($row->client_id);
         $this->assertNull($row->client_secret);
         $this->assertSame('["FEDEX_GROUND"]', $row->enabled_services);
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk();
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk();
         $this->assertSame('cid-1', $this->quotedConfigs[0]['clientId']);
     }
 
@@ -1977,8 +2443,8 @@ class ShippingZonesModuleTest extends TestCase
         $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$a->id}", $this->headers())->assertOk()
             ->assertJsonPath('data.isConnected', false)->assertJsonPath('data.clientId', null)
             ->assertJsonPath('data.packagingType', 'FEDEX_BOX')->assertJsonPath('data.enabledServices', ['FEDEX_2_DAY']);
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'], self::OTHER_STORE_ID)->assertStatus(422);
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'], self::OTHER_STORE_ID)->assertStatus(422);
         $this->assertSame([], $this->quotedConfigs);
 
         // Disconnecting the never-connected account disables its FedEx zones
@@ -1990,7 +2456,7 @@ class ShippingZonesModuleTest extends TestCase
 
         // New credentials, verified: the zones that were enabled quote again.
         $this->connectAccount()->assertOk()->assertJsonPath('data.isConnected', true);
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk();
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk();
         $this->assertSame([['methodId' => $a->id, 'clientId' => 'cid-1', 'accountNumber' => '111', 'services' => ['FEDEX_2_DAY'], 'packagingType' => 'FEDEX_BOX']], $this->quotedConfigs);
         $this->assertFalse((bool) $b->fresh()->is_active);
 
@@ -2038,7 +2504,7 @@ class ShippingZonesModuleTest extends TestCase
         $this->assertSame('FedEx US', $row->display_name);
         $this->assertStringNotContainsString('secret-1', $this->dashboard()->getJson('/api/dashboard/shipping-zones/get-zones', $this->headers())->getContent());
         $this->assertStringNotContainsString('secret-1', $this->dashboard()->getJson("/api/dashboard/fedex-config/get-config/{$method->id}", $this->headers())->getContent());
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk();
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk();
 
         // Settings saved again with the same credentials (or a blank secret, as
         // a form sends it back) need no new verification.
@@ -2152,7 +2618,7 @@ class ShippingZonesModuleTest extends TestCase
         // The deleted methods give no rates, even when asked for by ID.
         $this->connectAccount()->assertOk();
         $this->assertSame([$gb->id], $this->activeFedexIds());
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE');
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertStatus(422)->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE');
         $package = ['total_weight' => 2, 'weight_unit' => 'LB', 'item_count' => 1, 'order_total' => 50, 'total_value' => 50];
         foreach ([$us->id, $usFlat->id] as $deletedId) {
             $quote = app(\App\Services\FedEx\ShippingRateService::class)->getCheckoutShippingRates(
@@ -2207,20 +2673,20 @@ class ShippingZonesModuleTest extends TestCase
             ->assertJsonPath('outOfDeliveryZoneMessage', 'We only ship within the US.');
 
         // 1. No zone covers the address.
-        $outOfZone($this->rates(['countryCode' => 'FR', 'postalCode' => '75001']))->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE');
+        $outOfZone($this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001']))->assertJsonPath('errorCode', 'NO_SHIPPING_ZONE');
 
         // 2. Rest of the World is active but has no active method.
         $row = $this->zone(['name' => 'Rest of World', 'zone_type' => 'rest_of_world', 'countries' => ['*']]);
-        $outOfZone($this->rates(['countryCode' => 'FR', 'postalCode' => '75001']))->assertJsonPath('errorCode', 'SHIPPING_NOT_AVAILABLE');
+        $outOfZone($this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001']))->assertJsonPath('errorCode', 'SHIPPING_NOT_AVAILABLE');
 
         // 3. Rest of the World has methods, but none applies to this order.
         ShippingMethod::create(['store_id' => self::STORE_ID, 'shipping_zone_id' => $row->id, 'method_type' => 'free_shipping',
             'display_name' => 'Free over 500', 'free_shipping_min_order' => 500, 'is_active' => true]);
-        $outOfZone($this->rates(['countryCode' => 'FR', 'postalCode' => '75001']))->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
+        $outOfZone($this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001']))->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES');
 
         // 4. Rest of the World with an eligible method: normal rates.
         $this->flat($row, 'International', 40);
-        $ok = $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'])->assertOk()
+        $ok = $this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001'])->assertOk()
             ->assertJsonPath('message', 'Shipping rates retrieved successfully.')
             ->assertJsonPath('data.rates.rates.0.total_charge', 40)
             ->json();
@@ -2228,16 +2694,16 @@ class ShippingZonesModuleTest extends TestCase
 
         // 5. A matching country zone: normal rates; with no eligible rate it
         // keeps its own error (not out of delivery zone).
-        $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertOk()->assertJsonPath('data.rates.rates.0.total_charge', 10);
+        $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertOk()->assertJsonPath('data.rates.rates.0.total_charge', 10);
         ShippingMethod::where('shipping_zone_id', $us->id)->update(['method_type' => 'free_shipping', 'free_shipping_min_order' => 500]);
-        $countryFail = $this->rates(['countryCode' => 'US', 'postalCode' => '10001'])->assertStatus(422)
+        $countryFail = $this->rates(['countryCode' => 'US', 'state' => 'NY', 'postalCode' => '10001'])->assertStatus(422)
             ->assertJsonPath('errorCode', 'NO_ELIGIBLE_RATES')
             ->assertJsonPath('message', 'No shipping method is available for this destination and order.')
             ->json();
         $this->assertArrayNotHasKey('outOfDeliveryZone', $countryFail);
 
         // Each store's own message.
-        $this->rates(['countryCode' => 'FR', 'postalCode' => '75001'], self::OTHER_STORE_ID)->assertStatus(422)
+        $this->rates(['countryCode' => 'FR', 'state' => 'IDF', 'postalCode' => '75001'], self::OTHER_STORE_ID)->assertStatus(422)
             ->assertJsonPath('outOfDeliveryZoneMessage', 'Other store message.');
     }
 

@@ -644,7 +644,7 @@ class ShippingRateService
     protected function storeUnits(?int $storeId): array
     {
         return $this->remember('units|' . $storeId, function () use ($storeId) {
-            $defaults = LocalizationSetting::defaultSettings();
+            $defaults = LocalizationSetting::fallbackSettings();
             // The request's cached store settings (StoreLocalization), as the
             // package builder reads them: one lookup per request.
             $settings = app(\App\Services\StoreLocalization::class)->settings($storeId);

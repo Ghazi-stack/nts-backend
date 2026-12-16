@@ -57,6 +57,12 @@ class OwnerRegistrationStoreHashTest extends TestCase
             $table->string('phone_number')->nullable()->unique();
             $table->integer('userRole')->default(3);
             $table->string('password');
+            $table->boolean('two_factor_enabled')->default(false);
+            $table->string('two_factor_type')->nullable();
+            $table->text('two_factor_secret')->nullable();
+            $table->string('two_factor_otp')->nullable();
+            $table->timestamp('two_factor_otp_expires_at')->nullable();
+            $table->boolean('two_factor_confirmed')->default(false);
             $table->rememberToken();
             $table->timestamps();
         });
@@ -213,6 +219,16 @@ class OwnerRegistrationStoreHashTest extends TestCase
 
         // The existing store keeps its hash.
         $this->assertSame(self::EXISTING_HASH, DB::connection('central')->table('stores')->where('id', 1)->value('store_hash'));
+    }
+
+    public function test_a_new_owner_has_email_two_factor_enabled_by_default(): void
+    {
+        $this->register()->assertStatus(201);
+
+        $owner = DB::connection('central')->table('users')->where('email', 'sara@example.com')->first();
+        $this->assertSame(1, (int) $owner->two_factor_enabled);
+        $this->assertSame('email', $owner->two_factor_type);
+        $this->assertNull($owner->two_factor_secret);
     }
 
     public function test_the_hash_is_part_of_the_insert(): void

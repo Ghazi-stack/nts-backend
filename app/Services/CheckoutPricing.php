@@ -81,6 +81,88 @@ class CheckoutPricing
      *
      * @return array<int, float>
      */
+    /**
+     * The draft's own shipping, kept like its prices (a merchant quote): the
+     * draft's shipping cost in the charge currency, its saved shipping
+     * snapshot and method id. Null, so shipping is quoted as usual, when there
+     * is no draft, the draft has no shipping set, the shopper changed the
+     * quote's lines (products or quantities differ from the draft cart) or
+     * picked another shipping method.
+     *
+     * @param array<int, array{product_id: int|string, quantity: int|string}> $products
+     * @return array{cost: float, methodId: ?int, snapshot: array}|null
+     */
+    public function draftShipping(?Order $draft, array $products, mixed $methodId, Currency $currency): ?array
+    {
+        if (!$draft || empty($products)) {
+            return null;
+        }
+
+        $draftUrl = (string) ($draft->isdrafturl ?? '');
+        $quoteToken = str_contains($draftUrl, 'quoteToken=')
+            ? substr($draftUrl, strpos($draftUrl, 'quoteToken=') + 11)
+            : null;
+        if (!$quoteToken) {
+            return null;
+        }
+
+        $snapshot = $draft->billingInformation?->shipping_data ?? [];
+        if (is_string($snapshot)) {
+            $snapshot = json_decode($snapshot, true) ?: [];
+        }
+        $snapshot = is_array($snapshot) ? $snapshot : [];
+        $draftCost = (float) ($draft->shipping_cost ?? 0);
+        if (empty($snapshot) && $draftCost <= 0) {
+            return null;
+        }
+
+        $draftMethodId = isset($snapshot['method_id']) && is_numeric($snapshot['method_id'])
+            ? (int) $snapshot['method_id']
+            : null;
+        if ($methodId !== null && $methodId !== '' && (int) $methodId !== $draftMethodId) {
+            return null;
+        }
+
+        $requested = [];
+        foreach ($products as $item) {
+            $productId = (int) ($item['product_id'] ?? 0);
+            $requested[$productId] = ($requested[$productId] ?? 0) + (int) ($item['quantity'] ?? 0);
+        }
+        $draftLines = \App\Models\Cart::query()
+            ->where('store_id', $draft->store_id)
+            ->where('user_id', $draft->user_id)
+            ->where('quote_token', $quoteToken)
+            ->where('isdraftcart', 1)
+            ->get(['product_id', 'quantity'])
+            ->groupBy(fn ($row) => (int) $row->product_id)
+            ->map(fn ($rows) => (int) $rows->sum('quantity'))
+            ->all();
+        ksort($requested);
+        ksort($draftLines);
+        if ($draftLines === [] || $draftLines !== $requested) {
+            return null;
+        }
+
+        // Saved in the draft's currency; converted only for another one.
+        $cost = $this->savedManualDiscount(
+            $draftCost,
+            $draft->currency_code,
+            (float) ($draft->exchange_rate ?? 0),
+            $draft->store_id,
+            $currency
+        )['charge'];
+
+        return [
+            'cost'     => $cost,
+            'methodId' => $draftMethodId,
+            'snapshot' => array_merge($snapshot, [
+                'method_id'    => $draftMethodId,
+                'total_charge' => $cost,
+                'currency'     => strtoupper((string) $currency->code),
+            ]),
+        ];
+    }
+
     public function draftItemPrices(?Order $draft): array
     {
         if (!$draft) {

@@ -83,7 +83,7 @@ jobs:
               $code = app(App\Services\TenantMigrationRunner::class)->migrateCurrentTenant();
           } catch (Throwable $e) {
               echo Illuminate\Support\Facades\Artisan::output();
-              fwrite(STDERR, $e->getMessage() . PHP_EOL);
+              file_put_contents('php://stderr', $e->getMessage() . PHP_EOL); // STDERR is undefined when PHP reads stdin
               exit(1);
           }
           echo Illuminate\Support\Facades\Artisan::output();

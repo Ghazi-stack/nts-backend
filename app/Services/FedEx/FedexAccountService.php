@@ -250,7 +250,8 @@ class FedexAccountService
     /**
      * Global disconnect, in one transaction:
      * - records which FedEx methods are enabled (the activation snapshot),
-     *   unless a snapshot already exists (a repeated disconnect keeps it);
+     *   or, when a snapshot already exists (a repeated disconnect), adds the
+     *   methods an administrator enabled since to it;
      * - disables every FedEx method of the store (zone settings are kept);
      * - clears every stored credential (account and zones) and marks the
      *   account not connected. The account row itself is kept.
@@ -277,6 +278,14 @@ class FedexAccountService
                 // The account these activations belong to; none when it had
                 // no credentials (then any verified account restores them).
                 $locked->snapshot_fingerprint = $locked->hasCredentials() ? $locked->fingerprint() : null;
+            } elseif ($enabled !== []) {
+                // Disconnected again: zones an administrator enabled since the
+                // first disconnect are disabled too, but their choice is kept
+                // for the reconnect (the recorded zones stay recorded).
+                $locked->activation_snapshot = ['methodIds' => array_values(array_unique(array_merge(
+                    array_map('intval', (array) ($locked->activation_snapshot['methodIds'] ?? [])),
+                    $enabled
+                )))];
             }
 
             $locked->fill(array_fill_keys(FedexAccount::CREDENTIAL_COLUMNS, null));

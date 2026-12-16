@@ -844,6 +844,13 @@ class CheckoutShippingController extends Controller
                 ]
                 : []))->validate();
 
+            // Country, state/province and postal code are all required before
+            // any shipping calculation (cart, package, zones or carrier).
+            $incompleteDestination = $this->incompleteDestinationResponse($validated['destination']);
+            if ($incompleteDestination !== null) {
+                return $incompleteDestination;
+            }
+
             $destination = array_intersect_key($validated['destination'], array_flip(self::DESTINATION_FIELDS));
             // Without a currency: the store's enabled default currency, as
             // shipping-by-rate and payment-methods do (USD only when the store
@@ -1466,6 +1473,38 @@ class CheckoutShippingController extends Controller
      * copied to their snake_case names (the validated contract) unless the
      * snake_case key is already sent.
      */
+    /**
+     * 422 when the destination has a country but no state/province and/or no
+     * postal code (blank counts as missing), else null. Same shape as the
+     * endpoint's validation failures (status false, message, errors keyed
+     * in snake_case), with the shopper-facing message naming the missing
+     * field(s) and errorCode SHIPPING_DESTINATION_INCOMPLETE. A missing
+     * country is rejected earlier by the destination.country_code rule.
+     */
+    private function incompleteDestinationResponse(array $destination): ?JsonResponse
+    {
+        $missing = [];
+        if (trim((string) ($destination['state'] ?? '')) === '') {
+            $missing['destination.state'] = 'state/province';
+        }
+        if (trim((string) ($destination['postal_code'] ?? '')) === '') {
+            $missing['destination.postal_code'] = 'postal code';
+        }
+        if ($missing === []) {
+            return null;
+        }
+
+        $prefix = 'There was a problem retrieving your shipping quote. Please enter a valid ';
+        $errors = array_map(fn (string $field) => [$prefix . $field . '.'], $missing);
+
+        return response()->json([
+            'status'    => false,
+            'message'   => $prefix . implode(' and ', $missing) . '.',
+            'errorCode' => 'SHIPPING_DESTINATION_INCOMPLETE',
+            'errors'    => $errors,
+        ], 422);
+    }
+
     private function legacyRateInput(array $input): array
     {
         foreach (['destination' => self::DESTINATION_FIELDS, 'package' => self::PACKAGE_FIELDS] as $group => $fields) {

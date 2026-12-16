@@ -5345,6 +5345,11 @@ class OrderController extends Controller
             $manualDiscount = $draftManualDiscount['charge'];
             $manualDiscountBase = $draftManualDiscount['base'];
             $isMulti = $validated['isMultiAddress'];
+            // The draft's own shipping while its quote is unchanged (same rule
+            // as order-calculate, so the amounts agree).
+            $draftShipping = !$isMulti
+                ? $pricing->draftShipping($existingDraft, $validated['products'] ?? [], $validated['method_id'] ?? null, $currency)
+                : null;
             $frontendAmount = (int) $request->input('amount', 0);
 
             $calculatedTotal = 0;
@@ -5374,7 +5379,7 @@ class OrderController extends Controller
                 } catch (\RuntimeException $e) {
                     return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
                 }
-            } elseif (empty($validated['method_id']) || empty($validated['destination'])) {
+            } elseif (!$draftShipping && (empty($validated['method_id']) || empty($validated['destination']))) {
                 return response()->json([
                     'status' => false,
                     'message' => 'A valid server-quoted shipping method and destination are required.',
@@ -5410,7 +5415,12 @@ class OrderController extends Controller
                     $calculationItems[] = ['productId' => $product->id, 'name' => $product->name, 'sku' => $product->sku, 'basePrice' => $product->price, 'convertedPrice' => $line['convertedPrice'], 'quantity' => $item['quantity'], 'lineTotal' => $line['lineTotal']];
                 }
 
-                if (!empty($validated['method_id']) && !empty($validated['destination'])) {
+                if ($draftShipping) {
+                    // The merchant's shipping on the draft, not a new quote.
+                    $shippingCost = $draftShipping['cost'];
+                    $shippingMethod = $existingDraft->shipping_method ?: ($draftShipping['snapshot']['service_type'] ?? $shippingMethod);
+                    $shippingDataToSave = $draftShipping['snapshot'];
+                } elseif (!empty($validated['method_id']) && !empty($validated['destination'])) {
                     // Server-side package (store products, product shipping rules,
                     // merchandise discount for use_discounted_subtotal methods).
                     try {
@@ -8219,6 +8229,12 @@ class OrderController extends Controller
             // to base for shipping conditions) as place-order does.
             $manualDiscount     = $draftManualDiscount['charge'];
             $manualDiscountBase = $draftManualDiscount['base'];
+
+            // A shopper's draft keeps the merchant's shipping, as its prices,
+            // until the quote's lines or shipping method change (then quoted).
+            $draftShipping = (!$isMulti && $storefrontDraft)
+                ? $pricing->draftShipping($storefrontDraft, $validated['products'] ?? [], $validated['method_id'] ?? null, $currency)
+                : null;
             $timer->mark('currencyCouponDiscount');
 
             $calculatedTotal = 0;
@@ -8246,6 +8262,10 @@ class OrderController extends Controller
                 } catch (\RuntimeException $e) {
                     return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
                 }
+            } elseif ($draftShipping) {
+                // The draft's shipping (charge currency), not a new quote.
+                $shippingCost = $draftShipping['cost'];
+                $matchedRate = $draftShipping['snapshot'];
             } elseif (!empty($validated['method_id']) && !empty($validated['destination'])) {
                 // Pre-selection previews may have zero shipping. Non-zero
                 // amounts and final order placement always need a verified
@@ -8299,7 +8319,7 @@ class OrderController extends Controller
                 }
 
                 // ===== METHOD_ID MATCHING =====
-                if (!empty($validated['method_id']) && !empty($validated['destination'])) {
+                if (!$draftShipping && !empty($validated['method_id']) && !empty($validated['destination'])) {
 
                     // Server-side package (store products, product shipping rules,
                     // merchandise discount for use_discounted_subtotal methods).
@@ -9495,6 +9515,16 @@ class OrderController extends Controller
 
             fclose($handle);
             $handle = null;
+
+            // Staff action log (BigCommerce: "Export data downloaded for Orders").
+            \App\Services\StoreLogService::staffAction(
+                'Export data downloaded for Orders',
+                'order_export',
+                'Order',
+                null,
+                null,
+                ['exported' => $total, 'selectedOnly' => !empty($orderIds)]
+            );
 
             // The tenant database is no longer needed to send the file.
             return response()
@@ -13048,26 +13078,6 @@ class OrderController extends Controller
                         ->first();
                 }
 
-                if ($cartUser && !empty($validated['products'])) {
-                    foreach ($products as $item) {
-                        $existingCart = Cart::where('store_id', $storeId)
-                            ->where('user_id', $cartUser->id)
-                            ->where('product_id', $item['product_id'])
-                            ->first();
-
-                        if ($existingCart) {
-                            $existingCart->update(['quantity' => $item['quantity']]);
-                        } else {
-                            Cart::create([
-                                'store_id'   => $storeId,
-                                'user_id'    => $cartUser->id,
-                                'product_id' => $item['product_id'],
-                                'quantity'   => $item['quantity'],
-                            ]);
-                        }
-                    }
-                }
-
                 if (empty($order->isdrafturl) || !$wasDraft) {
                     $quoteUrl = $this->draftQuote->makeDraftQuoteUrl(
                         $order->fresh('customer'),
@@ -13075,6 +13085,80 @@ class OrderController extends Controller
                         $storeId
                     );
                     $order->update(['isdrafturl' => $quoteUrl]);
+                }
+
+                // This draft's quote token, read from its quote URL as the
+                // draft save writes it: its cart rows, saved shipping and
+                // checkout form belong to it (never the shopper's normal cart).
+                $draftUrl = (string) ($order->isdrafturl ?? '');
+                $quoteToken = str_contains($draftUrl, 'quoteToken=')
+                    ? substr($draftUrl, strpos($draftUrl, 'quoteToken=') + 11)
+                    : null;
+
+                if ($cartUser && $quoteToken && !empty($validated['products'])) {
+                    // Products sent with a staff-set price ("Manually set the price").
+                    $sentPrice = [];
+                    foreach ($validated['products'] as $raw) {
+                        if (isset($raw['price'])) {
+                            $sentPrice[(int) ($raw['productId'] ?? $raw['product_id'])] = true;
+                        }
+                    }
+
+                    $keptCartIds = [];
+                    foreach ($products as $item) {
+                        $draftCart = Cart::where('store_id', $storeId)
+                            ->where('user_id', $cartUser->id)
+                            ->where('quote_token', $quoteToken)
+                            ->where('isdraftcart', 1)
+                            ->where('product_id', $item['product_id'])
+                            ->first();
+
+                        if ($draftCart) {
+                            $draftCart->update(['quantity' => $item['quantity']]);
+                        } else {
+                            $draftCart = Cart::create([
+                                'store_id'    => $storeId,
+                                'user_id'     => $cartUser->id,
+                                'product_id'  => $item['product_id'],
+                                'quantity'    => $item['quantity'],
+                                'isdraftcart' => 1,
+                                'quote_token' => $quoteToken,
+                            ]);
+                        }
+                        $keptCartIds[] = $draftCart->id;
+
+                        // The draft's staff-set price, as the draft save keeps it
+                        // (the storefront prices the quote from it).
+                        $override = OrderCartItemProduct::query()
+                            ->where('order_id', $order->id)
+                            ->where('product_id', $item['product_id'])
+                            ->latest('id')
+                            ->first();
+                        if (isset($sentPrice[(int) $item['product_id']])) {
+                            OrderCartItemProduct::create([
+                                'order_id'   => $order->id,
+                                'user_id'    => $cartUser->id,
+                                'product_id' => $item['product_id'],
+                                'cart_id'    => $draftCart->id,
+                                'price'      => $item['price'],
+                                'qty'        => $item['quantity'],
+                            ]);
+                        } elseif ($override) {
+                            $override->update(['cart_id' => $draftCart->id, 'qty' => $item['quantity']]);
+                        }
+                    }
+
+                    // Products removed from the draft leave its cart.
+                    $removedCarts = Cart::where('store_id', $storeId)
+                        ->where('user_id', $cartUser->id)
+                        ->where('quote_token', $quoteToken)
+                        ->where('isdraftcart', 1)
+                        ->whereNotIn('id', $keptCartIds);
+                    OrderCartItemProduct::query()
+                        ->where('order_id', $order->id)
+                        ->whereIn('cart_id', (clone $removedCarts)->pluck('id'))
+                        ->delete();
+                    $removedCarts->delete();
                 }
 
                 if ($request->exists('billingAddress') || $request->exists('billingInformation') || $request->exists('shippingMethod')) {
@@ -13091,10 +13175,12 @@ class OrderController extends Controller
                     ]);
 
                     $cartIds = [];
-                    if ($cartUser) {
+                    if ($cartUser && $quoteToken) {
+                        // This draft's cart rows only.
                         $cartIds = Cart::where('store_id', $storeId)
                             ->where('user_id', $cartUser->id)
-                            ->whereIn('product_id', collect($products)->pluck('product_id'))
+                            ->where('quote_token', $quoteToken)
+                            ->where('isdraftcart', 1)
                             ->pluck('id')
                             ->values()
                             ->all();

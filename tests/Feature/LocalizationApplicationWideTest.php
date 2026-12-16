@@ -363,7 +363,8 @@ class LocalizationApplicationWideTest extends TestCase
 
     public function test_a_store_without_settings_uses_the_defaults_and_raw_values_stay_utc(): void
     {
-        $defaults = LocalizationSetting::defaultSettings()['date_timezone'];
+        // An existing store without settings: the values such stores were always served.
+        $defaults = LocalizationSetting::fallbackSettings()['date_timezone'];
         $moment = Carbon::parse('2026-01-15 22:30:00', 'UTC');
 
         $this->assertSame(

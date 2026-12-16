@@ -161,7 +161,7 @@ class ShippingSettingsCheckoutFlowTest extends MysqlIntegrationTestCase
         // The checkout estimate sees it too when the coupon code is sent.
         $this->cart($lines);
         $rates = app(CheckoutShippingController::class)->getRates($this->request('POST', '/x', [
-            'destination' => ['countryCode' => 'US', 'postalCode' => '93313'], 'couponCode' => 'SAVE10',
+            'destination' => ['countryCode' => 'US', 'state' => 'CA', 'postalCode' => '93313'], 'couponCode' => 'SAVE10',
         ]))->getData(true)['data']['rates']['rates'];
         $this->assertNull($this->rateFor($rates, self::FREE_ID, false));
         $this->assertNotNull($this->rateFor($rates, self::FLAT_ID, false), 'The flat method does not use the discounted subtotal.');

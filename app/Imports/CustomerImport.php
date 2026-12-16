@@ -14,6 +14,9 @@ class CustomerImport implements ToModel, WithHeadingRow, WithValidation, WithMap
 {
     protected $storeId;
 
+    /** Rows turned into customers (read by the controller for the staff log). */
+    public int $importedRows = 0;
+
     public function __construct($storeId)
     {
         $this->storeId = $storeId;
@@ -43,6 +46,8 @@ class CustomerImport implements ToModel, WithHeadingRow, WithValidation, WithMap
 
     public function model(array $row)
     {
+        $this->importedRows++;
+
         return new Customer([
             'store_id'              => $this->storeId,
             'first_name' => $row['first_name'],

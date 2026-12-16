@@ -50,6 +50,11 @@ class CouponDiscountCalculator
     public const MSG_LOCATION          = 'This coupon is not available for your shipping address.';
     public const MSG_SHIPPING          = 'This coupon is not available for the selected shipping method.';
     public const MSG_CURRENCY          = 'This coupon can only be used for orders in %s.';
+    // Applying a coupon before shipping is estimated (BigCommerce's message):
+    // the address or the shipping method the coupon needs is missing.
+    public const MSG_ESTIMATE_SHIPPING = "Please click 'Estimate Shipping & Tax' before applying a coupon code with free/discounted shipping.";
+    public const MSG_ADDRESS_REQUIRED  = self::MSG_ESTIMATE_SHIPPING;
+    public const MSG_SHIPPING_REQUIRED = self::MSG_ESTIMATE_SHIPPING;
 
     /**
      * @param array<int, array{product_id: int, quantity: int, price?: float, category_ids?: int[]}> $items
@@ -251,6 +256,44 @@ class CouponDiscountCalculator
         return null;
     }
 
+    /**
+     * For applying a coupon (apply-couponcode): the coupon limits the
+     * location or the shipping method, and the shipping address / method it
+     * needs was not given. Null when nothing is missing.
+     *
+     * Call it after calculate() passed: an address that is known and not
+     * allowed is calculate()'s MSG_LOCATION. This only reports what is
+     * missing: no country, or the state / ZIP an allowed location of that
+     * country requires; no shipping method id for a shipping-method limit;
+     * no shipping method id for a shipping_discount / free_shipping coupon
+     * (its discount is off a shipping cost not estimated yet). All return
+     * MSG_ESTIMATE_SHIPPING, as BigCommerce does.
+     *
+     * @param array{countryCode?: ?string, state?: ?string, postalCode?: ?string, shippingMethodId?: ?int} $context
+     */
+    public function missingDestinationMessage(CouponCode $coupon, array $context): ?string
+    {
+        // Lenient passes (checked by calculate) but strict fails: something
+        // the allowed locations need was not given.
+        if ($this->locationError($coupon, $context + ['requireDestination' => false]) === null
+            && $this->locationError($coupon, ['requireDestination' => true] + $context) !== null) {
+            return self::MSG_ADDRESS_REQUIRED;
+        }
+
+        $methodIds = $this->jsonList($coupon->allowedShippingMethodIds);
+        if ($this->bool($coupon->limitByShipping) && !empty($methodIds) && empty($context['shippingMethodId'])) {
+            return self::MSG_SHIPPING_REQUIRED;
+        }
+
+        // Free / discounted shipping needs the shipping estimated first.
+        if (in_array((string) $coupon->discountType, ['shipping_discount', 'free_shipping'], true)
+            && empty($context['shippingMethodId'])) {
+            return self::MSG_ESTIMATE_SHIPPING;
+        }
+
+        return null;
+    }
+
     private function locationError(CouponCode $coupon, array $context): ?string
     {
         $locations = $this->jsonList($coupon->allowedLocations);
@@ -336,8 +379,10 @@ class CouponDiscountCalculator
 
     private function shippingMethodError(CouponCode $coupon, array $context): ?string
     {
-        $methodIds = array_map('intval', $this->jsonList($coupon->allowedShippingMethodIds));
-        if (!$this->bool($coupon->limitByShipping) || empty($methodIds)) {
+        // Shipping types (fedex, flat_rate_per_order, ...: any zone's method
+        // of that kind) and, for coupons saved before types, method ids.
+        $allowed = \App\Support\CouponShippingTypes::split($this->jsonList($coupon->allowedShippingMethodIds));
+        if (!$this->bool($coupon->limitByShipping) || (empty($allowed['types']) && empty($allowed['ids']))) {
             return null;
         }
 
@@ -348,7 +393,27 @@ class CouponDiscountCalculator
             return null;
         }
 
-        return in_array((int) $methodId, $methodIds, true) ? null : self::MSG_SHIPPING;
+        if (in_array((int) $methodId, $allowed['ids'], true)) {
+            return null;
+        }
+
+        if (!empty($allowed['types']) && in_array($this->shippingTypeOf((int) $methodId), $allowed['types'], true)) {
+            return null;
+        }
+
+        return self::MSG_SHIPPING;
+    }
+
+    /** Coupon shipping type key of a shipping method id (null when unknown). */
+    protected function shippingTypeOf(int $methodId): ?string
+    {
+        try {
+            return \App\Support\CouponShippingTypes::keyForId($methodId);
+        } catch (\Throwable $e) {
+            report($e);
+
+            return null;
+        }
     }
 
     // ------------------------------------------------------------ items

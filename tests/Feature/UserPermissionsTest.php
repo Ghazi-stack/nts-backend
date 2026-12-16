@@ -162,8 +162,8 @@ class UserPermissionsTest extends TestCase
     public function test_role_presets_match_the_bigcommerce_groups(): void
     {
         $this->assertCount(21, \App\Models\Permission::idsForRole('sales_staff'));
-        $this->assertCount(45, \App\Models\Permission::idsForRole('sales_manager'));
-        $this->assertCount(60, \App\Models\Permission::idsForRole('store_administrator'));
+        $this->assertCount(46, \App\Models\Permission::idsForRole('sales_manager'));
+        $this->assertCount(61, \App\Models\Permission::idsForRole('store_administrator'));
         $this->assertNull(\App\Models\Permission::idsForRole('custom'));
     }
 
@@ -264,7 +264,7 @@ class UserPermissionsTest extends TestCase
     {
         (new PermissionSeeder())->run();
 
-        $this->assertCount(60, $this->storeUserPermissionIds($this->owner));
+        $this->assertCount(61, $this->storeUserPermissionIds($this->owner));
     }
 
     public function test_login_with_empty_email_and_password_is_a_validation_error_not_a_500(): void
@@ -281,7 +281,7 @@ class UserPermissionsTest extends TestCase
             'password' => 'secret123',
         ])->assertOk()->assertJsonPath('isOwner', true)->json('permissions');
 
-        $this->assertSame(60, collect($groups)->sum(fn ($g) => count($g['permissions'])));
+        $this->assertSame(61, collect($groups)->sum(fn ($g) => count($g['permissions'])));
     }
 
     public function test_staff_login_still_returns_no_permissions_until_a_store_is_selected(): void
@@ -381,7 +381,7 @@ class UserPermissionsTest extends TestCase
 
         (new PermissionSeeder())->run();
 
-        $this->assertSame(60, $central->table('permissions')->count());
+        $this->assertSame(61, $central->table('permissions')->count());
         $this->assertFalse($central->table('permissions')->where('id', $oldId)->exists());
         $this->assertFalse($central->table('user_permissions')->where('permission_id', $oldId)->exists());
         // Assignments of kept permissions stay.
@@ -396,7 +396,7 @@ class UserPermissionsTest extends TestCase
         $central = DB::connection('central');
 
         $this->assertSame(21, $central->table('permissions')->where('group', 'sales_staff')->count());
-        $this->assertSame(24, $central->table('permissions')->where('group', 'sales_manager')->count());
+        $this->assertSame(25, $central->table('permissions')->where('group', 'sales_manager')->count());
         $this->assertSame(15, $central->table('permissions')->where('group', 'system_admin')->count());
 
         $this->assertSame(
@@ -686,7 +686,8 @@ class UserPermissionsTest extends TestCase
         $names = collect($this->dashboard()->getJson('/api/dashboard/permissions', $this->headers())
             ->assertOk()->json('data'))->flatMap(fn ($g) => collect($g['permissions'])->pluck('name'))->all();
 
-        $this->assertCount(60, $names);
+        $this->assertCount(61, $names);
+        $this->assertContains('analytics_store_overview_report', $names);
         $this->assertContains('delete_orders_restorable', $names);
         $this->assertContains('delete_orders_permanently', $names);
         $this->assertNotContains('real_time', $names);

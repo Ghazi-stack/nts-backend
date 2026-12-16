@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\Web;
 
 use App\Http\Controllers\Controller;
 use App\Models\AbandonedCartGuestEmail;
+use App\Models\Cart;
 use App\Models\CheckoutFormData;
 use App\Services\CartContextService;
 use App\Support\ApiCase;
@@ -218,6 +219,50 @@ class CheckoutFormDataController extends Controller
     }
 
     /**
+     * Whether the shopper's current cart has no items: the same cart
+     * GET /api/web/cart lists (CartController::cartQuery +
+     * applyCurrentCartContext). Draft: that draft's items; normal cart:
+     * non-draft items. Soft-deleted items do not count.
+     *
+     * On an error it answers false, so the saved form is kept and returned
+     * as before.
+     */
+    private function currentCartIsEmpty(int $storeId, $user, ?string $sessionId, ?string $quoteToken, Request $request): bool
+    {
+        try {
+            $cartQuery = Cart::query()->where('store_id', $storeId);
+
+            if ($user) {
+                $cartQuery->where('user_id', $user->id);
+            } else {
+                $cartQuery
+                    ->whereNull('user_id')
+                    ->whereIn('session_id', GuestSession::spellings($sessionId, [$request->header('X-Session-ID')]));
+            }
+
+            if ($quoteToken) {
+                $cartQuery
+                    ->where('quote_token', $quoteToken)
+                    ->where('isdraftcart', 1);
+            } else {
+                $cartQuery
+                    ->where(function ($query) {
+                        $query->whereNull('quote_token')->orWhere('quote_token', '');
+                    })
+                    ->where(function ($query) {
+                        $query->where('isdraftcart', 0)->orWhereNull('isdraftcart');
+                    });
+            }
+
+            return !$cartQuery->exists();
+        } catch (\Throwable $exception) {
+            report($exception);
+
+            return false;
+        }
+    }
+
+    /**
      * Get Checkout Form
      */
     public function index(Request $request)
@@ -320,9 +365,25 @@ class CheckoutFormDataController extends Controller
             });
         }
 
-        $checkout = $checkoutQuery
+        $checkout = (clone $checkoutQuery)
             ->latest('id')
             ->first();
+
+        /*
+        |--------------------------------------------------------------------------
+        | Cart emptied
+        |--------------------------------------------------------------------------
+        |
+        | When the current cart (normal cart or the open draft) has no items
+        | left, its saved billing/shipping form is removed too, so it is not
+        | restored for products added later.
+        |
+        */
+        if ($checkout && $this->currentCartIsEmpty($storeId, $user, $sessionId, $quoteToken, $request)) {
+            $checkoutQuery->delete();
+
+            $checkout = null;
+        }
 
         /*
         |--------------------------------------------------------------------------

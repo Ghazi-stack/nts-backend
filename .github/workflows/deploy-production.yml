@@ -39,8 +39,43 @@ jobs:
           tools: composer:v2
           coverage: none
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
       - name: Install production dependencies
         run: composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader --no-progress
+
+      # node_modules ships inside the release: Laravel reads country-state-city from it at runtime
+      - name: Install production Node packages
+        run: npm ci --omit=dev --no-audit --no-fund
+
+      - name: Verify Laravel reads countries and states through Node
+        env:
+          CACHE_DRIVER: array
+          LOG_CHANNEL: stderr
+        run: |
+          node --version
+          php <<'PHP'
+          <?php
+          // Everything is inside try: Laravel's own exception handler would exit 0 here
+          try {
+              require 'vendor/autoload.php';
+              $app = require 'bootstrap/app.php';
+              $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+              $provider = app(App\Services\Shipping\CountryStateProvider::class);
+              $countries = count($provider->countries());
+              $states = count($provider->states('US') ?? []);
+              if ($countries === 0 || $states === 0) {
+                  throw new RuntimeException("Empty result: {$countries} countries, {$states} US states.");
+              }
+              echo "countries: {$countries}, US states: {$states}" . PHP_EOL;
+          } catch (Throwable $e) {
+              // STDERR is undefined when PHP reads the script from stdin
+              file_put_contents('php://stderr', 'Countries and states check failed: ' . $e->getMessage() . PHP_EOL);
+              exit(1);
+          }
+          PHP
 
       - name: Package release
         run: tar -czf "$RUNNER_TEMP/release.tar.gz" --exclude=./.git --exclude=./.github --exclude=./storage --exclude=./.env .
@@ -72,3 +107,24 @@ jobs:
             echo "::error title=Deploy on the server failed ($status)::${reason:-see the Deploy on server log}"
             exit 1
           fi
+
+      # Runs only when the repository variables SMOKE_API_URL (e.g. https://api.example.com) and
+      # SMOKE_STORE_HASH (any active store) are set. The release is already live at this point.
+      - name: Check the live shipping countries and states APIs
+        if: vars.SMOKE_API_URL != '' && vars.SMOKE_STORE_HASH != ''
+        env:
+          API_URL: ${{ vars.SMOKE_API_URL }}
+          STORE_HASH: ${{ vars.SMOKE_STORE_HASH }}
+        run: |
+          failed=0
+          for path in countries 'states?country=US'; do
+            code=$(curl -sS --max-time 30 --retry 3 -o "$RUNNER_TEMP/smoke.json" -w '%{http_code}' \
+              -H 'Accept: application/json' -H "X-Store-Hash: $STORE_HASH" "${API_URL%/}/api/web/shipping/$path" || true)
+            if [ "$code" = 200 ] && jq -e '.success == true and (.data | type == "array")' "$RUNNER_TEMP/smoke.json" > /dev/null; then
+              echo "$path: ok ($(jq '.data | length' "$RUNNER_TEMP/smoke.json") entries)"
+            else
+              failed=1
+              echo "::error title=Release is live, but shipping $path fails::HTTP ${code:-none}. Check Node on the server (docs/MIGRATION-DEPLOYMENT.md)."
+            fi
+          done
+          exit "$failed"

@@ -219,6 +219,65 @@ class CartCheckoutAuditFixesTest extends MysqlIntegrationTestCase
         $this->assertSame(['deletedItems' => 1], $cleared['data']);
     }
 
+    public function test_checkout_form_is_emptied_once_the_cart_is_empty(): void
+    {
+        $form = fn (string $session) => app(CheckoutFormDataController::class)
+            ->index($this->request('GET', '/x', [], ['X-Session-ID' => $session]))->getData(true);
+
+        // Guest with items: the saved form is returned.
+        $cartId = $this->guestCartRow('guest-e', 1);
+        app(CheckoutFormDataController::class)->store($this->request('POST', '/x', [
+            'billingFormData' => ['firstName' => 'Ada'],
+        ], ['X-Session-ID' => 'guest-e']));
+        $this->assertSame(['firstName' => 'Ada'], $form('guest-e')['data']['billingFormData']);
+
+        // Last item removed: the form is empty and deleted.
+        app(CartController::class)->clearCart($this->request('DELETE', '/x', [], ['X-Session-ID' => 'guest-e']));
+        $this->assertSoftDeleted('carts', ['id' => $cartId], 'tenant');
+        $read = $form('guest-e');
+        $this->assertTrue($read['status']);
+        $this->assertNull($read['data']);
+        $this->assertSame(0, DB::table('checkout_form_data')->where('session_id', 'guest-e')->count());
+
+        // Another guest's form, with that guest's cart still full, is kept.
+        $this->guestCartRow('guest-f', 1);
+        app(CheckoutFormDataController::class)->store($this->request('POST', '/x', [
+            'billingFormData' => ['firstName' => 'Bob'],
+        ], ['X-Session-ID' => 'guest-f']));
+        $this->assertSame(['firstName' => 'Bob'], $form('guest-f')['data']['billingFormData']);
+
+        // Signed-in shopper: removing the last product deletes the saved form
+        // right away (before any GET).
+        Sanctum::actingAs($this->shopper);
+        DB::table('carts')->insert([
+            'store_id' => self::STORE_ID, 'user_id' => $this->shopper->id, 'product_id' => $this->productId,
+            'quantity' => 1, 'isdraftcart' => 0, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        app(CheckoutFormDataController::class)->store($this->request('POST', '/x', [
+            'billingFormData' => ['billingFirstName' => 'Aroz'], 'shippingFormData' => ['country' => 'DE'],
+        ]));
+        $this->assertSame(1, DB::table('checkout_form_data')->where('user_id', $this->shopper->id)->count());
+        $removed = app(CartController::class)->removeProduct($this->request('POST', '/x', ['product_id' => $this->productId]));
+        $this->assertSame(200, $removed->status(), $removed->getContent());
+        $this->assertSame(0, DB::table('checkout_form_data')->where('user_id', $this->shopper->id)->count());
+        $this->assertSame(1, DB::table('checkout_form_data')->where('session_id', 'guest-f')->count(), 'Other shoppers keep theirs.');
+        $this->assertNull(app(CheckoutFormDataController::class)->index($this->request('GET', '/x'))->getData(true)['data']);
+
+        // Signed-in shopper with an open draft: the draft's items count, not the
+        // (empty) normal cart.
+        app(CartContextService::class)->setCurrentDraft(self::STORE_ID, $this->shopper, null, 'quote-e');
+        DB::table('carts')->insert([
+            'store_id' => self::STORE_ID, 'user_id' => $this->shopper->id, 'product_id' => $this->productId,
+            'quantity' => 1, 'isdraftcart' => 1, 'quote_token' => 'quote-e', 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('checkout_form_data')->insert([
+            'store_id' => self::STORE_ID, 'user_id' => $this->shopper->id, 'quote_token' => 'quote-e',
+            'billing_form_data' => json_encode(['firstName' => 'Draft']), 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $draft = app(CheckoutFormDataController::class)->index($this->request('GET', '/x'))->getData(true);
+        $this->assertSame(['firstName' => 'Draft'], $draft['data']['billingFormData']);
+    }
+
     // ------------------------------------------------------------------ #32
 
     public function test_shipping_rates_without_currency_use_the_store_default_currency(): void

@@ -77,21 +77,49 @@ class FedexConfigurationController extends Controller
         return [$method, null];
     }
 
-    public function show(int $methodId): JsonResponse
+    /**
+     * resolveMethod() for the zone configuration endpoints: the ID must be
+     * the zone's FedEx method (methodType fedex_realtime), not the zone ID or
+     * another method. 422 otherwise.
+     */
+    private function resolveFedexMethod(int $methodId): array
     {
         [$method, $error] = $this->resolveMethod($methodId);
+        if (!$error && !$method->isFedexRealtime()) {
+            $message = 'This shipping method is not a FedEx method. Use the ID of the zone\'s FedEx shipping method (methodType fedex_realtime).';
+
+            return [null, response()->json([
+                'success' => false,
+                'message' => $message,
+                'errors' => ['methodId' => [$message]],
+            ], 422)];
+        }
+
+        return [$method, $error];
+    }
+
+    /**
+     * The zone's own FedEx settings. A FedEx method without a saved
+     * configuration returns the defaults in the same shape (id and timestamps
+     * null); nothing is created until save-config, and nothing is enabled.
+     */
+    public function show(int $methodId): JsonResponse
+    {
+        [$method, $error] = $this->resolveFedexMethod($methodId);
         if ($error) return $error;
 
         $config = $method->fedexConfiguration;
-        if (!$config) return response()->json([
-            'success' => true,
-            'data' => null,
-            'message' => 'No FedEx configuration found.',
-            // Saving this method without credentials uses the store's
-            // connected FedEx account (no separate registration per zone).
-            'connectedAccountAvailable' => (bool) $this->accounts()->forStore((int) $method->store_id)?->is_connected
-                || $this->connectedAccount($method) !== null,
-        ]);
+        $unsaved = [];
+        if (!$config) {
+            $connected = $this->accountConnected($method);
+            $config = FedexConfiguration::defaultsFor($method, $connected);
+            $unsaved = [
+                'message' => 'No FedEx configuration found.',
+                // The store's one FedEx account is connected: saving this
+                // method needs no credentials.
+                'connectedAccountAvailable' => $connected,
+            ];
+        }
 
         return response()->json([
             'success' => true,
@@ -99,12 +127,24 @@ class FedexConfigurationController extends Controller
             'allServices' => FedexConfiguration::allServiceCodes(),
             'pickupTypes' => FedexConfiguration::validPickupTypes(),
             'enabledServices' => $config->getEnabledServiceLabels(),
-        ]);
+        ] + $unsaved);
+    }
+
+    /**
+     * Connection state of the store's FedEx account. Zone rows may keep an
+     * old is_connected value, so they are read only for a tenant that has no
+     * fedex_accounts table yet.
+     */
+    private function accountConnected(ShippingMethod $method): bool
+    {
+        return $this->accounts()->available()
+            ? (bool) $this->accounts()->forStore((int) $method->store_id)?->is_connected
+            : $this->connectedAccount($method) !== null;
     }
 
     public function storeOrUpdate(Request $request, int $methodId): JsonResponse
     {
-        [$method, $error] = $this->resolveMethod($methodId);
+        [$method, $error] = $this->resolveFedexMethod($methodId);
         if ($error) return $error;
 
         $validated = validator($this->credentialInput($request), [
@@ -122,7 +162,8 @@ class FedexConfigurationController extends Controller
             'rateType' => 'sometimes|string|in:LIST,ACCOUNT,PREFERRED',
             'includePackageValue' => 'sometimes|boolean',
             'destinationType' => 'sometimes|string|in:COMMERCIAL,RESIDENTIAL',
-            'enabledServices' => 'sometimes|array',
+            // null: a zone saved without services reads back as null.
+            'enabledServices' => 'sometimes|nullable|array',
             'enabledServices.*' => 'string',
             'handlingFeeAmount' => 'sometimes|nullable|numeric|min:0',
             'handlingFeeAmountType' => 'sometimes|nullable|string|in:fixed,percentage',
@@ -146,7 +187,13 @@ class FedexConfigurationController extends Controller
         $useGlobalAccount = $accounts->available();
 
         if ($useGlobalAccount) {
-            if ($credentialFields !== []) {
+            // The API URL alone (the default a form loaded from get-config
+            // sends back) is no attempt to connect an account that has no
+            // credentials: only the zone's settings are saved.
+            $onlyApiUrl = array_keys($credentialFields) === ['api_base_url']
+                && !$accounts->forStore($storeId)?->hasCredentials();
+
+            if ($credentialFields !== [] && !$onlyApiUrl) {
                 $connection = $accounts->connect($storeId, $credentialFields);
                 if (!$connection['success']) {
                     return response()->json([
@@ -243,8 +290,9 @@ class FedexConfigurationController extends Controller
 
         // The store's global account: verified once for every zone; a
         // successful reconnect restores the zones enabled before the last
-        // disconnect (FedexAccountService).
-        if ($this->accounts()->forStore((int) $method->store_id)) {
+        // disconnect (FedexAccountService). Never one zone alone: the branch
+        // below is only for a tenant without the fedex_accounts table.
+        if ($this->accounts()->available()) {
             $result = $this->accounts()->verifyAndConnect((int) $method->store_id);
 
             return response()->json(['success' => $result['success'], 'message' => $result['message']]);
@@ -266,7 +314,7 @@ class FedexConfigurationController extends Controller
 
         // The store's global account: disconnecting it disables FedEx in
         // every zone (their enabled state is kept for the reconnect).
-        if ($this->accounts()->forStore((int) $method->store_id)) {
+        if ($this->accounts()->available()) {
             $result = $this->accounts()->disconnect((int) $method->store_id);
 
             return response()->json(['success' => $result['success'], 'message' => $result['message']]);
@@ -318,7 +366,7 @@ class FedexConfigurationController extends Controller
         $storeDimensions = \App\Models\LocalizationSetting::forStore((int) $method->store_id)['physical_dimensions'] ?? [];
         $weightUnit = \App\Services\Shipping\ShippingPackageBuilder::storeWeightUnit((int) $method->store_id);
         $lengthUnit = \App\Support\MeasurementUnits::lengthLabel($storeDimensions['length_unit'] ?? null)
-            ?? \App\Support\MeasurementUnits::lengthLabel(\App\Models\LocalizationSetting::defaultSettings()['physical_dimensions']['length_unit']);
+            ?? \App\Support\MeasurementUnits::lengthLabel(\App\Models\LocalizationSetting::fallbackSettings()['physical_dimensions']['length_unit']);
 
         $shipmentData = [
             'origin_postal_code'       => $originPostal,

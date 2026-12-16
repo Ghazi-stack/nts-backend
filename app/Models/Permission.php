@@ -51,9 +51,10 @@ class Permission extends Model
     }
 
     /**
-     * "Admin Permissions to Remove" document (Dec 9, 2026): 66 permissions
+     * "Admin Permissions to Remove" document (Dec 9, 2026): 65 permissions
      * (68 minus manage_order_settings, manage_abandoned_cart_settings,
-     * delete_orders_restorable and delete_orders_permanently, restored,
+     * delete_orders_restorable, delete_orders_permanently and
+     * analytics_store_overview_report, restored,
      * plus google_xml_sitemap, analytics_store_overview and customers, hidden on
      * 2026-12-11)
      * hidden from GET /dashboard/permissions. Their DB rows and existing user
@@ -80,7 +81,7 @@ class Permission extends Model
         'list_products_on_facebook',          // 94
         'manage_shopping_comparison_sites',   // 97
         'manage_price_lists',                 // 135
-        'analytics_store_overview_report',    // 100
+        // 'analytics_store_overview_report' restored 2026-12-14 (sales_manager)
         'marketing_report',                   // 101
         'purchase_funnel_report',             // 102
         'abandoned_carts_report',             // 103

@@ -497,6 +497,65 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
     }
 
     /**
+     * The draft link keeps the merchant's shipping (here a custom courier the
+     * storefront cannot quote) while the quote is unchanged; changed lines or
+     * another shipping method are quoted as usual.
+     */
+    public function test_a_draft_keeps_its_shipping_on_the_storefront(): void
+    {
+        $token = $this->staffToken();
+        $this->shopperToken();
+        $custom = ['method' => 'custom', 'name' => 'Courier', 'cost' => 25];
+
+        $calculated = $this->dashboardCalculate(['manualDiscount' => 0, 'shippingMethod' => $custom], $token);
+        $calculated->assertOk();
+        // 75.61 + 25.00
+        $this->assertSame(10061, $calculated->json('data.amount'));
+
+        $created = $this->dashboard('POST', '/api/dashboard/orders/existing-customer', $this->draftPayload([
+            'customerId' => $this->customerId,
+            'sessionToken' => $calculated->json('data.sessionToken'),
+            'amount' => 10061,
+            'shippingMethod' => $custom,
+        ]), $token);
+        $this->assertSame(200, $created->status(), $created->getContent());
+        $draft = $this->latestDraft();
+        $this->assertEquals(25.0, (float) $draft->shipping_cost);
+
+        $shopperToken = $this->shopperToken();
+        $quoteToken = substr((string) $draft->isdrafturl, strpos((string) $draft->isdrafturl, 'quoteToken=') + strlen('quoteToken='));
+        $this->app['auth']->forgetGuards();
+        $loaded = $this->postJson('/api/web/cart/load-saved-quote', ['quoteToken' => $quoteToken],
+            ['X-Store-Hash' => self::STORE_HASH, 'Authorization' => 'Bearer ' . $shopperToken]);
+        $this->assertSame(200, $loaded->status(), $loaded->getContent());
+
+        // The draft's lines, no method chosen on the storefront: the draft's shipping.
+        $data = $this->calculate(['method_id' => null, 'service_type' => null, 'destination' => []], $shopperToken)->json('data');
+        $this->assertSame(10061, $data['amount']);
+        $this->assertEquals(25.0, $data['shippingCost']);
+
+        // Another currency: converted like the draft's prices (25.00 x 0.9).
+        $data = $this->calculate([
+            'method_id' => null, 'service_type' => null, 'destination' => [],
+            'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '0.9'],
+        ], $shopperToken)->json('data');
+        $this->assertEquals(22.5, $data['shippingCost']);
+
+        // Another method picked: quoted (flat 12.50).
+        $this->assertSame(8811, $this->calculate([], $shopperToken)->json('data.amount'));
+
+        // Changed quantity: no draft shipping (none chosen yet).
+        $changed = $this->calculate([
+            'method_id' => null, 'service_type' => null, 'destination' => [],
+            'products' => [['product_id' => self::LAMP, 'quantity' => 2]],
+        ], $shopperToken)->json('data');
+        $this->assertEquals(0.0, (float) $changed['shippingCost']);
+
+        // A shopper without the draft never gets it.
+        $this->assertEquals(0.0, (float) $this->calculate(['method_id' => null, 'service_type' => null, 'destination' => []])->json('data.shippingCost'));
+    }
+
+    /**
      * DELETE /api/dashboard/orders/drafts/{id}: the draft is soft deleted and
      * its quote closed (the shopper is back on the normal cart); placed orders
      * and other stores' drafts are never deleted.
@@ -1185,11 +1244,11 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         }
         // Flat 12.50 + fixed 3.00 = 15.50 USD = 13.95 EUR.
         $this->assertEquals(13.95, $byMethod[self::FLAT]['total_charge']);
-        // The fixed-cost mug is not weighed: weight 1 -> default 5.00 + range
-        // [0, 2) 2.00 = 7.00, handling 10% = 0.70, fixed 3.00: 10.70 USD =
-        // 9.63 EUR, the fee once.
-        $this->assertEquals(9.63, $byMethod[46]['total_charge']);
-        $this->assertEquals(0.63, $byMethod[46]['handlingFee']);
+        // The fixed-cost mug is not weighed: weight 1 -> range 0 – 2 = 2.00
+        // (the default 5.00 only when no range matches), handling 10% = 0.20,
+        // fixed 3.00: 5.20 USD = 4.68 EUR, the fee once (0.18 EUR).
+        $this->assertEquals(4.68, $byMethod[46]['total_charge']);
+        $this->assertEquals(0.18, $byMethod[46]['handlingFee']);
     }
 
     /**

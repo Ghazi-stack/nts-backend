@@ -38,6 +38,12 @@ class CouponDiscountCalculatorTest extends TestCase
                 return 'USD';
             }
 
+            /** Shipping methods: 13 = flat rate per order (US zone), 21 = flat rate per order (Afghanistan zone), 30 = FedEx. */
+            protected function shippingTypeOf(int $methodId): ?string
+            {
+                return [13 => 'flat_rate_per_order', 21 => 'flat_rate_per_order', 30 => 'fedex'][$methodId] ?? null;
+            }
+
             /** Store currencies: GBP (£, 6 decimals) and USD ($); others not configured. */
             protected function currencyFor(int|string|null $storeId, string $code): ?\App\Models\Currency
             {
@@ -390,6 +396,97 @@ class CouponDiscountCalculatorTest extends TestCase
             $this->calculator()->calculate($this->coupon(['currencyCode' => 'GBP', 'minimumPurchase' => '100']), $this->cart(), $context + ['decimals' => 2])['message']
         );
         $this->assertTrue($this->calculator()->calculate($this->coupon(['currencyCode' => 'GBP', 'minimumPurchase' => '90']), $this->cart(), $context + ['decimals' => 2])['valid']);
+    }
+
+    public function test_apply_asks_for_the_missing_shipping_address(): void
+    {
+        $calc = $this->calculator();
+        // New York only (state required).
+        $ny = $this->coupon(['limitByLocation' => true, 'allowedLocations' => [['countryCode' => 'US', 'states' => ['NY'], 'zipCodes' => []]]]);
+
+        $this->assertSame(CouponDiscountCalculator::MSG_ADDRESS_REQUIRED, $calc->missingDestinationMessage($ny, []));
+        $this->assertSame(CouponDiscountCalculator::MSG_ADDRESS_REQUIRED, $calc->missingDestinationMessage($ny, ['countryCode' => 'US']));
+        $this->assertNull($calc->missingDestinationMessage($ny, ['countryCode' => 'US', 'state' => 'NY']));
+        // Known and not allowed: calculate()'s own message, not "missing".
+        $this->assertNull($calc->missingDestinationMessage($ny, ['countryCode' => 'US', 'state' => 'CA']));
+
+        // Whole country allowed: the country is enough.
+        $us = $this->coupon(['limitByLocation' => true, 'allowedLocations' => [['countryCode' => 'US', 'states' => [], 'zipCodes' => []]]]);
+        $this->assertNull($calc->missingDestinationMessage($us, ['countryCode' => 'US']));
+
+        // ZIP list: the ZIP is needed.
+        $zip = $this->coupon(['limitByLocation' => true, 'allowedLocations' => [['countryCode' => 'US', 'states' => [], 'zipCodes' => ['900*']]]]);
+        $this->assertSame(CouponDiscountCalculator::MSG_ADDRESS_REQUIRED, $calc->missingDestinationMessage($zip, ['countryCode' => 'US', 'state' => 'CA']));
+        $this->assertNull($calc->missingDestinationMessage($zip, ['countryCode' => 'US', 'postalCode' => '90001']));
+
+        // No location limit: nothing is needed.
+        $this->assertNull($calc->missingDestinationMessage($this->coupon([]), []));
+    }
+
+    public function test_apply_asks_for_the_missing_shipping_method(): void
+    {
+        $calc = $this->calculator();
+        $coupon = $this->coupon(['limitByShipping' => true, 'allowedShippingMethodIds' => [13]]);
+
+        $this->assertSame(CouponDiscountCalculator::MSG_SHIPPING_REQUIRED, $calc->missingDestinationMessage($coupon, ['countryCode' => 'US']));
+        $this->assertNull($calc->missingDestinationMessage($coupon, ['shippingMethodId' => 13]));
+        // Switch off: the stored list is ignored.
+        $this->assertNull($calc->missingDestinationMessage($this->coupon(['limitByShipping' => false, 'allowedShippingMethodIds' => [13]]), []));
+    }
+
+    public function test_free_or_discounted_shipping_needs_shipping_estimated_first(): void
+    {
+        $calc = $this->calculator();
+        $bigCommerce = "Please click 'Estimate Shipping & Tax' before applying a coupon code with free/discounted shipping.";
+
+        foreach (['free_shipping', 'shipping_discount'] as $type) {
+            $coupon = $this->coupon(['discountType' => $type]);
+            $this->assertSame($bigCommerce, $calc->missingDestinationMessage($coupon, []), $type);
+            $this->assertSame($bigCommerce, $calc->missingDestinationMessage($coupon, ['countryCode' => 'US', 'state' => 'CA']), $type);
+            $this->assertNull($calc->missingDestinationMessage($coupon, ['shippingMethodId' => 13]), $type);
+        }
+
+        // Product coupons without limits need no shipping.
+        foreach (['per_item_discount', 'percentage_discount', 'per_total_discount'] as $type) {
+            $this->assertNull($calc->missingDestinationMessage($this->coupon(['discountType' => $type]), []), $type);
+        }
+
+        // Location / shipping limits missing their value: the same message.
+        $this->assertSame($bigCommerce, CouponDiscountCalculator::MSG_ADDRESS_REQUIRED);
+        $this->assertSame($bigCommerce, CouponDiscountCalculator::MSG_SHIPPING_REQUIRED);
+    }
+
+    public function test_shipping_type_matches_that_kind_of_method_in_every_zone(): void
+    {
+        $calc = $this->calculator();
+        $flatPerOrder = $this->coupon(['limitByShipping' => true, 'allowedShippingMethodIds' => ['flat_rate_per_order']]);
+
+        // Any zone's flat rate per order method.
+        $this->assertTrue($calc->calculate($flatPerOrder, $this->cart(), ['shippingMethodId' => 13])['valid']);
+        $this->assertTrue($calc->calculate($flatPerOrder, $this->cart(), ['shippingMethodId' => 21])['valid']);
+        // Another kind of shipping.
+        $this->assertSame(
+            CouponDiscountCalculator::MSG_SHIPPING,
+            $calc->calculate($flatPerOrder, $this->cart(), ['shippingMethodId' => 30])['message']
+        );
+        // Unknown method id: not that type.
+        $this->assertFalse($calc->calculate($flatPerOrder, $this->cart(), ['shippingMethodId' => 99])['valid']);
+    }
+
+    public function test_coupons_saved_with_method_ids_keep_working(): void
+    {
+        $calc = $this->calculator();
+        $legacy = $this->coupon(['limitByShipping' => true, 'allowedShippingMethodIds' => [13]]);
+
+        $this->assertTrue($calc->calculate($legacy, $this->cart(), ['shippingMethodId' => 13])['valid']);
+        // Only that one method, as before (not every flat rate per order).
+        $this->assertFalse($calc->calculate($legacy, $this->cart(), ['shippingMethodId' => 21])['valid']);
+
+        // Types and ids together.
+        $mixed = $this->coupon(['limitByShipping' => true, 'allowedShippingMethodIds' => ['fedex', 13]]);
+        $this->assertTrue($calc->calculate($mixed, $this->cart(), ['shippingMethodId' => 30])['valid']);
+        $this->assertTrue($calc->calculate($mixed, $this->cart(), ['shippingMethodId' => 13])['valid']);
+        $this->assertFalse($calc->calculate($mixed, $this->cart(), ['shippingMethodId' => 21])['valid']);
     }
 
     public function test_minimum_purchase_message_shows_the_currency_symbol(): void

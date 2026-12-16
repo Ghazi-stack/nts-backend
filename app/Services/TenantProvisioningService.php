@@ -229,8 +229,9 @@ class TenantProvisioningService
 
             // Localization defaults (country, physical dimensions,
             // date/timezone) after the import: an imported store keeps its
-            // own settings; only missing categories are added.
-            $localizationResult = $this->defaultLocalizationSettingsSeeder->run($tenantStoreId);
+            // own settings; only missing categories are added, with the
+            // new-store defaults (United States standard).
+            $localizationResult = $this->defaultLocalizationSettingsSeeder->run($tenantStoreId, true);
             if ($localizationResult['status'] === DefaultLocalizationSettingsSeeder::NO_TABLE) {
                 throw new RuntimeException('Tenant schema has no localization_settings table; localization defaults were not created.');
             }
