@@ -1543,6 +1543,16 @@ class CustomerController extends Controller
             fclose($handle);
             $handle = null;
 
+            // Staff action log (BigCommerce: "Export data downloaded for Customers").
+            \App\Services\StoreLogService::staffAction(
+                'Export data downloaded for Customers',
+                'customer_export',
+                'Customer',
+                null,
+                null,
+                ['exported' => $total, 'selectedOnly' => !empty($customerIds)]
+            );
+
             // The CSV is complete. It is now safe for tenant middleware
             // to disconnect before the file is sent to the client.
             return response()

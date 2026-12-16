@@ -3574,7 +3574,7 @@ class ProductController extends Controller
                 'Product',
                 null,
                 null,
-                ['exported' => $total, 'selected_only' => !empty($productIds)]
+                ['exported' => $total, 'selectedOnly' => !empty($productIds)]
             );
 
             // All database queries have finished before this response returns.

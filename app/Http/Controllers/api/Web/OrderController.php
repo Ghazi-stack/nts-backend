@@ -9569,6 +9569,16 @@ class OrderController extends Controller
             fclose($handle);
             $handle = null;
 
+            // Staff action log (BigCommerce: "Export data downloaded for Orders").
+            \App\Services\StoreLogService::staffAction(
+                'Export data downloaded for Orders',
+                'order_export',
+                'Order',
+                null,
+                null,
+                ['exported' => $total, 'selectedOnly' => !empty($orderIds)]
+            );
+
             // The tenant database is no longer needed to send the file.
             return response()
                 ->download($filePath, 'orders.csv', [
