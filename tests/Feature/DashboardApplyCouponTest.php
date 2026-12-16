@@ -153,6 +153,28 @@ class DashboardApplyCouponTest extends TestCase
         $this->assertSame(1, DB::table('coupon_usages')->where('coupon_id', 54)->where('is_draft', 1)->count());
     }
 
+    public function test_staff_user_of_any_role_can_apply(): void
+    {
+        // A staff member the owner created (not userRole 1); the route's
+        // permission middleware (add_order / coupon_codes) decides access.
+        $this->actingAs((new User())->forceFill(['id' => 7, 'userRole' => 3, 'email' => 'staff@example.test']), 'sanctum');
+
+        [$status, $body] = $this->apply(['couponCode' => 'TEN', 'cart' => [['productId' => 94434, 'quantity' => 1]]]);
+
+        $this->assertSame(200, $status, json_encode($body));
+        $this->assertTrue($body['status']);
+    }
+
+    public function test_customer_account_is_refused(): void
+    {
+        $this->actingAs((new User())->forceFill(['id' => 9, 'userRole' => 2, 'email' => 'shopper@example.test']), 'sanctum');
+
+        [$status, $body] = $this->apply(['couponCode' => 'TEN', 'cart' => [['productId' => 94434, 'quantity' => 1]]]);
+
+        $this->assertSame(403, $status);
+        $this->assertFalse($body['status']);
+    }
+
     public function test_product_coupon_without_limits_applies_without_address(): void
     {
         [$status, $body] = $this->apply(['couponCode' => 'TEN', 'cart' => [['productId' => 94434, 'quantity' => 1]]]);

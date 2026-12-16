@@ -1613,7 +1613,11 @@ class CouponCodeController extends Controller
                 $admin = $token?->tokenable;
             }
 
-            if (!$admin || (int) $admin->userRole !== 1) {
+            // Any dashboard user: the store owner, or staff whom the route's
+            // permission middleware let through (add_order / coupon_codes),
+            // whatever their role. Only a customer account (userRole 2) is
+            // refused.
+            if (!$admin || (int) $admin->userRole === 2) {
                 return response()->json([
                     'status'  => false,
                     'message' => 'Unauthorized. Admin token required.',
