@@ -1348,13 +1348,37 @@ class CustomerController extends Controller
                 return response()->json(['error' => $limitError], 422);
             }
 
-            Excel::import(new CustomerImport($storeId), $file);
+            $customerImport = new CustomerImport($storeId);
+            Excel::import($customerImport, $file);
+
+            // Staff action log (BigCommerce: "Imported 4 customers").
+            $importedCount = $customerImport->importedRows;
+            \App\Services\StoreLogService::staffAction(
+                'Imported ' . $importedCount . ' ' . ($importedCount === 1 ? 'customer' : 'customers'),
+                'customer_import',
+                'Customer',
+                null,
+                null,
+                ['imported' => $importedCount, 'fileName' => $file->getClientOriginalName()]
+            );
 
             return response()->json([
                 'status' => true,
                 'message' => 'Customers imported successfully.'
             ]);
         } catch (\Maatwebsite\Excel\Validators\ValidationException $e) {
+            // The import is all-or-nothing: rows with errors stop it, so nothing was imported.
+            $failedRows = collect($e->failures())->map(fn ($failure) => $failure->row())->unique()->count();
+            \App\Services\StoreLogService::staffAction(
+                'Customer import failed: 0 customers imported (' . $failedRows . ' '
+                    . ($failedRows === 1 ? 'row' : 'rows') . ' with errors)',
+                'customer_import_failed',
+                'Customer',
+                null,
+                null,
+                ['imported' => 0, 'failedRows' => $failedRows, 'fileName' => $request->file('file')?->getClientOriginalName()]
+            );
+
             return response()->json([
                 'error' => 'Validation failed.',
                 'failures' => $e->failures()
