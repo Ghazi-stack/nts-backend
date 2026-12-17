@@ -6756,6 +6756,13 @@ class OrderController extends Controller
                 app(\App\Services\OrderInvoiceForwarder::class)->forward($ord, (int) $storeId);
             }
 
+            // Settings > Order notifications > Email message: tell the store
+            // a customer placed an order. Never fails the order.
+            $orderNotifier = app(\App\Services\OrderStatusNotificationService::class);
+            foreach ($orders as $ord) {
+                $orderNotifier->sendNewOrderNotification($ord);
+            }
+
             // Cart clear
             try {
                 $cartUser = $request->user('sanctum') ?? auth('sanctum')->user();
@@ -9358,73 +9365,13 @@ class OrderController extends Controller
             // }
 
             // ===================== SEND STATUS UPDATE EMAIL =====================
-            $emailStatuses = [
-                'Awaiting Fulfillment',
-                'Awaiting Shipment',
-                'Awaiting Pickup',
-                'Partially Shipped',
-                'Shipped',
-                'Completed',
-                'Refunded',
-            ];
-
-            if (in_array($newStatus, $emailStatuses)) {
-                $order->load('billingInformation', 'customer');
-
-                $shipment = null;
-                if ($newStatus === 'Shipped') {
-                    $shipment = \App\Models\Shipment::where('order_id', $order->id)
-                        ->where('store_id', $storeId)
-                        ->latest()
-                        ->first();
-                }
-
-                $customerEmail = $order->billingInformation->email
-                    ?? $order->customer->email
-                    ?? null;
-
-                if ($customerEmail) {
-                    try {
-                        // Customer copy follows the store's template toggle ("Order Status Update",
-                        // or "Order ready for pickup" for Awaiting Pickup); admin copy always sent.
-                        $sendCustomerStatusEmail = app(\App\Services\TransactionalEmailService::class)
-                            ->isEnabled($storeId, OrderStatusUpdatedMail::templateKeyFor((string) $newStatus));
-
-                        $customerStatusEmailSent = false;
-                        if ($sendCustomerStatusEmail) {
-                            Mail::to($customerEmail)->send(new OrderStatusUpdatedMail($order, $newStatus, $storeId, $shipment));
-                            $customerStatusEmailSent = true;
-                            \App\Services\StoreLogService::orderEmail($order, 'Order status update email (' . $newStatus . ')', $customerEmail, null, [
-                                'user_id' => auth('sanctum')->id(),
-                            ]);
-                        }
-
-                        // Admin copy: the store's Administrator's Email, else MAIL_FROM_SB_ADMIN; skipped when neither.
-                        $adminEmail = app(\App\Services\StoreMiscellaneousSettings::class)->adminNotificationEmail($storeId);
-                        if ($adminEmail) {
-                            Mail::to($adminEmail)->send(new OrderStatusUpdatedMail($order, $newStatus, $storeId, $shipment));
-                        }
-
-                        if ($sendCustomerStatusEmail) {
-                            OrderTimeline::addEvent($order->id, $storeId, 'email_sent', 'Status update email sent', [
-                                'email'  => $customerEmail,
-                                'status' => $newStatus,
-                            ], 'email');
-                        }
-                    } catch (\Exception $mailError) {
-                        Log::error('ORDER STATUS EMAIL FAILED', [
-                            'error'   => $mailError->getMessage(),
-                            'order'   => $order->order_number,
-                            'status'  => $newStatus,
-                            'email'   => $customerEmail,
-                        ]);
-                        if (!empty($sendCustomerStatusEmail) && empty($customerStatusEmailSent)) {
-                            \App\Services\StoreLogService::orderEmail($order, 'Order status update email (' . $newStatus . ')', $customerEmail, $mailError->getMessage(), [
-                                'user_id' => auth('sanctum')->id(),
-                            ]);
-                        }
-                    }
-                }
+            // A store that saved Settings > Order notifications: sent by
+            // OrderStatusNotificationObserver for the checked statuses, on
+            // every status-change path. A store that never saved them keeps
+            // the earlier behaviour: emailed from here, for the legacy list.
+            $statusNotifier = app(\App\Services\OrderStatusNotificationService::class);
+            if (!$statusNotifier->hasSettings($storeId)) {
+                $statusNotifier->sendCustomerStatusEmail($order, $previousStatus, (string) $newStatus, true);
             }
 
             return response()->json([

@@ -29,9 +29,15 @@ use Maatwebsite\Excel\Events\AfterImport;
 use App\Services\ProductImportLock;
 use Maatwebsite\Excel\Events\ImportFailed;
 use App\Jobs\Middleware\RunInTenant;
+use App\Services\ProductImportRowWriter;
+use App\Imports\Concerns\BuffersImportProgress;
+use Maatwebsite\Excel\Concerns\WithCustomCsvSettings;
+use Maatwebsite\Excel\Concerns\WithStartRow;
 
-class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, ShouldQueue, SkipsEmptyRows, WithEvents
+class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, WithStartRow, WithCustomCsvSettings, ShouldQueue, SkipsEmptyRows, WithEvents
 {
+    use BuffersImportProgress;
+
     /** Row errors kept for the progress endpoint (newest are dropped). */
     private const MAX_ERRORS = 50;
 
@@ -56,8 +62,20 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
 
     protected $tmpDir;
 
-    public function __construct($storeId, $progressKey, $filePath, $ignoredFields = [], ?string $storeHash = null, ?int $legacyStoreId = null)
+    /**
+     * Mapped import (the import wizard, POST /products/import/start): the
+     * field map and options. Empty for the original header-based import.
+     *
+     * @var array{fieldMap?: array<string, int|array<int, int>|null>, hasHeaders?: bool, fieldSeparator?: string, fieldEnclosure?: string, overwriteExisting?: bool, ignoreBlankValues?: bool, detectCategories?: bool, categoryId?: int|null, deleteExistingImages?: bool}
+     */
+    protected array $options = [];
+
+    /** Built in the worker for each chunk job; never serialized. */
+    private ?ProductImportRowWriter $rowWriter = null;
+
+    public function __construct($storeId, $progressKey, $filePath, $ignoredFields = [], ?string $storeHash = null, ?int $legacyStoreId = null, array $options = [])
     {
+        $this->options       = $options;
         $this->storeId       = $storeId;
         $this->progressKey   = $progressKey;
         $this->filePath      = $filePath;
@@ -96,7 +114,10 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
     {
         return [
             // Every chunk job keeps the store's import lock alive.
-            AfterChunk::class => fn () => $this->refreshImportLock(),
+            AfterChunk::class => function () {
+                $this->flushProgress();
+                $this->refreshImportLock();
+            },
             AfterImport::class => fn () => $this->finalizeProgress(),
             ImportFailed::class => fn (ImportFailed $event) => $this->markFailed($event->getException()),
         ];
@@ -117,14 +138,93 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
         }
     }
 
+    /** The mapped import of a file without a heading row starts at row 1. */
+    public function startRow(): int
+    {
+        return $this->isMapped() && ($this->options['hasHeaders'] ?? true) === false ? 1 : 2;
+    }
+
+    /** The mapped import's field separator and enclosure (BigCommerce step 1). */
+    public function getCsvSettings(): array
+    {
+        if (!$this->isMapped()) {
+            return [];
+        }
+
+        return [
+            'delimiter' => $this->options['fieldSeparator'] ?? ',',
+            'enclosure' => $this->options['fieldEnclosure'] ?? '"',
+        ];
+    }
+
+    public function isMapped(): bool
+    {
+        return isset($this->options['fieldMap']) && is_array($this->options['fieldMap']);
+    }
+
+    public function __sleep(): array
+    {
+        return array_values(array_diff(array_keys(get_object_vars($this)), ['rowWriter', ...self::bufferedProgressState()]));
+    }
+
+    /**
+     * One row of the mapped import: matched by SKU, then name; written by
+     * ProductImportRowWriter with the import's options.
+     */
+    protected function onMappedRow(Row $row): void
+    {
+        $rowIndex = $row->getIndex();
+
+        try {
+            if ($this->importCancelled()) {
+                return;
+            }
+
+            // Cells by column position, as the field map refers to them.
+            $cells = (new Row($row->getDelegate()))->toArray();
+
+            $this->rowWriter ??= new ProductImportRowWriter(
+                (int) $this->storeId,
+                $this->legacyStoreId,
+                $this->storeHash,
+                $this->options,
+                fn (string $path) => $this->resolveCategory($path)
+            );
+
+            // A retried chunk: this import already wrote the row.
+            $result = $this->rowWriter->write($cells, $this->rowWrittenBefore($rowIndex));
+
+            $this->bufferRow($result['outcome'], $rowIndex, $result['error'], $result['action'], $result['warnings']);
+        } catch (\Throwable $e) {
+            if (self::isConnectionFailure($e)) {
+                throw $e;
+            }
+
+            Log::error('Import row error', [
+                'row'   => $rowIndex,
+                'error' => $e->getMessage(),
+            ]);
+
+            // The database message (SQL, column names) stays in the log.
+            $this->bufferRow('failed', $rowIndex, 'The row could not be saved. Check its values and try again.');
+        }
+    }
+
     public function chunkSize(): int
     {
-        // Safe for t3.medium + Redis + swap
-        return 50;
+        // Mapped import: bigger chunks mean fewer jobs and fewer re-reads of
+        // the file (each chunk reads the file up to its rows). 200 rows of at
+        // most 120 columns stay small in memory.
+        // Original import: unchanged. Safe for t3.medium + Redis + swap.
+        return $this->isMapped() ? 200 : 50;
     }
 
     public function onRow(Row $row)
     {
+        if ($this->isMapped()) {
+            $this->onMappedRow($row);
+            return;
+        }
 
         // Log::channel('single')->error('🔥 PRODUCT IMPORT ROW HIT');
         $traceId = 'IMG-' . uniqid();
@@ -739,10 +839,22 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
      * publish progress. The status stays "processing" until
      * finalizeProgress() runs after the last chunk.
      */
-    private function recordRow(string $outcome, int $rowIndex, ?string $error = null): void
+    private function recordRow(string $outcome, int $rowIndex, ?string $error = null, ?string $action = null, array $warnings = []): void
     {
         $rowKey = $this->progressKey . '_row_outcome_' . $rowIndex;
-        Cache::lock($this->progressKey . '_progress_lock', 10)->block(5, function () use ($rowKey, $outcome) {
+        Cache::lock($this->progressKey . '_progress_lock', 10)->block(5, function () use ($rowKey, $outcome, $action) {
+            // Mapped import: imported rows split into created and updated. A
+            // retried row keeps the action it had the first time.
+            $actionKey = $rowKey . '_action';
+            $previousAction = Cache::get($actionKey);
+            if ($outcome !== 'imported' && $previousAction !== null) {
+                Cache::decrement($this->progressKey . '_' . $previousAction);
+                Cache::forget($actionKey);
+            } elseif ($outcome === 'imported' && $action !== null && $previousAction === null) {
+                Cache::put($actionKey, $action, 86400);
+                Cache::increment($this->progressKey . '_' . $action);
+            }
+
             $previousOutcome = Cache::get($rowKey);
             if ($previousOutcome === $outcome) {
                 return;
@@ -770,6 +882,15 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
                 ->values()->all(), 86400);
         }
 
+        if ($warnings !== []) {
+            $kept = collect(Cache::get($this->progressKey . '_warnings', []))
+                ->reject(fn ($item) => (int) ($item['row'] ?? 0) === $rowIndex);
+            foreach ($warnings as $warning) {
+                $kept->push(['row' => $rowIndex, 'warning' => Str::limit($warning, 200)]);
+            }
+            Cache::put($this->progressKey . '_warnings', $kept->take(self::MAX_ERRORS)->values()->all(), 86400);
+        }
+
         $this->publishProgress(Cache::get($this->progressKey . "_cancel") ? 'cancelled' : 'processing');
     }
 
@@ -781,6 +902,8 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
             'imported' => (int) Cache::get($this->progressKey . '_imported', 0),
             'skipped'  => (int) Cache::get($this->progressKey . '_skipped', 0),
             'failed'   => (int) Cache::get($this->progressKey . '_failed', 0),
+            'created'  => (int) Cache::get($this->progressKey . '_created', 0),
+            'updated'  => (int) Cache::get($this->progressKey . '_updated', 0),
             'status'   => $status,
         ];
         if ($message !== null) {
@@ -794,6 +917,7 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
     public function finalizeProgress(): void
     {
         try {
+            $this->flushProgress();
             $this->publishFinalProgress();
         } finally {
             // Every chunk has run: the store can start another import.
@@ -813,10 +937,18 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, Shou
         $failed   = (int) Cache::get($this->progressKey . '_failed', 0);
         $skipped  = (int) Cache::get($this->progressKey . '_skipped', 0);
 
+        // Import wizard: "failed" only when every row failed. Skipped rows
+        // (existing products without Overwrite, variant rows) are a finished
+        // import, as BigCommerce reports them: "0 imported, 10 skipped".
+        // The original import keeps its rule unchanged.
+        $allFailed = $this->isMapped()
+            ? $imported === 0 && $skipped === 0 && $failed > 0
+            : $imported === 0 && ($failed > 0 || $skipped > 0);
+
         $status = match (true) {
-            $imported === 0 && ($failed > 0 || $skipped > 0) => 'failed',
-            $failed > 0 || $skipped > 0                       => 'completed_with_errors',
-            default                                           => 'completed',
+            $allFailed                  => 'failed',
+            $failed > 0 || $skipped > 0 => 'completed_with_errors',
+            default                     => 'completed',
         };
 
         $this->publishProgress($status);

@@ -338,7 +338,8 @@ class TransactionalEmailContext
         ];
     }
 
-    private static function productImage($product): string
+    /** Also used by abandoned cart saver emails (AbandonedCartEmailContext). */
+    public static function productImage($product): string
     {
         $images = data_get($product, 'images');
 

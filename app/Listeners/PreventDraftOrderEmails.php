@@ -3,6 +3,7 @@
 namespace App\Listeners;
 
 use App\Mail\OrderPlacedMail;
+use App\Mail\NewOrderNotificationMail;
 use App\Mail\OrderStatusUpdatedMail;
 use Illuminate\Mail\Events\MessageSending;
 use Illuminate\Support\Facades\Log;
@@ -20,6 +21,7 @@ class PreventDraftOrderEmails
     private const ORDER_MAILABLES = [
         OrderPlacedMail::class,
         OrderStatusUpdatedMail::class,
+        NewOrderNotificationMail::class,
     ];
 
     public function handle(MessageSending $event): ?bool

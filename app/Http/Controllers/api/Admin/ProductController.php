@@ -3216,10 +3216,13 @@ class ProductController extends Controller
         // Row outcomes: current = rows processed; imported / skipped /
         // failed split it. status ends as completed, completed_with_errors,
         // failed or cancelled; never "completed" while rows failed.
-        foreach (['imported', 'skipped', 'failed'] as $outcome) {
+        // created / updated split imported for the import wizard
+        // (POST /products/import/start); the original import leaves them 0.
+        foreach (['imported', 'skipped', 'failed', 'created', 'updated'] as $outcome) {
             $progress[$outcome] = (int) ($progress[$outcome] ?? Cache::get($progressKey . '_' . $outcome, 0));
         }
         $progress['errors'] = Cache::get($progressKey . '_errors', []);
+        $progress['warnings'] = Cache::get($progressKey . '_warnings', []);
 
         // Staff action log once per import, when the dashboard sees it finished
         // (the import runs in a queue worker without the staff user / tenant context).
@@ -3246,7 +3249,8 @@ class ProductController extends Controller
      */
     public function cancelImport(Request $request)
     {
-        $progressKey = $request->input('progress_key');
+        // progressKey (import wizard) or progress_key (original contract).
+        $progressKey = $request->input('progressKey', $request->input('progress_key'));
 
         if (!$progressKey) {
             return response()->json(['error' => 'Progress key is required.'], 400);
