@@ -1005,7 +1005,7 @@ class OrderController extends Controller
                 // payment internals, product cost price, ...).
                 'data'    => $isStorefront
                     ? new \App\Http\Resources\StorefrontOrderResource($order)
-                    : new OrderResource($order),
+                    : self::withCouponId((new OrderResource($order))->resolve($request), $order),
             ]);
         } catch (\Illuminate\Database\Eloquent\ModelNotFoundException $e) {
             return response()->json([
@@ -1019,6 +1019,36 @@ class OrderController extends Controller
                 'error'   => $e->getMessage(),
             ], 500);
         }
+    }
+
+    /**
+     * Dashboard order detail: adds couponId (the store's coupon with the
+     * order's couponCode, null without one) right after couponCode. Other
+     * keys are unchanged.
+     */
+    private static function withCouponId(array $data, Order $order): array
+    {
+        $couponId = null;
+        if (!empty($order->coupon_code)) {
+            $couponId = CouponCode::query()
+                ->where('store_id', $order->store_id)
+                ->where('couponCode', $order->coupon_code)
+                ->orderByDesc('id')
+                ->value('id');
+        }
+
+        $result = [];
+        foreach ($data as $key => $value) {
+            $result[$key] = $value;
+            if ($key === 'couponCode') {
+                $result['couponId'] = $couponId !== null ? (int) $couponId : null;
+            }
+        }
+        if (!array_key_exists('couponId', $result)) {
+            $result['couponId'] = $couponId !== null ? (int) $couponId : null;
+        }
+
+        return $result;
     }
 
    public function showByOrderId(Request $request)
@@ -7590,6 +7620,53 @@ class OrderController extends Controller
      * Manual discount of the authenticated shopper's current draft order
      * (merchant-created quote), or 0. Never read from the request.
      */
+    /**
+     * Ties the draft's coupon to its quote, so the draft link shows it on the
+     * storefront (my-coupon-usage reads the row by draft_token): the
+     * customer's pending dashboard row for that coupon, else a new one. A
+     * draft without a coupon gets none (another pending row is never taken).
+     */
+    private function linkDraftCouponUsage(int $storeId, ?string $couponCode, ?CouponCode $coupon, string $email, ?int $userId, string $quoteToken): void
+    {
+        if (empty($couponCode)) {
+            return;
+        }
+
+        $usage = CouponUsage::query()
+            ->where('store_id', $storeId)
+            ->where('coupon_code', $couponCode)
+            ->where('is_draft', 1)
+            ->where('is_delete', 0)
+            ->where('user_used', 0)
+            ->whereNull('draft_token')
+            ->when($email !== '', fn ($q) => $q->whereRaw('LOWER(email) = ?', [$email]))
+            ->orderBy('id', 'desc')
+            ->first();
+
+        if ($usage) {
+            $usage->update(['user_id' => $userId, 'draft_token' => $quoteToken]);
+            return;
+        }
+
+        $coupon ??= CouponCode::where('store_id', $storeId)->where('couponCode', $couponCode)->first();
+        if (!$coupon) {
+            return;
+        }
+
+        CouponUsage::create([
+            'store_id'        => $storeId,
+            'user_id'         => $userId,
+            'session_id'      => null,
+            'coupon_id'       => $coupon->id,
+            'coupon_code'     => $coupon->couponCode,
+            'discount_amount' => $coupon->discountAmount,
+            'user_used'       => 0,
+            'email'           => $email !== '' ? $email : null,
+            'is_draft'        => 1,
+            'draft_token'     => $quoteToken,
+        ]);
+    }
+
     private function trustedDraftManualDiscount(int $storeId, $user): float
     {
         $draft = $this->trustedDraft($storeId, $user);
@@ -11298,18 +11375,7 @@ class OrderController extends Controller
                 }
                 if ($quoteToken) {
                     $couponEmail = strtolower(trim($formAddress['email'] ?? $billingInfo['email'] ?? $shippingInfo['email'] ?? $customer->email ?? ''));
-                    $couponQuery = CouponUsage::query()
-                        ->where('store_id', $storeId)
-                        ->where('is_draft', 1)
-                        ->where('is_delete', 0)
-                        ->where('user_used', 0)
-                        ->whereNull('draft_token');
-                    if ($couponEmail) $couponQuery->whereRaw('LOWER(email) = ?', [$couponEmail]);
-                    if (!empty($couponCode)) $couponQuery->where('coupon_code', $couponCode);
-                    $couponUsage = $couponQuery->orderBy('id', 'desc')->first();
-                    if ($couponUsage) {
-                        $couponUsage->update(['draft_token' => $quoteToken, 'user_id' => $formUserId]);
-                    }
+                    $this->linkDraftCouponUsage((int) $storeId, $couponCode, $coupon ?? null, $couponEmail, $formUserId, $quoteToken);
                 }
                 if ($cartUser) {
                     foreach ($validated['products'] as $raw) {
@@ -15108,29 +15174,7 @@ class OrderController extends Controller
                             $formAddress['email'] ?? $billingInput['email'] ?? $validated['email'] ?? $customer->email ?? ''
                         ));
 
-                        $couponQuery = CouponUsage::query()
-                            ->where('store_id', $storeId)
-                            ->where('is_draft', 1)
-                            ->where('is_delete', 0)
-                            ->where('user_used', 0)
-                            ->whereNull('draft_token');
-
-                        if ($couponEmail) {
-                            $couponQuery->whereRaw('LOWER(email) = ?', [$couponEmail]);
-                        }
-
-                        if (!empty($couponCode)) {
-                            $couponQuery->where('coupon_code', $couponCode);
-                        }
-
-                        $couponUsage = $couponQuery->orderBy('id', 'desc')->first();
-
-                        if ($couponUsage) {
-                            $couponUsage->update([
-                                'user_id'     => $formUserId,
-                                'draft_token' => $quoteToken,
-                            ]);
-                        }
+                        $this->linkDraftCouponUsage((int) $storeId, $couponCode, $coupon ?? null, $couponEmail, $formUserId, $quoteToken);
                     }
 
                     if (!empty($storeUser?->id)) {

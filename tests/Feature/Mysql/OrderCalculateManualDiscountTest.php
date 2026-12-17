@@ -497,6 +497,56 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
     }
 
     /**
+     * Each draft's coupon is tied to its own quote (the draft link reads it by
+     * draft_token), also when the customer's earlier draft used the same
+     * coupon; a draft without a coupon takes none.
+     */
+    public function test_every_draft_gets_its_own_coupon_on_the_storefront(): void
+    {
+        $token = $this->staffToken();
+        $this->shopperToken();
+        $coupon = $this->coupon('SAVE5', 'per_total_discount', 5);
+
+        $quoteTokens = [];
+        foreach ([1, 2] as $round) {
+            $calculated = $this->dashboardCalculate(['manualDiscount' => 0, 'coupon' => $coupon], $token);
+            $calculated->assertOk();
+            $created = $this->dashboard('POST', '/api/dashboard/orders/existing-customer', $this->draftPayload([
+                'customerId' => $this->customerId,
+                'sessionToken' => $calculated->json('data.sessionToken'),
+                'amount' => $calculated->json('data.amount'),
+                'coupon' => $coupon,
+            ]), $token);
+            $this->assertSame(200, $created->status(), $created->getContent());
+            $draft = $this->latestDraft();
+            $quoteTokens[$round] = substr((string) $draft->isdrafturl, strpos((string) $draft->isdrafturl, 'quoteToken=') + 11);
+        }
+
+        foreach ($quoteTokens as $quoteToken) {
+            $this->assertSame('SAVE5', DB::table('coupon_usages')->where('draft_token', $quoteToken)->where('is_delete', 0)->value('coupon_code'));
+        }
+
+        // Dashboard order detail: the coupon's id with its code.
+        $owner = CentralUser::on('central')->where('email', 'owner@example.test')->firstOrFail();
+        $shown = $this->dashboard('GET', '/api/dashboard/orders/show-order/' . $this->latestDraft()->id . '?isDraft=1', [], $this->tokenFor($owner));
+        $this->assertSame(200, $shown->status(), $shown->getContent());
+        $this->assertSame('SAVE5', $shown->json('data.couponCode'));
+        $this->assertSame($coupon['id'], $shown->json('data.couponId'));
+
+        // A draft without a coupon: no coupon row is tied to it.
+        $plain = $this->dashboardCalculate(['manualDiscount' => 0], $token);
+        $created = $this->dashboard('POST', '/api/dashboard/orders/existing-customer', $this->draftPayload([
+            'customerId' => $this->customerId,
+            'sessionToken' => $plain->json('data.sessionToken'),
+            'amount' => $plain->json('data.amount'),
+        ]), $token);
+        $this->assertSame(200, $created->status(), $created->getContent());
+        $draft = $this->latestDraft();
+        $plainToken = substr((string) $draft->isdrafturl, strpos((string) $draft->isdrafturl, 'quoteToken=') + 11);
+        $this->assertSame(0, DB::table('coupon_usages')->where('draft_token', $plainToken)->count());
+    }
+
+    /**
      * The draft link keeps the merchant's shipping (here a custom courier the
      * storefront cannot quote) while the quote is unchanged; changed lines or
      * another shipping method are quoted as usual.

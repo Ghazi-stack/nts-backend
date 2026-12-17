@@ -270,15 +270,16 @@ class CurrencyController extends Controller
     {
         $storeId = $this->getStoreId();
 
-        // Storefront: only currencies the merchant enabled (BigCommerce) and
-        // the shopper can pay in (a transactional currency needs an enabled
-        // payment method that accepts it).
+        // Storefront: every currency the merchant made visible (BigCommerce
+        // lists all visible currencies in the switcher, including a
+        // transactional one whose payment provider is not set up yet).
+        // `paymentAvailable` tells the storefront whether checkout can be
+        // paid in it.
         $currencies = Currency::where('store_id', $storeId)
             ->where('enabled', true)
             ->orderBy('is_default', 'desc')
             ->orderBy('code')
-            ->get()
-            ->filter(fn (Currency $currency) => $this->storefrontAvailable($currency));
+            ->get();
 
         // Storefront-safe fields only (the storefront currency object plus
         // the non-internal flags enabled / autoUpdate / rateMode). Internal
@@ -291,6 +292,7 @@ class CurrencyController extends Controller
                 'enabled'    => $c->enabled,
                 'autoUpdate' => $c->auto_update,
                 'rateMode'   => $c->is_default ? 'base' : ($c->usesDynamicRate() ? 'dynamic' : 'static'),
+                'paymentAvailable' => $this->storefrontAvailable($c),
             ])->values(),
         ]);
     }
@@ -510,7 +512,8 @@ class CurrencyController extends Controller
 
         // A transactional currency may be added before a payment method
         // accepts it (payment methods are configured afterwards). The
-        // storefront lists it only once one does (storefrontAvailable).
+        // storefront lists it right away, with paymentAvailable=false until
+        // one does (storefrontAvailable).
 
         // Rate = "1 current default currency = X of this currency".
         // Not sent → take the live rate (same source as "Get current rate").
@@ -1023,14 +1026,13 @@ class CurrencyController extends Controller
             return response()->json(['status' => false, 'message' => 'No default currency found.'], 404);
         }
 
-        // Only a currency the storefront offers (see allCurrencyWeb): a
-        // transactional currency without a payment method falls back to the
-        // default currency.
+        // Any visible currency mapped to the country (same list as
+        // allCurrencyWeb), as in BigCommerce.
         $mapped = $enabled->first(fn(Currency $c) => in_array(
             $country,
             array_map(fn($x) => strtoupper((string) $x), (array) $c->default_for_countries),
             true
-        ) && $this->storefrontAvailable($c));
+        ));
 
         return response()->json([
             'status' => true,

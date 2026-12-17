@@ -401,12 +401,17 @@ This object is returned by `/currencies/default`, `/currencies/for-country` and 
 
 ### C.2 Enabled currencies
 
-`GET /api/web/currencies` returns `{ "status": true, "data": [ {storefront currency (C.1) + enabled, autoUpdate, rateMode}, ... ] }`.
+`GET /api/web/currencies` returns `{ "status": true, "data": [ {storefront currency (C.1) + enabled, autoUpdate, rateMode, paymentAvailable}, ... ] }`.
 
-Listed currencies: enabled ones the shopper can pay in:
-- the default currency, always;
-- display-only currencies (charged in the default currency), always;
-- transactional currencies only while at least one enabled, configured payment method of the store accepts them (the checkout's payment-method rules: its own code or `*`). A transactional currency without one is left out, and listed again automatically once a payment method accepts it (or left out again when it is disabled).
+Every enabled ("Visible") currency is listed, as in the BigCommerce currency switcher. This includes a transactional currency whose payment provider is not set up yet.
+
+`paymentAvailable` (new, boolean) says whether checkout can be paid in the currency:
+- `true` for the default currency and for display-only currencies, which are charged in the default currency;
+- for a transactional currency, `true` only while at least one enabled, configured payment method of the store accepts it (its own code or `*`).
+
+When it is `false`, the shopper can browse in that currency, but checkout has no payment method. Show a message such as "Payment in ZAR is not available, please switch currency".
+
+`GET /api/web/currencies/for-country` matches any visible currency mapped to the country, with the same rule.
 
 The response shape and order are unchanged.
 - The default comes first, then the rest by code.

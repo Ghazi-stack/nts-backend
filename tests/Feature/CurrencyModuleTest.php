@@ -331,9 +331,10 @@ class CurrencyModuleTest extends TestCase
 
     /**
      * A transactional currency can be added before any payment method
-     * accepts it; the storefront offers it only while an enabled payment
+     * accepts it. As in BigCommerce the storefront lists every visible
+     * currency; paymentAvailable is true only while an enabled payment
      * method of this store accepts it (exact code or "*"). Display-only
-     * currencies are unaffected.
+     * currencies are always payable (charged in the default).
      */
     public function test_transactional_currency_can_be_added_before_its_payment_method(): void
     {
@@ -358,7 +359,11 @@ class CurrencyModuleTest extends TestCase
             unset($this->app[$middleware]);
         }
 
-        $storefront = fn () => collect($this->web('/api/web/currencies')->assertOk()->json('data'))->pluck('code')->all();
+        // code => paymentAvailable
+        $storefront = fn () => collect($this->web('/api/web/currencies')->assertOk()->json('data'))
+            ->mapWithKeys(fn ($c) => [$c['code'] => $c['paymentAvailable']])->all();
+        $listed = ['GBP' => true, 'ALL' => true, 'EUR' => true];
+        $unpaid = ['GBP' => true, 'ALL' => false, 'EUR' => true];
         $methods = DB::connection('tenant')->table('store_payment_methods');
         $method = fn (string $code, array $currencies, int $storeId = self::STORE_ID) => $methods->insertGetId([
             'store_id' => $storeId, 'method_code' => $code, 'category' => 'offline', 'display_name' => $code,
@@ -366,27 +371,26 @@ class CurrencyModuleTest extends TestCase
             'configuration' => json_encode([]), 'created_at' => now(), 'updated_at' => now(),
         ]);
 
-        // No payment method accepts ALL: not offered; the country falls back to the default.
-        $this->assertSame(['GBP', 'EUR'], $storefront());
-        $this->web('/api/web/currencies/for-country?country=AL')->assertOk()
-            ->assertJsonPath('data.matched', false)->assertJsonPath('data.currency.code', 'GBP');
-        // Another store's payment method never counts.
-        $method('bank_deposit', ['ALL'], self::STORE_ID + 1);
-        $this->assertSame(['GBP', 'EUR'], $storefront());
-
-        // An enabled method of this store accepts ALL: offered, no change to the currency needed.
-        $own = $method('cash_on_delivery', ['ALL']);
-        $this->assertSame(['GBP', 'ALL', 'EUR'], $storefront());
+        // No payment method accepts ALL: still listed (BigCommerce), not payable;
+        // the country mapping still matches it.
+        $this->assertSame($unpaid, $storefront());
         $this->web('/api/web/currencies/for-country?country=AL')->assertOk()
             ->assertJsonPath('data.matched', true)->assertJsonPath('data.currency.code', 'ALL');
+        // Another store's payment method never counts.
+        $method('bank_deposit', ['ALL'], self::STORE_ID + 1);
+        $this->assertSame($unpaid, $storefront());
 
-        // Disabled again: no longer offered.
+        // An enabled method of this store accepts ALL: payable, no change to the currency needed.
+        $own = $method('cash_on_delivery', ['ALL']);
+        $this->assertSame($listed, $storefront());
+
+        // Disabled again: listed but no longer payable.
         $methods->where('id', $own)->update(['is_enabled' => false]);
-        $this->assertSame(['GBP', 'EUR'], $storefront());
+        $this->assertSame($unpaid, $storefront());
 
         // A method accepting every currency ("*") also counts.
         $method('check', ['*']);
-        $this->assertSame(['GBP', 'ALL', 'EUR'], $storefront());
+        $this->assertSame($listed, $storefront());
 
         // Editing: a display-only currency may become transactional without a
         // payment method (accepted here by "*"); nothing else changed.

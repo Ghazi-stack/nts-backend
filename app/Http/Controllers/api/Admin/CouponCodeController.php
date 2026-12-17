@@ -1783,12 +1783,14 @@ class CouponCodeController extends Controller
             }
 
             // An unused usage row for this customer is reused (applying the
-            // coupon again does not create duplicates).
+            // coupon again does not create duplicates); a row already tied to
+            // another draft's quote stays with that draft.
             $usage = CouponUsage::where('store_id', $storeId)
                 ->where('coupon_id', $coupon->id)
                 ->whereRaw('LOWER(email) = ?', [$email])
                 ->where('user_used', 0)
                 ->where('is_delete', 0)
+                ->whereNull('draft_token')
                 ->orderBy('id', 'desc')
                 ->first()
                 ?? CouponUsage::create([
