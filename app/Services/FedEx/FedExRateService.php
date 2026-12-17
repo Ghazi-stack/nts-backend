@@ -639,6 +639,26 @@ class FedExRateService
             unset($payload['requestedShipment']['packagingType']);
         }
 
+        // Countries without postal codes (e.g. Hong Kong, United Arab
+        // Emirates) are quoted with country only: no empty postalCode.
+        if (trim($payload['requestedShipment']['recipient']['address']['postalCode']) === '') {
+            unset($payload['requestedShipment']['recipient']['address']['postalCode']);
+        }
+
+        // State/province of a US or Canadian recipient (2-letter code), as
+        // BigCommerce sends the shopper's address: FedEx checks it against
+        // the postal code, so a state that does not match the ZIP gets no
+        // FedEx rate. The shipper (store origin) is sent as before, without
+        // a state, so an origin address saved with a mismatched state never
+        // stops every FedEx rate of the store.
+        $recipientState = $this->fedexStateCode(
+            $payload['requestedShipment']['recipient']['address']['countryCode'],
+            $data['destination_state'] ?? null
+        );
+        if ($recipientState !== null) {
+            $payload['requestedShipment']['recipient']['address']['stateOrProvinceCode'] = $recipientState;
+        }
+
         // International shipments: customs commodity data, required by
         // FedEx for international rating (RATE.CUSTOMCLEARANCEDETAIL.INVALID).
         if (!empty($data['customs_commodities'])) {
@@ -814,6 +834,20 @@ class FedExRateService
     protected function isResidential(FedexConfiguration $config): bool
     {
         return strtoupper(trim((string) $config->destination_type)) === 'RESIDENTIAL';
+    }
+
+    /** A US or Canadian 2-letter state/province code ("CA", "US-CA"), else null. */
+    protected function fedexStateCode(string $countryCode, mixed $state): ?string
+    {
+        if (!in_array($countryCode, ['US', 'CA'], true) || !is_string($state)) {
+            return null;
+        }
+        $state = strtoupper(trim($state));
+        if (str_starts_with($state, $countryCode . '-')) {
+            $state = substr($state, 3);
+        }
+
+        return preg_match('/\A[A-Z]{2}\z/', $state) ? $state : null;
     }
 
     protected function originCountry(array $data): string

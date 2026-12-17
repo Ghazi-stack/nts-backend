@@ -4,6 +4,7 @@ namespace App\Http\Controllers\api\Web;
 
 use App\Http\Controllers\Controller;
 use App\Services\Shipping\CountryStateProvider;
+use App\Services\Shipping\ShippingAddressRules;
 use App\Services\Shipping\ShippingCountryListService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -36,7 +37,15 @@ class StorefrontShippingLocationController extends Controller
         ]);
     }
 
-    /** GET /api/web/shipping/states?country=US */
+    /**
+     * GET /api/web/shipping/states?country=US
+     *
+     * data: the country's states/provinces (unchanged). requiresState and
+     * hasPostalCodes tell the form which fields the country needs, as
+     * BigCommerce checkout: the state is required only when requiresState
+     * is true (optional otherwise, even when the country has states); the
+     * postal code is shown and required only when hasPostalCodes is true.
+     */
     public function states(Request $request, CountryStateProvider $provider): JsonResponse
     {
         $country = $request->query('country');
@@ -65,7 +74,7 @@ class StorefrontShippingLocationController extends Controller
             'success' => true,
             'message' => 'States retrieved successfully.',
             'data' => $states,
-        ]);
+        ] + ShippingAddressRules::forCountry($country));
     }
 
     private function invalidCountry(array $errors): JsonResponse

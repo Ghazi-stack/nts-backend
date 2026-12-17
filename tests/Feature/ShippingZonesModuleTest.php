@@ -810,6 +810,51 @@ class ShippingZonesModuleTest extends TestCase
         }
     }
 
+    /**
+     * BigCommerce checkout rules: the state/province is required only in
+     * countries that require one (US, CA, AU, BR, JP, MX); the postal code
+     * only in countries that have postal codes.
+     */
+    public function test_state_and_postal_code_are_required_only_where_the_country_needs_them(): void
+    {
+        $this->standardZones();
+        $hk = $this->zone(['name' => 'Hong Kong', 'zone_type' => 'country', 'countries' => ['HK']]);
+        $this->flat($hk, 'HK Courier', 9);
+        $de = $this->zone(['name' => 'Germany', 'zone_type' => 'country', 'countries' => ['DE']]);
+        $this->flat($de, 'DHL Paket', 6);
+        $prefix = 'There was a problem retrieving your shipping quote. Please enter a valid ';
+
+        foreach (['dashboard', 'storefront'] as $route) {
+            // No postal codes, no state required: the country alone is enough.
+            $this->destinationRates($route, ['countryCode' => 'HK'])->assertOk()
+                ->assertJsonPath('data.rates.zone.name', 'Hong Kong')
+                ->assertJsonPath('data.rates.rates.0.display_name', 'HK Courier');
+            $this->destinationRates($route, ['country_code' => 'hk', 'state' => '', 'postal_code' => ''])->assertOk()
+                ->assertJsonPath('data.rates.zone.name', 'Hong Kong');
+            // A country without postal codes and without its own zone: Rest of World.
+            $this->destinationRates($route, ['countryCode' => 'AE', 'state' => 'Dubai'])->assertOk()
+                ->assertJsonPath('data.rates.zone.type', 'rest_of_world')
+                ->assertJsonPath('data.rates.rates.0.display_name', 'International');
+
+            // State optional, postal code required.
+            $this->destinationRates($route, ['countryCode' => 'DE', 'postalCode' => '10115'])->assertOk()
+                ->assertJsonPath('data.rates.zone.name', 'Germany');
+            $this->destinationRates($route, ['countryCode' => 'DE', 'state' => 'BY'])->assertStatus(422)
+                ->assertJsonPath('errorCode', 'SHIPPING_DESTINATION_INCOMPLETE')
+                ->assertJsonPath('message', $prefix . 'postal code.')
+                ->assertJsonPath('errors', ['destination.postal_code' => [$prefix . 'postal code.']]);
+
+            // State required (as US): Australia and Canada.
+            $this->destinationRates($route, ['countryCode' => 'AU', 'postalCode' => '2000'])->assertStatus(422)
+                ->assertJsonPath('message', $prefix . 'state/province.')
+                ->assertJsonPath('errors', ['destination.state' => [$prefix . 'state/province.']]);
+            $this->destinationRates($route, ['countryCode' => 'CA'])->assertStatus(422)
+                ->assertJsonPath('message', $prefix . 'state/province and postal code.');
+            $this->destinationRates($route, ['countryCode' => 'AU', 'state' => 'NSW', 'postalCode' => '2000'])->assertOk()
+                ->assertJsonPath('data.rates.zone.type', 'rest_of_world');
+        }
+    }
+
     public function test_shipping_rate_service_used_by_order_creation_matches_zone(): void
     {
         $this->standardZones();

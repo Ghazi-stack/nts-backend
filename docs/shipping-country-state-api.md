@@ -318,7 +318,7 @@ With `DISPLAY_ONLY_SHIPPABLE_COUNTRIES` and nothing the store can ship to, the r
 
 ### 4. List the states of a country
 
-Returns the states or provinces of one country. It does not depend on the merchant's setting and does not check whether the store ships to the country.
+Returns the states or provinces of one country, and which address fields that country needs (`requiresState`, `cartRequiresState`, `hasPostalCodes`). It does not depend on the merchant's setting and does not check whether the store ships to the country.
 
 ```
 GET https://api.example.com/api/web/shipping/states?country=US
@@ -364,7 +364,10 @@ Complete response for `?country=PK`:
     { "label": "Khyber Pakhtunkhwa", "value": "KP" },
     { "label": "Punjab", "value": "PB" },
     { "label": "Sindh", "value": "SD" }
-  ]
+  ],
+  "requiresState": false,
+  "cartRequiresState": false,
+  "hasPostalCodes": true
 }
 ```
 
@@ -378,19 +381,37 @@ For `?country=US`, `data` has 66 entries. The first three are:
     { "label": "Alabama", "value": "AL" },
     { "label": "Alaska", "value": "AK" },
     { "label": "American Samoa", "value": "AS" }
-  ]
+  ],
+  "requiresState": true,
+  "cartRequiresState": true,
+  "hasPostalCodes": true
 }
 ```
 
-A country without states, such as `?country=PR` (Puerto Rico), is a success with an empty list:
+A country without states is a success with an empty list. Hong Kong (`?country=HK`) also has no postal codes:
 
 ```json
 {
   "success": true,
   "message": "States retrieved successfully.",
-  "data": []
+  "data": [],
+  "requiresState": false,
+  "cartRequiresState": false,
+  "hasPostalCodes": false
 }
 ```
+
+**Address field rules** (new keys, added on 17 December 2026; `data` is unchanged)
+
+These follow BigCommerce checkout exactly.
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `requiresState` | boolean | **Checkout and dashboard orders.** `true`: the state/province is **required**. Only `US`, `CA`, `AU`, `BR`, `JP` and `MX`. `false`: the state is optional, even when `data` has states (for example India, Germany or Pakistan). |
+| `cartRequiresState` | boolean | **Cart page "Estimate Shipping" only.** BigCommerce's cart estimator also asks for the state in 19 more countries that have a state list there: `AE`, `AR`, `AT`, `CH`, `CL`, `DE`, `ES`, `ID`, `IE`, `IN`, `IT`, `MM`, `MY`, `NL`, `NZ`, `PH`, `QA`, `RO`, `ZA`. Always `true` when `requiresState` is `true`. |
+| `hasPostalCodes` | boolean | `true`: show the postal code field and make it **required**. `false`: the country has no postal codes (75 countries, such as `HK`, `AE`, `QA`, `SA`, `PA`), so hide the field or leave it optional. |
+
+`get-shipping-rates` applies the same rules: it returns `SHIPPING_DESTINATION_INCOMPLETE` only for a field the country needs.
 
 **Validation errors: `422`**
 
@@ -449,8 +470,17 @@ Two letters, but not a known country, such as `?country=ZZ`:
 2. **Fill the country dropdown**: show `label`, use `value` as the option value.
 3. **When the shopper selects a country**, clear the state and shipping rates, then call `GET /api/web/shipping/states?country={value}`.
 4. **Fill the state dropdown** with the returned `label` and `value`.
-5. **If `data` is empty**, replace the dropdown with a required text field. About 50 countries and territories have no states here, and the shipping-rates API still requires a state.
-6. **Request shipping rates** with both codes once country, state and postal code are filled.
+5. **Show the fields the country needs**, as BigCommerce does. On the **cart page estimator**, read `cartRequiresState` instead of `requiresState`; everything else is the same:
+
+   | Response | State/Province field | Postal code field |
+   | --- | --- | --- |
+   | `requiresState: true` | Dropdown, **required** | |
+   | `requiresState: false` and `data` not empty | Dropdown, optional | |
+   | `requiresState: false` and `data` empty | Optional text field, or hide it | |
+   | `hasPostalCodes: true` | | Shown, **required** |
+   | `hasPostalCodes: false` | | Hidden (or optional) |
+
+6. **Request shipping rates** once the required fields are filled: the country always, the state only when `requiresState` is `true`, the postal code only when `hasPostalCodes` is `true`. Send an optional state or postal code too when the shopper entered one: state and ZIP zones use them.
 
 ### Submit to `get-shipping-rates`
 
@@ -475,8 +505,9 @@ curl -X POST "https://api.example.com/api/web/checkout/get-shipping-rates" \
 | --- | --- |
 | Country `value` | `destination.country_code` |
 | State `value`, or the typed text when the country has no states | `destination.state` |
+| Postal code | `destination.postal_code` |
 
-Without a state, it returns `422`:
+Without a field the country needs (a state when `requiresState` is `true`, a postal code when `hasPostalCodes` is `true`), it returns `422`. For a US address without a state:
 
 ```json
 {
@@ -519,11 +550,12 @@ For its full request, success response and "no shipping available" errors, see [
 
 ```ts
 type Option = { label: string; value: string };
+type States = { data: Option[]; requiresState: boolean; hasPostalCodes: boolean };
 
 const API = 'https://api.example.com/api';
 const STORE_HASH = 'store-abc123def456';
 
-async function getOptions(path: string, signal?: AbortSignal): Promise<Option[]> {
+async function getJson(path: string, signal?: AbortSignal) {
   const response = await fetch(`${API}/web/shipping/${path}`, {
     headers: { Accept: 'application/json', 'X-Store-Hash': STORE_HASH },
     signal,
@@ -532,13 +564,13 @@ async function getOptions(path: string, signal?: AbortSignal): Promise<Option[]>
   if (!response.ok) {
     throw new Error(body.errors?.country?.[0] ?? body.message);
   }
-  return body.data;
+  return body;
 }
 
-export const getCountries = () => getOptions('countries');
+export const getCountries = async (): Promise<Option[]> => (await getJson('countries')).data;
 
-export const getStates = (country: string, signal?: AbortSignal) =>
-  getOptions(`states?${new URLSearchParams({ country })}`, signal);
+export const getStates = (country: string, signal?: AbortSignal): Promise<States> =>
+  getJson(`states?${new URLSearchParams({ country })}`, signal);
 ```
 
 React form using both calls:
@@ -547,33 +579,39 @@ React form using both calls:
 import { useEffect, useState } from 'react';
 
 export function CountryStateFields({ onChange }: {
-  onChange: (destination: { country_code: string; state: string }) => void;
+  onChange: (destination: { country_code: string; state: string; postal_code: string }) => void;
 }) {
   const [countries, setCountries] = useState<Option[]>([]);
-  const [states, setStates] = useState<Option[] | null>(null); // null: not loaded
+  const [rules, setRules] = useState<States | null>(null); // null: not loaded
   const [country, setCountry] = useState('');
   const [state, setState] = useState('');
+  const [postalCode, setPostalCode] = useState('');
   const [error, setError] = useState('');
+  const states = rules?.data ?? null;
 
   useEffect(() => {
     getCountries().then(setCountries).catch((e) => setError(e.message));
   }, []);
 
   useEffect(() => {
-    setStates(null);
+    setRules(null);
     setState('');
+    setPostalCode('');
     setError('');
     if (!country) return;
 
     // Cancels the previous request, so a slow answer never fills the wrong country.
     const controller = new AbortController();
     getStates(country, controller.signal)
-      .then(setStates)
+      .then(setRules)
       .catch((e) => { if (e.name !== 'AbortError') setError(e.message); });
     return () => controller.abort();
   }, [country]);
 
-  useEffect(() => onChange({ country_code: country, state: state.trim() }), [country, state]);
+  useEffect(
+    () => onChange({ country_code: country, state: state.trim(), postal_code: postalCode.trim() }),
+    [country, state, postalCode],
+  );
 
   return (
     <>
@@ -583,12 +621,16 @@ export function CountryStateFields({ onChange }: {
       </select>
 
       {states?.length === 0 ? (
-        <input value={state} onChange={(e) => setState(e.target.value)} placeholder="State / Province" required />
+        <input value={state} onChange={(e) => setState(e.target.value)} placeholder="State / Province (optional)" />
       ) : (
-        <select value={state} onChange={(e) => setState(e.target.value)} disabled={!states} required>
-          <option value="">Select a state</option>
+        <select value={state} onChange={(e) => setState(e.target.value)} disabled={!states} required={rules?.requiresState}>
+          <option value="">{rules?.requiresState ? 'Select a state' : 'Select a state (optional)'}</option>
           {states?.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
         </select>
+      )}
+
+      {rules?.hasPostalCodes !== false && (
+        <input value={postalCode} onChange={(e) => setPostalCode(e.target.value)} placeholder="Postal code" required />
       )}
 
       {error && <p role="alert">{error}</p>}
@@ -597,7 +639,7 @@ export function CountryStateFields({ onChange }: {
 }
 ```
 
-Pass the result to `get-shipping-rates` as `destination`, together with `city` and `postal_code`.
+Pass the result to `get-shipping-rates` as `destination`, together with `city`.
 
 Dashboard setting:
 

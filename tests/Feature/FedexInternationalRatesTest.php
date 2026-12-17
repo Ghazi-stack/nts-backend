@@ -546,6 +546,73 @@ class FedexInternationalRatesTest extends TestCase
         $this->assertNotEmpty($this->requestFor('INTERNATIONAL_ECONOMY')['requestedShipment']['customsClearanceDetail']['commodities']);
     }
 
+    public function test_a_country_without_postal_codes_is_quoted_without_a_postal_code(): void
+    {
+        $this->zone('HK');
+
+        $response = $this->rates(['country_code' => 'HK', 'state' => null, 'postal_code' => null, 'city' => 'Hong Kong'], [[$this->product(), 1]]);
+
+        $this->assertTrue($response['success']);
+        $this->assertNotEmpty($this->requests);
+        foreach ($this->requests as $request) {
+            $this->assertSame('HK', $request['requestedShipment']['recipient']['address']['countryCode']);
+            $this->assertArrayNotHasKey('postalCode', $request['requestedShipment']['recipient']['address']);
+        }
+    }
+
+    public function test_us_and_canadian_addresses_send_their_state_code(): void
+    {
+        $this->zone('US');
+        $this->rates(['country_code' => 'US', 'state' => 'US-CA', 'postal_code' => '90012', 'city' => 'Los Angeles'], [[$this->product(), 1]]);
+        $this->assertNotEmpty($this->requests);
+        foreach ($this->requests as $request) {
+            $this->assertSame('CA', $request['requestedShipment']['recipient']['address']['stateOrProvinceCode']);
+            // The store origin is sent without a state, as before.
+            $this->assertArrayNotHasKey('stateOrProvinceCode', $request['requestedShipment']['shipper']['address']);
+        }
+
+        $this->requests = [];
+        $this->zone('CA');
+        $this->rates(self::TORONTO, [[$this->product(), 1]]);
+        $this->assertSame('ON', $this->requests[0]['requestedShipment']['recipient']['address']['stateOrProvinceCode']);
+
+        // Other countries: no state is sent, even when one is entered.
+        $this->requests = [];
+        $this->zone('GB');
+        $this->rates(['country_code' => 'GB', 'state' => 'ENG', 'postal_code' => 'EC1V 9LT', 'city' => 'London'], [[$this->product(), 1]]);
+        $this->assertArrayNotHasKey('stateOrProvinceCode', $this->requests[0]['requestedShipment']['recipient']['address']);
+    }
+
+    /** BigCommerce: US + Puerto Rico is quoted by FedEx exactly as country PR (international). */
+    public function test_a_us_territory_is_quoted_as_its_own_country_in_the_us_zone(): void
+    {
+        $this->zone('US');
+
+        $response = $this->rates(['country_code' => 'US', 'state' => 'PR', 'postal_code' => '00901', 'city' => 'San Juan'], [[$this->product(), 1]]);
+
+        $this->assertTrue($response['success']);
+        $this->assertSame('US', $response['zone']['name']);
+        $this->assertEqualsCanonicalizing(['INTERNATIONAL_ECONOMY', 'FEDEX_INTERNATIONAL_PRIORITY'], $this->requestedServices());
+        foreach ($this->requests as $request) {
+            $address = $request['requestedShipment']['recipient']['address'];
+            $this->assertSame('PR', $address['countryCode']);
+            $this->assertSame('00901', $address['postalCode']);
+            $this->assertArrayNotHasKey('stateOrProvinceCode', $address);
+            $this->assertNotEmpty($request['requestedShipment']['customsClearanceDetail']['commodities']);
+        }
+    }
+
+    /** BigCommerce offers no FedEx rate to APO/FPO addresses (US + AA/AE/AP); other methods stay. */
+    public function test_a_us_military_address_gets_no_fedex_request(): void
+    {
+        $this->zone('US');
+
+        $response = $this->rates(['country_code' => 'US', 'state' => 'AE', 'postal_code' => '09001', 'city' => 'APO'], [[$this->product(), 1]]);
+
+        $this->assertSame([], $this->requests);
+        $this->assertSame(['Flat'], array_column($response['rates'], 'display_name'));
+    }
+
     // ------------------------------------------------------- zones
 
     public function test_a_country_zone_wins_over_rest_of_the_world_and_its_configuration_is_used(): void

@@ -11,6 +11,7 @@ use App\Models\LocalizationSetting;
 use App\Support\MeasurementUnits;
 use App\Services\CurrencyConversionService;
 use App\Services\CurrencyConverter;
+use App\Services\Shipping\ShippingAddressRules;
 use App\Services\Shipping\ShippingZoneMatcher;
 
 class ShippingRateService
@@ -295,6 +296,19 @@ class ShippingRateService
             // currencies (learned from FedEx's own CURRENCY.TYPE.INVALID
             // answer, see fedexRetryCurrency). FedEx's rates are then in that
             // currency and converted once to the order currency below.
+            // The address FedEx is quoted for, as BigCommerce sends it: a US
+            // territory (Puerto Rico, Guam, ...) as its own country; no FedEx
+            // rate for a US military address (APO/FPO). The zone stays the
+            // one matched for the US address above.
+            $carrierAddress = ShippingAddressRules::carrierAddress($destination['country_code'] ?? null, $destination['state'] ?? null);
+            if ($carrierAddress === null) {
+                Log::info('FedEx rates skipped: no FedEx service to US military addresses', [
+                    'method_id' => $method->id,
+                    'destination_state' => $destination['state'] ?? null,
+                ]);
+                continue;
+            }
+
             $fedexAccountKey = $this->fedexAccountCurrencyKey($fedexConfig, (string) ($origin['country_code'] ?? ''));
             $accountCurrency = $this->learnedFedexCurrency($fedexAccountKey, $storeCurrencies);
             $quoteCurrency = $accountCurrency ?? $currency;
@@ -329,8 +343,8 @@ class ShippingRateService
                     'origin_state'             => $origin['state'] ?? null,
                     'origin_city'              => $origin['city'] ?? null,
                     'destination_postal_code'  => $destination['postal_code'] ?? null,
-                    'destination_country_code' => $destination['country_code'],
-                    'destination_state'        => $destination['state'] ?? null,
+                    'destination_country_code' => $carrierAddress['countryCode'],
+                    'destination_state'        => $carrierAddress['stateCode'],
                     'destination_city'         => $destination['city'] ?? null,
                     // Only products the carrier ships (not free / fixed-cost ones).
                     'total_weight'             => $rules['weight'] > 0 ? $rules['weight'] : ($packageInfo['total_weight'] ?? 1.0),
