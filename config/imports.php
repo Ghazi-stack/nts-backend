@@ -38,6 +38,10 @@ return [
         'maxFileSizeKb' => (int) env('CUSTOMER_IMPORT_MAX_FILE_SIZE_KB', 10240),
         'maxRows' => (int) env('CUSTOMER_IMPORT_MAX_ROWS', 10000),
         'maxColumns' => (int) env('CUSTOMER_IMPORT_MAX_COLUMNS', 60),
+
+        // The import wizard (POST /customers/import/start) is queued: one
+        // per store at a time, as products (StoreImportLock, kind "customers").
+        'lockSeconds' => (int) env('CUSTOMER_IMPORT_LOCK_SECONDS', 7200),
     ],
 
     'tracking' => [
