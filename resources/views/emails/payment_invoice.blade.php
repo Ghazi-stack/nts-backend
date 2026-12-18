@@ -545,7 +545,7 @@
                                                         @foreach ($order->items as $index => $item)
                                                         <tr class="products__item">
                                                             <th class="products__content">
-                                                                <p><strong>{{ $index + 1 }}. {{ $item->product->name ?? 'N/A' }}</strong></p>
+                                                                <p><strong>{{ $index + 1 }}. {{ $item->product->name ?? (($item->product_name ?? null) ?: 'N/A') }}</strong></p>
                                                             </th>
 
                                                             <th class="products__quantity">

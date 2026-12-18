@@ -266,8 +266,9 @@ class TransactionalEmailContext
             $subtotal += $line;
 
             $items[] = [
-                'name'       => (string) (data_get($product, 'name') ?? 'Product'),
-                'sku'        => (string) (data_get($product, 'sku') ?? ''),
+                // A custom product (no catalog product) has its own name and SKU.
+                'name'       => (string) (data_get($product, 'name') ?? (data_get($item, 'product_name') ?: 'Product')),
+                'sku'        => (string) (data_get($product, 'sku') ?? data_get($item, 'product_sku') ?? ''),
                 'brand'      => (string) (data_get($product, 'brand.name') ?? ''),
                 'image_url'  => self::productImage($product),
                 'quantity'   => $qty,

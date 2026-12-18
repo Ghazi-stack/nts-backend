@@ -180,6 +180,13 @@ class OrderController extends Controller
                             $p->where('name', 'like', "%{$keyword}%")
                                 ->orWhere('sku', 'like', "%{$keyword}%");
                         });
+                        // Custom products: their own name and SKU.
+                        if (\App\Models\OrderItem::customInstalled()) {
+                            $query->orWhereHas('items', function ($i) use ($keyword) {
+                                $i->where('product_name', 'like', "%{$keyword}%")
+                                    ->orWhere('product_sku', 'like', "%{$keyword}%");
+                            });
+                        }
                     });
                 });
 
@@ -899,8 +906,15 @@ class OrderController extends Controller
                     ] : null,
 
                     'products' => $order->items
-                        ->filter(fn ($item) => $item->product)
+                        ->filter(fn ($item) => $item->product || $item->isCustomLine())
                         ->map(function ($item) use ($order, $toDisplay) {
+                            if ($item->isCustomLine()) {
+                                // Custom product added by staff: its own name, SKU and price.
+                                return array_merge($item->customProductArray(), [
+                                    'displayPrice'  => $toDisplay($item->price),
+                                    'consignmentId' => $item->consignment_id,
+                                ]);
+                            }
 
                             $override = \App\Models\OrderCartItemProduct::query()
                                 ->where('order_id', $order->id)
@@ -1214,10 +1228,13 @@ class OrderController extends Controller
                 // Items whose product was deleted are skipped (they used to
                 // fail the whole response); merchant-only catalog fields removed.
                 "products" => $order->items
-                    ->filter(fn ($item) => $item->product)
-                    ->map(fn ($item) => \App\Http\Resources\StorefrontOrderResource::sanitizeProduct(
-                        (new ProductListResource($item->product))->resolve($request)
-                    ))
+                    ->filter(fn ($item) => $item->product || $item->isCustomLine())
+                    ->map(fn ($item) => $item->isCustomLine()
+                        // Custom product added by staff: its own name, SKU and price.
+                        ? $item->customProductArray()
+                        : \App\Http\Resources\StorefrontOrderResource::sanitizeProduct(
+                            (new ProductListResource($item->product))->resolve($request)
+                        ))
                     ->values(),
                 "shippingDestinations" => $shippingDestinations,
                 "shippingMethod" => [
@@ -5381,6 +5398,9 @@ class OrderController extends Controller
                     ? (float) $line['convertedPrice']
                     : round(\App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product) * $exchangeRate, $decimalPlaces);
             };
+            // The draft's custom products (dashboard "Add a custom product"):
+            // not in the cart, charged with it, as order-calculate prices them.
+            $draftCustomLines = $this->draftCustomLines($existingDraft, $currency);
 
             // ===== COUPON FETCH =====
             $discount = 0;
@@ -5479,6 +5499,11 @@ class OrderController extends Controller
                     $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $line['convertedPrice']];
                     $calculationItems[] = ['productId' => $product->id, 'name' => $product->name, 'sku' => $product->sku, 'basePrice' => $product->price, 'convertedPrice' => $line['convertedPrice'], 'quantity' => $item['quantity'], 'lineTotal' => $line['lineTotal']];
                 }
+                foreach ($draftCustomLines as $customLine) {
+                    $calculatedTotal += $customLine['lineTotal'];
+                    $couponLines[] = ['product_id' => 0, 'quantity' => $customLine['quantity'], 'price' => $customLine['convertedPrice']];
+                    $calculationItems[] = ['productId' => null, 'isCustom' => true, 'name' => $customLine['name'], 'sku' => $customLine['sku'], 'basePrice' => null, 'convertedPrice' => $customLine['convertedPrice'], 'quantity' => $customLine['quantity'], 'lineTotal' => $customLine['lineTotal']];
+                }
 
                 if ($draftShipping) {
                     // The merchant's shipping on the draft, not a new quote.
@@ -5491,7 +5516,7 @@ class OrderController extends Controller
                     try {
                         $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
                             (int) $storeId,
-                            $validated['products'],
+                            array_merge($validated['products'], self::draftCustomPackageLines($draftCustomLines, (float) $exchangeRate)),
                             $this->shippingMerchandiseDiscount($coupon ?? null, $couponLines, $couponContext + ['countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase)
                         );
                     } catch (\RuntimeException $e) {
@@ -5581,6 +5606,15 @@ class OrderController extends Controller
                     $calculatedTotal += ($dest['shippingCost'] ?? 0);
                     $multiShipping += (float) ($dest['shippingCost'] ?? 0);
                     $destinationGross[$destIndexForGross] += (float) ($dest['shippingCost'] ?? 0);
+                }
+                // The draft's custom products ship with the first destination.
+                $firstDestinationKey = array_key_first($validated['destinations']);
+                foreach ($draftCustomLines as $customLine) {
+                    $calculatedTotal += $customLine['lineTotal'];
+                    $destinationGross[$firstDestinationKey] = ($destinationGross[$firstDestinationKey] ?? 0.0) + (float) $customLine['lineTotal'];
+                    $couponLines[] = ['product_id' => 0, 'quantity' => $customLine['quantity'], 'price' => $customLine['convertedPrice']];
+                    $calculationItems[] = ['productId' => null, 'isCustom' => true, 'name' => $customLine['name'], 'sku' => $customLine['sku'], 'basePrice' => null, 'convertedPrice' => $customLine['convertedPrice'], 'quantity' => $customLine['quantity'], 'lineTotal' => $customLine['lineTotal']];
+                    $destinationItems[$firstDestinationKey][] = end($calculationItems);
                 }
 
                 if (!empty($coupon)) {
@@ -5947,7 +5981,8 @@ class OrderController extends Controller
                 ], $commonOrderFields, $displayCurrencyFields);
 
                 if ($existingDraft) {
-                    $existingDraft->items()->delete();
+                    // Its custom products stay (not in the checkout cart).
+                    $this->rebuildDraftItems($existingDraft, $draftCustomLines);
                     $this->clearDraftConsignments($existingDraft);
                     $existingDraft->update(array_merge(
                         $orderPayload,
@@ -6042,7 +6077,8 @@ class OrderController extends Controller
                 ], $commonOrderFields, $displayCurrencyFields);
 
                 if ($existingDraft) {
-                    $existingDraft->items()->delete();
+                    // Its custom products stay (first consignment, set below).
+                    $this->rebuildDraftItems($existingDraft, $draftCustomLines);
                     $this->clearDraftConsignments($existingDraft);
                     $existingDraft->update(array_merge(
                         $orderPayload,
@@ -6083,6 +6119,11 @@ class OrderController extends Controller
                         'shippingData'     => $dest['shippingData'] ?? null,
                     ])->all()
                 );
+
+                // The draft's custom products ship with the first consignment.
+                if ($existingDraft && $draftCustomLines !== []) {
+                    $this->rebuildDraftItems($existingDraft, $draftCustomLines, (int) reset($consignments)->id);
+                }
 
                 foreach ($validated['destinations'] as $destKey => $dest) {
                     foreach ($dest['products'] as $item) {
@@ -6160,8 +6201,9 @@ class OrderController extends Controller
                     ], $commonOrderFields, $displayCurrencyFields);
 
                     if ($existingDraft && $destIndex === 0) {
-                        $existingDraft->items()->delete();
-                    $this->clearDraftConsignments($existingDraft);
+                        // Its custom products stay on this first order.
+                        $this->rebuildDraftItems($existingDraft, $draftCustomLines);
+                        $this->clearDraftConsignments($existingDraft);
                         $existingDraft->update(array_merge(
                             $orderPayload,
                             $draftConvertFields,
@@ -7671,6 +7713,24 @@ class OrderController extends Controller
                 ], 422);
             }
             foreach ($lines as $line) {
+                if (self::isCustomProductLine($line)) {
+                    // Custom product: a name, a price of 0 or more and a quantity.
+                    $customPrice = $line['price'] ?? null;
+                    if (trim((string) ($line['name'] ?? '')) === '' || (int) ($line['quantity'] ?? 0) < 1
+                        || $customPrice === null || $customPrice === '' || !is_numeric($customPrice) || (float) $customPrice < 0) {
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'Destination ' . ($index + 1) . ': a custom product needs a name, a price of 0 or more and a quantity of 1 or more.',
+                        ], 422);
+                    }
+                    if (!\App\Models\OrderItem::customInstalled()) {
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'Custom products are not available on this store yet: the store database needs its latest update.',
+                        ], 422);
+                    }
+                    continue;
+                }
                 $lineProductId = (int) ($line['product_id'] ?? $line['productId'] ?? 0);
                 if ($lineProductId < 1 || (int) ($line['quantity'] ?? 0) < 1
                     || !Product::where('store_id', $storeId)->whereKey($lineProductId)->exists()) {
@@ -7703,11 +7763,14 @@ class OrderController extends Controller
                 'serviceType'    => $raw['serviceType'] ?? $raw['service_type'] ?? null,
                 'shippingMethod' => $raw['shippingMethod'] ?? null,
                 // Quoted with the staff prices, as order-calculate quotes them.
-                'products'       => array_map(fn ($line) => array_filter([
+                'products'       => self::withCustomUnitPrices(array_map(fn ($line) => array_filter([
                     'product_id' => (int) ($line['product_id'] ?? $line['productId'] ?? 0),
                     'quantity'   => (int) ($line['quantity'] ?? 0),
                     'price'      => (isset($line['price']) && $line['price'] !== '' && is_numeric($line['price'])) ? (float) $line['price'] : null,
-                ], fn ($value) => $value !== null), $lines),
+                    // Custom product: priced by its own price, no weight.
+                    'custom'     => self::isCustomProductLine($line) ? true : null,
+                    'name'       => self::isCustomProductLine($line) ? (string) ($line['name'] ?? '') : null,
+                ], fn ($value) => $value !== null), $lines), $exchangeRate),
                 'rawProducts'    => $lines,
             ];
             if ($destination !== null) {
@@ -7872,6 +7935,9 @@ class OrderController extends Controller
             ->keyBy('product_id')
             ->map(fn ($row) => (float) $row->price);
         $mapLines = fn (array $lines) => collect($lines)->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals, $oldPrice) {
+            if (self::isCustomProductLine($item)) {
+                return self::customProductLine($item, $lineDecimals);
+            }
             $productId = (int) ($item['product_id'] ?? $item['productId']);
             $hasPrice  = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '' && is_numeric($item['price']);
             $price = $hasPrice
@@ -7908,7 +7974,7 @@ class OrderController extends Controller
         $allLines = [];
         foreach ($rawDestinations as $raw) {
             foreach ((array) ($raw['products'] ?? []) as $line) {
-                if (is_array($line) && (int) ($line['product_id'] ?? $line['productId'] ?? 0) > 0 && (int) ($line['quantity'] ?? 0) > 0) {
+                if (is_array($line) && ((int) ($line['product_id'] ?? $line['productId'] ?? 0) > 0 || self::isCustomProductLine($line)) && (int) ($line['quantity'] ?? 0) > 0) {
                     $allLines[] = $line;
                 }
             }
@@ -8197,6 +8263,209 @@ class OrderController extends Controller
         return $default;
     }
 
+    /**
+     * Whether a dashboard order line is a custom product, as BigCommerce's
+     * "Add a custom product": {custom: true, name, sku?, price, quantity},
+     * not in the catalog. Staff only, on the dashboard order endpoints.
+     */
+    private static function isCustomProductLine(mixed $line): bool
+    {
+        return is_array($line) && filter_var($line['custom'] ?? false, FILTER_VALIDATE_BOOLEAN);
+    }
+
+    /**
+     * Validation rules of custom product lines under $prefix (for example
+     * "products.*"). The line's product id rules must start with
+     * "exclude_if:{$prefix}.custom,true", so a custom line needs no product.
+     * $staffPriceRule: the endpoint already validates "{$prefix}.price" for
+     * every line (dashboard order endpoints); otherwise only a custom line
+     * keeps a price (order-calculate never reads a storefront price).
+     */
+    private static function customProductRules(string $prefix, bool $staffPriceRule): array
+    {
+        return [
+            "{$prefix}.custom" => 'sometimes|boolean',
+            "{$prefix}.name"   => "exclude_unless:{$prefix}.custom,true|required|string|max:255",
+            "{$prefix}.sku"    => "exclude_unless:{$prefix}.custom,true|nullable|string|max:255",
+            "{$prefix}.price"  => $staffPriceRule
+                ? "required_if:{$prefix}.custom,true|nullable|numeric|min:0"
+                : "exclude_unless:{$prefix}.custom,true|required|numeric|min:0",
+        ];
+    }
+
+    /**
+     * 422 for custom product lines where they cannot be used: outside the
+     * dashboard (staff), or before the custom-product migration has run on
+     * this store. Null when every line may be used.
+     */
+    private function customProductRefusal(array $lines, bool $allowed): ?\Illuminate\Http\JsonResponse
+    {
+        $hasCustom = false;
+        foreach ($lines as $line) {
+            if (self::isCustomProductLine($line)) {
+                $hasCustom = true;
+                break;
+            }
+        }
+        if (!$hasCustom) {
+            return null;
+        }
+        if (!$allowed) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Custom products can only be added by staff on dashboard orders.',
+            ], 422);
+        }
+        if (!\App\Models\OrderItem::customInstalled()) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Custom products are not available on this store yet: the store database needs its latest update.',
+            ], 422);
+        }
+
+        return null;
+    }
+
+    /** Every line of a request's products and destinations' products. */
+    private static function allRequestLines(array $products, array $destinations): array
+    {
+        $lines = array_values(array_filter($products, 'is_array'));
+        foreach ($destinations as $destination) {
+            foreach ((array) ($destination['products'] ?? []) as $line) {
+                if (is_array($line)) {
+                    $lines[] = $line;
+                }
+            }
+        }
+
+        return $lines;
+    }
+
+    /**
+     * A custom product line in the shape the order paths use: product_id 0
+     * (no catalog product), its own name, SKU, price and quantity.
+     */
+    private static function customProductLine(array $line, int $lineDecimals): array
+    {
+        $sku = trim((string) ($line['sku'] ?? ''));
+
+        return [
+            'product_id' => 0,
+            'custom'     => true,
+            'name'       => mb_substr(trim((string) ($line['name'] ?? '')), 0, 255),
+            'sku'        => $sku === '' ? null : mb_substr($sku, 0, 255),
+            'quantity'   => (int) ($line['quantity'] ?? 0),
+            'price'      => round(max(0.0, (float) ($line['price'] ?? 0)), $lineDecimals),
+        ];
+    }
+
+    /**
+     * Custom products of a merchant-created draft (dashboard "Add a custom
+     * product"), priced in the charge currency as the draft's staff-set
+     * prices are. The draft link's checkout charges them with the cart, as
+     * BigCommerce's draft checkout does. [] without a draft or custom lines.
+     *
+     * @return array<int, array{orderItemId: int, name: string, sku: ?string, quantity: int, convertedPrice: float, lineTotal: float}>
+     */
+    private function draftCustomLines(?Order $draft, \App\Models\Currency $currency): array
+    {
+        if (!$draft || !\App\Models\OrderItem::customInstalled()) {
+            return [];
+        }
+        $pricing = app(\App\Services\CheckoutPricing::class);
+
+        return \App\Models\OrderItem::query()
+            ->where('order_id', $draft->id)
+            ->where('is_custom', true)
+            ->orderBy('id')
+            ->get()
+            ->map(function (\App\Models\OrderItem $item) use ($pricing, $draft, $currency) {
+                $line = $pricing->draftLine((float) $item->price, $draft, (int) $item->quantity, $currency);
+
+                return [
+                    'orderItemId'    => (int) $item->id,
+                    'name'           => (string) $item->product_name,
+                    'sku'            => $item->product_sku,
+                    'quantity'       => (int) $item->quantity,
+                    'convertedPrice' => (float) $line['convertedPrice'],
+                    'lineTotal'      => (float) $line['lineTotal'],
+                ];
+            })
+            ->all();
+    }
+
+    /**
+     * Shipping-quote lines of draftCustomLines(): no weight, their price
+     * (store default currency) in the subtotal of price-based conditions.
+     */
+    private static function draftCustomPackageLines(array $customLines, float $chargeRate): array
+    {
+        $rate = $chargeRate > 0 ? $chargeRate : 1.0;
+
+        return array_map(fn ($line) => [
+            'custom'     => true,
+            'name'       => $line['name'],
+            'quantity'   => $line['quantity'],
+            'unit_price' => $line['convertedPrice'] / $rate,
+        ], $customLines);
+    }
+
+    /**
+     * A draft placed through its link is rebuilt from the checkout cart: its
+     * catalog items are removed, its custom products stay (they are not in
+     * the cart), priced in the charge currency, on $consignmentId when set.
+     */
+    private function rebuildDraftItems(Order $draft, array $customLines = [], ?int $consignmentId = null): void
+    {
+        if (!\App\Models\OrderItem::customInstalled()) {
+            $draft->items()->delete();
+            return;
+        }
+        $draft->items()->where('is_custom', false)->delete();
+        foreach ($customLines as $line) {
+            \App\Models\OrderItem::query()
+                ->where('order_id', $draft->id)
+                ->whereKey($line['orderItemId'])
+                ->update(['price' => $line['convertedPrice']]
+                    + (\App\Models\OrderConsignment::installed() ? ['consignment_id' => $consignmentId] : []));
+        }
+        // Custom products the checkout did not price (none expected) leave the order.
+        \App\Models\OrderItem::query()
+            ->where('order_id', $draft->id)
+            ->where('is_custom', true)
+            ->whereNotIn('id', array_map(fn ($line) => $line['orderItemId'], $customLines) ?: [0])
+            ->delete();
+    }
+
+    /** order_items columns of a custom product line (customProductLine()). */
+    private static function customOrderItemColumns(array $line): array
+    {
+        return [
+            'product_id'   => null,
+            'product_name' => $line['name'] ?? '',
+            'product_sku'  => $line['sku'] ?? null,
+            'is_custom'    => true,
+        ];
+    }
+
+    /**
+     * Shipping-quote lines: a custom product line carries its price as
+     * unit_price in the store default currency ($chargeRate units per
+     * default currency unit), so price-based shipping conditions count it.
+     */
+    private static function withCustomUnitPrices(array $lines, float $chargeRate): array
+    {
+        $rate = $chargeRate > 0 ? $chargeRate : 1.0;
+        foreach ($lines as $key => $line) {
+            if (self::isCustomProductLine($line)) {
+                $lines[$key]['custom'] = true;
+                $lines[$key]['unit_price'] = max(0.0, (float) ($line['price'] ?? 0)) / $rate;
+            }
+        }
+
+        return $lines;
+    }
+
     private function couponItems(array $lines): array
     {
         return array_map(fn($line) => [
@@ -8398,6 +8667,15 @@ class OrderController extends Controller
     {
         $lines = [];
         foreach ($products as $item) {
+            if (self::isCustomProductLine($item)) {
+                // Custom product: its own price (order currency), no product.
+                $lines[] = [
+                    'product_id' => 0,
+                    'quantity'   => (int) ($item['quantity'] ?? 0),
+                    'price'      => round(max(0.0, (float) ($item['price'] ?? 0)), $decimals),
+                ];
+                continue;
+            }
             $productId = (int) ($item['product_id'] ?? $item['productId'] ?? 0);
             $product = $catalog !== null
                 ? $catalog->get($productId)
@@ -8594,11 +8872,14 @@ class OrderController extends Controller
                 'destinations.*.destination' => 'nullable|array',
                 'destinations.*.destination.country_code' => 'nullable|string|size:2',
                 'destinations.*.products'       => 'required|array|min:1',
-                'destinations.*.products.*.product_id' => 'required|integer|exists:products,id',
+                'destinations.*.products.*.product_id' => 'exclude_if:destinations.*.products.*.custom,true|required|integer|exists:products,id',
                 'destinations.*.products.*.quantity'   => 'required|integer|min:1',
                 'products'         => 'required_if:isMultiAddress,false|array|min:1',
-                'products.*.product_id' => 'required|integer|exists:products,id',
+                'products.*.product_id' => 'exclude_if:products.*.custom,true|required|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
+                // Dashboard custom products (staff only; refused below otherwise).
+                ...self::customProductRules('products.*', false),
+                ...self::customProductRules('destinations.*.products.*', false),
 
                 // Optional orderId: a draft's ID or a placed order's number,
                 // which may have leading zeros ("0004").
@@ -8717,8 +8998,13 @@ class OrderController extends Controller
             $requestedLines = $validated['isMultiAddress']
                 ? collect($validated['destinations'] ?? [])->flatMap(fn ($d) => $d['products'] ?? [])->all()
                 : ($validated['products'] ?? []);
+            // Custom products ("Add a custom product"): dashboard staff only.
+            $customRefusal = $this->customProductRefusal($requestedLines, $isDashboard && (bool) $staffUser);
+            if ($customRefusal) {
+                return $customRefusal;
+            }
             $catalog = Product::where('store_id', $storeId)
-                ->whereIn('id', array_values(array_unique(array_map(fn ($line) => (int) $line['product_id'], $requestedLines))))
+                ->whereIn('id', array_values(array_unique(array_map(fn ($line) => (int) ($line['product_id'] ?? 0), array_filter($requestedLines, fn ($line) => !self::isCustomProductLine($line))))))
                 ->get()
                 ->keyBy('id');
 
@@ -8874,9 +9160,10 @@ class OrderController extends Controller
             // shopper's own draft (server-side, as its manual discount);
             // otherwise the catalog price. A storefront request price is never read.
             $storefrontDraftPrices = $pricing->draftItemPrices($storefrontDraft);
-            $pricedLine = function (array $item, Product $product) use ($pricing, $currency, $storefrontDraft, $storefrontDraftPrices): array {
-                if (isset($item['price'])) {
-                    return $pricing->customLine((float) $item['price'], (int) $item['quantity'], $currency);
+            $pricedLine = function (array $item, ?Product $product) use ($pricing, $currency, $storefrontDraft, $storefrontDraftPrices): array {
+                if (isset($item['price']) || !$product) {
+                    // A staff price; a custom product always has one.
+                    return $pricing->customLine((float) ($item['price'] ?? 0), (int) $item['quantity'], $currency);
                 }
                 if ($storefrontDraft && array_key_exists((int) $product->id, $storefrontDraftPrices)) {
                     return $pricing->draftLine($storefrontDraftPrices[(int) $product->id], $storefrontDraft, (int) $item['quantity'], $currency);
@@ -8895,6 +9182,19 @@ class OrderController extends Controller
             $draftShipping = (!$isMulti && $storefrontDraft)
                 ? $pricing->draftShipping($storefrontDraft, $validated['products'] ?? [], $validated['method_id'] ?? null, $currency)
                 : null;
+            // The shopper's draft's custom products (dashboard "Add a custom
+            // product"): not in the cart, charged with it as place-order does.
+            $draftCustomLines = $this->draftCustomLines($storefrontDraft, $currency);
+            $draftCustomItems = array_map(fn ($customLine) => [
+                'productId'      => null,
+                'isCustom'       => true,
+                'name'           => $customLine['name'],
+                'sku'            => $customLine['sku'],
+                'basePrice'      => null,
+                'convertedPrice' => $customLine['convertedPrice'],
+                'quantity'       => $customLine['quantity'],
+                'lineTotal'      => $customLine['lineTotal'],
+            ], $draftCustomLines);
             $timer->mark('currencyCouponDiscount');
 
             $calculatedTotal = 0;
@@ -8911,6 +9211,11 @@ class OrderController extends Controller
                         (float) $exchangeRate,
                         (float) $manualDiscountBase
                     );
+                    // Custom products count in each destination's subtotal
+                    // for price-based shipping conditions (no weight).
+                    foreach ($validated['destinations'] as $destinationKey => $destinationRow) {
+                        $validated['destinations'][$destinationKey]['products'] = self::withCustomUnitPrices($destinationRow['products'] ?? [], (float) $exchangeRate);
+                    }
                     // Dashboard (staff): a destination may also ship "Custom"
                     // or "None", as the dashboard order endpoints charge it.
                     // The storefront only ever gets server quotes.
@@ -8966,6 +9271,22 @@ class OrderController extends Controller
                 // Product subtotal from this store's catalog prices only; it
                 // never depends on a shipping match.
                 foreach ($validated['products'] as $item) {
+                    if (self::isCustomProductLine($item)) {
+                        // Custom product: its own name, SKU and price.
+                        $line = $pricedLine($item, null);
+                        $calculatedTotal += $line['lineTotal'];
+                        $items[] = [
+                            'productId'      => null,
+                            'isCustom'       => true,
+                            'name'           => (string) $item['name'],
+                            'sku'            => $item['sku'] ?? null,
+                            'basePrice'      => null,
+                            'convertedPrice' => $line['convertedPrice'],
+                            'quantity'       => $item['quantity'],
+                            'lineTotal'      => $line['lineTotal'],
+                        ];
+                        continue;
+                    }
                     $product = $catalog->get((int) $item['product_id']);
                     if (!$product) {
                         return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
@@ -8984,6 +9305,11 @@ class OrderController extends Controller
                     ];
                 }
 
+                foreach ($draftCustomItems as $draftCustomItem) {
+                    $calculatedTotal += $draftCustomItem['lineTotal'];
+                    $items[] = $draftCustomItem;
+                }
+
                 // ===== METHOD_ID MATCHING =====
                 if (!$draftShipping && !empty($validated['method_id']) && !empty($validated['destination'])) {
 
@@ -8995,7 +9321,10 @@ class OrderController extends Controller
                         // and order creation (storefront lines never have one).
                         $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
                             (int) $storeId,
-                            \App\Services\Shipping\ShippingPackageBuilder::dashboardLines($validated['products'], (float) $exchangeRate),
+                            array_merge(
+                                \App\Services\Shipping\ShippingPackageBuilder::dashboardLines($validated['products'], (float) $exchangeRate),
+                                self::draftCustomPackageLines($draftCustomLines, (float) $exchangeRate)
+                            ),
                             $this->shippingMerchandiseDiscount($coupon ?? null, $this->couponItems($items), ['exchangeRate' => $exchangeRate, 'currencyCode' => $currency->code, 'decimals' => $decimalPlaces, 'manualDiscount' => $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase)
                         );
                     } catch (\RuntimeException $e) {
@@ -9078,6 +9407,22 @@ class OrderController extends Controller
             } else {
                 foreach ($validated['destinations'] as $dest) {
                     foreach ($dest['products'] as $item) {
+                        if (self::isCustomProductLine($item)) {
+                            // Custom product: its own name, SKU and price.
+                            $line = $pricedLine($item, null);
+                            $calculatedTotal += $line['lineTotal'];
+                            $items[] = [
+                                'productId'      => null,
+                                'isCustom'       => true,
+                                'name'           => (string) $item['name'],
+                                'sku'            => $item['sku'] ?? null,
+                                'basePrice'      => null,
+                                'convertedPrice' => $line['convertedPrice'],
+                                'quantity'       => $item['quantity'],
+                                'lineTotal'      => $line['lineTotal'],
+                            ];
+                            continue;
+                        }
                         $product = $catalog->get((int) $item['product_id']);
                         if (!$product) {
                             return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
@@ -9097,6 +9442,11 @@ class OrderController extends Controller
                     }
 
                     $calculatedTotal += ($dest['shippingCost'] ?? 0);
+                }
+                // The shopper's draft's custom products (first destination).
+                foreach ($draftCustomItems as $draftCustomItem) {
+                    $calculatedTotal += $draftCustomItem['lineTotal'];
+                    $items[] = $draftCustomItem;
                 }
 
                 $convertedCouponDiscount = 0;
@@ -10640,7 +10990,7 @@ class OrderController extends Controller
                 throw (new ModelNotFoundException())->setModel(Order::class);
             }
 
-            $productNames = $order->items->map(fn($item) => optional($item->product)->name)->filter()->values();
+            $productNames = $order->items->map(fn($item) => $item->displayName())->filter()->values();
 
             return response()->json([
                 'status'  => true,
@@ -11229,10 +11579,13 @@ class OrderController extends Controller
                 'paymentMethod.description'      => 'nullable|string|max:1000',
 
                 'products'              => 'required|array|min:1',
-                'products.*.productId'  => 'required_without:products.*.product_id|integer|exists:products,id',
-                'products.*.product_id' => 'required_without:products.*.productId|integer|exists:products,id',
+                'products.*.productId'  => 'exclude_if:products.*.custom,true|required_without:products.*.product_id|integer|exists:products,id',
+                'products.*.product_id' => 'exclude_if:products.*.custom,true|required_without:products.*.productId|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
                 'products.*.price'      => 'nullable|numeric|min:0',
+                // Custom products ("Add a custom product"): {custom: true,
+                // name, sku?, price, quantity}, not in the catalog.
+                ...self::customProductRules('products.*', true),
 
                 'shippingDestinations'  => 'nullable|array',
                 // Multi-address (2+ destinations): one order with a
@@ -11244,6 +11597,7 @@ class OrderController extends Controller
                 'shippingDestinations.*.products.*.product_id' => 'nullable|integer',
                 'shippingDestinations.*.products.*.quantity'   => 'nullable|integer|min:1',
                 'shippingDestinations.*.products.*.price'      => 'nullable|numeric|min:0',
+                ...self::customProductRules('shippingDestinations.*.products.*', true),
                 'shippingDestinations.*.methodId'       => 'nullable|integer|min:1',
                 'shippingDestinations.*.serviceType'    => 'nullable|string|max:255',
                 'shippingDestinations.*.destination'    => 'nullable|array',
@@ -11275,6 +11629,12 @@ class OrderController extends Controller
             $shippingOption = $this->dashboardShippingOption($validated['shippingMethod'] ?? null);
             if ($shippingOption instanceof \Illuminate\Http\JsonResponse) {
                 return $shippingOption;
+            }
+
+            // Custom products: only once this store's database has their columns.
+            $customRefusal = $this->customProductRefusal(self::allRequestLines($validated['products'] ?? [], $validated['shippingDestinations'] ?? []), true);
+            if ($customRefusal) {
+                return $customRefusal;
             }
 
             $isDraft = (bool) ($validated['isDraft'] ?? false);
@@ -11465,6 +11825,10 @@ class OrderController extends Controller
             // Precision of the order currency (this store's setting for the code).
             $lineDecimals = app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $currencyCode);
             $products = collect($validated['products'])->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals) {
+                if (self::isCustomProductLine($item)) {
+                    // Custom product: its own name, SKU and price; no catalog product.
+                    return self::customProductLine($item, $lineDecimals);
+                }
                 $productId = $item['product_id'] ?? $item['productId'];
                 $hasPrice  = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '';
                 if ($hasPrice) {
@@ -11483,7 +11847,9 @@ class OrderController extends Controller
 
             $cartTotal = 0;
             foreach ($products as $item) {
-                Product::where('store_id', $storeId)->findOrFail($item['product_id']);
+                if (empty($item['custom'])) {
+                    Product::where('store_id', $storeId)->findOrFail($item['product_id']);
+                }
                 $cartTotal += $item['price'] * $item['quantity'];
             }
 
@@ -11582,6 +11948,9 @@ class OrderController extends Controller
                 && collect($rawPlanDestinations)->every(fn ($d) => is_array($d['address'] ?? null) && !empty($d['products']) && is_array($d['products']));
             if ($planReady && \App\Models\OrderConsignment::installed()) {
                 $mapPlanLines = fn (array $lines) => collect($lines)->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals) {
+                    if (self::isCustomProductLine($item)) {
+                        return self::customProductLine($item, $lineDecimals);
+                    }
                     $productId = $item['product_id'] ?? $item['productId'];
                     $hasPrice  = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '';
                     $price = $hasPrice
@@ -11737,7 +12106,7 @@ class OrderController extends Controller
                     'amount' => round((float) $totalAmount, $lineDecimals),
                     'currency' => strtoupper((string) $currencyCode),
                     'method' => $paymentChoice['code'] ?? null,
-                    'products' => collect($validated['products'])->map(fn ($p) => [(int) ($p['productId'] ?? $p['product_id'] ?? 0), (int) $p['quantity'], $p['price'] ?? null])->all(),
+                    'products' => collect($validated['products'])->map(fn ($p) => array_merge([(int) ($p['productId'] ?? $p['product_id'] ?? 0), (int) $p['quantity'], $p['price'] ?? null], self::isCustomProductLine($p) ? [$p['name'] ?? null, $p['sku'] ?? null] : []))->all(),
                     'shipping' => [$validated['method_id'] ?? null, $validated['service_type'] ?? null],
                 ]);
                 $offlineScope = $offlineIdempotency->dashboardScope($request, (int) $user->id, $offlineRequestHash);
@@ -12012,6 +12381,18 @@ class OrderController extends Controller
             }
 
             foreach (array_values($products) as $lineIndex => $item) {
+                $lineConsignmentColumns = $planConsignments
+                    ? ['consignment_id' => $planConsignments[$multiAddressPlan['lineConsignment'][$lineIndex]]->id]
+                    : [];
+                if (!empty($item['custom'])) {
+                    // Custom product: no catalog product, no stock.
+                    $order->items()->create(array_merge([
+                        'store_id' => $storeId,
+                        'quantity' => $item['quantity'],
+                        'price'    => $item['price'],
+                    ], self::customOrderItemColumns($item), $lineConsignmentColumns));
+                    continue;
+                }
                 $product = Product::where('store_id', $storeId)->findOrFail($item['product_id']);
                 $order->items()->create(array_merge([
                     'store_id'   => $storeId,
@@ -12048,6 +12429,11 @@ class OrderController extends Controller
                 }
                 if ($cartUser) {
                     foreach ($validated['products'] as $raw) {
+                        if (self::isCustomProductLine($raw)) {
+                            // Custom products stay on the draft's order items
+                            // (no catalog product for a cart row).
+                            continue;
+                        }
                         $productId = $raw['product_id'] ?? $raw['productId'];
                         $qty = (int) $raw['quantity'];
                         $hasPrice = array_key_exists('price', $raw) && $raw['price'] !== null && $raw['price'] !== '';
@@ -12150,7 +12536,7 @@ class OrderController extends Controller
                     'user_id'         => $customerUser->id,
                     'customer_id'     => $customer->id,
                     'order_id'        => $order->id,
-                    'product_id'      => $item['product_id'] ?? null,
+                    'product_id'      => ($item['product_id'] ?? null) ?: null,
                     'discount_amount' => $manualDiscount,
                     'total_amount'    => $totalAmount,
                 ]);
@@ -13367,10 +13753,12 @@ class OrderController extends Controller
             'paymentMethod' => 'nullable|array',
 
             'products' => 'nullable|array|min:1',
-            'products.*.productId'  => 'required_without:products.*.product_id|exists:products,id',
-            'products.*.product_id' => 'required_without:products.*.productId|exists:products,id',
+            'products.*.productId'  => 'exclude_if:products.*.custom,true|required_without:products.*.product_id|exists:products,id',
+            'products.*.product_id' => 'exclude_if:products.*.custom,true|required_without:products.*.productId|exists:products,id',
             'products.*.quantity'   => 'required_with:products|integer|min:1',
             'products.*.price'      => 'nullable|numeric|min:0',
+            // Custom products, as in add order.
+            ...self::customProductRules('products.*', true),
 
             'shippingDestinations' => 'nullable|array',
             // Multi-address edit (consignments): as add order, plus the
@@ -13378,6 +13766,7 @@ class OrderController extends Controller
             'shippingDestinations.*.consignmentId' => 'nullable|integer',
             'shippingDestinations.*.address' => 'nullable|array',
             'shippingDestinations.*.products' => 'nullable|array',
+            ...self::customProductRules('shippingDestinations.*.products.*', true),
             'shippingDestinations.*.methodId' => 'nullable|integer|min:1',
             'shippingDestinations.*.serviceType' => 'nullable|string|max:255',
             'shippingDestinations.*.destination' => 'nullable|array',
@@ -13416,6 +13805,11 @@ class OrderController extends Controller
         $shippingOption = $this->dashboardShippingOption($validated['shippingMethod'] ?? null);
         if ($shippingOption instanceof \Illuminate\Http\JsonResponse) {
             return $shippingOption;
+        }
+        // Custom products: only once this store's database has their columns.
+        $customRefusal = $this->customProductRefusal(self::allRequestLines($validated['products'] ?? [], $validated['shippingDestinations'] ?? []), true);
+        if ($customRefusal) {
+            return $customRefusal;
         }
         $isPreview = (bool) ($validated['preview'] ?? false);
 
@@ -13609,6 +14003,23 @@ class OrderController extends Controller
                 $newQuantity = [];
 
                 foreach (array_values($validated['products']) as $lineIndex => $item) {
+                    $lineConsignmentColumns = $consignmentPlan
+                        ? ['consignment_id' => $planConsignmentIds[$consignmentPlan['lineConsignment'][$lineIndex] ?? -1] ?? null]
+                        : [];
+                    if (self::isCustomProductLine($item)) {
+                        // Custom product: its own name, SKU and price; no
+                        // catalog product and no stock.
+                        $customLine = self::customProductLine($item, (int) $lineDecimals);
+                        OrderItem::create([
+                            'order_id' => $order->id,
+                            'quantity' => $customLine['quantity'],
+                            'price'    => $customLine['price'],
+                            'store_id' => $storeId,
+                        ] + self::customOrderItemColumns($customLine) + $lineConsignmentColumns);
+                        $itemsTotal += $customLine['price'] * $customLine['quantity'];
+                        $products[] = $customLine;
+                        continue;
+                    }
                     $productId = $item['productId'] ?? $item['product_id'];
                     $product   = Product::where('store_id', $storeId)->findOrFail($productId);
                     $qty       = (int) $item['quantity'];
@@ -13672,11 +14083,21 @@ class OrderController extends Controller
                     }
                 }
             } else {
-                $products = $order->items->map(fn($i) => [
-                    'product_id' => $i->product_id,
-                    'quantity'   => $i->quantity,
-                    'price'      => $i->price,
-                ])->all();
+                $products = $order->items->map(fn($i) => $i->isCustomLine()
+                    ? [
+                        // Custom product: priced by its own price, no weight.
+                        'product_id' => 0,
+                        'custom'     => true,
+                        'name'       => $i->product_name,
+                        'sku'        => $i->product_sku,
+                        'quantity'   => $i->quantity,
+                        'price'      => $i->price,
+                    ]
+                    : [
+                        'product_id' => $i->product_id,
+                        'quantity'   => $i->quantity,
+                        'price'      => $i->price,
+                    ])->all();
             }
 
             // ===================== RECALCULATION (as add order) =====================
@@ -13941,11 +14362,14 @@ class OrderController extends Controller
                         'currencyCode'   => $orderCurrencyCode,
                         'currencySymbol' => $order->currency_symbol,
                         'products'       => array_map(fn ($line) => [
-                            'productId' => (int) $line['product_id'],
+                            'productId' => !empty($line['custom']) ? null : (int) $line['product_id'],
                             'quantity'  => (int) $line['quantity'],
                             'price'     => (float) $line['price'],
                             'lineTotal' => round((float) $line['price'] * (int) $line['quantity'], $lineDecimals),
-                        ], $products),
+                        ] + (!empty($line['custom'])
+                            // New keys, custom products only.
+                            ? ['isCustom' => true, 'name' => $line['name'], 'sku' => $line['sku'] ?? null]
+                            : []), $products),
                         'subtotal'       => round($itemsTotal, $lineDecimals),
                         'shippingCost'   => round((float) $shippingCost, $lineDecimals),
                         'shippingMethod' => $shippingSnapshot['display_name'] ?? $shippingProvider,
@@ -14027,6 +14451,10 @@ class OrderController extends Controller
 
                     $keptCartIds = [];
                     foreach ($products as $item) {
+                        if (!empty($item['custom'])) {
+                            // Custom products stay on the draft's order items.
+                            continue;
+                        }
                         $draftCart = Cart::where('store_id', $storeId)
                             ->where('user_id', $cartUser->id)
                             ->where('quote_token', $quoteToken)
@@ -15144,10 +15572,13 @@ class OrderController extends Controller
                 'paymentMethod.cardType'             => 'nullable|string',
 
                 'products'              => 'required|array|min:1',
-                'products.*.productId'  => 'required_without:products.*.product_id|integer|exists:products,id',
-                'products.*.product_id' => 'required_without:products.*.productId|integer|exists:products,id',
+                'products.*.productId'  => 'exclude_if:products.*.custom,true|required_without:products.*.product_id|integer|exists:products,id',
+                'products.*.product_id' => 'exclude_if:products.*.custom,true|required_without:products.*.productId|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
                 'products.*.price'      => 'nullable|numeric|min:0',
+                // Custom products ("Add a custom product"): {custom: true,
+                // name, sku?, price, quantity}, not in the catalog.
+                ...self::customProductRules('products.*', true),
 
                 'shippingDestinations'            => 'nullable|array',
                 'shippingDestinations.*.address'  => 'required|array',
@@ -15158,6 +15589,7 @@ class OrderController extends Controller
                 'shippingDestinations.*.products.*.product_id' => 'nullable|integer',
                 'shippingDestinations.*.products.*.quantity'   => 'required|integer|min:1',
                 'shippingDestinations.*.products.*.price'      => 'nullable|numeric|min:0',
+                ...self::customProductRules('shippingDestinations.*.products.*', true),
                 'shippingDestinations.*.methodId'       => 'nullable|integer|min:1',
                 'shippingDestinations.*.serviceType'    => 'nullable|string|max:255',
                 'shippingDestinations.*.destination'    => 'nullable|array',
@@ -15190,6 +15622,12 @@ class OrderController extends Controller
             $shippingOption = $this->dashboardShippingOption($validated['shippingMethod'] ?? null);
             if ($shippingOption instanceof \Illuminate\Http\JsonResponse) {
                 return $shippingOption;
+            }
+
+            // Custom products: only once this store's database has their columns.
+            $customRefusal = $this->customProductRefusal(self::allRequestLines($validated['products'] ?? [], $validated['shippingDestinations'] ?? []), true);
+            if ($customRefusal) {
+                return $customRefusal;
             }
 
             $isDraft = (bool) ($validated['isDraft'] ?? false);
@@ -15326,7 +15764,7 @@ class OrderController extends Controller
                     'email' => strtolower(trim((string) $request->input('email', ''))),
                     'currency' => strtoupper((string) $currencyCode),
                     'method' => $paymentChoice['code'] ?? null,
-                    'products' => collect($validated['products'])->map(fn ($p) => [(int) ($p['productId'] ?? $p['product_id'] ?? 0), (int) $p['quantity'], $p['price'] ?? null])->all(),
+                    'products' => collect($validated['products'])->map(fn ($p) => array_merge([(int) ($p['productId'] ?? $p['product_id'] ?? 0), (int) $p['quantity'], $p['price'] ?? null], self::isCustomProductLine($p) ? [$p['name'] ?? null, $p['sku'] ?? null] : []))->all(),
                     'destinations' => $request->input('shippingDestinations'),
                     'shipping' => [$validated['method_id'] ?? null, $validated['service_type'] ?? null],
                     'coupon' => $validated['coupon']['id'] ?? null,
@@ -15523,6 +15961,10 @@ class OrderController extends Controller
             $lineDecimals = app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $currencyCode);
             $mapProducts = function ($items) use ($storeId, $exchangeRate, $lineDecimals) {
                 return collect($items)->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals) {
+                    if (self::isCustomProductLine($item)) {
+                        // Custom product: its own name, SKU and price; no catalog product.
+                        return self::customProductLine($item, $lineDecimals);
+                    }
                     $productId = $item['product_id'] ?? $item['productId'];
                     $hasPrice = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '';
 
@@ -15657,7 +16099,9 @@ class OrderController extends Controller
 
                 $cartTotal = 0;
                 foreach ($products as $item) {
-                    Product::where('store_id', $storeId)->findOrFail($item['product_id']);
+                    if (empty($item['custom'])) {
+                        Product::where('store_id', $storeId)->findOrFail($item['product_id']);
+                    }
                     $cartTotal += $item['price'] * $item['quantity'];
                 }
 
@@ -16012,6 +16456,18 @@ class OrderController extends Controller
 
                 // ===== ORDER ITEMS =====
                 foreach (array_values($products) as $lineIndex => $item) {
+                    if (!empty($item['custom'])) {
+                        // Custom product: no catalog product, no stock, no sold count.
+                        OrderItem::create(array_merge([
+                            'order_id' => $order->id,
+                            'quantity' => $item['quantity'],
+                            'price'    => $item['price'],
+                            'store_id' => $storeId,
+                        ], self::customOrderItemColumns($item), $planConsignments
+                            ? ['consignment_id' => $planConsignments[$multiAddressPlan['lineConsignment'][$lineIndex]]->id]
+                            : []));
+                        continue;
+                    }
                     $product = Product::where('store_id', $storeId)->findOrFail($item['product_id']);
 
                     OrderItem::create(array_merge([
@@ -16066,6 +16522,10 @@ class OrderController extends Controller
 
                     if (!empty($storeUser?->id)) {
                         foreach ($validated['products'] as $raw) {
+                            if (self::isCustomProductLine($raw)) {
+                                // Custom products stay on the draft's order items.
+                                continue;
+                            }
                             $productId = $raw['product_id'] ?? $raw['productId'];
                             $qty = (int) $raw['quantity'];
                             $hasPrice = array_key_exists('price', $raw) && $raw['price'] !== null && $raw['price'] !== '';
@@ -16189,7 +16649,7 @@ class OrderController extends Controller
                         'user_id'         => $storeUser->id,
                         'customer_id'     => $customer->id,
                         'order_id'        => $order->id,
-                        'product_id'      => $item['product_id'] ?? null,
+                        'product_id'      => ($item['product_id'] ?? null) ?: null,
                         'discount_amount' => $manualDiscount,
                         'total_amount'    => $totalAmount,
                     ]);
@@ -16730,6 +17190,13 @@ class OrderController extends Controller
                         $p->where('name', 'like', "%{$keywords}%")
                             ->orWhere('sku', 'like', "%{$keywords}%");
                     });
+                    // Custom products: their own name and SKU.
+                    if (\App\Models\OrderItem::customInstalled()) {
+                        $q->orWhereHas('items', function ($i) use ($keywords) {
+                            $i->where('product_name', 'like', "%{$keywords}%")
+                                ->orWhere('product_sku', 'like', "%{$keywords}%");
+                        });
+                    }
                 });
             }
 

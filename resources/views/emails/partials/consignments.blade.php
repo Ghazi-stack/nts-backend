@@ -41,3 +41,12 @@
                                                         @foreach($consignment['items'] as $consignmentItem)
                                                         <br>{{ $consignmentItem['quantity'] }} x {{ $consignmentItem['name'] ?? ('Product #' . $consignmentItem['productId']) }}
                                                         @endforeach
+                                                    </div>
+                                                </th>
+                                                <th class="expander"></th>
+                                            </tr>
+                                        </table>
+                                    </th>
+                                </tr>
+                            </table>
+                            @endforeach

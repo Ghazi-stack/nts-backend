@@ -1165,7 +1165,8 @@ class CustomerController extends Controller
                 $order->setRelation(
                     'items',
                     $order->items
-                        ->filter(fn($item) => $item->product !== null)
+                        // Custom products (no catalog product) are kept.
+                        ->filter(fn($item) => $item->product !== null || $item->isCustomLine())
                         ->values()
                 );
             });

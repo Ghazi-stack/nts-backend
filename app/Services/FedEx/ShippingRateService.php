@@ -601,6 +601,8 @@ class ShippingRateService
 
         return array_values(array_filter($packageInfo['items'], static function ($item) {
             return (int) ($item['quantity'] ?? 0) > 0
+                // Dashboard custom products have no weight or customs data.
+                && empty($item['is_custom'])
                 && empty($item['free_shipping'])
                 && (float) ($item['fixed_shipping_cost'] ?? 0) <= 0;
         }));

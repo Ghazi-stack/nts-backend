@@ -41,7 +41,8 @@ class ShipmentResource extends JsonResource
                 $product = $item->product;
 
                 return [
-                    'productName' => $product->name ?? '',
+                    // A custom product has its own name (no catalog product).
+                    'productName' => $product->name ?? ($item->displayName() ?: ''),
                     'quantity'    => $item->quantity,
                     'price'       => $item->price,
                     'total'       => $item->quantity * $item->price,

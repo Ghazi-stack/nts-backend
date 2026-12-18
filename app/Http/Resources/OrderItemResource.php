@@ -21,6 +21,9 @@ class OrderItemResource extends JsonResource
             'product'    => new ProductResource($this->whenLoaded('product')),
             'quantity'   => $this->quantity,
             'price'      => $this->price,
-        ];
+        ] + ($this->resource->isCustomLine()
+            // New keys, custom products only (no catalog product).
+            ? ['isCustom' => true, 'name' => $this->resource->displayName(), 'sku' => $this->resource->displaySku()]
+            : []);
     }
 }

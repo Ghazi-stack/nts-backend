@@ -40,6 +40,9 @@ class ShippingPackageBuilder
     {
         $productIds = [];
         foreach ($items as $item) {
+            if (!empty($item['custom'])) {
+                continue;
+            }
             $productIds[] = (int) ($item['product_id'] ?? $item['productId'] ?? 0);
         }
         $products = Product::query()
@@ -56,6 +59,37 @@ class ShippingPackageBuilder
         $count = 0;
 
         foreach ($items as $item) {
+            if (!empty($item['custom'])) {
+                // Dashboard custom product (not in the catalog), as in
+                // BigCommerce: no weight, no dimensions, no product shipping
+                // rules. Its price still counts in the order subtotal for
+                // price-based conditions; the carrier is never sent it.
+                $quantity = (int) ($item['quantity'] ?? 0);
+                if ($quantity < 1) {
+                    throw new RuntimeException('Invalid product allocation for shipping quote.');
+                }
+                $unitPrice = max(0.0, (float) ($item['unit_price'] ?? 0));
+                $lines[] = [
+                    'product_id'            => 0,
+                    'is_custom'             => true,
+                    'quantity'              => $quantity,
+                    'unit_price'            => $unitPrice,
+                    'line_total'            => round($unitPrice * $quantity, $moneyDecimals),
+                    'weight'                => 0.0,
+                    'free_shipping'         => false,
+                    'fixed_shipping_cost'   => 0.0,
+                    'name'                  => (string) ($item['name'] ?? ''),
+                    'commodity_description' => null,
+                    'country_of_origin'     => null,
+                    'hs_codes'              => null,
+                    'width'                 => null,
+                    'height'                => null,
+                    'depth'                 => null,
+                ];
+                $subtotal += $unitPrice * $quantity;
+                $count += $quantity;
+                continue;
+            }
             $productId = (int) ($item['product_id'] ?? $item['productId'] ?? 0);
             $quantity = (int) ($item['quantity'] ?? 0);
             if ($productId < 1 || $quantity < 1) {
@@ -132,6 +166,10 @@ class ShippingPackageBuilder
                 'product_id' => (int) ($product['product_id'] ?? $product['productId'] ?? 0),
                 'quantity'   => (int) ($product['quantity'] ?? 0),
             ];
+            // Custom product line: no catalog product, its own name and price.
+            if (filter_var($product['custom'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+                $line = ['custom' => true, 'name' => (string) ($product['name'] ?? ''), 'quantity' => $line['quantity']];
+            }
             $price = $product['price'] ?? null;
             if ($price !== null && $price !== '' && is_numeric($price)) {
                 $line['unit_price'] = max(0.0, (float) $price) / ($chargeRate > 0 ? $chargeRate : 1.0);

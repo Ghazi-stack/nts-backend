@@ -117,8 +117,9 @@ class ShipmentExport
         foreach ($order->items as $item) {
             $product = $item->product;
             $id      = optional($product)->id ?? $item->product_id ?? 0;
-            $name    = $this->str(optional($product)->name ?? $item->name ?? '');
-            $sku     = $this->str(optional($product)->sku ?? $item->sku ?? '');
+            // A custom product has its own name and SKU (no catalog product).
+            $name    = $this->str(optional($product)->name ?? ($item->displayName() ?: ''));
+            $sku     = $this->str(optional($product)->sku ?? $item->displaySku() ?? '');
             $qty     = (int) ($item->quantity ?? 0);
 
             $parts[] = $id . '|' . $name . '|' . $sku . '|' . $qty;

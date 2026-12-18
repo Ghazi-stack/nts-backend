@@ -20,7 +20,92 @@ class OrderItem extends Model
         'store_id', // ✅ Added 'store_id' to fillable attributes
         // Multi-address orders only (set after OrderConsignment::installed()).
         'consignment_id',
+        // Custom products (set after OrderItem::customInstalled()).
+        'product_name',
+        'product_sku',
+        'is_custom',
     ];
+
+    protected $casts = [
+        'is_custom' => 'boolean',
+    ];
+
+    /** @var array<string, bool> Per tenant database: custom-product columns exist. */
+    private static array $customInstalled = [];
+
+    /**
+     * Whether the custom-product migration has run on this tenant. Before it,
+     * a custom line is refused with a clear message instead of an SQL error.
+     * Only "yes" is remembered, so a queue worker sees a newly migrated tenant.
+     */
+    public static function customInstalled(): bool
+    {
+        $connection = (new static)->getConnection();
+        $key = (string) $connection->getDatabaseName();
+        if (self::$customInstalled[$key] ?? false) {
+            return true;
+        }
+
+        $schema = $connection->getSchemaBuilder();
+
+        return self::$customInstalled[$key] = $schema->hasColumn('order_items', 'is_custom')
+            && $schema->hasColumn('order_items', 'product_name')
+            && $schema->hasColumn('order_items', 'product_sku');
+    }
+
+    /** A custom product line ("Add a custom product"): no catalog product. */
+    public function isCustomLine(): bool
+    {
+        return (bool) ($this->attributes['is_custom'] ?? false);
+    }
+
+    /** The line's name: its own for a custom product, else the product's. */
+    public function displayName(): string
+    {
+        if ($this->isCustomLine()) {
+            return (string) ($this->attributes['product_name'] ?? '');
+        }
+
+        return (string) ($this->product->name ?? $this->attributes['product_name'] ?? '');
+    }
+
+    /**
+     * A custom product line in the shape order responses give a product
+     * (ProductResource's main keys): id null, its own name and SKU, no
+     * images, no weight, no stock. isCustom tells it apart; catalog
+     * products carry isCustom false where responses add it.
+     */
+    public function customProductArray(): array
+    {
+        return [
+            'id'             => null,
+            'productId'      => null,
+            'isCustom'       => true,
+            'name'           => $this->displayName(),
+            'slug'           => null,
+            'sku'            => $this->displaySku(),
+            'price'          => (float) $this->price,
+            'quantity'       => (int) $this->quantity,
+            'image'          => [],
+            'images'         => [],
+            'dimensions'     => ['weight' => 0, 'width' => 0, 'height' => 0, 'depth' => 0],
+            'trackInventory' => false,
+            'currentStock'   => null,
+            'freeShipping'   => false,
+            'categoryIds'    => [],
+            'brand'          => null,
+        ];
+    }
+
+    /** The line's SKU: its own for a custom product, else the product's. */
+    public function displaySku(): ?string
+    {
+        if ($this->isCustomLine()) {
+            return $this->attributes['product_sku'] ?? null;
+        }
+
+        return $this->product->sku ?? $this->attributes['product_sku'] ?? null;
+    }
 
     /** The shipping address (consignment) of a multi-address order's item. */
     public function consignment()

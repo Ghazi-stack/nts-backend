@@ -549,10 +549,12 @@
                                                             @endif
 
                                                             <th class="products__content">
-                                                                <p><strong>{{ $product->name ?? 'Product' }}</strong></p>
+                                                                <p><strong>{{ $product->name ?? (($item->product_name ?? null) ?: 'Product') }}</strong></p>
 
                                                                 @if($product && $product->sku)
                                                                 <p class="products__sku">{{ $product->sku }}</p>
+                                                                @elseif(!$product && !empty($item->product_sku))
+                                                                <p class="products__sku">{{ $item->product_sku }}</p>
                                                                 @endif
 
                                                                 @if($product && $product->brand)
@@ -757,15 +759,6 @@
                             @endif
 
                             @include('emails.partials.consignments', ['consignments' => $consignments, 'moneyFmt' => $moneyFmt])
-                                                    </div>
-                                                </th>
-                                                <th class="expander"></th>
-                                            </tr>
-                                        </table>
-                                    </th>
-                                </tr>
-                            </table>
-                            @endforeach
 
                             <!-- Order Comments -->
                             @if($orderComments)

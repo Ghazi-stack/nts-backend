@@ -363,8 +363,8 @@
                 @endphp
                 <tr>
                     <td class="text-center">{{ $item->quantity }}</td>
-                    <td>{{ $item->product->sku ?? 'N/A' }}</td>
-                    <td>{{ $item->product->name ?? 'N/A' }}</td>
+                    <td>{{ $item->product->sku ?? (($item->product_sku ?? null) ?: 'N/A') }}</td>
+                    <td>{{ $item->product->name ?? (($item->product_name ?? null) ?: 'N/A') }}</td>
                     <td class="text-right">{{ $order->currency_symbol ?? '$' }}{{ number_format($item->price, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
                     <td class="text-right">{{ $order->currency_symbol ?? '$' }}{{ number_format($lineTotal, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
                 </tr>

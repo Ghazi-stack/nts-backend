@@ -44,6 +44,17 @@ class MyOrderResource extends JsonResource
             ] : null,
 
             'products' => $this->items->map(function ($item) {
+                if ($item->isCustomLine()) {
+                    // Custom product added by staff: its own name, no images.
+                    return [
+                        'id'       => null,
+                        'name'     => $item->displayName(),
+                        'quantity' => $item->quantity,
+                        'price'    => $item->price,
+                        'image'    => [],
+                        'isCustom' => true,
+                    ];
+                }
                 return [
                     'id'       => $item->product->id,
                     'name'     => $item->product->name,

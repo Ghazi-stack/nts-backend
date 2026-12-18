@@ -289,8 +289,9 @@ class OrdersExport
             return implode(', ', [
                 'Product ID: ' . (optional($product)->id ?? $item->product_id ?? 0),
                 'Product Qty: ' . $qty,
-                'Product SKU: ' . $this->str(optional($product)->sku ?? $item->sku ?? ''),
-                'Product Name: ' . $this->str(optional($product)->name ?? $item->name ?? ''),
+                // A custom product has its own SKU and name (no catalog product).
+                'Product SKU: ' . $this->str(optional($product)->sku ?? $item->displaySku() ?? ''),
+                'Product Name: ' . $this->str(optional($product)->name ?? ($item->displayName() ?: '')),
                 'Product Weight: ' . $weight,
                 'Product Variation Details: ' . $this->str($item->variation_details ?? ''),
                 'Product Unit Price: ' . $this->orderMoney($unit, $order),

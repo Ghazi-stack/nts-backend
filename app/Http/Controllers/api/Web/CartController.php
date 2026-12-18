@@ -808,6 +808,54 @@ class CartController extends Controller
     //     }
     // }
 
+    /**
+     * Custom products of the shopper's current draft (its quote token): name,
+     * SKU, quantity and unit price in the draft's currency, as its staff-set
+     * cart prices are shown. [] when there is no such draft or line.
+     */
+    private function draftCustomItems(int $storeId, $user, string $quoteToken): array
+    {
+        if (!\App\Models\OrderItem::customInstalled()) {
+            return [];
+        }
+        try {
+            $payload = app(\App\Services\DraftQuoteService::class)->decode($quoteToken);
+        } catch (\Throwable $e) {
+            return [];
+        }
+        if ((int) ($payload['store_id'] ?? 0) !== $storeId
+            || (int) ($payload['user_id'] ?? 0) !== (int) $user->id
+            || (int) ($payload['order_id'] ?? 0) <= 0) {
+            return [];
+        }
+        $draft = \App\Models\Order::query()
+            ->where('id', (int) $payload['order_id'])
+            ->where('store_id', $storeId)
+            ->where('user_id', $user->id)
+            ->where('is_draft', 1)
+            ->first();
+        if (!$draft) {
+            return [];
+        }
+
+        return \App\Models\OrderItem::query()
+            ->where('order_id', $draft->id)
+            ->where('is_custom', true)
+            ->orderBy('id')
+            ->get()
+            ->map(fn (\App\Models\OrderItem $item) => [
+                'orderItemId'  => (int) $item->id,
+                'isCustom'     => true,
+                'name'         => (string) $item->product_name,
+                'sku'          => $item->product_sku,
+                'quantity'     => (int) $item->quantity,
+                'price'        => (float) $item->price,
+                'lineTotal'    => round((float) $item->price * (int) $item->quantity, 6),
+                'currencyCode' => $draft->currency_code,
+            ])
+            ->all();
+    }
+
     public function index(Request $request)
     {
         try {
@@ -904,6 +952,13 @@ class CartController extends Controller
                 return $item;
             });
 
+            // A draft link's custom products (dashboard "Add a custom
+            // product"): not cart rows, charged with the cart at checkout.
+            // New key, only present when the current draft has some.
+            $draftCustomItems = ($user && $quoteToken)
+                ? $this->draftCustomItems((int) $storeId, $user, (string) $quoteToken)
+                : [];
+
             /*
             * KEEP EXISTING RESPONSE STRUCTURE EXACTLY THE SAME.
             */
@@ -918,7 +973,7 @@ class CartController extends Controller
                     'currentPage' => $cartItems->currentPage(),
                     'totalPages'  => $cartItems->lastPage(),
                 ],
-            ], 200);
+            ] + ($draftCustomItems !== [] ? ['draftCustomItems' => $draftCustomItems] : []), 200);
         } catch (Exception $e) {
 
             return response()->json([

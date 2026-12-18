@@ -104,8 +104,16 @@ class OrderResource extends JsonResource
             // ====================== OPTIMIZED PRODUCTS (NO ProductResource) ======================
             'products' => $this->whenLoaded('items', function () use ($request) {
                 return $this->items
-                    ->filter(fn($item) => $item->product)
+                    // Custom products (no catalog product) are listed too.
+                    ->filter(fn($item) => $item->product || $item->isCustomLine())
                     ->map(function ($item) use ($request) {
+                        if ($item->isCustomLine()) {
+                            // Custom product: its own name, SKU and price.
+                            return $item->customProductArray() + [
+                                'orderItemId' => $item->id,
+                                'consignmentId' => $item->consignment_id,
+                            ];
+                        }
                         $product = $item->product;
 
                         $price = $product->price ?? 0;
@@ -164,6 +172,8 @@ class OrderResource extends JsonResource
                             // New: the item's consignment (multi-address orders), else null.
                             'orderItemId' => $item->id,
                             'consignmentId' => $item->consignment_id,
+                            // New: true only for a custom product line.
+                            'isCustom' => false,
 
                             'trackInventory' => $product->track_inventory,
                             'currentStock' => $product->current_stock,
@@ -307,8 +317,10 @@ class OrderResource extends JsonResource
                 'items'            => $consignmentItems->map(fn ($item) => [
                     'orderItemId' => $item->id,
                     'productId'   => $item->product_id,
-                    'name'        => $item->product?->name,
-                    'sku'         => $item->product?->sku,
+                    'name'        => $item->displayName() ?: null,
+                    'sku'         => $item->displaySku(),
+                    // New: true for a custom product (no catalog product).
+                    'isCustom'    => $item->isCustomLine(),
                     'quantity'    => (int) $item->quantity,
                     'price'       => round((float) $item->price, $decimals),
                     'total'       => round((float) $item->price * (int) $item->quantity, $decimals),
