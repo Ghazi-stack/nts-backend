@@ -2979,7 +2979,9 @@ class CartController extends Controller
             return response()->json([
                 'status'  => false,
                 'message' => 'Failed to save shipping rate',
-                'error'   => $e->getMessage(),
+                // Never return SQL to the shopper: a database error is
+                // logged and replaced by a generic message.
+                'error'   => \App\Support\SafeErrorMessage::for($e),
             ], 500);
         }
     }
