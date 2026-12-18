@@ -160,6 +160,8 @@
     @foreach ($slipList as $shipment)
     @php
     $order = $shipment->order;
+    // Multi-address order: this slip is one consignment (shipping address).
+    $consignment = $shipment->relationLoaded('consignment') ? $shipment->consignment : null;
     @endphp
 
     <div class="slip-wrap">
@@ -176,6 +178,9 @@
         {{-- Packing Slip Title Bar --}}
         <div class="slip-bar">
             {{ $store?->name ?? 'Store' }} packing slip for order #{{ $order->order_number }}
+            @if($consignment)
+            (Shipping address {{ $consignment->sequence }} of {{ $shipment->consignment_count }})
+            @endif
         </div>
 
         {{-- Store Address --}}
@@ -196,6 +201,8 @@
         @php
         $billing = $order->billing_address ?? [];
         $shipping = $order->billingInformation;
+        // The shipping column shows the consignment's address (same column names).
+        $shipTo = $consignment ?? $shipping;
         @endphp
 
         <table class="two-column">
@@ -225,13 +232,13 @@
                 <td>
                     <div class="section-title">Shipping Details</div>
                     <div class="address-block">
-                        <strong>{{ $shipping->first_name ?? '' }} {{ $shipping->last_name ?? '' }}</strong><br>
-                        @if($shipping->company_name){{ $shipping->company_name }}<br>@endif
-                        {{ $shipping->address_line_1 ?? '' }}<br>
-                        @if($shipping->address_line_2){{ $shipping->address_line_2 }}<br>@endif
-                        {{ $shipping->city ?? '' }}{{ $shipping->state ? ', ' . $shipping->state : '' }} {{ $shipping->zip ?? '' }}<br>
-                        {{ $shipping->country ?? '' }}<br>
-                        @if($shipping->phone)Phone: {{ $shipping->phone }}@endif
+                        <strong>{{ $shipTo->first_name ?? '' }} {{ $shipTo->last_name ?? '' }}</strong><br>
+                        @if($shipTo->company_name){{ $shipTo->company_name }}<br>@endif
+                        {{ $shipTo->address_line_1 ?? '' }}<br>
+                        @if($shipTo->address_line_2){{ $shipTo->address_line_2 }}<br>@endif
+                        {{ $shipTo->city ?? '' }}{{ $shipTo->state ? ', ' . $shipTo->state : '' }} {{ $shipTo->zip ?? '' }}<br>
+                        {{ $shipTo->country ?? '' }}<br>
+                        @if($shipTo->phone)Phone: {{ $shipTo->phone }}@endif
                     </div>
                 </td>
             </tr>
@@ -244,14 +251,14 @@
                 <td>#{{ $order->order_number }}</td>
                 <td><strong>Shipping Method:</strong></td>
                 @php
-                $shippingData = $shipping->shipping_data ?? null;
+                $shippingData = $shipTo->shipping_data ?? null;
 
                 if (is_string($shippingData)) {
                 $shippingData = json_decode($shippingData, true);
                 }
 
                 $shippingMethodDisplay = $shippingData['display_name']
-                ?? $shipping->shipping_method
+                ?? $shipTo->shipping_method
                 ?? 'N/A';
                 @endphp
 
@@ -278,7 +285,7 @@
                 </tr>
             </thead>
             <tbody>
-                @foreach ($order->items as $item)
+                @foreach ($consignment ? $order->items->where('consignment_id', $consignment->id) : $order->items as $item)
                 <tr>
                     <td class="text-center">{{ $item->quantity }}</td>
                     <td>{{ $item->product->sku ?? 'N/A' }}</td>

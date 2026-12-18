@@ -919,9 +919,21 @@ class OrderController extends Controller
                             $product['quantity'] = $qty;
                             $product['price'] = $price;
                             $product['displayPrice'] = $toDisplay($price);
+                            // New: the item's consignment (multi-address orders), else null.
+                            $product['consignmentId'] = $item->consignment_id;
 
                             return $product;
                         })->values(),
+
+                    // New (ISSUE-000209): a multi-address order is one order
+                    // with one consignment per shipping address (its items,
+                    // shipping method and cost). [] for every other order.
+                    'isMultiAddress' => (bool) $order->is_multi_address,
+                    'consignments' => collect(\App\Http\Resources\OrderResource::consignmentsFor($order))
+                        ->map(fn ($consignment) => $consignment + [
+                            'displayShippingCost' => $toDisplay($consignment['shippingCost']),
+                            'displaySubtotal'     => $toDisplay($consignment['subtotal']),
+                        ])->all(),
 
                 ],
             ]);
@@ -1105,6 +1117,25 @@ class OrderController extends Controller
                     ];
                 })->values();
 
+            // Multi-address order (ISSUE-000209): one destination per
+            // consignment, each with its own address, items and shipping
+            // (same keys as above, plus the consignment's shipping).
+            $consignments = \App\Http\Resources\OrderResource::consignmentsFor($order);
+            if ($consignments !== []) {
+                $shippingDestinations = collect($consignments)->map(fn ($consignment) => [
+                    'consignmentId'  => $consignment['id'],
+                    'sequence'       => $consignment['sequence'],
+                    'address'        => $consignment['shippingAddress'],
+                    'products'       => collect($consignment['items'])->map(fn ($item) => [
+                        'productId' => $item['productId'],
+                        'quantity'  => $item['quantity'],
+                        'price'     => $item['price'],
+                    ])->values(),
+                    'shippingMethod' => $consignment['shippingMethod'],
+                    'shippingCost'   => $consignment['shippingCost'],
+                ])->values();
+            }
+
             // shippingCostAfterDiscount: shipping after a shipping coupon.
             $couponShipping = \App\Support\OrderCouponShipping::display(
                 $order,
@@ -1193,7 +1224,10 @@ class OrderController extends Controller
                     "provider" => $order->shipping_provider,
                     "cost" => $order->shipping_cost,
                     "method" => $order->shipping_method
-                ]
+                ],
+                // New: multi-address orders (one order, a consignment per address).
+                "isMultiAddress" => (bool) $order->is_multi_address,
+                "consignments" => $consignments,
             ];
 
             return response()->json([
@@ -5861,6 +5895,11 @@ class OrderController extends Controller
                 'isdrafturl' => null,
             ];
 
+            // Multi-address (ISSUE-000209/210): one order with a consignment
+            // per address, as BigCommerce. A tenant whose consignment
+            // migration has not run yet keeps one order per address.
+            $singleOrderMultiAddress = $isMulti && \App\Models\OrderConsignment::installed();
+
             if (!$isMulti) {
                 $totalAmount = $totalAmountFromPayload;
 
@@ -5909,6 +5948,7 @@ class OrderController extends Controller
 
                 if ($existingDraft) {
                     $existingDraft->items()->delete();
+                    $this->clearDraftConsignments($existingDraft);
                     $existingDraft->update(array_merge(
                         $orderPayload,
                         $draftConvertFields,
@@ -5943,6 +5983,126 @@ class OrderController extends Controller
                                 'message'   => "Insufficient stock for {$product->name}.",
                                 'productId' => (int) $product->id,
                             ], 422);
+                        }
+                    }
+                }
+
+                $orders[] = $order;
+                $totalOrderAmount = $totalAmount;
+            } elseif ($singleOrderMultiAddress) {
+                // One order for every destination: the whole charge, the
+                // shipping of all destinations and the discounts once. Each
+                // destination is a consignment with its own address,
+                // shipping method, shipping cost and items.
+                $totalAmount = $totalAmountFromPayload;
+                $primaryDestination = reset($validated['destinations']);
+
+                // billing_information keeps the first destination, as the
+                // first order did before: readers of a single shipping
+                // address still get one. The consignments hold every address.
+                $billing = BillingInformation::create([
+                    'store_id'        => $storeId,
+                    'first_name'      => $primaryDestination['firstName'],
+                    'last_name'       => $primaryDestination['lastName'],
+                    'customer_id'     => $customer->id,
+                    'company_name'    => $primaryDestination['companyName'] ?? null,
+                    'email'           => $validated['email'],
+                    'phone'           => $primaryDestination['phone'] ?? null,
+                    'address_line_1'  => $primaryDestination['addressLine1'],
+                    'address_line_2'  => $primaryDestination['addressLine2'] ?? null,
+                    'city'            => $primaryDestination['city'],
+                    'state'           => $primaryDestination['state'],
+                    'zip'             => $primaryDestination['zip'],
+                    'country'         => $primaryDestination['country'],
+                    'payment_method'  => $storedPaymentMethod,
+                    'shipping_method' => $primaryDestination['shippingMethod'],
+                    'shipping_data'   => $primaryDestination['shippingData'] ?? null,
+                ]);
+
+                $orderPayload = array_merge([
+                    'store_id'               => $storeId,
+                    'user_id'                => $user?->id ?? $existingDraft?->user_id,
+                    'customer_id'            => $customer->id,
+                    'billing_information_id' => $billing->id,
+                    'billing_address'        => $this->billingAddressSnapshot($billing),
+                    'status'                 => $localOrderStatus,
+                    // Every destination's shipping (resolveMultiDestinationQuotes).
+                    'shipping_cost'          => $shippingCost,
+                    'comments'               => $validated['comments'] ?? null,
+                    'device_type'            => $validated['deviceType'] ?? null,
+                    'user_type'              => $isGuest ? 'guest' : ($validated['userType'] ?? null),
+                    'total_amount'           => $totalAmount,
+                    'currency_code'          => $currencyCode,
+                    'currency_symbol'        => $currencySymbol,
+                    'exchange_rate'          => $exchangeRate,
+                    'discountAmount'         => $convertedDiscount,
+                    'manual_discount'        => $manualDiscount,
+                    'coupon_code'            => $couponCode,
+                    'newsletter'             => $validated['newsletter'] ?? false,
+                ], $commonOrderFields, $displayCurrencyFields);
+
+                if ($existingDraft) {
+                    $existingDraft->items()->delete();
+                    $this->clearDraftConsignments($existingDraft);
+                    $existingDraft->update(array_merge(
+                        $orderPayload,
+                        $draftConvertFields,
+                        ['order_number' => null]
+                    ));
+                    $order = $existingDraft->fresh();
+                } else {
+                    $order = Order::create(array_merge(
+                        $orderPayload,
+                        ['order_number' => null]
+                    ));
+                }
+
+                // Numbered after the payment is verified (see below).
+                $order->refresh();
+
+                $consignments = app(\App\Services\OrderConsignmentWriter::class)->create(
+                    $order,
+                    (int) $storeId,
+                    collect($validated['destinations'])->map(fn ($dest) => [
+                        'firstName'        => $dest['firstName'] ?? null,
+                        'lastName'         => $dest['lastName'] ?? null,
+                        'companyName'      => $dest['companyName'] ?? null,
+                        'email'            => $validated['email'] ?? null,
+                        'phone'            => $dest['phone'] ?? null,
+                        'addressLine1'     => $dest['addressLine1'] ?? null,
+                        'addressLine2'     => $dest['addressLine2'] ?? null,
+                        'city'             => $dest['city'] ?? null,
+                        'state'            => $dest['state'] ?? null,
+                        'zip'              => $dest['zip'] ?? null,
+                        'country'          => $dest['country'] ?? null,
+                        'shippingMethod'   => $dest['shippingMethod'] ?? null,
+                        'shippingProvider' => $dest['shippingData']['method_type'] ?? null,
+                        'shippingMethodId' => $dest['methodId'] ?? null,
+                        'serviceType'      => $dest['serviceType'] ?? null,
+                        'shippingCost'     => (float) ($dest['shippingCost'] ?? 0),
+                        'shippingData'     => $dest['shippingData'] ?? null,
+                    ])->all()
+                );
+
+                foreach ($validated['destinations'] as $destKey => $dest) {
+                    foreach ($dest['products'] as $item) {
+                        $product = Product::where('store_id', $storeId)->find($item['product_id']);
+                        if ($product) {
+                            $order->items()->create([
+                                'store_id'       => $storeId,
+                                'product_id'     => $product->id,
+                                'quantity'       => $item['quantity'],
+                                'price'          => $resolvePrice($product),
+                                'consignment_id' => $consignments[$destKey]->id,
+                            ]);
+                            if (!$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
+                                // The finally block rolls the checkout transaction back.
+                                return response()->json([
+                                    'status'    => false,
+                                    'message'   => "Insufficient stock for {$product->name}.",
+                                    'productId' => (int) $product->id,
+                                ], 422);
+                            }
                         }
                     }
                 }
@@ -6001,6 +6161,7 @@ class OrderController extends Controller
 
                     if ($existingDraft && $destIndex === 0) {
                         $existingDraft->items()->delete();
+                    $this->clearDraftConsignments($existingDraft);
                         $existingDraft->update(array_merge(
                             $orderPayload,
                             $draftConvertFields,
@@ -6483,7 +6644,10 @@ class OrderController extends Controller
             // legacy store ID) in this transaction: committed with the order,
             // rolled back with a failed checkout. Same values as order-calculate.
             $calculationRecorder = app(\App\Services\OrderCalculationRecorder::class);
-            $destinationKeys = $isMulti ? array_keys($validated['destinations']) : [];
+            // One order per destination (consignments not installed): each
+            // order records its own share. A single multi-address order
+            // records the whole checkout, like a single-address order.
+            $destinationKeys = ($isMulti && !$singleOrderMultiAddress) ? array_keys($validated['destinations']) : [];
             foreach ($orders as $orderIndex => $ord) {
                 // Multi-address: each order's own share of the checkout.
                 $destinationKey = $destinationKeys[$orderIndex] ?? null;
@@ -7391,6 +7555,424 @@ class OrderController extends Controller
             'method_type'  => $option['type'],
             'total_charge' => $cost,
         ];
+    }
+
+    /**
+     * Shipping of every destination of a dashboard multi-address order, as
+     * BigCommerce lets staff choose it per destination: a "Custom" (staff
+     * name and cost) or "None" shippingMethod, else the server quote of its
+     * methodId (resolveMultiDestinationQuotes, as the storefront). Used by
+     * dashboard order-calculate and by the dashboard order endpoints, so
+     * both charge the same shipping. With $allowUnquoted (drafts), a
+     * destination without any method ships for 0.
+     *
+     * @return array{0: array, 1: array} destinations (keys kept) and their rates
+     * @throws \RuntimeException with a message safe to show
+     */
+    private function quoteDashboardDestinations(int $storeId, string $currencyCode, array $destinations, float $merchandiseDiscount, bool $allowUnquoted = false): array
+    {
+        $options = [];
+        $quoted = [];
+        $position = 0;
+        foreach ($destinations as $key => $destination) {
+            $position++;
+            $option = $this->dashboardShippingOption($destination['shippingMethod'] ?? null);
+            if ($option instanceof \Illuminate\Http\JsonResponse) {
+                throw new \RuntimeException('Destination ' . $position . ': A custom shipping cost of 0 or more is required.');
+            }
+            if ($option) {
+                $options[$key] = $option;
+                continue;
+            }
+            $hasMethod = !empty($destination['methodId'] ?? $destination['method_id'] ?? null)
+                || is_numeric($destination['shippingMethod'] ?? null);
+            if (!$hasMethod && $allowUnquoted) {
+                continue;
+            }
+            if (!$hasMethod) {
+                throw new \RuntimeException('Destination ' . $position . ': Choose a shipping method.');
+            }
+            $quoted[$key] = $destination;
+        }
+
+        $resolvedQuotes = [];
+        if ($quoted !== []) {
+            [$list] = $this->resolveMultiDestinationQuotes($storeId, $currencyCode, $quoted, $merchandiseDiscount, true);
+            $resolvedQuotes = array_combine(array_keys($quoted), $list);
+        }
+
+        $decimals = app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $currencyCode);
+        $resolved = [];
+        $rates = [];
+        foreach ($destinations as $key => $destination) {
+            if (isset($options[$key])) {
+                $cost = round((float) $options[$key]['cost'], $decimals);
+                $destination['methodId'] = null;
+                $destination['serviceType'] = null;
+                $destination['shippingMethod'] = $options[$key]['name'];
+                $destination['shippingProvider'] = $options[$key]['type'];
+                $destination['shippingCost'] = $cost;
+                $destination['shippingData'] = self::dashboardShippingOptionData($options[$key], $cost);
+            } elseif (isset($resolvedQuotes[$key])) {
+                $destination = $resolvedQuotes[$key];
+                $destination['shippingProvider'] = $destination['shippingData']['method_type'] ?? null;
+            } else {
+                $destination['methodId'] = null;
+                $destination['serviceType'] = null;
+                $destination['shippingMethod'] = null;
+                $destination['shippingProvider'] = null;
+                $destination['shippingCost'] = 0.0;
+                $destination['shippingData'] = null;
+            }
+            $resolved[$key] = $destination;
+            $rates[] = $destination['shippingData'];
+        }
+
+        return [$resolved, $rates];
+    }
+
+    /**
+     * A dashboard order with two or more shippingDestinations, as one order
+     * with a consignment per destination (ISSUE-000210). Each destination:
+     * {address: {...}, products: [{productId|product_id, quantity, price?}],
+     * and its shipping: methodId + serviceType + destination, or a
+     * shippingMethod "custom" {name, cost} / "none"}.
+     *
+     * When no destination names its own shipping, the order-level shipping
+     * ($fallbackShipping) is charged once, on the first destination, as a
+     * single-address order charges it.
+     *
+     * @return array|\Illuminate\Http\JsonResponse
+     *   destinations: per destination (keys 0..n-1) its address and shipping
+     *   in OrderConsignmentWriter's shape plus its staff-priced products;
+     *   products: every line, in order; lineConsignment: line index =>
+     *   destination key; shippingCost: all destinations' shipping.
+     */
+    private function dashboardMultiAddressPlan(
+        array $rawDestinations,
+        int $storeId,
+        string $currencyCode,
+        float $exchangeRate,
+        callable $mapProducts,
+        float $merchandiseDiscount,
+        bool $isDraft,
+        array $fallbackShipping
+    ) {
+        $rawDestinations = array_values($rawDestinations);
+        $rows = [];
+        $anyShipping = false;
+        foreach ($rawDestinations as $index => $raw) {
+            $address = is_array($raw['address'] ?? null) ? $raw['address'] : [];
+            $lines = is_array($raw['products'] ?? null) ? array_values($raw['products']) : [];
+            if ($lines === []) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Destination ' . ($index + 1) . ': add at least one product.',
+                ], 422);
+            }
+            foreach ($lines as $line) {
+                $lineProductId = (int) ($line['product_id'] ?? $line['productId'] ?? 0);
+                if ($lineProductId < 1 || (int) ($line['quantity'] ?? 0) < 1
+                    || !Product::where('store_id', $storeId)->whereKey($lineProductId)->exists()) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'Destination ' . ($index + 1) . ': every product needs a product of this store and a quantity of 1 or more.',
+                    ], 422);
+                }
+            }
+            $destination = isset($raw['destination']) && is_array($raw['destination'])
+                ? \App\Support\CheckoutDestination::normalize($raw['destination'])
+                : null;
+            $methodId = $raw['methodId'] ?? $raw['method_id'] ?? null;
+            $hasOwnShipping = !empty($methodId) || is_array($raw['shippingMethod'] ?? null);
+            $anyShipping = $anyShipping || $hasOwnShipping;
+
+            $rows[$index] = [
+                'firstName'      => $address['firstName'] ?? null,
+                'lastName'       => $address['lastName'] ?? null,
+                'companyName'    => $address['companyName'] ?? null,
+                'email'          => $address['email'] ?? null,
+                'phone'          => $address['phone'] ?? null,
+                'addressLine1'   => $address['addressLine1'] ?? null,
+                'addressLine2'   => $address['addressLine2'] ?? null,
+                'city'           => $address['city'] ?? null,
+                'state'          => $address['state'] ?? null,
+                'zip'            => $address['zip'] ?? null,
+                'country'        => $address['country'] ?? null,
+                'methodId'       => $methodId,
+                'serviceType'    => $raw['serviceType'] ?? $raw['service_type'] ?? null,
+                'shippingMethod' => $raw['shippingMethod'] ?? null,
+                // Quoted with the staff prices, as order-calculate quotes them.
+                'products'       => array_map(fn ($line) => array_filter([
+                    'product_id' => (int) ($line['product_id'] ?? $line['productId'] ?? 0),
+                    'quantity'   => (int) ($line['quantity'] ?? 0),
+                    'price'      => (isset($line['price']) && $line['price'] !== '' && is_numeric($line['price'])) ? (float) $line['price'] : null,
+                ], fn ($value) => $value !== null), $lines),
+                'rawProducts'    => $lines,
+            ];
+            if ($destination !== null) {
+                $rows[$index]['destination'] = $destination;
+            }
+        }
+
+        if ($anyShipping) {
+            foreach ($rows as $index => $row) {
+                if (empty($row['methodId']) && !is_array($row['shippingMethod']) && !$isDraft) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'Destination ' . ($index + 1) . ': Choose a shipping method.',
+                    ], 422);
+                }
+            }
+            try {
+                [$rows] = $this->quoteDashboardDestinations($storeId, $currencyCode, $rows, $merchandiseDiscount, $isDraft);
+            } catch (\RuntimeException $e) {
+                return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
+            }
+        } else {
+            foreach ($rows as $index => $row) {
+                $first = $index === 0;
+                $rows[$index]['methodId'] = $first ? ($fallbackShipping['methodId'] ?? null) : null;
+                $rows[$index]['serviceType'] = $first ? ($fallbackShipping['serviceType'] ?? null) : null;
+                $rows[$index]['shippingMethod'] = $first ? ($fallbackShipping['label'] ?? null) : null;
+                $rows[$index]['shippingProvider'] = $first ? ($fallbackShipping['provider'] ?? null) : null;
+                $rows[$index]['shippingCost'] = $first ? (float) ($fallbackShipping['cost'] ?? 0) : 0.0;
+                $rows[$index]['shippingData'] = $first ? ($fallbackShipping['data'] ?? null) : null;
+            }
+        }
+
+        $destinations = [];
+        $products = [];
+        $lineConsignment = [];
+        $shippingCost = 0.0;
+        foreach ($rows as $index => $row) {
+            $mapped = $mapProducts($row['rawProducts']);
+            foreach ($mapped as $line) {
+                $lineConsignment[count($products)] = $index;
+                $products[] = $line;
+            }
+            $shippingCost += (float) $row['shippingCost'];
+            $destinations[$index] = [
+                'firstName'        => $row['firstName'],
+                'lastName'         => $row['lastName'],
+                'companyName'      => $row['companyName'],
+                'email'            => $row['email'],
+                'phone'            => $row['phone'],
+                'addressLine1'     => $row['addressLine1'],
+                'addressLine2'     => $row['addressLine2'],
+                'city'             => $row['city'],
+                'state'            => $row['state'],
+                'zip'              => $row['zip'],
+                'country'          => $row['country'],
+                'shippingMethod'   => is_string($row['shippingMethod'] ?? null) ? $row['shippingMethod'] : null,
+                'shippingProvider' => $row['shippingProvider'] ?? null,
+                'shippingMethodId' => $row['methodId'] ?? null,
+                'serviceType'      => $row['serviceType'] ?? null,
+                'shippingCost'     => (float) $row['shippingCost'],
+                'shippingData'     => is_array($row['shippingData'] ?? null) ? $row['shippingData'] : null,
+                'destination'      => $row['destination'] ?? null,
+            ];
+        }
+
+        return [
+            'destinations'    => $destinations,
+            'products'        => $products,
+            'rawProducts'     => array_merge(...array_map(fn ($row) => $row['rawProducts'], array_values($rows))),
+            'lineConsignment' => $lineConsignment,
+            'shippingCost'    => $shippingCost,
+        ];
+    }
+
+    /**
+     * Order edit of a multi-address order, or of an order split into several
+     * addresses (as BigCommerce's edit order): shippingDestinations become
+     * the order's consignments. Each destination is as in add order, plus an
+     * optional consignmentId: the consignment it changes. A destination with
+     * a consignmentId and no shipping of its own keeps that consignment's
+     * shipping; a new one needs its own (drafts excepted). Consignments left
+     * out are deleted, unless they were shipped.
+     *
+     * Nothing is written here: the caller syncs the consignments
+     * (OrderConsignmentWriter::sync) and the items.
+     *
+     * @return array|\Illuminate\Http\JsonResponse dashboardMultiAddressPlan()'s
+     *   plan, its destinations carrying their consignmentId
+     */
+    private function editedConsignmentPlan(
+        Order $order,
+        array $rawDestinations,
+        int $storeId,
+        string $currencyCode,
+        float $exchangeRate,
+        int $lineDecimals,
+        bool $isDraft,
+        Request $request,
+        Customer $customer
+    ) {
+        $rawDestinations = array_values($rawDestinations);
+        $existing = \App\Models\OrderConsignment::where('order_id', $order->id)->get()->keyBy('id');
+        $shippedIds = \App\Models\Shipment::where('order_id', $order->id)
+            ->whereNotNull('consignment_id')
+            ->pluck('consignment_id')
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->all();
+
+        if (!$order->is_multi_address && \App\Models\Shipment::where('order_id', $order->id)->exists()) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'This order already has a shipment and cannot be split into several addresses.',
+            ], 422);
+        }
+
+        $referenced = [];
+        $kept = [];
+        foreach ($rawDestinations as $index => $raw) {
+            $consignmentId = (int) ($raw['consignmentId'] ?? $raw['consignment_id'] ?? 0);
+            $hasOwnShipping = !empty($raw['methodId'] ?? $raw['method_id'] ?? null) || is_array($raw['shippingMethod'] ?? null);
+
+            if ($consignmentId > 0) {
+                if (!$existing->has($consignmentId) || isset($referenced[$consignmentId])) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'Destination ' . ($index + 1) . ': this shipping address does not belong to the order.',
+                    ], 422);
+                }
+                $referenced[$consignmentId] = true;
+                if (!$hasOwnShipping) {
+                    // Keeps the consignment's shipping (restored after the plan).
+                    $consignment = $existing->get($consignmentId);
+                    $kept[$index] = $consignment;
+                    $rawDestinations[$index]['shippingMethod'] = [
+                        'method' => self::DASHBOARD_SHIPPING_CUSTOM,
+                        'name'   => $consignment->shipping_method ?: 'Custom',
+                        'cost'   => (float) $consignment->shipping_cost,
+                    ];
+                    unset($rawDestinations[$index]['methodId'], $rawDestinations[$index]['method_id']);
+                }
+            } elseif (!$hasOwnShipping && !$isDraft) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Destination ' . ($index + 1) . ': Choose a shipping method.',
+                ], 422);
+            }
+        }
+
+        foreach ($existing as $id => $consignment) {
+            if (!isset($referenced[$id]) && in_array((int) $id, $shippedIds, true)) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Shipping address ' . $consignment->sequence . ' has been shipped and cannot be removed.',
+                ], 422);
+            }
+        }
+
+        // A line without a price keeps the price the order was placed with.
+        $oldPrice = $order->items()->get(['product_id', 'price'])
+            ->keyBy('product_id')
+            ->map(fn ($row) => (float) $row->price);
+        $mapLines = fn (array $lines) => collect($lines)->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals, $oldPrice) {
+            $productId = (int) ($item['product_id'] ?? $item['productId']);
+            $hasPrice  = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '' && is_numeric($item['price']);
+            $price = $hasPrice
+                ? round((float) $item['price'], $lineDecimals)
+                : ($oldPrice[$productId] ?? round(
+                    \App\Services\Shipping\ShippingPackageBuilder::catalogPrice(Product::where('store_id', $storeId)->findOrFail($productId)) * $exchangeRate,
+                    $lineDecimals
+                ));
+
+            return ['product_id' => $productId, 'quantity' => (int) $item['quantity'], 'price' => $price];
+        })->all();
+
+        // The coupon and manual discount the edit will apply, for the
+        // shipping quotes (free shipping over an amount, ...).
+        $planCoupon = null;
+        if ($request->exists('coupon')) {
+            $couponInput = $request->input('coupon');
+            if (is_array($couponInput) && !empty($couponInput['id'])) {
+                $planCoupon = \App\Models\CouponCode::where('store_id', $storeId)
+                    ->where('id', $couponInput['id'])
+                    ->where('couponCode', $couponInput['couponCode'] ?? null)
+                    ->where('enabled', true)
+                    ->first();
+            }
+        } elseif ($order->coupon_code) {
+            $planCoupon = \App\Models\CouponCode::where('store_id', $storeId)
+                ->where('couponCode', $order->coupon_code)
+                ->where('enabled', true)
+                ->first();
+        }
+        $planManualDiscount = $request->exists('manualDiscount')
+            ? round((float) $request->input('manualDiscount', 0), $lineDecimals)
+            : (float) ($order->manual_discount ?? 0);
+        $allLines = [];
+        foreach ($rawDestinations as $raw) {
+            foreach ((array) ($raw['products'] ?? []) as $line) {
+                if (is_array($line) && (int) ($line['product_id'] ?? $line['productId'] ?? 0) > 0 && (int) ($line['quantity'] ?? 0) > 0) {
+                    $allLines[] = $line;
+                }
+            }
+        }
+        $safeRate = $exchangeRate > 0 ? $exchangeRate : 1.0;
+        try {
+            $merchandiseDiscount = $this->shippingMerchandiseDiscount(
+                $planCoupon,
+                $this->couponItems($mapLines($allLines)),
+                ['exchangeRate' => $exchangeRate, 'currencyCode' => $currencyCode, 'manualDiscount' => $planManualDiscount, 'userId' => $customer->user_id],
+                $exchangeRate,
+                $planManualDiscount / $safeRate
+            );
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException $e) {
+            $merchandiseDiscount = 0.0; // An unknown product is reported by the plan.
+        }
+
+        $plan = $this->dashboardMultiAddressPlan(
+            $rawDestinations,
+            $storeId,
+            $currencyCode,
+            $exchangeRate,
+            $mapLines,
+            $merchandiseDiscount,
+            $isDraft,
+            ['cost' => 0.0]
+        );
+        if ($plan instanceof \Illuminate\Http\JsonResponse) {
+            return $plan;
+        }
+
+        $plan['shippingCost'] = 0.0;
+        foreach ($plan['destinations'] as $index => $destination) {
+            $consignmentId = (int) ($rawDestinations[$index]['consignmentId'] ?? $rawDestinations[$index]['consignment_id'] ?? 0);
+            $destination['consignmentId'] = $consignmentId > 0 ? $consignmentId : null;
+            if (isset($kept[$index])) {
+                $consignment = $kept[$index];
+                $destination['shippingMethod']   = $consignment->shipping_method;
+                $destination['shippingProvider'] = $consignment->shipping_provider;
+                $destination['shippingMethodId'] = $consignment->shipping_method_id;
+                $destination['serviceType']      = $consignment->service_type;
+                $destination['shippingCost']     = (float) $consignment->shipping_cost;
+                $destination['shippingData']     = $consignment->shipping_data;
+            }
+            $plan['destinations'][$index] = $destination;
+            $plan['shippingCost'] += (float) $destination['shippingCost'];
+        }
+
+        return $plan;
+    }
+
+    /**
+     * A draft placed at checkout is rebuilt from the checkout: its old
+     * consignments (a multi-address draft from the dashboard) are removed,
+     * so the placed order holds only the checkout's addresses. Nothing
+     * happens to other drafts or before the consignment migration.
+     */
+    private function clearDraftConsignments(Order $draft): void
+    {
+        if (!$draft->is_multi_address || !\App\Models\OrderConsignment::installed()) {
+            return;
+        }
+        \App\Models\OrderConsignment::where('order_id', $draft->id)->delete();
+        $draft->forceFill(['is_multi_address' => false])->save();
     }
 
     /** Dashboard "Manual payment": recorded by staff, no payment gateway. */
@@ -8322,19 +8904,25 @@ class OrderController extends Controller
 
             if ($isMulti) {
                 try {
-                    [$validated['destinations'], $multiRates] = $this->resolveMultiDestinationQuotes(
-                        (int) $storeId,
-                        (string) $currency->code,
-                        $validated['destinations'],
-                        $this->shippingMerchandiseDiscount(
-                            $coupon ?? null,
-                            $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces, $catalog),
-                            ['exchangeRate' => $exchangeRate, 'currencyCode' => $currency->code, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email],
-                            (float) $exchangeRate,
-                            (float) $manualDiscountBase
-                        ),
-                        true
+                    $multiMerchandiseDiscount = $this->shippingMerchandiseDiscount(
+                        $coupon ?? null,
+                        $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces, $catalog),
+                        ['exchangeRate' => $exchangeRate, 'currencyCode' => $currency->code, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email],
+                        (float) $exchangeRate,
+                        (float) $manualDiscountBase
                     );
+                    // Dashboard (staff): a destination may also ship "Custom"
+                    // or "None", as the dashboard order endpoints charge it.
+                    // The storefront only ever gets server quotes.
+                    [$validated['destinations'], $multiRates] = ($isDashboard && $staffUser)
+                        ? $this->quoteDashboardDestinations((int) $storeId, (string) $currency->code, $validated['destinations'], $multiMerchandiseDiscount)
+                        : $this->resolveMultiDestinationQuotes(
+                            (int) $storeId,
+                            (string) $currency->code,
+                            $validated['destinations'],
+                            $multiMerchandiseDiscount,
+                            true
+                        );
                     $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
                     $matchedRate = $multiRates;
                 } catch (\RuntimeException $e) {
@@ -9575,6 +10163,12 @@ class OrderController extends Controller
                 ->where('is_draft', 0)
                 ->orderBy('id');
 
+            // Multi-address orders list every shipping address (after the
+            // consignment migration only).
+            if (\App\Models\OrderConsignment::installed()) {
+                $exportQuery->with('consignments');
+            }
+
             if (!empty($orderIds)) {
                 $exportQuery->whereIn('order_number', $orderIds);
             }
@@ -10641,6 +11235,19 @@ class OrderController extends Controller
                 'products.*.price'      => 'nullable|numeric|min:0',
 
                 'shippingDestinations'  => 'nullable|array',
+                // Multi-address (2+ destinations): one order with a
+                // consignment per destination (ISSUE-000210). Optional keys:
+                // this endpoint used to accept (and ignore) any shape here.
+                'shippingDestinations.*.address'  => 'nullable|array',
+                'shippingDestinations.*.products' => 'nullable|array',
+                'shippingDestinations.*.products.*.productId'  => 'nullable|integer',
+                'shippingDestinations.*.products.*.product_id' => 'nullable|integer',
+                'shippingDestinations.*.products.*.quantity'   => 'nullable|integer|min:1',
+                'shippingDestinations.*.products.*.price'      => 'nullable|numeric|min:0',
+                'shippingDestinations.*.methodId'       => 'nullable|integer|min:1',
+                'shippingDestinations.*.serviceType'    => 'nullable|string|max:255',
+                'shippingDestinations.*.destination'    => 'nullable|array',
+                'shippingDestinations.*.shippingMethod' => 'nullable',
                 'shippingMethod'        => 'nullable|array',
                 'shippingMethod.provider' => 'nullable|string',
                 'shippingMethod.method'   => 'nullable',
@@ -10963,6 +11570,105 @@ class OrderController extends Controller
                 $shippingData = $shippingMethod['data'] ?? $shippingMethod['display_name'] ?? $shippingMethod['method'] ?? $shippingProvider;
             }
 
+            // Two or more shipping destinations, each with products
+            // (ISSUE-000210): one order with a consignment per destination,
+            // as BigCommerce. The destinations' products and shipping are
+            // the order's. Other shippingDestinations input is ignored, as
+            // before, and so is every multi-address request on a tenant
+            // whose consignment migration has not run yet.
+            $multiAddressPlan = null;
+            $rawPlanDestinations = array_values(array_filter((array) $request->input('shippingDestinations', []), 'is_array'));
+            $planReady = count($rawPlanDestinations) > 1
+                && collect($rawPlanDestinations)->every(fn ($d) => is_array($d['address'] ?? null) && !empty($d['products']) && is_array($d['products']));
+            if ($planReady && \App\Models\OrderConsignment::installed()) {
+                $mapPlanLines = fn (array $lines) => collect($lines)->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals) {
+                    $productId = $item['product_id'] ?? $item['productId'];
+                    $hasPrice  = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '';
+                    $price = $hasPrice
+                        ? round((float) $item['price'], $lineDecimals)
+                        : round((float) Product::where('store_id', $storeId)->findOrFail($productId)->price * $exchangeRate, $lineDecimals);
+
+                    return ['product_id' => $productId, 'quantity' => (int) $item['quantity'], 'price' => $price];
+                })->all();
+
+                $multiAddressPlan = $this->dashboardMultiAddressPlan(
+                    $rawPlanDestinations,
+                    (int) $storeId,
+                    (string) $currencyCode,
+                    (float) $exchangeRate,
+                    $mapPlanLines,
+                    $this->shippingMerchandiseDiscount(
+                        $coupon ?? null,
+                        $this->couponItems($mapPlanLines(collect($rawPlanDestinations)->flatMap(fn ($d) => $d['products'])->all())),
+                        ['exchangeRate' => $exchangeRate, 'currencyCode' => $couponCurrencyCode, 'manualDiscount' => (float) $manualDiscount, 'userId' => $customerUser->id],
+                        (float) $exchangeRate,
+                        (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0)
+                    ),
+                    $isDraft,
+                    [
+                        'cost'        => $shippingCost,
+                        'label'       => $shippingOption ? $shippingOption['name'] : ($shippingMethod['display_name'] ?? $shippingData),
+                        'provider'    => $shippingProvider,
+                        'methodId'    => $validated['method_id'] ?? null,
+                        'serviceType' => $validated['service_type'] ?? null,
+                        'data'        => $shippingOption
+                            ? self::dashboardShippingOptionData($shippingOption, (float) $shippingCost)
+                            : (!empty($matchedRate) ? $this->shippingRateSnapshot($matchedRate) : null),
+                    ]
+                );
+                if ($multiAddressPlan instanceof \Illuminate\Http\JsonResponse) {
+                    DB::rollBack();
+                    return $multiAddressPlan;
+                }
+
+                $products = $multiAddressPlan['products'];
+                $cartTotal = 0;
+                foreach ($products as $item) {
+                    $cartTotal += $item['price'] * $item['quantity'];
+                }
+                $firstPlanDestination = reset($multiAddressPlan['destinations']);
+                $shippingCost = $multiAddressPlan['shippingCost'];
+                $shippingProvider = $firstPlanDestination['shippingProvider'];
+                $shippingData = $firstPlanDestination['shippingMethod'];
+                // billing_information keeps the first destination's address
+                // and shipping, as the storefront does.
+                $shippingInfo = array_merge($shippingInfo, array_filter([
+                    'firstName'    => $firstPlanDestination['firstName'],
+                    'lastName'     => $firstPlanDestination['lastName'],
+                    'companyName'  => $firstPlanDestination['companyName'],
+                    'email'        => $firstPlanDestination['email'],
+                    'phone'        => $firstPlanDestination['phone'],
+                    'addressLine1' => $firstPlanDestination['addressLine1'],
+                    'addressLine2' => $firstPlanDestination['addressLine2'],
+                    'city'         => $firstPlanDestination['city'],
+                    'state'        => $firstPlanDestination['state'],
+                    'zip'          => $firstPlanDestination['zip'],
+                    'country'      => $firstPlanDestination['country'],
+                ], fn ($value) => $value !== null));
+
+                // Every consignment's address must be allowed by the coupon.
+                if (!empty($validated['coupon']) && !empty($coupon)) {
+                    foreach ($multiAddressPlan['destinations'] as $planIndex => $planDestination) {
+                        $planCheck = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($products), [
+                            'shippingCost'     => (float) $shippingCost,
+                            'exchangeRate'     => $exchangeRate,
+                            'currencyCode'     => $couponCurrencyCode,
+                            'manualDiscount'   => $manualDiscount,
+                            'userId'           => $customerUser->id,
+                            'email'            => $billingInfo['email'] ?? $customer->email,
+                            'countryCode'      => $planDestination['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($planDestination['country'] ?? null),
+                            'state'            => $planDestination['destination']['state'] ?? ($planDestination['state'] ?? null),
+                            'postalCode'       => $planDestination['destination']['postal_code'] ?? ($planDestination['zip'] ?? null),
+                            'shippingMethodId' => $planDestination['shippingMethodId'] ?? null,
+                        ]);
+                        if (!$planCheck['valid']) {
+                            DB::rollBack();
+                            return response()->json(['status' => false, 'message' => 'Destination ' . ($planIndex + 1) . ': ' . $planCheck['message']], 422);
+                        }
+                    }
+                }
+            }
+
             // Coupon: discount only on the coupon's products/categories, by its type.
             if (!empty($validated['coupon']) && !empty($coupon)) {
                 $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($products), [
@@ -11196,6 +11902,14 @@ class OrderController extends Controller
                     ]),
             ]);
 
+            if ($multiAddressPlan) {
+                // As the storefront: the first consignment's shipping.
+                $billing->update([
+                    'shipping_method' => $firstPlanDestination['shippingMethod'],
+                    'shipping_data'   => $firstPlanDestination['shippingData'],
+                ]);
+            }
+
             $addressName = $billingInfo['name'] ?? trim(($billingInfo['firstName'] ?? '') . ' ' . ($billingInfo['lastName'] ?? ''));
             $billingAddressJson = [
                 'name'         => $addressName ?: null,
@@ -11257,6 +11971,11 @@ class OrderController extends Controller
                 $order->refresh();
             }
 
+            // Multi-address: one consignment per destination.
+            $planConsignments = $multiAddressPlan
+                ? app(\App\Services\OrderConsignmentWriter::class)->create($order, (int) $storeId, $multiAddressPlan['destinations'])
+                : [];
+
             if ($saveBilling || $saveShipping) {
                 $shippingAddressJson = [
                     'name'         => trim(($shippingInfo['firstName'] ?? '') . ' ' . ($shippingInfo['lastName'] ?? '')) ?: null,
@@ -11292,14 +12011,16 @@ class OrderController extends Controller
                 }
             }
 
-            foreach ($products as $item) {
+            foreach (array_values($products) as $lineIndex => $item) {
                 $product = Product::where('store_id', $storeId)->findOrFail($item['product_id']);
-                $order->items()->create([
+                $order->items()->create(array_merge([
                     'store_id'   => $storeId,
                     'product_id' => $product->id,
                     'quantity'   => $item['quantity'],
                     'price'      => $item['price'],
-                ]);
+                ], $planConsignments
+                    ? ['consignment_id' => $planConsignments[$multiAddressPlan['lineConsignment'][$lineIndex]]->id]
+                    : []));
                 if (!$isDraft && !$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
                     // ECOMAPI-08: tracked inventory cannot go negative.
                     DB::rollBack();
@@ -12652,6 +13373,15 @@ class OrderController extends Controller
             'products.*.price'      => 'nullable|numeric|min:0',
 
             'shippingDestinations' => 'nullable|array',
+            // Multi-address edit (consignments): as add order, plus the
+            // consignmentId of the shipping address a destination changes.
+            'shippingDestinations.*.consignmentId' => 'nullable|integer',
+            'shippingDestinations.*.address' => 'nullable|array',
+            'shippingDestinations.*.products' => 'nullable|array',
+            'shippingDestinations.*.methodId' => 'nullable|integer|min:1',
+            'shippingDestinations.*.serviceType' => 'nullable|string|max:255',
+            'shippingDestinations.*.destination' => 'nullable|array',
+            'shippingDestinations.*.shippingMethod' => 'nullable|array',
             'shippingMethod' => 'nullable|array',
             'shippingMethod.name' => 'nullable|string|max:255',
             'shippingMethod.type' => 'nullable|string|max:50',
@@ -12790,6 +13520,76 @@ class OrderController extends Controller
                 ]);
             }
 
+            // ===================== MULTI-ADDRESS (consignments) =====================
+            // A multi-address order is edited per shipping address
+            // (shippingDestinations), as in BigCommerce; so is a single
+            // order split into two or more addresses. Other orders, and
+            // every order before the consignment migration, as before.
+            $consignmentPlan = null;
+            $planConsignmentIds = [];
+            if (\App\Models\OrderConsignment::installed()) {
+                $rawPlanDestinations = array_values(array_filter((array) $request->input('shippingDestinations', []), 'is_array'));
+                $isMultiOrder = (bool) $order->is_multi_address;
+                $splitsOrder = !$isMultiOrder && count($rawPlanDestinations) > 1
+                    && collect($rawPlanDestinations)->every(fn ($d) => is_array($d['address'] ?? null) && !empty($d['products']) && is_array($d['products']));
+
+                if ($isMultiOrder && $rawPlanDestinations === []) {
+                    $topLevelShippingEdit = $shippingOption || $quoteMethodId
+                        || isset($shippingMethod['cost']) || isset($shippingMethod['total_charge']);
+                    if (!empty($validated['products']) || $topLevelShippingEdit) {
+                        DB::rollBack();
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'This order ships to several addresses: send its products and shipping per address in shippingDestinations.',
+                        ], 422);
+                    }
+                } elseif ($isMultiOrder || $splitsOrder) {
+                    $consignmentPlan = $this->editedConsignmentPlan(
+                        $order,
+                        $rawPlanDestinations,
+                        (int) $storeId,
+                        $orderCurrencyCode,
+                        $orderExchangeRate,
+                        (int) $lineDecimals,
+                        $isDraft,
+                        $request,
+                        $customer
+                    );
+                    if ($consignmentPlan instanceof \Illuminate\Http\JsonResponse) {
+                        DB::rollBack();
+                        return $consignmentPlan;
+                    }
+
+                    $syncedConsignments = app(\App\Services\OrderConsignmentWriter::class)
+                        ->sync($order, (int) $storeId, $consignmentPlan['destinations']);
+                    $planConsignmentIds = array_map(fn ($consignment) => $consignment->id, $syncedConsignments);
+
+                    // The destinations' products are the order's; the
+                    // destinations' shipping replaces the order-level one.
+                    $validated['products'] = $consignmentPlan['products'];
+                    $shippingOption   = null;
+                    $quoteMethodId    = null;
+                    $quoteDestination = null;
+
+                    // billing_information keeps the first address, as add order.
+                    $firstPlanDestination = reset($consignmentPlan['destinations']);
+                    if ($order->billingInformation) {
+                        $order->billingInformation->update(array_filter([
+                            'first_name'     => $firstPlanDestination['firstName'],
+                            'last_name'      => $firstPlanDestination['lastName'],
+                            'company_name'   => $firstPlanDestination['companyName'],
+                            'phone'          => $firstPlanDestination['phone'],
+                            'address_line_1' => $firstPlanDestination['addressLine1'],
+                            'address_line_2' => $firstPlanDestination['addressLine2'],
+                            'city'           => $firstPlanDestination['city'],
+                            'state'          => $firstPlanDestination['state'],
+                            'zip'            => $firstPlanDestination['zip'],
+                            'country'        => $firstPlanDestination['country'],
+                        ], fn ($value) => $value !== null));
+                    }
+                }
+            }
+
             $products = [];
             $itemsTotal = (float) $order->items()->sum(\DB::raw('price * quantity'));
 
@@ -12808,7 +13608,7 @@ class OrderController extends Controller
                 $holdsStock  = !$wasDraft && !$isDraft;
                 $newQuantity = [];
 
-                foreach ($validated['products'] as $item) {
+                foreach (array_values($validated['products']) as $lineIndex => $item) {
                     $productId = $item['productId'] ?? $item['product_id'];
                     $product   = Product::where('store_id', $storeId)->findOrFail($productId);
                     $qty       = (int) $item['quantity'];
@@ -12827,7 +13627,9 @@ class OrderController extends Controller
                         'price'      => $price,
                         'total'      => $price * $qty,
                         'store_id'   => $storeId,
-                    ]);
+                    ] + ($consignmentPlan
+                        ? ['consignment_id' => $planConsignmentIds[$consignmentPlan['lineConsignment'][$lineIndex] ?? -1] ?? null]
+                        : []));
 
                     $itemsTotal += $price * $qty;
                     $products[] = [
@@ -12988,6 +13790,18 @@ class OrderController extends Controller
                 $shippingEdited = true;
             }
 
+            // Multi-address: every consignment's shipping, once.
+            if ($consignmentPlan) {
+                $firstPlanDestination = reset($consignmentPlan['destinations']);
+                $shippingCost     = round((float) $consignmentPlan['shippingCost'], $lineDecimals);
+                $shippingProvider = $firstPlanDestination['shippingProvider'] ?? $shippingProvider;
+                $shippingMethodId = $firstPlanDestination['shippingMethodId'] ?? $shippingMethodId;
+                $shippingSnapshot = is_array($firstPlanDestination['shippingData'] ?? null)
+                    ? $firstPlanDestination['shippingData']
+                    : $shippingSnapshot;
+                $shippingEdited   = true;
+            }
+
             // The order's own coupon is recalculated when products or shipping change.
             if ($couponMode === 'keep' && ($productsEdited || $shippingEdited) && $originalCouponCode) {
                 $couponModel = \App\Models\CouponCode::where('store_id', $storeId)
@@ -13043,6 +13857,31 @@ class OrderController extends Controller
                     // The order's coupon no longer applies (expired, minimum
                     // not met, ...): its discount is kept as placed.
                     $couponWarning = $couponResult['message'];
+                }
+            }
+
+            // A coupon applied to a multi-address order must allow every address.
+            if ($consignmentPlan && $couponMode === 'apply' && $couponModel) {
+                foreach ($consignmentPlan['destinations'] as $planIndex => $planDestination) {
+                    $planCheck = app(\App\Services\CouponDiscountCalculator::class)->calculate($couponModel, $this->couponItems($products), [
+                        'shippingCost'     => (float) $shippingCost,
+                        'exchangeRate'     => $orderExchangeRate,
+                        'currencyCode'     => $orderCurrencyCode,
+                        'manualDiscount'   => $manualDiscount,
+                        'userId'           => $customer->user_id,
+                        'email'            => data_get($order->billing_address, 'email') ?? $customer->email,
+                        'countryCode'      => $planDestination['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($planDestination['country'] ?? null),
+                        'state'            => $planDestination['destination']['state'] ?? ($planDestination['state'] ?? null),
+                        'postalCode'       => $planDestination['destination']['postal_code'] ?? ($planDestination['zip'] ?? null),
+                        'shippingMethodId' => $planDestination['shippingMethodId'] ?? null,
+                    ]);
+                    if (!$planCheck['valid']) {
+                        DB::rollBack();
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'Destination ' . ($planIndex + 1) . ': ' . $planCheck['message'],
+                        ], 422);
+                    }
                 }
             }
 
@@ -13116,6 +13955,21 @@ class OrderController extends Controller
                         'totalAmount'    => round((float) $totalAmount, $lineDecimals),
                         'previousTotal'  => round((float) ($logOrderBefore['total_amount'] ?? 0), $lineDecimals),
                         'couponWarning'  => $couponWarning,
+                        // New: per shipping address (multi-address orders), else [].
+                        'consignments'   => $consignmentPlan
+                            ? array_values(array_map(fn ($destination) => [
+                                'consignmentId'  => $destination['consignmentId'] ?? null,
+                                'shippingAddress' => [
+                                    'firstName' => $destination['firstName'], 'lastName' => $destination['lastName'],
+                                    'companyName' => $destination['companyName'], 'phone' => $destination['phone'],
+                                    'addressLine1' => $destination['addressLine1'], 'addressLine2' => $destination['addressLine2'],
+                                    'city' => $destination['city'], 'state' => $destination['state'],
+                                    'zip' => $destination['zip'], 'country' => $destination['country'],
+                                ],
+                                'shippingMethod' => $destination['shippingMethod'],
+                                'shippingCost'   => round((float) $destination['shippingCost'], $lineDecimals),
+                            ], $consignmentPlan['destinations']))
+                            : [],
                     ],
                 ]);
             }
@@ -13273,6 +14127,12 @@ class OrderController extends Controller
                         'total_charge' => (float) ($shippingMethod['total_charge'] ?? $shippingMethod['cost'] ?? $shippingCost),
                     ]);
                 }
+            }
+
+            // Multi-address: the status follows the consignments' shipments
+            // (an address added to a shipped order makes it Partially Shipped).
+            if ($consignmentPlan && !$isDraft) {
+                app(\App\Services\ConsignmentShipmentStatus::class)->sync($order);
             }
 
             DB::commit();
@@ -14292,6 +15152,16 @@ class OrderController extends Controller
                 'shippingDestinations'            => 'nullable|array',
                 'shippingDestinations.*.address'  => 'required|array',
                 'shippingDestinations.*.products' => 'required|array',
+                // Multi-address (2+ destinations): each destination's own
+                // products and shipping, as order-calculate takes them.
+                'shippingDestinations.*.products.*.productId'  => 'nullable|integer',
+                'shippingDestinations.*.products.*.product_id' => 'nullable|integer',
+                'shippingDestinations.*.products.*.quantity'   => 'required|integer|min:1',
+                'shippingDestinations.*.products.*.price'      => 'nullable|numeric|min:0',
+                'shippingDestinations.*.methodId'       => 'nullable|integer|min:1',
+                'shippingDestinations.*.serviceType'    => 'nullable|string|max:255',
+                'shippingDestinations.*.destination'    => 'nullable|array',
+                'shippingDestinations.*.shippingMethod' => 'nullable',
 
                 'shippingMethod'          => 'nullable|array',
                 'shippingMethod.provider' => 'nullable|string',
@@ -14682,6 +15552,59 @@ class OrderController extends Controller
                 ]];
             }
 
+            // Two or more destinations (ISSUE-000210): one order with a
+            // consignment per destination, as BigCommerce, instead of one
+            // order per destination. Until the tenant's consignment
+            // migration has run, the orders are placed as before.
+            $multiAddressPlan = null;
+            $couponCheckDestinations = $shippingDestinations;
+            if (count($shippingDestinations) > 1 && \App\Models\OrderConsignment::installed()) {
+                $rawPlanDestinations = $request->input('shippingDestinations', []);
+                $planLines = collect($rawPlanDestinations)->flatMap(fn ($d) => $d['products'] ?? [])->all();
+                $multiAddressPlan = $this->dashboardMultiAddressPlan(
+                    $rawPlanDestinations,
+                    (int) $storeId,
+                    (string) $currencyCode,
+                    (float) $exchangeRate,
+                    $mapProducts,
+                    $this->shippingMerchandiseDiscount(
+                        $coupon ?? null,
+                        $this->couponItems($mapProducts($planLines)),
+                        ['exchangeRate' => $exchangeRate, 'currencyCode' => $couponCurrencyCode, 'manualDiscount' => (float) $manualDiscount, 'userId' => null],
+                        (float) $exchangeRate,
+                        (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0)
+                    ),
+                    $isDraft,
+                    [
+                        'cost'        => $shippingCost,
+                        'label'       => $shippingOption ? $shippingOption['name'] : ($shippingMethod['display_name'] ?? $shippingData ?? $shippingProvider),
+                        'provider'    => $shippingProvider,
+                        'methodId'    => $validated['method_id'] ?? null,
+                        'serviceType' => $validated['service_type'] ?? null,
+                        'data'        => $shippingOption
+                            ? self::dashboardShippingOptionData($shippingOption, (float) $shippingCost)
+                            : (!empty($matchedRate) ? $this->shippingRateSnapshot($matchedRate) : null),
+                    ]
+                );
+                if ($multiAddressPlan instanceof \Illuminate\Http\JsonResponse) {
+                    DB::rollBack();
+                    return $multiAddressPlan;
+                }
+
+                // The order is placed once: every destination's products and
+                // shipping. The coupon is still checked against each address.
+                $couponCheckDestinations = array_map(fn ($d) => ['address' => $d, 'products' => []], $multiAddressPlan['destinations']);
+                $firstPlanDestination = reset($multiAddressPlan['destinations']);
+                $shippingCost = $multiAddressPlan['shippingCost'];
+                $shippingProvider = $firstPlanDestination['shippingProvider'];
+                $shippingData = $firstPlanDestination['shippingMethod'];
+                $shippingDestinations = [[
+                    'address'    => $firstPlanDestination,
+                    'products'   => $multiAddressPlan['rawProducts'],
+                    'staffNotes' => '',
+                ]];
+            }
+
             $displayPaymentMethod = $isCard
                 ? 'Credit Card (Via Stripe)'
                 : ($isManualPayment ? 'Manual payment' : ($validated['paymentMethod']['method'] ?? 'N/A'));
@@ -14718,7 +15641,8 @@ class OrderController extends Controller
                 foreach ($shippingDestinations as $destination) {
                     $allCouponItems = array_merge($allCouponItems, $this->couponItems($mapProducts($destination['products'] ?? $validated['products'])));
                 }
-                foreach ($shippingDestinations as $destination) {
+                // Multi-address: every consignment's address must be allowed.
+                foreach ($couponCheckDestinations as $destination) {
                     $couponCheck = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $allCouponItems, $couponContext($destination['address'] ?? $billingInput));
                     if (!$couponCheck['valid']) {
                         DB::rollBack();
@@ -14809,6 +15733,14 @@ class OrderController extends Controller
                             'data'         => $shippingMethod['data'] ?? $shippingLabel,
                         ]),
                 ]);
+
+                if ($multiAddressPlan) {
+                    // As the storefront: the first consignment's shipping.
+                    $billing->update([
+                        'shipping_method' => $firstPlanDestination['shippingMethod'],
+                        'shipping_data'   => $firstPlanDestination['shippingData'],
+                    ]);
+                }
 
                 $billFirst = $formAddress['firstName'] ?? $validated['firstName'] ?? $customer->first_name;
                 $billLast  = $formAddress['lastName'] ?? $validated['lastName'] ?? $customer->last_name;
@@ -15005,6 +15937,11 @@ class OrderController extends Controller
                     $order->refresh();
                 }
 
+                // Multi-address: one consignment per destination.
+                $planConsignments = $multiAddressPlan
+                    ? app(\App\Services\OrderConsignmentWriter::class)->create($order, (int) $storeId, $multiAddressPlan['destinations'])
+                    : [];
+
                 // ===== ADDRESS BOOK (original logic kept) =====
                 $saveBilling = (bool) ($formAddress['saveToAddressBook'] ?? $validated['isSaveAddressForBilling'] ?? false);
                 $saveShipping = (bool) ($billingInput['saveToAddressBook'] ?? $validated['isSaveAddressForShipping'] ?? false);
@@ -15074,17 +16011,19 @@ class OrderController extends Controller
                 }
 
                 // ===== ORDER ITEMS =====
-                foreach ($products as $item) {
+                foreach (array_values($products) as $lineIndex => $item) {
                     $product = Product::where('store_id', $storeId)->findOrFail($item['product_id']);
 
-                    OrderItem::create([
+                    OrderItem::create(array_merge([
                         'order_id'   => $order->id,
                         'product_id' => $product->id,
                         'quantity'   => $item['quantity'],
                         'price'      => $item['price'],
                         'total'      => $item['price'] * $item['quantity'],
                         'store_id'   => $storeId,
-                    ]);
+                    ], $planConsignments
+                        ? ['consignment_id' => $planConsignments[$multiAddressPlan['lineConsignment'][$lineIndex]]->id]
+                        : []));
 
                     if (!$isDraft) {
                         // ECOMAPI-08: tracked inventory cannot go negative.

@@ -566,6 +566,11 @@
                                 </tr>
                             </table>
 
+                            @include('emails.partials.consignments', [
+                                'consignments' => \App\Http\Resources\OrderResource::consignmentsFor($order),
+                                'moneyFmt' => $moneyFmt,
+                            ])
+
                             <table class="spacer spacer--16">
                                 <tr>
                                     <td>&nbsp;</td>

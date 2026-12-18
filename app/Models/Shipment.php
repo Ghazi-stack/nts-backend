@@ -25,11 +25,18 @@ class Shipment extends Model
         'shipped_by',
         'packing_slip_note',
         'tracking_number',
+        // Multi-address orders only: the consignment (shipping address) shipped.
+        'consignment_id',
     ];
 
     public function order()
     {
         return $this->belongsTo(Order::class);
+    }
+
+    public function consignment()
+    {
+        return $this->belongsTo(OrderConsignment::class, 'consignment_id');
     }
 
     public function store()

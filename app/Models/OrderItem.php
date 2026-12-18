@@ -17,8 +17,16 @@ class OrderItem extends Model
         'product_id', 
         'quantity', 
         'price',
-        'store_id' // ✅ Added 'store_id' to fillable attributes
+        'store_id', // ✅ Added 'store_id' to fillable attributes
+        // Multi-address orders only (set after OrderConsignment::installed()).
+        'consignment_id',
     ];
+
+    /** The shipping address (consignment) of a multi-address order's item. */
+    public function consignment()
+    {
+        return $this->belongsTo(OrderConsignment::class, 'consignment_id');
+    }
 
     public function product()
     {

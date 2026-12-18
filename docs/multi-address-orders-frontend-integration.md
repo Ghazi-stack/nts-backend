@@ -1,0 +1,249 @@
+# Multi-address orders (consignments): frontend integration
+
+ISSUE-000209 / ISSUE-000210. Applies to the storefront checkout and to the dashboard **Add order** screen.
+
+## What changed
+
+**Before:** a checkout or a dashboard order that shipped to 2 addresses created **2 orders**, with 2 order numbers and 2 emails.
+
+**Now (same as BigCommerce):**
+
+- There is **one order**, with one order number, one total, one payment and one confirmation email.
+- Inside the order, every shipping address is a **consignment**. Each consignment has its own address, shipping method, shipping cost and items.
+- Shipments are created **per consignment**: one address can be shipped while the other is still waiting.
+
+Single-address orders behave exactly as before. Every new key below is **additive**: no existing key was removed or renamed.
+
+> **Rollout note:** the new behaviour starts once the tenant migration `2026_12_18_000001_create_order_consignments_table` has run on a store. Until then, that store keeps the old behaviour (one order per address). The frontend works the same way in both cases as long as it reads `orderNumbers` as an array.
+
+---
+
+## 1. Storefront checkout
+
+### 1.1 `POST /api/web/orders/order-calculate`
+
+**No request change.** Send the same `isMultiAddress: true` + `destinations[]` payload as today. `data.amount` is still the one charge for every destination.
+
+### 1.2 `POST /api/web/orders/place-order`
+
+**No request change.** Same `isMultiAddress: true` and `destinations[]` (each with `firstName`, `lastName`, `addressLine1`, `city`, `state`, `zip`, `country`, `products[]`, `methodId`, `serviceType` and `destination`).
+
+**Response change:** `orderNumbers` now has **one** element for a multi-address checkout.
+
+```json
+{ "status": true, "orderNumbers": ["1001"] }
+```
+
+**Frontend:**
+
+- Keep reading `orderNumbers` as an array; do not assume it has more than one element.
+- Redirect to the confirmation page with `orderNumbers[0]`.
+- If the page showed "Your orders #1001, #1002", it now shows one order.
+
+### 1.3 Order confirmation page: `GET /api/web/orders/order-detail`
+
+New keys inside `data`:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `isMultiAddress` | bool | `true` when the order ships to several addresses |
+| `consignments` | array | One element per shipping address; `[]` for normal orders |
+| `products[].consignmentId` | int\|null | The consignment the product line ships in |
+
+Each element of `consignments[]`:
+
+```json
+{
+  "id": 12,
+  "sequence": 1,
+  "isShipped": false,
+  "shipments": [],
+  "shippingAddress": {
+    "firstName": "Ada", "lastName": "Lovelace", "companyName": null,
+    "email": "ada@example.test", "phone": null,
+    "addressLine1": "1 Ada Street", "addressLine2": null,
+    "city": "London", "state": "LDN", "zip": "N1", "country": "GB"
+  },
+  "shippingMethod": "Ground",
+  "shippingProvider": "flat_rate",
+  "shippingMethodId": 1,
+  "serviceType": "GROUND",
+  "shippingCost": 5,
+  "displayShippingCost": 5,
+  "itemCount": 1,
+  "subtotal": 25,
+  "displaySubtotal": 25,
+  "items": [
+    { "orderItemId": 55, "productId": 7, "name": "Widget", "sku": "W-1",
+      "quantity": 1, "price": 25, "total": 25 }
+  ]
+}
+```
+
+**Screen (as BigCommerce):** when `isMultiAddress` is true, show one block per consignment, titled "Shipping address 1 of 2" (use `sequence` and `consignments.length`). Each block shows the address, the shipping method and cost, and its items. The order totals at the bottom stay as they are today, for the whole order.
+
+### 1.4 My account → order details: `POST /api/web/orders/order-details`
+
+- Adds `isMultiAddress` and `consignments` (same shape as 1.3).
+- For a multi-address order, `shippingDestinations` is now built from the consignments. Each element has `consignmentId`, `sequence`, `address`, `products[]` (`productId`, `quantity`, `price`), `shippingMethod` and `shippingCost`.
+- `GET /api/web/orders/my-orders-list` is unchanged: one row per order.
+
+### 1.5 Order email
+
+The order email now lists every shipping address ("Shipping Address 1 of 2" and so on), with its method, cost and items. No frontend work is needed.
+
+---
+
+## 2. Dashboard: Add order
+
+Endpoints:
+
+- `POST /api/dashboard/orders/existing-customer`
+- `POST /api/dashboard/orders/new-customer`
+- `POST /api/dashboard/orders/order-calculate`
+
+### 2.1 Request: `shippingDestinations[]`
+
+A multi-address order is sent when `shippingDestinations` has **2 or more** elements. Each element needs an `address` object and a non-empty `products` array. If either is missing, the request is treated as a normal single-address order, as before.
+
+```json
+{
+  "customerId": 3,
+  "selectedCurrency": { "id": 1, "exchangeRate": 1 },
+  "products": [ { "product_id": 7, "quantity": 2 } ],
+  "billingInformation": { "...": "unchanged" },
+  "paymentMethod": { "...": "unchanged" },
+  "shippingDestinations": [
+    {
+      "address": {
+        "firstName": "Ada", "lastName": "Lovelace", "companyName": null,
+        "email": "ada@example.test", "phone": null,
+        "addressLine1": "1 Ada Street", "addressLine2": null,
+        "city": "Los Angeles", "state": "CA", "zip": "90001", "country": "US"
+      },
+      "products": [ { "productId": 7, "quantity": 2, "price": 25 } ],
+      "methodId": 41,
+      "serviceType": "GROUND",
+      "destination": { "countryCode": "US", "state": "CA", "postalCode": "90001" }
+    },
+    {
+      "address": { "firstName": "Byron", "lastName": "Lovelace", "addressLine1": "2 Byron Road",
+                   "city": "Austin", "state": "TX", "zip": "73301", "country": "US" },
+      "products": [ { "productId": 9, "quantity": 1 } ],
+      "shippingMethod": { "method": "custom", "name": "Courier", "cost": 7.5 }
+    }
+  ]
+}
+```
+
+**Rules:**
+
+- **Products:**
+  - `products[].productId` (or `product_id`) must be a product of this store.
+  - `quantity` must be 1 or more.
+  - `price` is optional; it is the staff-set price, as today.
+- **The destinations' products are the order's products.** The top-level `products` are ignored for a multi-address order, but keep sending them, because they are still validated.
+- **Shipping per destination.** Use one of:
+  - `methodId` + `serviceType` + `destination`: a quoted rate, the same as the "Fetch shipping quotes" result for that address.
+  - `shippingMethod: { "method": "custom", "name": "...", "cost": 7.5 }`: a custom cost.
+  - `shippingMethod: { "method": "none" }`: no shipping (cost 0).
+- **If any destination has its own shipping, every destination must have one.** Otherwise you get 422 `"Destination 2: Choose a shipping method."`. Drafts (`isDraft: true`) may leave a destination without shipping; it is saved at cost 0.
+- **If no destination has its own shipping,** the top-level shipping (`method_id`/`shippingMethod`, as today) is charged once, on the first address.
+- **Coupons** must be valid for every address. An error is prefixed with `"Destination N: ..."`.
+- `billingInformation` is unchanged.
+
+**422 messages to show the staff user** (from `message`):
+
+- `Destination N: add at least one product.`
+- `Destination N: every product needs a product of this store and a quantity of 1 or more.`
+- `Destination N: Choose a shipping method.`
+- `Destination N: A custom shipping cost of 0 or more is required.`
+
+### 2.2 `POST /api/dashboard/orders/order-calculate`
+
+The request shape is the one the dashboard calculate already uses: `isMultiAddress: true` and `destinations[]`. Each element has `products[]` (`product_id`, `quantity`, optional `price`) and either `methodId` + `serviceType` + `destination`, or the new custom option.
+
+What's new: a destination may carry a custom `shippingMethod` (`{ "method": "custom", "name": "...", "cost": 7.5 }` or `{ "method": "none" }`) instead of a `methodId`. Use the same per-address choice you will send in 2.1.
+
+```json
+{
+  "isMultiAddress": true,
+  "selectedCurrency": { "id": 1, "exchangeRate": 1 },
+  "destinations": [
+    { "products": [ { "product_id": 7, "quantity": 2, "price": 25 } ],
+      "methodId": 41, "serviceType": "GROUND",
+      "destination": { "countryCode": "US", "state": "CA", "postalCode": "90001" } },
+    { "products": [ { "product_id": 9, "quantity": 1 } ],
+      "shippingMethod": { "method": "custom", "name": "Courier", "cost": 7.5 } }
+  ]
+}
+```
+
+The response is unchanged: one total, which includes every destination's shipping. Show that total on the summary step. It must match the order created in 2.1.
+
+### 2.3 Response
+
+The response is unchanged: one order number. The order now has `isMultiAddress: true` and `consignments[]`.
+
+### 2.4 Screen (as BigCommerce "Add order")
+
+1. In the **Shipping** step, choose "Ship to multiple addresses". For each address, the staff user picks the items and quantities, then fetches quotes or enters a custom cost for that address.
+2. The **Summary** shows one block per address (its items and shipping) and one combined total.
+3. After saving, open the single order.
+
+---
+
+## 3. Dashboard: View order and order list
+
+- `GET /api/dashboard/orders/show-order/{id}` and the order list/overview now include `isMultiAddress` and `consignments[]`, in the same shape as 1.3 but without the `display*` fields.
+- `products[]` items also have `orderItemId` and `consignmentId`.
+
+**Screen:** when `isMultiAddress` is true, replace the single "Shipping address" panel with one panel per consignment. Each panel shows the address, method, cost, items, and a **Ship items** button (hide it, or show "Shipped" with the tracking number, when `isShipped` is true).
+
+The order list still shows one row per order. You may add a "Multiple addresses" badge when `isMultiAddress` is true.
+
+---
+
+## 4. Shipments per consignment
+
+### 4.1 `POST /api/dashboard/shipments/add-shipment`
+
+New optional request key: **`consignmentId`** (int, the `consignments[].id`).
+
+| Order | `consignmentId` | Result |
+|---|---|---|
+| Normal (single address) | not sent | Same as today: one shipment per order; a second one returns 409 |
+| Multi-address | **required** | 422 if missing or if it is not a consignment of that order |
+| Multi-address | sent | Creates the shipment for that address; a second one for the **same** consignment returns 409 |
+
+```json
+{ "orderId": "1001", "consignmentId": 12, "dateShipped": "2026-12-18",
+  "shippingMethod": "Ground", "trackingCarrier": "FedEx", "trackingId": "TRACK-1" }
+```
+
+- `shippedTo` defaults to the consignment's name (normal orders still use the customer's name).
+- The order status is **not** changed automatically. This matches how single-address orders work today.
+
+### 4.2 Shipment responses
+
+Shipment list, get and create responses (`ShipmentResource`) add `consignmentId` (null for normal orders). For a consignment shipment, `orderProducts` lists only that consignment's items.
+
+**Screen:** the "Ship items" dialog for a multi-address order opens from a consignment panel and sends that panel's `consignmentId`. The order's shipments list shows which address each shipment went to (match `consignmentId` to `consignments[].id`).
+
+---
+
+## 5. Frontend checklist
+
+- [ ] Storefront: treat `orderNumbers` as an array; a multi-address checkout returns one number.
+- [ ] Storefront confirmation and account order page: render `consignments[]` when `isMultiAddress` is true.
+- [ ] Dashboard Add order: send `shippingDestinations[]` with `address`, `products` and per-address shipping; show `Destination N:` errors.
+- [ ] Dashboard order-calculate: per-address custom shipping allowed.
+- [ ] Dashboard View order: one panel per consignment, with a "Ship items" button for each.
+- [ ] Ship items: send `consignmentId` for multi-address orders; handle 422 and 409.
+
+## Not in this release
+
+These are planned next and not built yet:
+
+- Editing a multi-address order (`PUT /api/dashboard/orders/update-order/{id}`): changing or deleting a consignment. Editing still works for the order as a whole, but it does not change its consignments.
+- Consignment blocks on the invoice PDF and the packing slip.

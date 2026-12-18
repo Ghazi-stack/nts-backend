@@ -161,6 +161,9 @@ class OrderResource extends JsonResource
 
                             'quantity' => $item->quantity,          // order item quantity
                             'price' => $item->price,                // order item price (override)
+                            // New: the item's consignment (multi-address orders), else null.
+                            'orderItemId' => $item->id,
+                            'consignmentId' => $item->consignment_id,
 
                             'trackInventory' => $product->track_inventory,
                             'currentStock' => $product->current_stock,
@@ -228,6 +231,12 @@ class OrderResource extends JsonResource
 
             'shippingDestinations' => ShippingDestinationResource::collection($this->whenLoaded('shippingDestinations')),
 
+            // New (ISSUE-000209/210): a multi-address order is one order with
+            // one consignment per shipping address, as in BigCommerce. Every
+            // other order: isMultiAddress false and no consignments.
+            'isMultiAddress' => (bool) $this->is_multi_address,
+            'consignments'   => self::consignmentsFor($this->resource),
+
             'createdAt' => $this->created_at?->toDateTimeString(),
             'updatedAt' => $this->updated_at?->toDateTimeString(),
             // ISO-8601 (with offset), the same keys on every order endpoint.
@@ -245,6 +254,67 @@ class OrderResource extends JsonResource
                 ? $this->storeLocalization()->formatCalendarDate($this->shipment->date_shipped, $this->storeIdForDates())
                 : $this->storeLocalization()->formatDateTime($this->shipped_at, $this->storeIdForDates()),
         ];
+    }
+
+    /**
+     * The consignments of a multi-address order: each shipping address with
+     * its shipping method and cost and the items shipped there. [] for every
+     * other order (no query is run for them).
+     */
+    public static function consignmentsFor(mixed $order): array
+    {
+        if (!$order instanceof \App\Models\Order || !$order->is_multi_address) {
+            return [];
+        }
+        $decimals = \App\Support\OrderMoney::decimalsFor($order);
+        $consignments = $order->relationLoaded('consignments')
+            ? $order->consignments
+            : $order->consignments()->get();
+        $items = $order->relationLoaded('items')
+            ? $order->items
+            : $order->items()->get();
+
+        // One query for the order's consignment shipments.
+        $shipments = \App\Models\Shipment::where('order_id', $order->id)
+            ->whereNotNull('consignment_id')
+            ->orderBy('id')
+            ->get(['id', 'consignment_id', 'shipped_to', 'date_shipped', 'shipping_method', 'tracking_carrie', 'tracking_number', 'created_at']);
+
+        return $consignments->map(function (\App\Models\OrderConsignment $consignment) use ($items, $decimals, $shipments) {
+            $consignmentItems = $items->where('consignment_id', $consignment->id)->values();
+            $consignmentShipments = $shipments->where('consignment_id', $consignment->id)->values();
+
+            return [
+                'isShipped'        => $consignmentShipments->isNotEmpty(),
+                'shipments'        => $consignmentShipments->map(fn ($shipment) => [
+                    'id'              => $shipment->id,
+                    'shippedTo'       => $shipment->shipped_to,
+                    'dateShipped'     => $shipment->date_shipped,
+                    'shippingMethod'  => $shipment->shipping_method,
+                    'trackingCarrier' => $shipment->tracking_carrie,
+                    'trackingNumber'  => $shipment->tracking_number,
+                ])->all(),
+                'id'               => $consignment->id,
+                'sequence'         => $consignment->sequence,
+                'shippingAddress'  => $consignment->addressArray(),
+                'shippingMethod'   => $consignment->shipping_method,
+                'shippingProvider' => $consignment->shipping_provider,
+                'shippingMethodId' => $consignment->shipping_method_id,
+                'serviceType'      => $consignment->service_type,
+                'shippingCost'     => round((float) $consignment->shipping_cost, $decimals),
+                'itemCount'        => (int) $consignmentItems->sum('quantity'),
+                'subtotal'         => round((float) $consignmentItems->sum(fn ($item) => (float) $item->price * (int) $item->quantity), $decimals),
+                'items'            => $consignmentItems->map(fn ($item) => [
+                    'orderItemId' => $item->id,
+                    'productId'   => $item->product_id,
+                    'name'        => $item->product?->name,
+                    'sku'         => $item->product?->sku,
+                    'quantity'    => (int) $item->quantity,
+                    'price'       => round((float) $item->price, $decimals),
+                    'total'       => round((float) $item->price * (int) $item->quantity, $decimals),
+                ])->all(),
+            ];
+        })->all();
     }
 
     /**

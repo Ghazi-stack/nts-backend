@@ -98,6 +98,9 @@ class OrdersExport
             'Channel ID',
             'Channel Name',
             'Fee Details',
+            // New, last: every shipping address of a multi-address order
+            // (empty for single-address orders).
+            'Shipping Addresses',
         ];
     }
 
@@ -163,6 +166,12 @@ class OrdersExport
             $shipMethod = 'None';
         }
 
+        // Multi-address order: each address's method, in address order.
+        $consignments = $this->consignments($order);
+        if ($consignments->isNotEmpty()) {
+            $shipMethod = $consignments->map(fn ($c) => $this->str($c->shipping_method ?? '') ?: 'None')->implode(' | ');
+        }
+
         $paymentMethod = $this->attr($billing, 'payment_method')
             ?: $this->attr($payment, 'payment_method')
             ?: $this->str($order->payment_method ?? '');
@@ -223,7 +232,43 @@ class OrdersExport
             $channelId,
             $channelName,
             $this->str($order->fee_details ?? ''),
+            $this->shippingAddresses($order, $consignments),
         ];
+    }
+
+    /** A multi-address order's consignments (eager-loaded by the export), else none. */
+    private function consignments($order): \Illuminate\Support\Collection
+    {
+        if (empty($order->is_multi_address) || !$order->relationLoaded('consignments')) {
+            return collect();
+        }
+
+        return $order->consignments;
+    }
+
+    /**
+     * "Address 1: name, street, city, state zip, country, Ship Method: ...,
+     * Shipping Cost: ..., Items: n | Address 2: ..." (empty for single-address orders).
+     */
+    private function shippingAddresses($order, $consignments): string
+    {
+        return $consignments->map(function ($consignment) use ($order) {
+            $items = $order->items ? $order->items->where('consignment_id', $consignment->id) : collect();
+            $parts = array_filter([
+                trim($this->str($consignment->first_name ?? '') . ' ' . $this->str($consignment->last_name ?? '')),
+                $this->str($consignment->company_name ?? ''),
+                $this->str($consignment->address_line_1 ?? ''),
+                $this->str($consignment->address_line_2 ?? ''),
+                $this->str($consignment->city ?? ''),
+                trim($this->str($consignment->state ?? '') . ' ' . $this->str($consignment->zip ?? '')),
+                $this->str($consignment->country ?? ''),
+            ], fn ($part) => $part !== '');
+
+            return 'Address ' . $consignment->sequence . ': ' . implode(', ', $parts)
+                . ', Ship Method: ' . ($this->str($consignment->shipping_method ?? '') ?: 'None')
+                . ', Shipping Cost: ' . $this->orderMoney($this->num($consignment->shipping_cost ?? 0), $order)
+                . ', Items: ' . (int) $items->sum('quantity');
+        })->implode(' | ');
     }
 
     private function productDetails($order): string
@@ -232,7 +277,9 @@ class OrdersExport
             return '';
         }
 
-        return $order->items->map(function ($item) use ($order) {
+        $sequences = $this->consignments($order)->pluck('sequence', 'id');
+
+        return $order->items->map(function ($item) use ($order, $sequences) {
             $product = $item->product;
             $qty     = (int) ($item->quantity ?? 0);
             $unit    = $this->num($item->price ?? optional($product)->price ?? 0);
@@ -248,7 +295,9 @@ class OrdersExport
                 'Product Variation Details: ' . $this->str($item->variation_details ?? ''),
                 'Product Unit Price: ' . $this->orderMoney($unit, $order),
                 'Product Total Price: ' . $this->orderMoney($total, $order),
-            ]);
+            ] + ($sequences->isNotEmpty() && $item->consignment_id
+                ? [8 => 'Shipping Address: ' . ($sequences[$item->consignment_id] ?? '')]
+                : []));
         })->implode('|');
     }
 

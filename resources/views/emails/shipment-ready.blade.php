@@ -471,6 +471,23 @@
                                     </th>
                                   </tr>
 
+                                  {{-- Multi-address order: the address this shipment went to. --}}
+                                  @php $shipmentConsignment = !empty($shipment->consignment_id) ? $shipment->consignment : null; @endphp
+                                  @if($shipmentConsignment)
+                                  <tr>
+                                    <th style="width: 140px; padding-right: 30px;">
+                                      <p>Shipping Address:</p>
+                                    </th>
+                                    <th>
+                                      <p><strong>
+                                        {{ $shipmentConsignment->address_line_1 }}@if($shipmentConsignment->address_line_2), {{ $shipmentConsignment->address_line_2 }}@endif,
+                                        {{ $shipmentConsignment->city }}{{ $shipmentConsignment->state ? ', ' . $shipmentConsignment->state : '' }} {{ $shipmentConsignment->zip }},
+                                        {{ $shipmentConsignment->country }}
+                                      </strong></p>
+                                    </th>
+                                  </tr>
+                                  @endif
+
                                   <tr>
                                     <th style="width: 140px; padding-right: 30px;">
                                       <p>Shipped Date:</p>

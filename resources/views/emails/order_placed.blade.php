@@ -419,6 +419,8 @@
     $orderComments = $orderData->comments ?? null;
     $items = $orderData->items ?? collect([]);
     $billing = $orderData->billingInformation ?? $orderData->billing_information ?? null;
+    // Multi-address order: one block per consignment (shipping address).
+    $consignments = \App\Http\Resources\OrderResource::consignmentsFor($order);
     @endphp
 
     <table class="body">
@@ -753,6 +755,17 @@
                                 </tr>
                             </table>
                             @endif
+
+                            @include('emails.partials.consignments', ['consignments' => $consignments, 'moneyFmt' => $moneyFmt])
+                                                    </div>
+                                                </th>
+                                                <th class="expander"></th>
+                                            </tr>
+                                        </table>
+                                    </th>
+                                </tr>
+                            </table>
+                            @endforeach
 
                             <!-- Order Comments -->
                             @if($orderComments)

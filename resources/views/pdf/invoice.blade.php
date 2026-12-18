@@ -219,6 +219,10 @@
         @php
         $billing = $order->billing_address ?? [];
         $shipping = $order->billingInformation;
+        // Multi-address order: one block per consignment (shipping address).
+        $invoiceConsignments = (!empty($order->is_multi_address) && \App\Models\OrderConsignment::installed())
+            ? $order->consignments
+            : collect();
 
         $rawPayment = $shipping->payment_method ?? 'N/A';
         $paymentLabels = [
@@ -267,6 +271,10 @@
                 <td>
                     <div class="section-title">Shipping Details</div>
                     <div class="address-block">
+                        @if($invoiceConsignments->isNotEmpty())
+                        <strong>Multiple addresses ({{ $invoiceConsignments->count() }})</strong><br>
+                        See the items for each address below.
+                        @else
                         <strong>{{ $shipping->first_name ?? '' }} {{ $shipping->last_name ?? '' }}</strong><br>
                         @if($shipping->company_name){{ $shipping->company_name }}<br>@endif
                         {{ $shipping->address_line_1 ?? '' }}<br>
@@ -275,6 +283,7 @@
                         {{ $shipping->country ?? '' }}<br><br>
                         @if($shipping->phone)Phone: {{ $shipping->phone }}<br>@endif
                         @if($shipping->email)Email: {{ $shipping->email }}@endif
+                        @endif
                     </div>
                 </td>
             </tr>
@@ -302,14 +311,39 @@
                 $shippingMethodDisplay = $shippingData['display_name']
                 ?? $shipping->shipping_method
                 ?? 'N/A';
+                if ($invoiceConsignments->isNotEmpty()) {
+                $shippingMethodDisplay = 'Per address (see below)';
+                }
                 @endphp
 
                 <td>{{ $shippingMethodDisplay }}</td>
             </tr>
         </table>
 
-        {{-- Order Items --}}
+        {{-- Order Items: one table, or one table per consignment --}}
+        @php
+        $itemGroups = $invoiceConsignments->isNotEmpty()
+            ? $invoiceConsignments->map(fn ($c) => ['consignment' => $c, 'items' => $order->items->where('consignment_id', $c->id)])
+            : collect([['consignment' => null, 'items' => $order->items]]);
+        $subtotal = 0;
+        @endphp
+        @foreach ($itemGroups as $itemGroup)
+        @php $groupConsignment = $itemGroup['consignment']; @endphp
+        @if($groupConsignment)
+        <div class="items-title">Shipping address {{ $groupConsignment->sequence }} of {{ $invoiceConsignments->count() }}</div>
+        <div class="address-block" style="margin-bottom: 6px;">
+            <strong>{{ $groupConsignment->first_name }} {{ $groupConsignment->last_name }}</strong><br>
+            @if($groupConsignment->company_name){{ $groupConsignment->company_name }}<br>@endif
+            {{ $groupConsignment->address_line_1 }}<br>
+            @if($groupConsignment->address_line_2){{ $groupConsignment->address_line_2 }}<br>@endif
+            {{ $groupConsignment->city }}{{ $groupConsignment->state ? ', ' . $groupConsignment->state : '' }} {{ $groupConsignment->zip }}<br>
+            {{ $groupConsignment->country }}<br>
+            Shipping: {{ $groupConsignment->shipping_method ?: 'N/A' }}
+            ({{ $order->currency_symbol ?? '$' }}{{ number_format((float) $groupConsignment->shipping_cost, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }})
+        </div>
+        @else
         <div class="items-title">Order Items</div>
+        @endif
 
         <table class="items-table">
             <thead>
@@ -322,8 +356,7 @@
                 </tr>
             </thead>
             <tbody>
-                @php $subtotal = 0; @endphp
-                @foreach ($order->items as $item)
+                @foreach ($itemGroup['items'] as $item)
                 @php
                 $lineTotal = $item->price * $item->quantity;
                 $subtotal += $lineTotal;
@@ -338,6 +371,7 @@
                 @endforeach
             </tbody>
         </table>
+        @endforeach
 
         {{-- Totals --}}
         <table class="totals-section">

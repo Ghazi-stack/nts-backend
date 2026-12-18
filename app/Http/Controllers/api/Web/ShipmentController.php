@@ -295,6 +295,8 @@ class ShipmentController extends Controller
             'packingSlipNotes' => 'nullable|string|max:255',
             'dateShipped' => 'nullable|date',
             'trackingId' => 'nullable|string|max:255',
+            // Multi-address orders: the consignment (shipping address) being shipped.
+            'consignmentId' => 'nullable|integer',
         ]);
 
         $storeId = current_store_id();
@@ -303,34 +305,77 @@ class ShipmentController extends Controller
             ->whereOrderNumber($validated['orderId'])
             ->firstOrFail();
 
+        // A multi-address order is shipped one consignment at a time, like
+        // BigCommerce. Single-address orders keep the one-shipment rule.
+        $consignment = null;
+        if ($order->is_multi_address && \App\Models\OrderConsignment::installed()) {
+            if (empty($validated['consignmentId'])) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'This order ships to several addresses. Choose the consignment (shipping address) to ship.',
+                    'errors' => ['consignmentId' => ['The consignmentId field is required for a multi-address order.']],
+                ], 422);
+            }
+
+            $consignment = \App\Models\OrderConsignment::where('store_id', $storeId)
+                ->where('order_id', $order->id)
+                ->find((int) $validated['consignmentId']);
+
+            if (!$consignment) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'This consignment does not belong to the order.',
+                    'errors' => ['consignmentId' => ['The selected consignmentId is invalid.']],
+                ], 422);
+            }
+        }
+
         $existing = Shipment::where('store_id', $storeId)
             ->where('order_id', $order->id)
+            ->when($consignment, fn ($query) => $query->where('consignment_id', $consignment->id))
             ->first();
 
         if ($existing) {
             return response()->json([
                 'status' => false,
-                'message' => 'Shipment already exists for this order.',
+                'message' => $consignment
+                    ? 'Shipment already exists for this shipping address.'
+                    : 'Shipment already exists for this order.',
                 'data' => new ShipmentResource($existing)
             ], 409); // Conflict
         }
 
-        $shipment = Shipment::create([
+        $defaultShippedTo = $consignment
+            ? trim($consignment->first_name . ' ' . $consignment->last_name)
+            : trim(optional($order->customer)->first_name . ' ' . optional($order->customer)->last_name);
+
+        $shipmentData = [
             'order_id'        => $order->id,
             'store_id'        => $storeId,
             'shipped_to'      => $validated['shippedTo']
-                ?? trim(optional($order->customer)->first_name . ' ' . optional($order->customer)->last_name)
-                ?? 'Unknown',
+                ?? $defaultShippedTo,
             'date_shipped'    => $validated['dateShipped'],
             'shipping_method'      => $validated['shippingMethod'] ?? null,
             'tracking_carrie'      => $validated['trackingCarrier'] ?? null,
             'shipped_by'      => $validated['shippedBy'] ?? null,
             'packing_slip_note'      => $validated['packingSlipNotes'] ?? null,
             'tracking_number'      => $validated['trackingId'] ?? null,
-        ]);
+        ];
+
+        if ($consignment) {
+            $shipmentData['consignment_id'] = $consignment->id;
+        }
+
+        $shipment = Shipment::create($shipmentData);
 
         $order->tracking_number = $validated['trackingId'] ?? null;
         $order->save();
+
+        // Multi-address orders: Partially Shipped / Shipped, as BigCommerce.
+        // Single-address orders keep their status, as before.
+        if ($consignment) {
+            app(\App\Services\ConsignmentShipmentStatus::class)->sync($order);
+        }
 
         // ===================== TIMELINE: SHIPMENT CREATED =====================
         OrderTimeline::addEvent($order->id, $storeId, 'shipment_created', 'Shipment created', [
@@ -367,7 +412,9 @@ class ShipmentController extends Controller
         return response()->json([
             'status' => true,
             'message' => 'Shipment created successfully.',
-            'data' => new ShipmentResource($shipment)
+            'data' => new ShipmentResource($shipment),
+            // New: the order's status after this shipment.
+            'orderStatus' => $order->status,
         ], 201);
     }
 
@@ -479,6 +526,12 @@ class ShipmentController extends Controller
             ->whereIn('id', $validated['ids'])
             ->delete();
 
+        // Multi-address orders: the status follows the remaining shipments.
+        $statusSync = app(\App\Services\ConsignmentShipmentStatus::class);
+        foreach ($logShipments->filter(fn ($s) => $s->consignment_id && $s->order)->pluck('order')->unique('id') as $affectedOrder) {
+            $statusSync->sync($affectedOrder);
+        }
+
         // ===================== STAFF LOG: SHIPMENT DELETED =====================
         foreach ($logShipments as $logShipment) {
             if ($logShipment->order) {
@@ -539,23 +592,58 @@ class ShipmentController extends Controller
 
         // Shipment ho to latest use karo, na ho to order se temporary shipment object
         // taake existing packing-slip view break na ho
-        $shipments = $orders->map(function ($order) {
-            $shipment = $order->shipments->sortByDesc('id')->first();
+        $consignmentsReady = \App\Models\OrderConsignment::installed();
+        $shipments = $orders->flatMap(function ($order) use ($consignmentsReady) {
+            // Multi-address order: one slip per consignment (shipping
+            // address), with only that consignment's items, as BigCommerce.
+            if ($consignmentsReady && $order->is_multi_address) {
+                $consignments = $order->consignments()->get();
+                if ($consignments->isNotEmpty()) {
+                    return $consignments->map(function ($consignment) use ($order, $consignments) {
+                        $shipment = $order->shipments->where('consignment_id', $consignment->id)->sortByDesc('id')->first();
+                        if (!$shipment) {
+                            $shipment = new Shipment();
+                            $shipment->id = $order->id;
+                            $shipment->order_id = $order->id;
+                            $shipment->store_id = $order->store_id;
+                            $shipment->consignment_id = $consignment->id;
+                        }
+                        $shipment->setRelation('order', $order);
+                        $shipment->setRelation('consignment', $consignment);
+                        $shipment->setAttribute('consignment_count', $consignments->count());
 
-            if ($shipment) {
-                $shipment->setRelation('order', $order);
-                return $shipment;
+                        return $shipment;
+                    });
+                }
             }
 
-            $temp = new Shipment();
-            $temp->id = $order->id;
-            $temp->order_id = $order->id;
-            $temp->store_id = $order->store_id;
-            $temp->setRelation('order', $order);
-
-            return $temp;
+            return [$this->packingSlipShipment($order)];
         })->values();
 
+        return $this->renderPackingSlips($shipments, $storeId);
+    }
+
+    /** The order's latest shipment, else a temporary one (single-address orders, unchanged). */
+    private function packingSlipShipment(Order $order): Shipment
+    {
+        $shipment = $order->shipments->sortByDesc('id')->first();
+
+        if ($shipment) {
+            $shipment->setRelation('order', $order);
+            return $shipment;
+        }
+
+        $temp = new Shipment();
+        $temp->id = $order->id;
+        $temp->order_id = $order->id;
+        $temp->store_id = $order->store_id;
+        $temp->setRelation('order', $order);
+
+        return $temp;
+    }
+
+    private function renderPackingSlips($shipments, $storeId)
+    {
         // $storeId is the operational store ID (stores.legacy_store_id).
         $store = app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId);
 

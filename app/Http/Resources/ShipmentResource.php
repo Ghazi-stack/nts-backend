@@ -30,7 +30,14 @@ class ShipmentResource extends JsonResource
             'createdAtIso'     => \App\Support\StorefrontOrderAccess::iso($this->created_at),
             'orderDateIso'     => \App\Support\StorefrontOrderAccess::iso(optional($this->order)->created_at),
 
-            'orderProducts'    => $this->order?->items->map(function ($item) {
+            // Multi-address orders: the consignment this shipment covers (null otherwise).
+            'consignmentId'    => $this->consignment_id ?? null,
+
+            // A consignment shipment lists only that consignment's items.
+            'orderProducts'    => $this->order?->items->when(
+                !empty($this->consignment_id),
+                fn ($items) => $items->where('consignment_id', $this->consignment_id)->values()
+            )->map(function ($item) {
                 $product = $item->product;
 
                 return [

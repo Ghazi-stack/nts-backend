@@ -79,6 +79,9 @@ class Order extends Model
         'is_save_address_for_billing' => 'boolean',
         'billing_same' => 'boolean',
         'billing_address' => 'array',
+        // Not fillable: written only by the multi-address paths, after
+        // OrderConsignment::installed() confirmed the column exists.
+        'is_multi_address' => 'boolean',
         'exchange_rate' => 'decimal:6',
         'display_exchange_rate' => 'decimal:6',
     ];
@@ -290,6 +293,15 @@ class Order extends Model
     {
         return $this->belongsTo(BillingInformation::class);
     }
+    /**
+     * Multi-address orders: one consignment per shipping address, in order.
+     * Empty for every other order.
+     */
+    public function consignments()
+    {
+        return $this->hasMany(OrderConsignment::class)->orderBy('sequence')->orderBy('id');
+    }
+
     public function shippingDestinations()
     {
         return $this->hasMany(ShippingDestination::class);
