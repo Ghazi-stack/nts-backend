@@ -23,6 +23,8 @@ The dashboard product routes in `routes/api.php` use `store.hash`, `tenant.dashb
 | Import/progress/cancel | `POST import-csv`, `GET import-progress/{progressKey}`, `POST cancel-import` | `importCSV`, `importProgress`, `cancelImport` (`import_products`) |
 | Export | `GET /dashboard/products/export-csv` | `exportCSV` (`export_products`) |
 
+**"Last imported" filter (2026-12-18):** `GET /dashboard/products/products-list?lastImported=true` returns the products whose `created_at` falls in the last 7 days, counted back from the time of the request. Imported products and products added by hand are both included. Products that an import only updated keep their original `created_at`, so they do not appear unless they were created in that window.
+
 Category CRUD is under `/dashboard/categories` and requires `categories`. Brands have their own permission-gated CRUD under `/dashboard/brands`.
 
 ### Storefront routes

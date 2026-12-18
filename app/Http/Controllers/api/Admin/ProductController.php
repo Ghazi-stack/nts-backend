@@ -224,6 +224,12 @@ class ProductController extends Controller
                 $query->where('visible_on_storefront', $request->boolean('isVisible'));
             }
 
+            // "Last imported": products created in the last 7 days (now back
+            // to the same time 7 days ago), by import or by hand.
+            if ($request->boolean('lastImported')) {
+                $query->where('created_at', '>=', now()->subDays(7));
+            }
+
             $sortMap = [
                 'id'            => 'id',
                 'name'          => 'name',
