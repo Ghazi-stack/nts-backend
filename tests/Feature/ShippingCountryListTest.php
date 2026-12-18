@@ -634,7 +634,23 @@ class ShippingCountryListTest extends TestCase
 
     public function test_a_country_without_states_returns_an_empty_list(): void
     {
-        $this->states('?country=AQ')->assertOk()->assertExactJson(['success' => true, 'message' => 'States retrieved successfully.', 'data' => []]);
+        $this->states('?country=AQ')->assertOk()->assertExactJson(['success' => true, 'message' => 'States retrieved successfully.', 'data' => [], 'requiresState' => false, 'cartRequiresState' => false, 'hasPostalCodes' => true]);
+    }
+
+    public function test_states_tell_which_address_fields_the_country_needs(): void
+    {
+        // [checkout requires state, cart estimate requires state, has postal codes],
+        // as BigCommerce's checkout and cart "Estimate Shipping" form.
+        foreach ([
+            'US' => [true, true, true], 'ca' => [true, true, true], 'AU' => [true, true, true],
+            'DE' => [false, true, true], 'IN' => [false, true, true], 'AE' => [false, true, false],
+            'PK' => [false, false, true], 'GB' => [false, false, true], 'HK' => [false, false, false],
+        ] as $country => [$requiresState, $cartRequiresState, $hasPostalCodes]) {
+            $this->states("?country={$country}")->assertOk()
+                ->assertJsonPath('requiresState', $requiresState)
+                ->assertJsonPath('cartRequiresState', $cartRequiresState)
+                ->assertJsonPath('hasPostalCodes', $hasPostalCodes);
+        }
     }
 
     public function test_invalid_countries_are_rejected(): void

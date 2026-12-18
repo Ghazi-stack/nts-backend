@@ -874,6 +874,17 @@ class UrlSettingController extends Controller
 
                 if (!$product) return null;
 
+                // Dynamic link = the product's real current URL, when it has one.
+                // (Building it from the URL setting could point to a URL where the
+                // product does not live, e.g. after a custom format or a manual edit.)
+                $currentUrl = ProductSeo::where('product_id', $entityId)
+                    ->where('store_id', $storeId)
+                    ->value('product_url');
+
+                if (!empty($currentUrl)) {
+                    return '/' . ltrim($currentUrl, '/');
+                }
+
                 // UrlSetting se format lo
                 $setting = UrlSetting::where('store_id', $storeId)
                     ->where('entity_type', 'product')

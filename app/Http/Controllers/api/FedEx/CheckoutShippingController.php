@@ -4,6 +4,7 @@ namespace App\Http\Controllers\API\FedEx;
 
 use App\Http\Controllers\Controller;
 use App\Services\FedEx\ShippingRateService;
+use App\Services\Shipping\ShippingAddressRules;
 use App\Services\Shipping\ShippingPackageBuilder;
 use App\Support\ApiCase;
 use App\Support\GuestSession;
@@ -844,8 +845,10 @@ class CheckoutShippingController extends Controller
                 ]
                 : []))->validate();
 
-            // Country, state/province and postal code are all required before
-            // any shipping calculation (cart, package, zones or carrier).
+            // The address fields the country needs (BigCommerce): always the
+            // country; the state/province only where the country requires it;
+            // the postal code wherever the country has postal codes. Checked
+            // before any shipping calculation (cart, package, zones or carrier).
             $incompleteDestination = $this->incompleteDestinationResponse($validated['destination']);
             if ($incompleteDestination !== null) {
                 return $incompleteDestination;
@@ -1474,20 +1477,25 @@ class CheckoutShippingController extends Controller
      * snake_case key is already sent.
      */
     /**
-     * 422 when the destination has a country but no state/province and/or no
-     * postal code (blank counts as missing), else null. Same shape as the
-     * endpoint's validation failures (status false, message, errors keyed
-     * in snake_case), with the shopper-facing message naming the missing
-     * field(s) and errorCode SHIPPING_DESTINATION_INCOMPLETE. A missing
-     * country is rejected earlier by the destination.country_code rule.
+     * 422 when the destination lacks a field its country needs, else null
+     * (blank counts as missing). As BigCommerce checkout:
+     *  - state/province: only for countries that require one
+     *    (ShippingAddressRules::STATE_REQUIRED_COUNTRIES, e.g. US, CA, AU);
+     *  - postal code: for every country that has postal codes (not, e.g.,
+     *    Hong Kong or the United Arab Emirates).
+     * Same shape as the endpoint's validation failures (status false,
+     * message, errors keyed in snake_case), with the shopper-facing message
+     * naming the missing field(s) and errorCode SHIPPING_DESTINATION_INCOMPLETE.
+     * A missing country is rejected earlier by the destination.country_code rule.
      */
     private function incompleteDestinationResponse(array $destination): ?JsonResponse
     {
+        $country = (string) ($destination['country_code'] ?? '');
         $missing = [];
-        if (trim((string) ($destination['state'] ?? '')) === '') {
+        if (ShippingAddressRules::requiresState($country) && trim((string) ($destination['state'] ?? '')) === '') {
             $missing['destination.state'] = 'state/province';
         }
-        if (trim((string) ($destination['postal_code'] ?? '')) === '') {
+        if (ShippingAddressRules::hasPostalCodes($country) && trim((string) ($destination['postal_code'] ?? '')) === '') {
             $missing['destination.postal_code'] = 'postal code';
         }
         if ($missing === []) {
