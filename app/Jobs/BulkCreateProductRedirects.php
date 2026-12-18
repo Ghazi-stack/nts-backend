@@ -145,6 +145,22 @@ class BulkCreateProductRedirects implements ShouldQueue
                         'product_url' => $newUrl,
                     ]);
 
+                    // 3. Keep older redirects working:
+                    //    - redirects that pointed at the old URL now point at the new one (A -> B becomes A -> C);
+                    //    - a redirect starting from the new URL is stale (that URL is live again), so turn it off.
+                    $oldVariants = [rtrim($oldUrl, '/'), rtrim($oldUrl, '/') . '/'];
+                    $newVariants = [rtrim($newUrl, '/'), rtrim($newUrl, '/') . '/'];
+
+                    Redirect::on('tenant')
+                        ->where('store_id', $this->storeId)
+                        ->whereIn('new_url', $oldVariants)
+                        ->update(['new_url' => $newUrl]);
+
+                    Redirect::on('tenant')
+                        ->where('store_id', $this->storeId)
+                        ->whereIn('old_url', $newVariants)
+                        ->update(['is_active' => false]);
+
                     $created++;
                     $processed++;
                 }

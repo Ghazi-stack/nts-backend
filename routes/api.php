@@ -1472,43 +1472,18 @@ Route::prefix('web')
                 return response()->json(['redirect' => null]);
             }
 
-            $clean = rtrim($path, '/');
+            // Redirects table check (Category + Web Page + Product).
+            // A product's current URL is never redirected away (an old redirect from a
+            // URL that is live again is stale), and chains A -> B -> C resolve to C.
+            // This also replaces the old product_seo fallback, which redirected a live
+            // product URL to wherever a stale redirect pointed.
+            $resolved = \App\Models\Redirect::resolveForPath($storeId, $path);
 
-            // 1. Redirects table check (Category + Web Page + Product)
-            $redirect = \App\Models\Redirect::where('store_id', $storeId)
-                ->where('is_active', true)
-                ->where(function ($q) use ($path, $clean) {
-                    $q->where('old_url', $path)
-                        ->orWhere('old_url', $clean)
-                        ->orWhere('old_url', $clean . '/');
-                })
-                ->first();
-
-            if ($redirect && !empty($redirect->new_url)) {
+            if ($resolved) {
                 return response()->json([
-                    'redirect'    => $redirect->new_url,
-                    'entity_type' => $redirect->entity_type,
+                    'redirect'    => $resolved['newUrl'],
+                    'entity_type' => $resolved['entityType'],
                 ]);
-            }
-
-            // 2. Product ke liye product_seo fallback
-            $seo = \App\Models\ProductSeo::where('store_id', $storeId)
-                ->where(function ($q) use ($path, $clean) {
-                    $q->where('product_url', $path)
-                        ->orWhere('product_url', $clean)
-                        ->orWhere('product_url', $clean . '/');
-                })
-                ->first();
-
-            if ($seo) {
-                $redirect = \App\Models\Redirect::where('store_id', $storeId)
-                    ->where('old_url', $seo->product_url)
-                    ->where('is_active', true)
-                    ->first();
-
-                if ($redirect && !empty($redirect->new_url) && $redirect->new_url !== $seo->product_url) {
-                    return response()->json(['redirect' => $redirect->new_url]);
-                }
             }
 
             return response()->json(['redirect' => null]);
@@ -1526,20 +1501,14 @@ Route::get('/check-redirect', function (\Illuminate\Http\Request $request) {
         return response()->json(['redirect' => null]);
     }
 
-    $clean = rtrim($path, '/');
-    $redirect = \App\Models\Redirect::where('store_id', $storeId)
-        ->where('is_active', true)
-        ->where(function ($q) use ($path, $clean) {
-            $q->where('old_url', $path)
-                ->orWhere('old_url', $clean)
-                ->orWhere('old_url', $clean . '/');
-        })
-        ->first();
+    // Same rules as /web/check-redirect: no redirect from a live product URL,
+    // and chains A -> B -> C resolve to C.
+    $resolved = \App\Models\Redirect::resolveForPath($storeId, $path);
 
-    if ($redirect && !empty($redirect->new_url)) {
+    if ($resolved) {
         return response()->json([
-            'redirect'    => $redirect->new_url,
-            'entity_type' => $redirect->entity_type,
+            'redirect'    => $resolved['newUrl'],
+            'entity_type' => $resolved['entityType'],
         ]);
     }
 

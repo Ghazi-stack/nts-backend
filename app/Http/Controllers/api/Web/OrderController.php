@@ -67,7 +67,8 @@ class OrderController extends Controller
     public function index(Request $request)
     {
         try {
-            $perPage    = min((int) $request->query('perPage', 20), 50);
+            // Up to 100 orders per page (default 20).
+            $perPage    = min((int) $request->query('perPage', 20), 100);
             $keyword    = trim((string) $request->query('keyword', ''));
             $status     = $request->query('status');
             $productId  = $request->query('productId');
