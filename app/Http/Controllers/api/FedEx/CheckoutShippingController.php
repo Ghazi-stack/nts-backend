@@ -839,9 +839,14 @@ class CheckoutShippingController extends Controller
                     'products'              => 'required|array|min:1',
                     // Must be one of this store's products: checked by the
                     // package builder below (422), on the store's tenant data.
-                    'products.*.product_id' => 'required|integer|min:1',
+                    // A custom product line ({custom: true, name, sku?, price,
+                    // quantity}, as order-calculate takes it) has no product_id.
+                    'products.*.product_id' => 'exclude_if:products.*.custom,true|required|integer|min:1',
                     'products.*.quantity'   => 'required|integer|min:1',
-                    'products.*.price'      => 'nullable|numeric|min:0',
+                    'products.*.price'      => 'required_if:products.*.custom,true|nullable|numeric|min:0',
+                    'products.*.custom'     => 'sometimes|boolean',
+                    'products.*.name'       => 'exclude_unless:products.*.custom,true|required|string|max:255',
+                    'products.*.sku'        => 'exclude_unless:products.*.custom,true|nullable|string|max:255',
                 ]
                 : []))->validate();
 
@@ -1316,9 +1321,18 @@ class CheckoutShippingController extends Controller
             | Final package validation
             |--------------------------------------------------------------------------
             */
+            // Dashboard order of custom products only: no weight, as in
+            // BigCommerce and as order-calculate quotes it. Flat, free and
+            // price-based methods still quote; weight-based and carrier
+            // methods return no rate for it.
+            $customOnlyPackage = $dashboardLines !== null
+                && $dashboardLines !== []
+                && count(array_filter($dashboardLines, static fn ($line) => !empty($line['custom']))) === count($dashboardLines);
+
             if (
-                empty($packageInfo['total_weight'])
-                || $packageInfo['total_weight'] <= 0
+                !$customOnlyPackage
+                && (empty($packageInfo['total_weight'])
+                || $packageInfo['total_weight'] <= 0)
             ) {
                 return response()->json([
                     'status'  => false,
