@@ -175,6 +175,39 @@ class CheckoutPricing
      * lines under its quote token. Such a draft is checked out with no cart
      * products, as BigCommerce allows. False for any other draft or order.
      */
+    /**
+     * The signed-in shopper's current draft (merchant quote opened from its
+     * link) in this store, or null: a guest, a normal cart, or a quote token
+     * of another store or user. Never read from the request body.
+     */
+    public function currentDraftFor(int $storeId, ?object $user): ?Order
+    {
+        if (!$storeId || !$user) {
+            return null;
+        }
+        try {
+            $quoteToken = app(\App\Services\CartContextService::class)->getCurrentQuoteToken($storeId, $user, null);
+            if (!is_string($quoteToken) || $quoteToken === '') {
+                return null;
+            }
+            $payload = app(\App\Services\DraftQuoteService::class)->decode($quoteToken);
+        } catch (\Throwable $e) {
+            return null;
+        }
+        if ((int) ($payload['store_id'] ?? 0) !== $storeId
+            || (int) ($payload['user_id'] ?? 0) !== (int) $user->id
+            || (int) ($payload['order_id'] ?? 0) <= 0) {
+            return null;
+        }
+
+        return Order::query()
+            ->where('id', (int) $payload['order_id'])
+            ->where('store_id', $storeId)
+            ->where('user_id', $user->id)
+            ->where('is_draft', 1)
+            ->first();
+    }
+
     public function isCustomOnlyDraft(?Order $draft): bool
     {
         if (!$draft || !(bool) $draft->is_draft || !\App\Models\OrderItem::customInstalled()) {

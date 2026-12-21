@@ -5011,8 +5011,11 @@ class OrderController extends Controller
                 'destinations.*.destination.postal_code' => 'nullable|string|max:50',
                 'destinations.*.destination.postalCode' => 'nullable|string|max:50',
                 'destinations.*.products'       => 'required|array|min:1',
-                'destinations.*.products.*.product_id' => 'required|integer|exists:products,id',
+                'destinations.*.products.*.product_id' => 'exclude_with:destinations.*.products.*.customItemId|required|integer|exists:products,id',
                 'destinations.*.products.*.quantity'   => 'required|integer|min:1',
+                // One of the shopper's draft custom products (its
+                // orderItemId) assigned to this address.
+                'destinations.*.products.*.customItemId' => 'nullable|integer|min:1',
                 'products'          => $customOnlyDraft ? 'nullable|array' : 'required_if:isMultiAddress,false|array|min:1',
                 'products.*.product_id' => 'required|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
@@ -5408,6 +5411,23 @@ class OrderController extends Controller
             // The draft's custom products (dashboard "Add a custom product"):
             // not in the cart, charged with it, as order-calculate prices them.
             $draftCustomLines = $this->draftCustomLines($existingDraft, $currency);
+            // Multi-address: the shopper may assign the draft's custom
+            // products to the addresses (else they go with the first one).
+            $customAllocated = false;
+            if ($validated['isMultiAddress']) {
+                $allocation = $this->allocateDraftCustomItems($validated['destinations'], $draftCustomLines, $existingDraft, $currency);
+                if ($allocation instanceof \Illuminate\Http\JsonResponse) {
+                    return $allocation;
+                }
+                [$validated['destinations'], $customAllocated] = $allocation;
+                if ($customAllocated) {
+                    // Custom products count in their address's shipping
+                    // conditions by price (no weight).
+                    foreach ($validated['destinations'] as $destinationKey => $destinationRow) {
+                        $validated['destinations'][$destinationKey]['products'] = self::withCustomUnitPrices($destinationRow['products'] ?? [], (float) $exchangeRate);
+                    }
+                }
+            }
 
             // ===== COUPON FETCH =====
             $discount = 0;
@@ -5599,6 +5619,15 @@ class OrderController extends Controller
                 foreach ($validated['destinations'] as $destIndexForGross => $dest) {
                     $destinationGross[$destIndexForGross] = 0.0;
                     foreach ($dest['products'] as $item) {
+                        if (self::isCustomProductLine($item)) {
+                            // A draft custom product assigned to this address.
+                            $calculatedTotal += $item['lineTotal'];
+                            $destinationGross[$destIndexForGross] += (float) $item['lineTotal'];
+                            $couponLines[] = ['product_id' => 0, 'quantity' => $item['quantity'], 'price' => $item['price']];
+                            $calculationItems[] = ['productId' => null, 'isCustom' => true, 'name' => $item['name'], 'sku' => $item['sku'], 'basePrice' => null, 'convertedPrice' => $item['price'], 'quantity' => $item['quantity'], 'lineTotal' => $item['lineTotal']];
+                            $destinationItems[$destIndexForGross][] = end($calculationItems);
+                            continue;
+                        }
                         $product = Product::where('store_id', $storeId)->find($item['product_id']);
                         if (!$product) {
                             return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
@@ -5614,9 +5643,10 @@ class OrderController extends Controller
                     $multiShipping += (float) ($dest['shippingCost'] ?? 0);
                     $destinationGross[$destIndexForGross] += (float) ($dest['shippingCost'] ?? 0);
                 }
-                // The draft's custom products ship with the first destination.
+                // The draft's custom products ship with the first destination
+                // (unless the shopper assigned them to the addresses above).
                 $firstDestinationKey = array_key_first($validated['destinations']);
-                foreach ($draftCustomLines as $customLine) {
+                foreach ($customAllocated ? [] : $draftCustomLines as $customLine) {
                     $calculatedTotal += $customLine['lineTotal'];
                     $destinationGross[$firstDestinationKey] = ($destinationGross[$firstDestinationKey] ?? 0.0) + (float) $customLine['lineTotal'];
                     $couponLines[] = ['product_id' => 0, 'quantity' => $customLine['quantity'], 'price' => $customLine['convertedPrice']];
@@ -6127,13 +6157,25 @@ class OrderController extends Controller
                     ])->all()
                 );
 
-                // The draft's custom products ship with the first consignment.
+                // The draft's custom products ship with the first consignment,
+                // unless the shopper assigned them to the addresses.
                 if ($existingDraft && $draftCustomLines !== []) {
-                    $this->rebuildDraftItems($existingDraft, $draftCustomLines, (int) reset($consignments)->id);
+                    $this->rebuildDraftItems($existingDraft, $customAllocated ? [] : $draftCustomLines, (int) reset($consignments)->id);
                 }
 
                 foreach ($validated['destinations'] as $destKey => $dest) {
                     foreach ($dest['products'] as $item) {
+                        if (self::isCustomProductLine($item)) {
+                            // A draft custom product assigned to this address
+                            // (the draft's own rows were replaced above).
+                            $order->items()->create(array_merge([
+                                'store_id'       => $storeId,
+                                'quantity'       => $item['quantity'],
+                                'price'          => $item['price'],
+                                'consignment_id' => $consignments[$destKey]->id,
+                            ], self::customOrderItemColumns($item)));
+                            continue;
+                        }
                         $product = Product::where('store_id', $storeId)->find($item['product_id']);
                         if ($product) {
                             $order->items()->create([
@@ -8422,6 +8464,79 @@ class OrderController extends Controller
      * catalog items are removed, its custom products stay (they are not in
      * the cart), priced in the charge currency, on $consignmentId when set.
      */
+    /**
+     * Storefront multi-address checkout of a draft: the shopper may split the
+     * draft's custom products between the addresses, as BigCommerce
+     * allocates every line item, with destination lines
+     * {customItemId: <the custom product's orderItemId>, quantity}. Each
+     * becomes a priced custom line (the draft's price, in the charge
+     * currency). Every custom product's full quantity must be assigned.
+     * Without any customItemId line nothing changes (they ship with the
+     * first address, as before).
+     *
+     * @return array{0: array, 1: bool}|\Illuminate\Http\JsonResponse [destinations, allocated]
+     */
+    private function allocateDraftCustomItems(array $destinations, array $draftCustomLines, ?Order $draft, \App\Models\Currency $currency)
+    {
+        $allocated = [];
+        foreach ($destinations as $destinationKey => $destination) {
+            foreach ($destination['products'] ?? [] as $lineKey => $line) {
+                if (is_array($line) && isset($line['customItemId'])) {
+                    $allocated[(int) $line['customItemId']] = ($allocated[(int) $line['customItemId']] ?? 0) + (int) ($line['quantity'] ?? 0);
+                }
+            }
+        }
+        if ($allocated === []) {
+            return [$destinations, false];
+        }
+        if (!$draft || $draftCustomLines === []) {
+            return response()->json(['status' => false, 'message' => 'This checkout has no custom products to assign to an address.'], 422);
+        }
+        if (!\App\Models\OrderConsignment::installed()) {
+            return response()->json(['status' => false, 'message' => 'Assigning custom products to addresses is not available on this store yet: the store database needs its latest update.'], 422);
+        }
+
+        $draftLines = collect($draftCustomLines)->keyBy('orderItemId');
+        foreach ($allocated as $itemId => $quantity) {
+            if (!$draftLines->has($itemId)) {
+                return response()->json(['status' => false, 'message' => 'A custom product sent for an address is not part of this quote.', 'customItemId' => $itemId], 422);
+            }
+        }
+        foreach ($draftLines as $itemId => $draftLine) {
+            if (($allocated[$itemId] ?? 0) !== (int) $draftLine['quantity']) {
+                return response()->json([
+                    'status'       => false,
+                    'message'      => 'Assign the full quantity of "' . $draftLine['name'] . '" (' . (int) $draftLine['quantity'] . ') to the addresses.',
+                    'customItemId' => (int) $itemId,
+                ], 422);
+            }
+        }
+
+        $pricing = app(\App\Services\CheckoutPricing::class);
+        foreach ($destinations as $destinationKey => $destination) {
+            foreach ($destination['products'] ?? [] as $lineKey => $line) {
+                if (!is_array($line) || !isset($line['customItemId'])) {
+                    continue;
+                }
+                $draftLine = $draftLines->get((int) $line['customItemId']);
+                $quantity = (int) $line['quantity'];
+                $priced = $pricing->customLine((float) $draftLine['convertedPrice'], $quantity, $currency);
+                $destinations[$destinationKey]['products'][$lineKey] = [
+                    'product_id'   => 0,
+                    'custom'       => true,
+                    'customItemId' => (int) $line['customItemId'],
+                    'name'         => $draftLine['name'],
+                    'sku'          => $draftLine['sku'],
+                    'quantity'     => $quantity,
+                    'price'        => (float) $draftLine['convertedPrice'],
+                    'lineTotal'    => (float) $priced['lineTotal'],
+                ];
+            }
+        }
+
+        return [$destinations, true];
+    }
+
     private function rebuildDraftItems(Order $draft, array $customLines = [], ?int $consignmentId = null): void
     {
         if (!\App\Models\OrderItem::customInstalled()) {
@@ -8899,8 +9014,11 @@ class OrderController extends Controller
                 'destinations.*.destination' => 'nullable|array',
                 'destinations.*.destination.country_code' => 'nullable|string|size:2',
                 'destinations.*.products'       => 'required|array|min:1',
-                'destinations.*.products.*.product_id' => 'exclude_if:destinations.*.products.*.custom,true|required|integer|exists:products,id',
+                'destinations.*.products.*.product_id' => 'exclude_if:destinations.*.products.*.custom,true|exclude_with:destinations.*.products.*.customItemId|required|integer|exists:products,id',
                 'destinations.*.products.*.quantity'   => 'required|integer|min:1',
+                // Storefront: one of the shopper's draft custom products
+                // (its orderItemId) assigned to this address.
+                'destinations.*.products.*.customItemId' => 'nullable|integer|min:1',
                 'products'         => $customOnlyDraft ? 'nullable|array' : 'required_if:isMultiAddress,false|array|min:1',
                 'products.*.product_id' => 'exclude_if:products.*.custom,true|required|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
@@ -9226,6 +9344,19 @@ class OrderController extends Controller
                 'quantity'       => $customLine['quantity'],
                 'lineTotal'      => $customLine['lineTotal'],
             ], $draftCustomLines);
+            // Multi-address: the shopper may assign the draft's custom
+            // products to the addresses (else they go with the first one).
+            if ($isMulti && !$isDashboard) {
+                $allocation = $this->allocateDraftCustomItems($validated['destinations'], $draftCustomLines, $storefrontDraft, $currency);
+                if ($allocation instanceof \Illuminate\Http\JsonResponse) {
+                    return $allocation;
+                }
+                [$validated['destinations'], $customAllocated] = $allocation;
+                if ($customAllocated) {
+                    $draftCustomLines = [];
+                    $draftCustomItems = [];
+                }
+            }
             $timer->mark('currencyCouponDiscount');
 
             $calculatedTotal = 0;

@@ -1683,8 +1683,15 @@ class StripePaymentController extends Controller
      */
     public function createExpressCheckoutIntent(Request $request)
     {
+        // The signed-in shopper's draft (merchant quote): priced exactly as
+        // place-order prices it. A draft of custom products only sends no
+        // products (they come from the draft).
+        $expressDraft = $this->expressCheckoutDraft($request);
         $validated = $request->validate([
-            'products' => 'required|array|min:1',
+            'products' => $this->expressProductsRule($expressDraft),
+            'coupon' => 'nullable|array',
+            'coupon.id' => 'required_with:coupon|integer',
+            'coupon.couponCode' => 'required_with:coupon|string',
 
             'products.*.product_id' => [
                 'required',
@@ -1737,7 +1744,7 @@ class StripePaymentController extends Controller
 
             // Same currency and pricing as place-order (expressCheckoutQuote),
             // so place-order can verify and record this intent.
-            $quote = $this->expressCheckoutQuote((int) $storeId, $validated);
+            $quote = $this->expressCheckoutQuote((int) $storeId, $validated, $expressDraft, $request);
             if ($quote instanceof \Illuminate\Http\JsonResponse) {
                 return $quote;
             }
@@ -1930,7 +1937,7 @@ class StripePaymentController extends Controller
      *
      * @return array{currency: \App\Models\Currency, currencyCode: string, shippingCost: float, totalAmount: float, stripeAmount: int}|\Illuminate\Http\JsonResponse
      */
-    private function expressCheckoutQuote(int $storeId, array $validated)
+    private function expressCheckoutQuote(int $storeId, array $validated, ?Order $draft = null, ?Request $request = null)
     {
         $requested = isset($validated['currency']) && is_string($validated['currency']) && $validated['currency'] !== ''
             ? strtoupper($validated['currency'])
@@ -1958,6 +1965,13 @@ class StripePaymentController extends Controller
             ], fn ($value) => $value !== null), 422);
         }
         $currencyCode = strtoupper((string) $currency->code);
+
+        // A shopper's draft: the draft's prices, custom products, shipping,
+        // manual discount and coupon, from the same calculation place-order
+        // verifies (order-calculate). Without a draft, unchanged below.
+        if ($draft && $request) {
+            return $this->expressDraftQuote($validated, $currency, $request);
+        }
 
         $pricing = app(\App\Services\CheckoutPricing::class);
         $productTotal = 0.0;
@@ -2020,17 +2034,97 @@ class StripePaymentController extends Controller
     }
 
     /**
+     * The signed-in shopper's current draft (merchant quote), or null.
+     */
+    private function expressCheckoutDraft(Request $request): ?Order
+    {
+        $storeId = (int) app(\App\Services\StoreIdentity::class)->storeIdForRequest($request);
+
+        return app(\App\Services\CheckoutPricing::class)->currentDraftFor($storeId, auth('sanctum')->user());
+    }
+
+    /** Products are optional only for a draft of custom products only. */
+    private function expressProductsRule(?Order $draft): string
+    {
+        return app(\App\Services\CheckoutPricing::class)->isCustomOnlyDraft($draft)
+            ? 'nullable|array'
+            : 'required|array|min:1';
+    }
+
+    /**
+     * Express checkout price of a draft: the storefront order-calculate of
+     * the same lines, shipping and coupon, so place-order (paymentIntentId)
+     * charges the same amount. Same return shape as expressCheckoutQuote.
+     *
+     * @return array{currency: \App\Models\Currency, currencyCode: string, shippingCost: float, totalAmount: float, stripeAmount: int}|\Illuminate\Http\JsonResponse
+     */
+    private function expressDraftQuote(array $validated, \App\Models\Currency $currency, Request $request)
+    {
+        $payload = [
+            'isMultiAddress'   => false,
+            'selectedCurrency' => ['id' => (int) $currency->id],
+            'products'         => array_values($validated['products'] ?? []),
+            'method_id'        => (int) $validated['methodId'],
+            'service_type'     => $validated['serviceType'] ?? null,
+            'destination'      => $validated['destination'],
+        ];
+        if (!empty($validated['coupon'])) {
+            $payload['coupon'] = $validated['coupon'];
+        }
+
+        $calculateRequest = Request::create('/api/web/orders/order-calculate', 'POST', [], [], [], [], json_encode($payload));
+        $calculateRequest->headers->replace($request->headers->all());
+        $calculateRequest->headers->set('Content-Type', 'application/json');
+        $calculateRequest->headers->set('Accept', 'application/json');
+        $calculateRequest->setUserResolver($request->getUserResolver());
+
+        try {
+            $response = app(OrderController::class)->calculate($calculateRequest);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            return response()->json(['status' => false, 'message' => 'Validation failed', 'errors' => $e->errors()], 422);
+        }
+        $body = $response instanceof \Illuminate\Http\JsonResponse ? $response->getData(true) : null;
+        if (!is_array($body) || empty($body['status']) || !isset($body['data']['amount'])) {
+            return response()->json([
+                'status'  => false,
+                'message' => is_array($body) ? ($body['message'] ?? 'Unable to price this checkout.') : 'Unable to price this checkout.',
+            ], $response instanceof \Illuminate\Http\JsonResponse && $response->getStatusCode() >= 400 ? $response->getStatusCode() : 422);
+        }
+
+        $converter = app(\App\Services\CurrencyConverter::class);
+        $stripeAmount = (int) $body['data']['amount'];
+        if ($stripeAmount <= 0) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Payment amount must be greater than zero.',
+            ], 422);
+        }
+
+        return [
+            'currency'     => $currency,
+            'currencyCode' => strtoupper((string) $currency->code),
+            'shippingCost' => (float) ($body['data']['shippingCost'] ?? 0),
+            'totalAmount'  => (float) $converter->roundTo((float) $body['data']['amountDecimal'], $converter->cardDecimals($currency)),
+            'stripeAmount' => $stripeAmount,
+        ];
+    }
+
+    /**
      * Update Express Checkout PaymentIntent after
      * customer selects a shipping rate.
      */
     public function updateExpressCheckoutIntent(Request $request)
     {
+        $expressDraft = $this->expressCheckoutDraft($request);
         $validated = $request->validate([
             // paymentIntentId (camelCase) or the original payment_intent_id.
             'paymentIntentId' => 'required_without:payment_intent_id|nullable|string|starts_with:pi_|max:255',
             'payment_intent_id' => 'required_without:paymentIntentId|nullable|string|starts_with:pi_|max:255',
 
-            'products' => 'required|array|min:1',
+            'products' => $this->expressProductsRule($expressDraft),
+            'coupon' => 'nullable|array',
+            'coupon.id' => 'required_with:coupon|integer',
+            'coupon.couponCode' => 'required_with:coupon|string',
 
             'products.*.product_id' => [
                 'required',
@@ -2078,7 +2172,7 @@ class StripePaymentController extends Controller
 
             // Charge currency, products and shipping priced exactly as at
             // create-intent and place-order. Client amounts are ignored.
-            $quote = $this->expressCheckoutQuote((int) $storeId, $validated);
+            $quote = $this->expressCheckoutQuote((int) $storeId, $validated, $expressDraft, $request);
             if ($quote instanceof \Illuminate\Http\JsonResponse) {
                 return $quote;
             }
