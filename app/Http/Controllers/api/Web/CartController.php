@@ -192,6 +192,10 @@ class CartController extends Controller
             if ($hasItems) {
                 return;
             }
+            // A draft of custom products only keeps its coupon and form.
+            if ($this->customOnlyDraftFor($storeId, $user, $quoteToken)) {
+                return;
+            }
 
             $usages = \App\Models\CouponUsage::query()
                 ->where('store_id', $storeId)
@@ -244,6 +248,10 @@ class CartController extends Controller
             if ($hasItems) {
                 return;
             }
+            // A draft of custom products only keeps its coupon and form.
+            if ($this->customOnlyDraftFor($storeId, $user, $quoteToken)) {
+                return;
+            }
 
             $forms = \App\Models\CheckoutFormData::query()->where('store_id', $storeId);
 
@@ -289,6 +297,63 @@ class CartController extends Controller
      *
      * Existing response structures are not changed.
      */
+    /**
+     * A draft's custom products (dashboard "Add a custom product"): they are
+     * order items without a cart row, so a cart sync must count them itself
+     * or the draft total loses them. Returns their subtotal and coupon lines
+     * (product_id 0, as the order calculation passes them to coupons).
+     *
+     * @return array{0: float, 1: array<int, array{product_id: int, quantity: int, price: float}>}
+     */
+    private function customOnlyDraftFor(int $storeId, $user, ?string $quoteToken): ?Order
+    {
+        if (!$user || !$quoteToken) {
+            return null;
+        }
+        try {
+            $payload = app(\App\Services\DraftQuoteService::class)->decode($quoteToken);
+        } catch (\Throwable $e) {
+            return null;
+        }
+        if ((int) ($payload['store_id'] ?? 0) !== $storeId
+            || (int) ($payload['user_id'] ?? 0) !== (int) $user->id
+            || (int) ($payload['order_id'] ?? 0) <= 0) {
+            return null;
+        }
+        $draft = Order::query()
+            ->where('id', (int) $payload['order_id'])
+            ->where('store_id', $storeId)
+            ->where('user_id', $user->id)
+            ->where('is_draft', 1)
+            ->first();
+
+        return $draft && app(\App\Services\CheckoutPricing::class)->isCustomOnlyDraft($draft)
+            ? $draft
+            : null;
+    }
+
+    private function draftCustomTotals(Order $order): array
+    {
+        if (!\App\Models\OrderItem::customInstalled()) {
+            return [0.0, []];
+        }
+
+        $subtotal = 0.0;
+        $couponItems = [];
+        $items = \App\Models\OrderItem::query()
+            ->where('order_id', $order->id)
+            ->where('is_custom', true)
+            ->get(['id', 'quantity', 'price']);
+        foreach ($items as $item) {
+            $price = (float) $item->price;
+            $quantity = (int) $item->quantity;
+            $subtotal += $price * $quantity;
+            $couponItems[] = ['product_id' => 0, 'quantity' => $quantity, 'price' => $price];
+        }
+
+        return [$subtotal, $couponItems];
+    }
+
     private function syncDraftOrderFromCart(
         int $storeId,
         $user,
@@ -350,6 +415,39 @@ class CartController extends Controller
         | If cart is empty, this draft is no longer active/reusable.
         |--------------------------------------------------------------------------
         */
+        // No cart products left but the draft has custom products (dashboard
+        // "Add a custom product"): the draft stays, as a draft of custom
+        // products only, with the store's shipping; only its catalog lines go.
+        if ($cartItems->isEmpty()) {
+            [$customSubtotal, $customCouponItems] = $this->draftCustomTotals($order);
+            if ($customCouponItems !== []) {
+                OrderCartItemProduct::query()
+                    ->where('order_id', $order->id)
+                    ->delete();
+                $order->items()
+                    ->where(fn ($q) => $q->whereNull('is_custom')->orWhere('is_custom', false))
+                    ->delete();
+
+                $shippingCost = (float) ($order->shipping_cost ?? 0);
+                $manualDiscount = (float) ($order->manual_discount ?? 0);
+                $discount = app(\App\Services\DraftCouponDiscount::class)->calculate(
+                    $storeId,
+                    $order->coupon_code,
+                    $customCouponItems,
+                    $shippingCost,
+                    $manualDiscount,
+                    $user
+                ) ?? (float) ($order->discountAmount ?? 0);
+
+                $order->update([
+                    'discountAmount' => $discount,
+                    'total_amount'   => max(0, $customSubtotal + $shippingCost - $discount - $manualDiscount),
+                ]);
+
+                return;
+            }
+        }
+
         if ($cartItems->isEmpty()) {
 
             /*
@@ -398,6 +496,10 @@ class CartController extends Controller
         */
         $order->items()
             ->whereNotIn('product_id', $cartProductIds)
+            // A custom product has no cart row: it stays on the draft.
+            ->when(\App\Models\OrderItem::customInstalled(), fn ($q) => $q->where(
+                fn ($custom) => $custom->whereNull('is_custom')->orWhere('is_custom', false)
+            ))
             ->delete();
 
         /*
@@ -496,6 +598,11 @@ class CartController extends Controller
         |--------------------------------------------------------------------------
         */
         $shippingCost = 0;
+
+        // The draft's custom products count in its subtotal and coupon.
+        [$customSubtotal, $customCouponItems] = $this->draftCustomTotals($order);
+        $cartSubtotal += $customSubtotal;
+        $couponItems = array_merge($couponItems, $customCouponItems);
 
         /*
         |--------------------------------------------------------------------------
@@ -646,6 +753,11 @@ class CartController extends Controller
                 'price'      => $price,
             ];
         }
+
+        // The draft's custom products count in its subtotal and coupon.
+        [$customSubtotal, $customCouponItems] = $this->draftCustomTotals($order);
+        $cartSubtotal += $customSubtotal;
+        $couponItems = array_merge($couponItems, $customCouponItems);
 
         /*
         |--------------------------------------------------------------------------
@@ -2868,6 +2980,26 @@ class CartController extends Controller
             */
 
             if (empty($cartIds)) {
+                // A draft of custom products only: no cart lines, and its
+                // shipping is the one the store set on the draft (kept,
+                // never re-quoted; a custom product has no weight).
+                $customOnlyDraft = $this->customOnlyDraftFor((int) $storeId, $user, $quoteToken);
+                $draftRate = $customOnlyDraft
+                    ? CartShippingRate::query()
+                        ->where('store_id', $storeId)
+                        ->where('user_id', $user->id)
+                        ->where('quote_token', $quoteToken)
+                        ->latest('id')
+                        ->first()
+                    : null;
+                if ($draftRate) {
+                    return response()->json([
+                        'status'  => true,
+                        'message' => 'Shipping rate saved successfully.',
+                        'data'    => $this->shippingRateData($draftRate),
+                    ], 201);
+                }
+
                 return response()->json([
                     'status'  => false,
                     'message' => 'Cart not found.',

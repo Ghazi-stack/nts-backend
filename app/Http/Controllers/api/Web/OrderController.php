@@ -4921,6 +4921,9 @@ class OrderController extends Controller
             // required paymentMethodId.
             $offlineMethodCode = $this->offlineCheckoutMethodCode($request->input('paymentMethodCode'));
             $isOfflinePayment = $offlineMethodCode !== null;
+            // The shopper's draft of custom products only: no cart products
+            // are sent (the draft's custom products are charged).
+            $customOnlyDraft = $this->storefrontCustomOnlyDraft();
 
             $validated = $request->validate([
                 // Not used by the Checkout Session flow (Stripe collects it).
@@ -5010,10 +5013,13 @@ class OrderController extends Controller
                 'destinations.*.products'       => 'required|array|min:1',
                 'destinations.*.products.*.product_id' => 'required|integer|exists:products,id',
                 'destinations.*.products.*.quantity'   => 'required|integer|min:1',
-                'products'          => 'required_if:isMultiAddress,false|array|min:1',
+                'products'          => $customOnlyDraft ? 'nullable|array' : 'required_if:isMultiAddress,false|array|min:1',
                 'products.*.product_id' => 'required|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
             ]);
+            if ($customOnlyDraft && !$validated['isMultiAddress']) {
+                $validated['products'] = $validated['products'] ?? [];
+            }
 
             $orderEmail = \App\Services\GuestCheckoutCustomerResolver::normalizeEmail($validated['email']);
             $validated['email'] = $orderEmail;
@@ -5371,7 +5377,8 @@ class OrderController extends Controller
                             ->where('isdraftcart', 1)
                             ->exists();
 
-                        if (!$hasActiveDraftItems) {
+                        // A draft of custom products only has no cart lines.
+                        if (!$hasActiveDraftItems && !$pricing->isCustomOnlyDraft($existingDraft)) {
                             $this->cartContext->setNormalCart($storeId, $currentUser, null);
                             return response()->json(['status' => false, 'message' => 'Draft cart is empty.'], 404);
                         }
@@ -8537,6 +8544,23 @@ class OrderController extends Controller
      * The authenticated shopper's current draft order (merchant-created
      * quote), or null. Never read from the request.
      */
+    /**
+     * Whether the signed-in shopper's current draft is one of custom
+     * products only (no cart products): its checkout sends no products.
+     * False for a guest, a normal cart or any other draft.
+     */
+    private function storefrontCustomOnlyDraft(): bool
+    {
+        $storeId = (int) current_store_id();
+        $user = auth('sanctum')->user();
+        if (!$storeId || !$user) {
+            return false;
+        }
+
+        return app(\App\Services\CheckoutPricing::class)
+            ->isCustomOnlyDraft($this->trustedDraft($storeId, $user));
+    }
+
     private function trustedDraft(int $storeId, $user): ?Order
     {
         if (!$user) {
@@ -8825,6 +8849,9 @@ class OrderController extends Controller
     {
         $timer = new \App\Support\StageTimer();
         try {
+            // The shopper's draft of custom products only: it has no cart
+            // products, so none are required (they come from the draft).
+            $customOnlyDraft = !$isDashboard && $this->storefrontCustomOnlyDraft();
             $validated = $request->validate([
                 'shippingCost'     => 'nullable|numeric',
                 'discountAmount'   => 'nullable|numeric',
@@ -8874,7 +8901,7 @@ class OrderController extends Controller
                 'destinations.*.products'       => 'required|array|min:1',
                 'destinations.*.products.*.product_id' => 'exclude_if:destinations.*.products.*.custom,true|required|integer|exists:products,id',
                 'destinations.*.products.*.quantity'   => 'required|integer|min:1',
-                'products'         => 'required_if:isMultiAddress,false|array|min:1',
+                'products'         => $customOnlyDraft ? 'nullable|array' : 'required_if:isMultiAddress,false|array|min:1',
                 'products.*.product_id' => 'exclude_if:products.*.custom,true|required|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
                 // Dashboard custom products (staff only; refused below otherwise).
@@ -8904,6 +8931,10 @@ class OrderController extends Controller
             $storeId = current_store_id();
             if (!$storeId) {
                 return response()->json(['status' => false, 'message' => 'Store not selected'], 400);
+            }
+
+            if ($customOnlyDraft && !$validated['isMultiAddress']) {
+                $validated['products'] = $validated['products'] ?? [];
             }
 
             // Dashboard endpoint: authenticated and authorized on every call.
@@ -12971,7 +13002,9 @@ class OrderController extends Controller
                 ->where('isdraftcart', 1)
                 ->exists();
 
-            if (!$draftCartExists) {
+            // A draft of custom products only (dashboard "Add a custom
+            // product") has no cart lines: its products are on the draft.
+            if (!$draftCartExists && !app(\App\Services\CheckoutPricing::class)->isCustomOnlyDraft($order)) {
                 return response()->json([
                     'status'  => false,
                     'message' => 'Draft cart is no longer available',
@@ -13067,6 +13100,28 @@ class OrderController extends Controller
 
             $data['isDraft']    = true;
             $data['isDraftUrl'] = $order->isdrafturl;
+
+            // New: the draft's custom products (same shape as cart/list's
+            // draftCustomItems), only when it has some. isCustomOnly: a
+            // draft of custom products only (its cart has no products).
+            $draftCustomItems = $order->items
+                ->filter(fn ($item) => $item->isCustomLine())
+                ->values()
+                ->map(fn ($item) => [
+                    'orderItemId'  => (int) $item->id,
+                    'isCustom'     => true,
+                    'name'         => (string) $item->product_name,
+                    'sku'          => $item->product_sku,
+                    'quantity'     => (int) $item->quantity,
+                    'price'        => (float) $item->price,
+                    'lineTotal'    => round((float) $item->price * (int) $item->quantity, 6),
+                    'currencyCode' => $order->currency_code,
+                ])
+                ->all();
+            if ($draftCustomItems !== []) {
+                $data['draftCustomItems'] = $draftCustomItems;
+                $data['isCustomOnly'] = !$draftCartExists;
+            }
 
             /*
             |--------------------------------------------------------------------------

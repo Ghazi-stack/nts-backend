@@ -94,7 +94,13 @@ class CheckoutPricing
      */
     public function draftShipping(?Order $draft, array $products, mixed $methodId, Currency $currency): ?array
     {
-        if (!$draft || empty($products)) {
+        if (!$draft) {
+            return null;
+        }
+        // A draft of custom products only has no cart lines: its quote is
+        // unchanged while the shopper sends no products either.
+        $customOnly = empty($products) && $this->isCustomOnlyDraft($draft);
+        if (empty($products) && !$customOnly) {
             return null;
         }
 
@@ -139,7 +145,7 @@ class CheckoutPricing
             ->all();
         ksort($requested);
         ksort($draftLines);
-        if ($draftLines === [] || $draftLines !== $requested) {
+        if (($draftLines === [] && !$customOnly) || $draftLines !== $requested) {
             return null;
         }
 
@@ -161,6 +167,42 @@ class CheckoutPricing
                 'currency'     => strtoupper((string) $currency->code),
             ]),
         ];
+    }
+
+    /**
+     * A merchant draft of custom products only (dashboard "Add a custom
+     * product", no catalog product): it has custom order items and no cart
+     * lines under its quote token. Such a draft is checked out with no cart
+     * products, as BigCommerce allows. False for any other draft or order.
+     */
+    public function isCustomOnlyDraft(?Order $draft): bool
+    {
+        if (!$draft || !(bool) $draft->is_draft || !\App\Models\OrderItem::customInstalled()) {
+            return false;
+        }
+
+        $hasCustom = \App\Models\OrderItem::query()
+            ->where('order_id', $draft->id)
+            ->where('is_custom', true)
+            ->exists();
+        if (!$hasCustom) {
+            return false;
+        }
+
+        $draftUrl = (string) ($draft->isdrafturl ?? '');
+        $quoteToken = str_contains($draftUrl, 'quoteToken=')
+            ? substr($draftUrl, strpos($draftUrl, 'quoteToken=') + 11)
+            : null;
+        if (!$quoteToken) {
+            return true;
+        }
+
+        return !\App\Models\Cart::query()
+            ->where('store_id', $draft->store_id)
+            ->where('user_id', $draft->user_id)
+            ->where('quote_token', $quoteToken)
+            ->where('isdraftcart', 1)
+            ->exists();
     }
 
     public function draftItemPrices(?Order $draft): array

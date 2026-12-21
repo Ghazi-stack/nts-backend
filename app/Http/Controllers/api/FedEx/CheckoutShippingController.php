@@ -1058,6 +1058,18 @@ class CheckoutShippingController extends Controller
                 | Empty cart
                 |--------------------------------------------------------------------------
                 */
+                // A draft of custom products only (dashboard "Add a custom
+                // product"): no cart lines, and its shipping is the one the
+                // store set on the draft, returned as the only rate (kept by
+                // order-calculate and place-order, as BigCommerce keeps a
+                // draft order's shipping).
+                if ($cartItems->isEmpty() && $user) {
+                    $draftRateResponse = $this->customOnlyDraftRateResponse((int) $storeId, $user, (string) $rateCurrency, $displayCurrency, $chargeCurrency);
+                    if ($draftRateResponse !== null) {
+                        return $draftRateResponse;
+                    }
+                }
+
                 if ($cartItems->isEmpty()) {
 
                     Log::warning(
@@ -1691,6 +1703,70 @@ class CheckoutShippingController extends Controller
      * Returns [currency to quote rates in, display Currency|null, charge Currency|null].
      * Display/charge are only set when the requested currency is display-only.
      */
+    /**
+     * The get-shipping-rates response for the signed-in shopper's draft of
+     * custom products only: the draft's own shipping as the only rate, in
+     * the same response shape. Null for any other cart, or when the draft
+     * has no shipping set (then the usual "Cart is empty." answer stays).
+     */
+    private function customOnlyDraftRateResponse(int $storeId, object $user, string $rateCurrency, $displayCurrency, $chargeCurrency): ?\Illuminate\Http\JsonResponse
+    {
+        $quoteToken = app(ShippingPackageBuilder::class)->currentQuoteToken($storeId, $user, null);
+        if (!$quoteToken) {
+            return null;
+        }
+        try {
+            $payload = app(\App\Services\DraftQuoteService::class)->decode($quoteToken);
+        } catch (\Throwable $e) {
+            return null;
+        }
+        if ((int) ($payload['store_id'] ?? 0) !== $storeId || (int) ($payload['user_id'] ?? 0) !== (int) $user->id) {
+            return null;
+        }
+        $draft = \App\Models\Order::query()
+            ->where('id', (int) ($payload['order_id'] ?? 0))
+            ->where('store_id', $storeId)
+            ->where('user_id', $user->id)
+            ->where('is_draft', 1)
+            ->first();
+        $pricing = app(\App\Services\CheckoutPricing::class);
+        if (!$pricing->isCustomOnlyDraft($draft)) {
+            return null;
+        }
+        $currency = \App\Models\Currency::query()
+            ->where('store_id', $storeId)
+            ->where('code', $rateCurrency)
+            ->first();
+        $draftShipping = $currency ? $pricing->draftShipping($draft, [], null, $currency) : null;
+        if (!$draftShipping) {
+            return null;
+        }
+
+        $rates = ['success' => true, 'rates' => [$draftShipping['snapshot']]];
+        if ($displayCurrency && $chargeCurrency) {
+            $rates = $this->convertRatesForDisplay($rates, $displayCurrency, $chargeCurrency);
+        }
+        $itemCount = (int) \App\Models\OrderItem::query()
+            ->where('order_id', $draft->id)
+            ->where('is_custom', true)
+            ->sum('quantity');
+
+        return response()->json([
+            'status'  => true,
+            'message' => 'Shipping rates retrieved successfully.',
+            'data'    => [
+                'rates'   => $this->legacyRatesResponse($rates),
+                'package' => self::packageResponse([
+                    'total_weight' => 0,
+                    'weight_unit'  => ShippingPackageBuilder::storeWeightUnit($storeId),
+                    'item_count'   => $itemCount,
+                ]),
+                // New: the store set this quote's shipping (custom products only).
+                'isDraftShipping' => true,
+            ],
+        ], 200);
+    }
+
     private function resolveShippingCurrencies($storeId, string $currency): array
     {
         return app(\App\Services\Shipping\ShippingDisplayCurrency::class)->resolve($storeId, $currency);
