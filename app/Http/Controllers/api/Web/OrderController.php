@@ -85,7 +85,7 @@ class OrderController extends Controller
             $query = Order::query()
                 ->with([
                     'items' => function ($q) {
-                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price')
+                        $q->select(\App\Models\OrderItem::summaryColumns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([
@@ -481,7 +481,7 @@ class OrderController extends Controller
             $orders = Order::query()
                 ->with([
                     'items' => function ($q) {
-                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price')
+                        $q->select(\App\Models\OrderItem::summaryColumns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([
@@ -988,7 +988,7 @@ class OrderController extends Controller
             $orderQuery = Order::query()
                 ->with([
                     'items' => function ($q) {
-                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price')
+                        $q->select(\App\Models\OrderItem::summaryColumns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([
@@ -13611,7 +13611,7 @@ class OrderController extends Controller
             $orders = Order::query()
                 ->with([
                     'items' => function ($q) {
-                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price')
+                        $q->select(\App\Models\OrderItem::summaryColumns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([

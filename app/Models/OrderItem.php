@@ -53,6 +53,25 @@ class OrderItem extends Model
             && $schema->hasColumn('order_items', 'product_sku');
     }
 
+    /**
+     * The item columns that order lists and detail load: the base columns,
+     * plus consignment_id (multi-address) and the custom product columns
+     * when this tenant has them. Without them a consignment's items and a
+     * custom line's name would come back empty.
+     */
+    public static function summaryColumns(): array
+    {
+        $columns = ['id', 'order_id', 'product_id', 'quantity', 'price'];
+        if (OrderConsignment::installed()) {
+            $columns[] = 'consignment_id';
+        }
+        if (self::customInstalled()) {
+            array_push($columns, 'product_name', 'product_sku', 'is_custom');
+        }
+
+        return $columns;
+    }
+
     /** A custom product line ("Add a custom product"): no catalog product. */
     public function isCustomLine(): bool
     {

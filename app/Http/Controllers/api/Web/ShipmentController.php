@@ -35,7 +35,7 @@ class ShipmentController extends Controller
             'order' => function ($q) {
                 $q->with([
                     'items' => function ($item) {
-                        $item->select('id', 'order_id', 'product_id', 'quantity', 'price')
+                        $item->select(\App\Models\OrderItem::summaryColumns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([
@@ -404,8 +404,9 @@ class ShipmentController extends Controller
             ]
         );
 
+        // The listener (SendShipmentReadyEmail) runs synchronously, so its
+        // email status is already in the cache here: no wait needed.
         event(new ShipmentCreated($shipment));
-        sleep(1);
 
         $emailStatus = Cache::pull('shipment_email_status_' . $shipment->store_id . '_' . $shipment->id);
 
@@ -447,7 +448,9 @@ class ShipmentController extends Controller
             // former 'tracking_carrier' key was dropped by $fillable.
             'tracking_carrie'      => $validated['trackingCarrier'] ?? $shipment->tracking_carrie,
             'shipped_by'           => $validated['shippedBy'] ?? $shipment->shipped_by,
-            'packing_slip_notes'   => $validated['packingSlipNotes'] ?? $shipment->packing_slip_notes, // consistent name
+            // The column is shipments.packing_slip_note (as in store()); the
+            // former 'packing_slip_notes' key was dropped by $fillable.
+            'packing_slip_note'    => $validated['packingSlipNotes'] ?? $shipment->packing_slip_note,
             'tracking_number'      => $validated['trackingId'],
         ]);
 
@@ -456,7 +459,7 @@ class ShipmentController extends Controller
             'tracking_number'    => $shipment->tracking_number,
             'tracking_carrier'   => $shipment->tracking_carrie,
             'shipped_by'         => $shipment->shipped_by,
-            'packing_slip_notes' => $shipment->packing_slip_notes,
+            'packing_slip_notes' => $shipment->packing_slip_note,
             'shipping_method'    => $shipment->shipping_method,
             'shipped_to'         => $shipment->shipped_to,
         ], 'shipping');

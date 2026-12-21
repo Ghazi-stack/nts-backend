@@ -37,7 +37,7 @@ class RealtimeController extends Controller
 
         $captured = Order::query()
             ->with([
-                'items:id,order_id,product_id,quantity,price',
+                'items:' . implode(',', \App\Models\OrderItem::summaryColumns()),
                 'items.product:id,name,sku',
                 'items.product.images',
                 'payment:id,order_id,payment_status,updated_at',
@@ -288,7 +288,7 @@ class RealtimeController extends Controller
 
         $orders = $customer->orders()
             ->with([
-                'items:id,order_id,product_id,quantity,price',
+                'items:' . implode(',', \App\Models\OrderItem::summaryColumns()),
                 'items.product:id,name,sku,price',
             ])
             ->where('store_id', $storeId)
@@ -406,7 +406,7 @@ class RealtimeController extends Controller
 
         $order = Order::query()
             ->with([
-                'items:id,order_id,product_id,quantity,price',
+                'items:' . implode(',', \App\Models\OrderItem::summaryColumns()),
                 'items.product:id,name,sku,price',
                 'items.product.images',
                 'customer:id,first_name,last_name,name,email',
@@ -863,7 +863,7 @@ class RealtimeController extends Controller
     {
         return Order::query()
             ->with([
-                'items:id,order_id,product_id,quantity,price',
+                'items:' . implode(',', \App\Models\OrderItem::summaryColumns()),
                 'items.product:id,price',
             ])
             ->where('store_id', $storeId)
