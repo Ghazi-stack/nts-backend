@@ -251,10 +251,11 @@ class ShipmentController extends Controller
         $storeId = current_store_id();
 
         // order_id is the order number (placed orders). A multi-address
-        // order has a shipment per address (consignment): pick one with the
-        // optional shipmentId (the shipment's id) or consignmentId; without
-        // them, the order's first shipment, as before. shipmentId alone also
-        // works (the shipment of this store).
+        // order has a shipment per address (consignment):
+        //  - with shipmentId (or consignmentId): that one shipment;
+        //  - without them: every shipment of the order, as a list
+        //    (BigCommerce "View shipments"; addresses not shipped yet have
+        //    none). A single-address order is unchanged (one shipment).
         $request->validate([
             'order_id'      => 'required_without_all:shipmentId,shipment_id',
             'shipmentId'    => 'nullable|integer|min:1',
@@ -269,6 +270,31 @@ class ShipmentController extends Controller
                 ->whereOrderNumber($request->input('order_id'))
                 ->first()
             : null;
+
+        // Multi-address order without a shipment picked: all its shipments.
+        if ($order && (bool) $order->is_multi_address && !$shipmentId && !$consignmentId) {
+            $shipments = Shipment::with(['order.items.product.seo'])
+                ->where('store_id', $storeId)
+                ->where('order_id', $order->id)
+                ->orderBy('id')
+                ->get();
+
+            if ($shipments->isEmpty()) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Shipment not found against this order id.',
+                ], 404);
+            }
+
+            return response()->json([
+                'status'         => true,
+                'message'        => 'Shipment details fetched.',
+                // New: data is a list here (one entry per shipped address).
+                'isMultiAddress' => true,
+                'shipmentCount'  => $shipments->count(),
+                'data'           => ShipmentResource::collection($shipments)->resolve($request),
+            ]);
+        }
 
         $shipment = ($order || ($shipmentId && !$request->filled('order_id')))
             ? Shipment::with([
