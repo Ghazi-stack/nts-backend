@@ -1191,7 +1191,10 @@ class CustomerController extends Controller
 
                     // calculatedAmount add karo
                     $calc = $calculations->get(\App\Services\OrderCalculationRecorder::orderNumberKey($order->order_number));
-                    $resource['amountDecimal'] = $calc ? (float) $calc->amount_decimal : null;
+                    // Without a checkout calculation (dashboard orders): the order total.
+                    $resource['amountDecimal'] = $calc
+                        ? (float) $calc->amount_decimal
+                        : \App\Support\OrderMoney::number($order->total_amount, \App\Support\OrderMoney::decimalsFor($order));
 
                     // camelCase orderNumber / totalAmount replace the resource's
                     // snake_case order_number / total_amount (no duplicates);

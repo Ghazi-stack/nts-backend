@@ -850,9 +850,10 @@ class OrderController extends Controller
                     'manualDiscount' => \App\Support\OrderMoney::like($order->manual_discount, $moneyDecimals),
                     'couponCode' => $order->coupon_code,
                     'totalAmount' => \App\Support\OrderMoney::like($order->total_amount, $moneyDecimals),
+                    // Without a checkout calculation (dashboard orders): the order total.
                     'amountDecimal' => $calculation
                         ? (float) $calculation->amount_decimal
-                        : null,
+                        : \App\Support\OrderMoney::number($order->total_amount, $moneyDecimals),
                     'currencyCode' => $order->currency_code,
                     'currencySymbol' => $order->currency_symbol,
                     'exchangeRate' => $order->exchange_rate,
@@ -1177,7 +1178,8 @@ class OrderController extends Controller
                 "staffNotes" => null,
                 "isDraft" => $order->is_draft,
                 "totalAmount" => \App\Support\OrderMoney::like($order->total_amount, $moneyDecimals),
-                "amountDecimal" => $calculation ? (float) $calculation->amount_decimal : null,  // ← yeh add kiya
+                // Without a checkout calculation (dashboard orders): the order total.
+                "amountDecimal" => $calculation ? (float) $calculation->amount_decimal : \App\Support\OrderMoney::number($order->total_amount, $moneyDecimals),
                 'currencyCode' => $order->currency_code,
                 'currencySymbol' => $order->currency_symbol,
                 'exchangeRate' => $order->exchange_rate,
