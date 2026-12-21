@@ -250,26 +250,44 @@ class ShipmentController extends Controller
     {
         $storeId = current_store_id();
 
-        // order_id is the order number (placed orders).
+        // order_id is the order number (placed orders). A multi-address
+        // order has a shipment per address (consignment): pick one with the
+        // optional shipmentId (the shipment's id) or consignmentId; without
+        // them, the order's first shipment, as before. shipmentId alone also
+        // works (the shipment of this store).
         $request->validate([
-            'order_id' => 'required',
+            'order_id'      => 'required_without_all:shipmentId,shipment_id',
+            'shipmentId'    => 'nullable|integer|min:1',
+            'shipment_id'   => 'nullable|integer|min:1',
+            'consignmentId' => 'nullable|integer|min:1',
         ]);
+        $shipmentId = $request->input('shipmentId', $request->input('shipment_id'));
+        $consignmentId = $request->input('consignmentId');
 
-        $order = Order::where('store_id', $storeId)
-            ->whereOrderNumber($request->input('order_id'))
-            ->first();
+        $order = $request->filled('order_id')
+            ? Order::where('store_id', $storeId)
+                ->whereOrderNumber($request->input('order_id'))
+                ->first()
+            : null;
 
-        $shipment = $order ? Shipment::with([
-            'order.items.product.seo'
-        ])
-            ->where('store_id', $storeId)
-            ->where('order_id', $order->id)
-            ->first() : null;
+        $shipment = ($order || ($shipmentId && !$request->filled('order_id')))
+            ? Shipment::with([
+                'order.items.product.seo'
+            ])
+                ->where('store_id', $storeId)
+                ->when($order, fn ($query) => $query->where('order_id', $order->id))
+                ->when($shipmentId, fn ($query) => $query->whereKey((int) $shipmentId))
+                ->when($consignmentId && \App\Models\OrderConsignment::installed(), fn ($query) => $query->where('consignment_id', (int) $consignmentId))
+                ->orderBy('id')
+                ->first()
+            : null;
 
         if (!$shipment) {
             return response()->json([
                 'status' => false,
-                'message' => 'Shipment not found against this order id.',
+                'message' => ($shipmentId || $consignmentId)
+                    ? 'Shipment not found for this shipment / address.'
+                    : 'Shipment not found against this order id.',
             ], 404);
         }
 
