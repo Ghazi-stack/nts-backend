@@ -8078,6 +8078,78 @@ class OrderController extends Controller
     }
 
     /**
+     * Checkout form data of a multi-address draft (dashboard), merged into
+     * the draft's saved shipping_form_data so the draft link fills the
+     * storefront's multi-address checkout: isMultiAddress and one
+     * shippingDestinations entry per consignment (address in the checkout
+     * form's keys, products, shipping). [] for every other order, so a
+     * single-address draft's form is unchanged.
+     */
+    private function draftMultiAddressFormData(Order $order): array
+    {
+        try {
+            if (!\App\Models\OrderConsignment::installed() || !$order->fresh()?->is_multi_address) {
+                return [];
+            }
+            $consignments = \App\Models\OrderConsignment::where('order_id', $order->id)->orderBy('sequence')->orderBy('id')->get();
+            if ($consignments->isEmpty()) {
+                return [];
+            }
+            $items = OrderItem::where('order_id', $order->id)->get();
+            $decimals = \App\Support\OrderMoney::decimalsFor($order);
+
+            $destinations = $consignments->map(function (\App\Models\OrderConsignment $consignment) use ($items, $decimals) {
+                return [
+                    'consignmentId'  => $consignment->id,
+                    'sequence'       => $consignment->sequence,
+                    // Same keys as the single-address shippingFormData.
+                    'address'        => [
+                        'firstName' => $consignment->first_name,
+                        'lastName'  => $consignment->last_name,
+                        'company'   => $consignment->company_name,
+                        'email'     => $consignment->email,
+                        'phone'     => $consignment->phone,
+                        'address1'  => $consignment->address_line_1,
+                        'address2'  => $consignment->address_line_2,
+                        'city'      => $consignment->city,
+                        'state'     => $consignment->state,
+                        'zip'       => $consignment->zip,
+                        'country'   => $consignment->country,
+                    ],
+                    'methodId'       => $consignment->shipping_method_id,
+                    'serviceType'    => $consignment->service_type,
+                    'shippingMethod' => $consignment->shipping_method,
+                    'shippingCost'   => round((float) $consignment->shipping_cost, $decimals),
+                    'products'       => $items->where('consignment_id', $consignment->id)->values()->map(
+                        fn (OrderItem $item) => $item->isCustomLine()
+                            ? [
+                                'isCustom'     => true,
+                                'customItemId' => $item->id,
+                                'name'         => $item->displayName() ?: null,
+                                'sku'          => $item->displaySku(),
+                                'quantity'     => (int) $item->quantity,
+                                'price'        => round((float) $item->price, $decimals),
+                            ]
+                            : [
+                                'isCustom'  => false,
+                                'productId' => (int) $item->product_id,
+                                'quantity'  => (int) $item->quantity,
+                                'price'     => round((float) $item->price, $decimals),
+                            ]
+                    )->all(),
+                ];
+            })->all();
+
+            return ['isMultiAddress' => true, 'shippingDestinations' => $destinations];
+        } catch (\Throwable $e) {
+            // The draft is saved either way; only the auto-fill is skipped.
+            report($e);
+
+            return [];
+        }
+    }
+
+    /**
      * A draft placed at checkout is rebuilt from the checkout: its old
      * consignments (a multi-address draft from the dashboard) are removed,
      * so the placed order holds only the checkout's addresses. Nothing
@@ -12653,7 +12725,8 @@ class OrderController extends Controller
                     'session_id' => null,
                     'quote_token' => $quoteToken,
                     'billing_form_data' => $billingFormData,
-                    'shipping_form_data' => $shippingFormData,
+                    // Multi-address draft: its addresses for the link's auto-fill.
+                    'shipping_form_data' => $shippingFormData + $this->draftMultiAddressFormData($order),
                 ]);
                 $cartIds = [];
                 if ($cartUser) {
@@ -14708,7 +14781,10 @@ class OrderController extends Controller
                         'session_id'         => $sessionId,
                         'quote_token'        => $quoteToken ?? null,
                         'billing_form_data'  => $formAddress,
-                        'shipping_form_data' => $billingInput,
+                        // Multi-address draft: its addresses for the link's auto-fill.
+                        'shipping_form_data' => is_array($billingInput)
+                            ? $billingInput + $this->draftMultiAddressFormData($order)
+                            : $billingInput,
                     ]);
 
                     $cartIds = [];
@@ -16766,7 +16842,8 @@ class OrderController extends Controller
                                 'shippingMethod' => $shippingMethod['method'] ?? $shippingMethod['data'] ?? $shippingMethod['provider'] ?? '',
                                 'billingSame'    => $validated['billingSame'] ?? true,
                                 'orderComment'   => $validated['orderComment'] ?? $validated['comments'] ?? '',
-                            ],
+                            // Multi-address draft: its addresses for the link's auto-fill.
+                            ] + $this->draftMultiAddressFormData($order),
                             'billing_form_data' => [
                                 'billingFirstName' => $formAddress['firstName'] ?? $validated['firstName'] ?? '',
                                 'billingLastName'  => $formAddress['lastName'] ?? $validated['lastName'] ?? '',
