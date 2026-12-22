@@ -1249,6 +1249,8 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     // ðŸ”€ Cart Transfer (auth required)
     Route::prefix('cart')->middleware(['auth:sanctum'])->controller(CartController::class)->group(function () {
         Route::post('/transfer', 'transferGuestCartToUser');
+        // Quantity of a custom product on the shopper's open draft.
+        Route::put('/update-custom-item/{orderItemId}', 'updateCustomItem')->middleware('store.purchasing');
     });
 
     Route::prefix('cart')->middleware('auth:sanctum')->controller(OrderController::class)->group(function () {

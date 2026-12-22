@@ -1069,7 +1069,7 @@ class CheckoutShippingController extends Controller
                 // order-calculate and place-order, as BigCommerce keeps a
                 // draft order's shipping).
                 if ($cartItems->isEmpty() && $user) {
-                    $draftRateResponse = $this->customOnlyDraftRateResponse((int) $storeId, $user, (string) $rateCurrency, $displayCurrency, $chargeCurrency);
+                    $draftRateResponse = $this->customOnlyDraftRateResponse((int) $storeId, $user, (string) $rateCurrency, $displayCurrency, $chargeCurrency, $destination);
                     if ($draftRateResponse !== null) {
                         return $draftRateResponse;
                     }
@@ -1723,7 +1723,7 @@ class CheckoutShippingController extends Controller
      * the same response shape. Null for any other cart, or when the draft
      * has no shipping set (then the usual "Cart is empty." answer stays).
      */
-    private function customOnlyDraftRateResponse(int $storeId, object $user, string $rateCurrency, $displayCurrency, $chargeCurrency): ?\Illuminate\Http\JsonResponse
+    private function customOnlyDraftRateResponse(int $storeId, object $user, string $rateCurrency, $displayCurrency, $chargeCurrency, array $destination = []): ?\Illuminate\Http\JsonResponse
     {
         $quoteToken = app(ShippingPackageBuilder::class)->currentQuoteToken($storeId, $user, null);
         if (!$quoteToken) {
@@ -1752,31 +1752,84 @@ class CheckoutShippingController extends Controller
             ->where('code', $rateCurrency)
             ->first();
         $draftShipping = $currency ? $pricing->draftShipping($draft, [], null, $currency) : null;
-        if (!$draftShipping) {
-            return null;
-        }
 
-        $rates = ['success' => true, 'rates' => [$draftShipping['snapshot']]];
-        if ($displayCurrency && $chargeCurrency) {
-            $rates = $this->convertRatesForDisplay($rates, $displayCurrency, $chargeCurrency);
-        }
         $itemCount = (int) \App\Models\OrderItem::query()
             ->where('order_id', $draft->id)
             ->where('is_custom', true)
             ->sum('quantity');
+        $packageInfo = [
+            'total_weight' => 0,
+            'weight_unit'  => ShippingPackageBuilder::storeWeightUnit($storeId),
+            'item_count'   => $itemCount,
+        ];
+
+        // Every method the store offers for these custom products (no
+        // weight), as BigCommerce lists them for such a draft; the store's
+        // own shipping on the draft is pre-selected, not the only choice.
+        $rates = null;
+        if ($currency && $destination !== []) {
+            try {
+                $draftRate = (float) ($draft->exchange_rate ?? 0) > 0 ? (float) $draft->exchange_rate : 1.0;
+                $lines = \App\Models\OrderItem::query()
+                    ->where('order_id', $draft->id)
+                    ->where('is_custom', true)
+                    ->get()
+                    ->map(fn ($item) => [
+                        'custom'     => true,
+                        'name'       => (string) $item->product_name,
+                        'quantity'   => (int) $item->quantity,
+                        // Draft currency to the store default currency.
+                        'unit_price' => max(0.0, (float) $item->price) / $draftRate,
+                    ])
+                    ->all();
+                $package = app(ShippingPackageBuilder::class)->build($storeId, $lines, (float) $pricing->draftManualDiscount($draft, $currency)['base']);
+                $quoted = $this->shippingRateService->getCheckoutShippingRates($destination, $package, $storeId, null, $rateCurrency);
+                if (is_array($quoted) && ($quoted['success'] ?? true) !== false && !empty($quoted['rates'])) {
+                    $rates = $quoted;
+                    $packageInfo = $package;
+                }
+            } catch (\Throwable $e) {
+                Log::warning('Custom-only draft shipping quote failed.', ['store_id' => $storeId, 'order_id' => $draft->id, 'error' => $e->getMessage()]);
+                $rates = null;
+            }
+        }
+
+        if ($rates === null) {
+            if (!$draftShipping) {
+                return null;
+            }
+            // No quote: the store's shipping on the draft only (as before).
+            $rates = ['success' => true, 'rates' => [$draftShipping['snapshot']]];
+        } elseif ($draftShipping) {
+            // The store's method keeps the store's charge on the draft.
+            $found = false;
+            foreach ($rates['rates'] as $index => $rate) {
+                if ((int) ($rate['method_id'] ?? 0) === (int) $draftShipping['methodId']) {
+                    $rates['rates'][$index] = array_merge($rate, $draftShipping['snapshot']);
+                    $found = true;
+                    break;
+                }
+            }
+            if (!$found) {
+                array_unshift($rates['rates'], $draftShipping['snapshot']);
+            }
+        }
+
+        if ($displayCurrency && $chargeCurrency) {
+            $rates = $this->convertRatesForDisplay($rates, $displayCurrency, $chargeCurrency);
+        }
 
         return response()->json([
             'status'  => true,
             'message' => 'Shipping rates retrieved successfully.',
             'data'    => [
                 'rates'   => $this->legacyRatesResponse($rates),
-                'package' => self::packageResponse([
-                    'total_weight' => 0,
-                    'weight_unit'  => ShippingPackageBuilder::storeWeightUnit($storeId),
-                    'item_count'   => $itemCount,
-                ]),
-                // New: the store set this quote's shipping (custom products only).
+                'package' => self::packageResponse($packageInfo),
+                // New: a draft of custom products only. Every quoted method
+                // is offered; draftMethodId (the store's method on the draft,
+                // null once the draft changed) is the one to pre-select.
                 'isDraftShipping' => true,
+                'draftMethodId'   => $draftShipping ? (int) $draftShipping['methodId'] : null,
             ],
         ], 200);
     }

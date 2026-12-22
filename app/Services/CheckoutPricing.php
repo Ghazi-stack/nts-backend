@@ -121,6 +121,13 @@ class CheckoutPricing
         if (empty($snapshot) && $draftCost <= 0) {
             return null;
         }
+        // The merchant's shipping counts only while it is still the draft's
+        // (as BigCommerce): a cart change resets the draft's shipping and a
+        // shopper's newly saved rate replaces it; the checkout then quotes.
+        $savedTotal = $snapshot['total_charge'] ?? null;
+        if (is_numeric($savedTotal) && abs((float) $savedTotal - $draftCost) > 0.005) {
+            return null;
+        }
 
         $draftMethodId = isset($snapshot['method_id']) && is_numeric($snapshot['method_id'])
             ? (int) $snapshot['method_id']
@@ -188,6 +195,12 @@ class CheckoutPricing
             }
             $consignments = \App\Models\OrderConsignment::where('order_id', $draft->id)->orderBy('sequence')->orderBy('id')->get();
             if ($consignments->isEmpty()) {
+                return $destinations;
+            }
+            // Only while the merchant's shipping is still the draft's: a
+            // cart change resets the draft's shipping, then every address
+            // is quoted (as BigCommerce re-quotes a changed draft).
+            if (abs((float) $consignments->sum(fn ($consignment) => (float) $consignment->shipping_cost) - (float) $draft->shipping_cost) > 0.005) {
                 return $destinations;
             }
             $items = \App\Models\OrderItem::where('order_id', $draft->id)->get();

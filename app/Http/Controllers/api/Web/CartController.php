@@ -357,7 +357,8 @@ class CartController extends Controller
     private function syncDraftOrderFromCart(
         int $storeId,
         $user,
-        ?string $quoteToken
+        ?string $quoteToken,
+        bool $resetShipping = false
     ): void {
         if (!$user || !$quoteToken) {
             return;
@@ -428,7 +429,9 @@ class CartController extends Controller
                     ->where(fn ($q) => $q->whereNull('is_custom')->orWhere('is_custom', false))
                     ->delete();
 
-                $shippingCost = (float) ($order->shipping_cost ?? 0);
+                // A changed custom product resets the shipping, as any cart
+                // change does (the checkout quotes again, as BigCommerce).
+                $shippingCost = $resetShipping ? 0.0 : (float) ($order->shipping_cost ?? 0);
                 $manualDiscount = (float) ($order->manual_discount ?? 0);
                 $discount = app(\App\Services\DraftCouponDiscount::class)->calculate(
                     $storeId,
@@ -440,6 +443,7 @@ class CartController extends Controller
                 ) ?? (float) ($order->discountAmount ?? 0);
 
                 $order->update([
+                    'shipping_cost'  => $shippingCost,
                     'discountAmount' => $discount,
                     'total_amount'   => max(0, $customSubtotal + $shippingCost - $discount - $manualDiscount),
                 ]);
@@ -709,7 +713,15 @@ class CartController extends Controller
             ->where('isdraftcart', 1)
             ->get();
 
-        if ($cartItems->isEmpty()) {
+        // A draft of custom products only has no cart lines: its total is
+        // its custom products plus the shipping chosen.
+        if ($cartItems->isEmpty() && !$this->customOnlyDraftFor($storeId, $user, $quoteToken)) {
+            return;
+        }
+
+        // A multi-address draft's shipping is its consignments' (one per
+        // address): a single saved rate never replaces it.
+        if ($order->is_multi_address) {
             return;
         }
 
@@ -966,6 +978,93 @@ class CartController extends Controller
                 'currencyCode' => $draft->currency_code,
             ])
             ->all();
+    }
+
+    /**
+     * PUT /api/web/cart/update-custom-item/{orderItemId} {quantity}
+     *
+     * Quantity of a custom product (dashboard "Add a custom product") on the
+     * signed-in shopper's open draft, as BigCommerce lets the shopper change
+     * it in the cart. The draft's totals are recalculated and its shipping is
+     * reset, as for any cart change, so the checkout quotes it again.
+     */
+    public function updateCustomItem(Request $request, $orderItemId)
+    {
+        try {
+            $storeId = (int) current_store_id();
+            if ($storeId < 1) {
+                return response()->json(['status' => false, 'message' => 'Store not selected or token invalid.'], 400);
+            }
+            $user = auth('sanctum')->user();
+            if (!$user) {
+                return response()->json(['status' => false, 'message' => 'Unauthenticated.'], 401);
+            }
+
+            $validator = Validator::make(\App\Support\ApiCase::camelInput($request->all()), [
+                'quantity' => 'required|integer|min:1|max:100000',
+            ]);
+            if ($validator->fails()) {
+                return response()->json(['status' => false, 'message' => 'Validation failed.', 'errors' => $validator->errors()], 422);
+            }
+            $quantity = (int) $validator->validated()['quantity'];
+
+            $quoteToken = $this->getCurrentQuoteToken($request, $user, $storeId);
+            if (!$quoteToken || !\App\Models\OrderItem::customInstalled()) {
+                return response()->json(['status' => false, 'message' => 'Custom product not found.'], 404);
+            }
+            try {
+                $payload = app(\App\Services\DraftQuoteService::class)->decode($quoteToken);
+            } catch (\Throwable $e) {
+                return response()->json(['status' => false, 'message' => 'Custom product not found.'], 404);
+            }
+            if ((int) ($payload['store_id'] ?? 0) !== $storeId || (int) ($payload['user_id'] ?? 0) !== (int) $user->id) {
+                return response()->json(['status' => false, 'message' => 'Custom product not found.'], 404);
+            }
+            $draft = Order::query()
+                ->where('id', (int) ($payload['order_id'] ?? 0))
+                ->where('store_id', $storeId)
+                ->where('user_id', $user->id)
+                ->where('is_draft', 1)
+                ->first();
+            $item = $draft
+                ? \App\Models\OrderItem::query()
+                    ->where('order_id', $draft->id)
+                    ->where('id', (int) $orderItemId)
+                    ->where('is_custom', true)
+                    ->first()
+                : null;
+            if (!$item) {
+                return response()->json(['status' => false, 'message' => 'Custom product not found.'], 404);
+            }
+
+            DB::transaction(function () use ($item, $quantity, $storeId, $user, $quoteToken) {
+                if ((int) $item->quantity !== $quantity) {
+                    $item->update(['quantity' => $quantity]);
+                    $this->syncDraftOrderFromCart($storeId, $user, $quoteToken, true);
+                }
+            });
+
+            $draft->refresh();
+
+            return response()->json([
+                'status'  => true,
+                'message' => 'Custom product quantity updated.',
+                'data'    => [
+                    'draftCustomItems' => $this->draftCustomItems($storeId, $user, $quoteToken),
+                    'shippingCost'     => (float) $draft->shipping_cost,
+                    'totalAmount'      => (float) $draft->total_amount,
+                    'currencyCode'     => $draft->currency_code,
+                ],
+            ]);
+        } catch (\Throwable $e) {
+            report($e);
+
+            return response()->json([
+                'status'  => false,
+                'message' => 'Failed to update the custom product.',
+                'error'   => \App\Support\SafeErrorMessage::for($e),
+            ], 500);
+        }
     }
 
     public function index(Request $request)
@@ -2979,31 +3078,50 @@ class CartController extends Controller
             |--------------------------------------------------------------------------
             */
 
+            $customOnlyQuoteLines = null;
             if (empty($cartIds)) {
-                // A draft of custom products only: no cart lines, and its
-                // shipping is the one the store set on the draft (kept,
-                // never re-quoted; a custom product has no weight).
+                // A draft of custom products only: no cart lines. The store's
+                // method on the draft keeps the store's shipping; another
+                // method the shopper picks is quoted for the custom products
+                // (no weight), as BigCommerce lets the shopper change it.
                 $customOnlyDraft = $this->customOnlyDraftFor((int) $storeId, $user, $quoteToken);
-                $draftRate = $customOnlyDraft
-                    ? CartShippingRate::query()
-                        ->where('store_id', $storeId)
-                        ->where('user_id', $user->id)
-                        ->where('quote_token', $quoteToken)
-                        ->latest('id')
-                        ->first()
-                    : null;
-                if ($draftRate) {
+                if (!$customOnlyDraft) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'Cart not found.',
+                    ], 404);
+                }
+                $pricing = app(\App\Services\CheckoutPricing::class);
+                $draftCurrency = \App\Models\Currency::query()
+                    ->where('store_id', $storeId)
+                    ->where('code', $selectedCurrency)
+                    ->first();
+                $draftShipping = $draftCurrency ? $pricing->draftShipping($customOnlyDraft, [], null, $draftCurrency) : null;
+                $draftRate = CartShippingRate::query()
+                    ->where('store_id', $storeId)
+                    ->where('user_id', $user->id)
+                    ->where('quote_token', $quoteToken)
+                    ->latest('id')
+                    ->first();
+                if ($draftRate && $draftShipping && (int) $draftShipping['methodId'] === (int) $shippingMethodId) {
                     return response()->json([
                         'status'  => true,
                         'message' => 'Shipping rate saved successfully.',
                         'data'    => $this->shippingRateData($draftRate),
                     ], 201);
                 }
-
-                return response()->json([
-                    'status'  => false,
-                    'message' => 'Cart not found.',
-                ], 404);
+                $exchangeRate = (float) ($customOnlyDraft->exchange_rate ?? 0) > 0 ? (float) $customOnlyDraft->exchange_rate : 1.0;
+                $customOnlyQuoteLines = \App\Models\OrderItem::query()
+                    ->where('order_id', $customOnlyDraft->id)
+                    ->where('is_custom', true)
+                    ->get()
+                    ->map(fn ($item) => [
+                        'custom'     => true,
+                        'name'       => (string) $item->product_name,
+                        'quantity'   => (int) $item->quantity,
+                        'unit_price' => max(0.0, (float) $item->price) / $exchangeRate,
+                    ])
+                    ->all();
             }
 
             $destination = [
@@ -3012,7 +3130,7 @@ class CartController extends Controller
                 'city' => $validated['city'] ?? null,
                 'postal_code' => $validated['zip'] ?? null,
             ];
-            $cartItemsForQuote = \App\Models\Cart::query()
+            $cartItemsForQuote = $customOnlyQuoteLines ?? \App\Models\Cart::query()
                 ->where('store_id', $storeId)
                 ->whereIn('id', $cartIds)
                 ->get(['product_id', 'quantity'])
@@ -3030,12 +3148,12 @@ class CartController extends Controller
                     $destination,
                     $shippingMethodId,
                     $serviceType,
-                    app(\App\Services\Shipping\ShippingPackageBuilder::class)->estimateCouponItemDiscount(
+                    ($customOnlyQuoteLines !== null ? 0.0 : app(\App\Services\Shipping\ShippingPackageBuilder::class)->estimateCouponItemDiscount(
                         (int) $storeId,
                         $validated['couponCode'] ?? null,
                         $cartItemsForQuote,
                         $user
-                    )
+                    ))
                     // The active draft's manual discount, as order placement applies it.
                     + app(\App\Services\Shipping\ShippingPackageBuilder::class)->activeDraftManualDiscount((int) $storeId, $user)
                 );
