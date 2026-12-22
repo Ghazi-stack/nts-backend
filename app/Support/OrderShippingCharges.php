@@ -32,6 +32,13 @@ class OrderShippingCharges
             return ['shippingCharge' => null, 'handlingFee' => null, 'showHandlingFeeSeparately' => false];
         }
 
+        // Multi-address order: the sum of its consignments' rates (the
+        // order keeps only the first method's label, not a rate).
+        $multi = self::forMultiAddress($order);
+        if ($multi !== null) {
+            return $multi;
+        }
+
         $storedTotal = max(0.0, (float) $order->shipping_cost);
         $rate = $order->billingInformation?->shipping_data;
         $rate = is_array($rate) ? $rate : [];
@@ -53,5 +60,78 @@ class OrderShippingCharges
             'handlingFee'               => $fee,
             'showHandlingFeeSeparately' => $isOrderRate && $fee > 0 && (bool) ($rate['show_handling_fee_separately'] ?? false),
         ];
+    }
+
+    /**
+     * Shipping and handling fee of one consignment (multi-address order),
+     * by the same rule as an order: its saved fee counts only while its
+     * saved rate's total is still the consignment's cost.
+     *
+     * @return array{shippingCharge: float, handlingFee: float, showHandlingFeeSeparately: bool}
+     */
+    public static function forConsignment(\App\Models\OrderConsignment $consignment, int $decimals): array
+    {
+        $stored = max(0.0, (float) $consignment->shipping_cost);
+        $rate = is_array($consignment->shipping_data) ? $consignment->shipping_data : [];
+        $savedTotal = $rate['total_charge'] ?? $rate['totalCharge'] ?? null;
+        $savedFee = $rate['breakdown']['handling_fee'] ?? $rate['handling_fee'] ?? $rate['handlingFee'] ?? null;
+        $isSameRate = is_numeric($savedTotal) && abs((float) $savedTotal - $stored) < self::SAME_AMOUNT;
+
+        $total = round($stored, $decimals);
+        $fee = $isSameRate && is_numeric($savedFee) ? round(min(max(0.0, (float) $savedFee), $stored), $decimals) : 0.0;
+        $show = $rate['show_handling_fee_separately'] ?? $rate['showHandlingFeeSeparately'] ?? false;
+
+        return [
+            'shippingCharge'            => round($total - $fee, $decimals),
+            'handlingFee'               => $fee,
+            'showHandlingFeeSeparately' => $isSameRate && $fee > 0 && (bool) $show,
+        ];
+    }
+
+    /**
+     * A multi-address order's split: its consignments' charges added up,
+     * only while they still add up to the order's shipping cost (else null,
+     * and the order's own rule applies). Null for every other order.
+     */
+    private static function forMultiAddress(Order $order): ?array
+    {
+        try {
+            if (!$order->is_multi_address || !\App\Models\OrderConsignment::installed()) {
+                return null;
+            }
+            $consignments = $order->relationLoaded('consignments')
+                ? $order->consignments
+                : $order->consignments()->get();
+            if ($consignments->isEmpty()) {
+                return null;
+            }
+            $decimals = OrderMoney::decimalsFor($order);
+            $charge = 0.0;
+            $fee = 0.0;
+            $show = false;
+            $sum = 0.0;
+            foreach ($consignments as $consignment) {
+                $split = self::forConsignment($consignment, $decimals);
+                $charge += $split['shippingCharge'];
+                $fee += $split['handlingFee'];
+                $show = $show || $split['showHandlingFeeSeparately'];
+                $sum += (float) $consignment->shipping_cost;
+            }
+            $total = round(max(0.0, (float) $order->shipping_cost), $decimals);
+            if (abs(round($sum, $decimals) - $total) > 0.5 / (10 ** $decimals) || $fee <= 0) {
+                return null;
+            }
+            $fee = round($fee, $decimals);
+
+            return [
+                'shippingCharge'            => round($total - $fee, $decimals),
+                'handlingFee'               => $fee,
+                'showHandlingFeeSeparately' => $show,
+            ];
+        } catch (\Throwable $e) {
+            report($e);
+
+            return null;
+        }
     }
 }

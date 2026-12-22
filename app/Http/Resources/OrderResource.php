@@ -390,21 +390,7 @@ class OrderResource extends JsonResource
      */
     private static function consignmentCharges(\App\Models\OrderConsignment $consignment, int $decimals): array
     {
-        $stored = max(0.0, (float) $consignment->shipping_cost);
-        $rate = is_array($consignment->shipping_data) ? $consignment->shipping_data : [];
-        $savedTotal = $rate['total_charge'] ?? $rate['totalCharge'] ?? null;
-        $savedFee = $rate['breakdown']['handling_fee'] ?? $rate['handling_fee'] ?? $rate['handlingFee'] ?? null;
-        $isSameRate = is_numeric($savedTotal) && abs((float) $savedTotal - $stored) < 0.0000005;
-
-        $total = round($stored, $decimals);
-        $fee = $isSameRate && is_numeric($savedFee) ? round(min(max(0.0, (float) $savedFee), $stored), $decimals) : 0.0;
-        $show = $rate['show_handling_fee_separately'] ?? $rate['showHandlingFeeSeparately'] ?? false;
-
-        return [
-            'shippingCharge'            => round($total - $fee, $decimals),
-            'handlingFee'               => $fee,
-            'showHandlingFeeSeparately' => $isSameRate && $fee > 0 && (bool) $show,
-        ];
+        return \App\Support\OrderShippingCharges::forConsignment($consignment, $decimals);
     }
 
     /**

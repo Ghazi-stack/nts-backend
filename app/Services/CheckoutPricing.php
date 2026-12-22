@@ -170,6 +170,131 @@ class CheckoutPricing
     }
 
     /**
+     * Multi-address draft (dashboard): each checkout destination that is
+     * still one of the draft's consignments (same address, same products
+     * and quantities, same shipping method) keeps the merchant's shipping
+     * for it, handling fee included, instead of the new quote, as a
+     * single-address draft keeps its shipping (draftShipping). Any other
+     * destination keeps its quote. Destinations are returned unchanged for
+     * any other order.
+     *
+     * @param array $destinations quoted destinations (resolveMultiDestinationQuotes)
+     */
+    public function draftConsignmentShipping(?Order $draft, array $destinations, Currency $currency): array
+    {
+        try {
+            if (!$draft || !$draft->is_draft || !$draft->is_multi_address || !\App\Models\OrderConsignment::installed()) {
+                return $destinations;
+            }
+            $consignments = \App\Models\OrderConsignment::where('order_id', $draft->id)->orderBy('sequence')->orderBy('id')->get();
+            if ($consignments->isEmpty()) {
+                return $destinations;
+            }
+            $items = \App\Models\OrderItem::where('order_id', $draft->id)->get();
+            $used = [];
+
+            foreach ($destinations as $index => $destination) {
+                foreach ($consignments as $consignment) {
+                    if (isset($used[$consignment->id]) || !$this->sameConsignment($destination, $consignment, $items)) {
+                        continue;
+                    }
+                    $used[$consignment->id] = true;
+                    $draftCost = (float) $consignment->shipping_cost;
+                    // Saved in the draft's currency; converted only for another one.
+                    $cost = $this->savedManualDiscount(
+                        $draftCost,
+                        $draft->currency_code,
+                        (float) ($draft->exchange_rate ?? 0),
+                        $draft->store_id,
+                        $currency
+                    )['charge'];
+                    $ratio = $draftCost > 0 ? $cost / $draftCost : 1.0;
+                    $snapshot = is_array($consignment->shipping_data) ? $consignment->shipping_data : [];
+                    foreach (['shipping_charge', 'handling_fee'] as $amountKey) {
+                        if (isset($snapshot[$amountKey]) && is_numeric($snapshot[$amountKey])) {
+                            $snapshot[$amountKey] = round((float) $snapshot[$amountKey] * $ratio, 6);
+                        }
+                    }
+                    if (isset($snapshot['breakdown']['handling_fee']) && is_numeric($snapshot['breakdown']['handling_fee'])) {
+                        $snapshot['breakdown']['handling_fee'] = round((float) $snapshot['breakdown']['handling_fee'] * $ratio, 6);
+                    }
+                    $snapshot = array_merge($snapshot, [
+                        'method_id'    => (int) $consignment->shipping_method_id,
+                        'total_charge' => $cost,
+                        'currency'     => strtoupper((string) $currency->code),
+                    ]);
+
+                    $destinations[$index]['shippingCost']   = $cost;
+                    $destinations[$index]['shippingData']   = $snapshot;
+                    $destinations[$index]['shippingMethod'] = $consignment->shipping_method ?? ($destination['shippingMethod'] ?? null);
+                    $destinations[$index]['serviceType']    = $consignment->service_type ?? ($destination['serviceType'] ?? null);
+                    $destinations[$index]['isDraftShipping'] = true;
+                    break;
+                }
+            }
+
+            return $destinations;
+        } catch (\Throwable $e) {
+            // The quoted shipping stays: a checkout never fails on this.
+            report($e);
+
+            return $destinations;
+        }
+    }
+
+    /**
+     * Whether a checkout destination is still this consignment of the draft:
+     * the same address (country, state, postal code, and city when both
+     * have one), the same shipping method and the same products and
+     * quantities (catalog products by id, custom products by customItemId).
+     */
+    private function sameConsignment(array $destination, \App\Models\OrderConsignment $consignment, $items): bool
+    {
+        $to = is_array($destination['destination'] ?? null) ? $destination['destination'] : [];
+        $norm = static fn ($value) => strtoupper(preg_replace('/\s+/', '', trim((string) $value)));
+
+        $country = $to['country_code'] ?? $to['countryCode'] ?? $destination['countryCode'] ?? $destination['country'] ?? null;
+        $state = $to['state'] ?? $destination['state'] ?? null;
+        $zip = $to['postal_code'] ?? $to['postalCode'] ?? $destination['zip'] ?? null;
+        $city = $to['city'] ?? $destination['city'] ?? null;
+        if ($norm($country) !== $norm($consignment->country)
+            || $norm($state) !== $norm($consignment->state)
+            || $norm($zip) !== $norm($consignment->zip)) {
+            return false;
+        }
+        if ($norm($city) !== '' && $norm($consignment->city) !== '' && strtolower(trim((string) $city)) !== strtolower(trim((string) $consignment->city))) {
+            return false;
+        }
+
+        $methodId = $destination['methodId'] ?? $destination['method_id'] ?? null;
+        if (!is_numeric($methodId) || (int) $methodId !== (int) $consignment->shipping_method_id) {
+            return false;
+        }
+
+        $wanted = [];
+        foreach ($destination['products'] ?? [] as $line) {
+            $quantity = (int) ($line['quantity'] ?? 0);
+            if (!empty($line['customItemId'])) {
+                $key = 'c' . (int) $line['customItemId'];
+            } elseif (!empty($line['custom'])) {
+                return false; // A new custom line, not one of the draft's.
+            } else {
+                $key = 'p' . (int) ($line['product_id'] ?? $line['productId'] ?? 0);
+            }
+            $wanted[$key] = ($wanted[$key] ?? 0) + $quantity;
+        }
+        $saved = [];
+        foreach ($items->where('consignment_id', $consignment->id) as $item) {
+            $key = $item->isCustomLine() ? 'c' . (int) $item->id : 'p' . (int) $item->product_id;
+            $saved[$key] = ($saved[$key] ?? 0) + (int) $item->quantity;
+        }
+        ksort($wanted);
+        ksort($saved);
+
+        return $wanted !== [] && $wanted === $saved;
+    }
+
+    /**
      * A merchant draft of custom products only (dashboard "Add a custom
      * product", no catalog product): it has custom order items and no cart
      * lines under its quote token. Such a draft is checked out with no cart

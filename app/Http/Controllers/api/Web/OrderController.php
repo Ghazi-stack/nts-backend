@@ -5488,6 +5488,13 @@ class OrderController extends Controller
                             (float) $manualDiscountBase
                         )
                     );
+                    // The shopper's multi-address draft keeps the merchant's
+                    // shipping per address while that address is unchanged
+                    // (same rule as order-calculate, so the amounts agree).
+                    if ($existingDraft) {
+                        $validated['destinations'] = $pricing->draftConsignmentShipping($existingDraft, $validated['destinations'], $currency);
+                        $multiRates = array_map(fn ($d) => $d['shippingData'], $validated['destinations']);
+                    }
                     $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
                     $matchedRate = $multiRates;
                 } catch (\RuntimeException $e) {
@@ -9464,6 +9471,12 @@ class OrderController extends Controller
                             $multiMerchandiseDiscount,
                             true
                         );
+                    // A shopper's multi-address draft keeps the merchant's
+                    // shipping per address while that address is unchanged.
+                    if (!$isDashboard && $storefrontDraft) {
+                        $validated['destinations'] = $pricing->draftConsignmentShipping($storefrontDraft, $validated['destinations'], $currency);
+                        $multiRates = array_map(fn ($d) => $d['shippingData'], $validated['destinations']);
+                    }
                     $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
                     $matchedRate = $multiRates;
                 } catch (\RuntimeException $e) {
