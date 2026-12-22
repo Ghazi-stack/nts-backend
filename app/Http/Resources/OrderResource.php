@@ -312,6 +312,10 @@ class OrderResource extends JsonResource
                 'shippingMethodId' => $consignment->shipping_method_id,
                 'serviceType'      => $consignment->service_type,
                 'shippingCost'     => round((float) $consignment->shipping_cost, $decimals),
+            ] + self::consignmentHandlingFee($consignment, $decimals) + [
+                // New: the rate this consignment was placed with (camelCase),
+                // null when none was saved.
+                'shippingRate'     => self::consignmentShippingRate($consignment, $decimals),
                 'itemCount'        => (int) $consignmentItems->sum('quantity'),
                 'subtotal'         => round((float) $consignmentItems->sum(fn ($item) => (float) $item->price * (int) $item->quantity), $decimals),
                 'items'            => $consignmentItems->map(fn ($item) => [
@@ -327,6 +331,80 @@ class OrderResource extends JsonResource
                 ])->all(),
             ];
         })->all();
+    }
+
+    /**
+     * The consignment's saved shipping rate in camelCase: method, carrier,
+     * delivery estimate and its charge split into shipping and handling fee
+     * (as get-shipping-rates returns a rate). Null without a saved rate.
+     */
+    private static function consignmentShippingRate(\App\Models\OrderConsignment $consignment, int $decimals): ?array
+    {
+        $rate = $consignment->shipping_data;
+        if (!is_array($rate) || $rate === []) {
+            return null;
+        }
+        $get = static fn (string $snake, string $camel) => $rate[$camel] ?? $rate[$snake] ?? null;
+        $charges = self::consignmentCharges($consignment, $decimals);
+        $isFedex = $get('is_fedex', 'isFedex');
+
+        return [
+            'methodId'                  => is_numeric($get('method_id', 'methodId')) ? (int) $get('method_id', 'methodId') : $consignment->shipping_method_id,
+            'methodType'                => $get('method_type', 'methodType'),
+            'displayName'               => $get('display_name', 'displayName') ?? $consignment->shipping_method,
+            'currency'                  => $get('currency', 'currency'),
+            'transitDays'               => $get('transit_days', 'transitDays'),
+            'deliveryDate'              => $get('delivery_date', 'deliveryDate'),
+            'serviceType'               => $get('service_type', 'serviceType') ?? $consignment->service_type,
+            'isFedex'                   => $isFedex === null ? $consignment->shipping_provider === 'fedex_realtime' : (bool) $isFedex,
+            'totalCharge'               => round((float) $consignment->shipping_cost, $decimals),
+            'shippingCharge'            => $charges['shippingCharge'],
+            'handlingFee'               => $charges['handlingFee'],
+            'showHandlingFeeSeparately' => $charges['showHandlingFeeSeparately'],
+        ];
+    }
+
+    /**
+     * handlingFee and showHandlingFeeSeparately of a consignment, only when
+     * its saved rate has a handling fee ([] otherwise).
+     */
+    private static function consignmentHandlingFee(\App\Models\OrderConsignment $consignment, int $decimals): array
+    {
+        $charges = self::consignmentCharges($consignment, $decimals);
+        if ($charges['handlingFee'] <= 0) {
+            return [];
+        }
+
+        return [
+            'handlingFee'               => $charges['handlingFee'],
+            'showHandlingFeeSeparately' => $charges['showHandlingFeeSeparately'],
+        ];
+    }
+
+    /**
+     * A consignment's shipping cost split into shipping and handling fee,
+     * as OrderShippingCharges splits an order's: the saved fee counts only
+     * while the saved rate's total is still the consignment's cost.
+     *
+     * @return array{shippingCharge: float, handlingFee: float, showHandlingFeeSeparately: bool}
+     */
+    private static function consignmentCharges(\App\Models\OrderConsignment $consignment, int $decimals): array
+    {
+        $stored = max(0.0, (float) $consignment->shipping_cost);
+        $rate = is_array($consignment->shipping_data) ? $consignment->shipping_data : [];
+        $savedTotal = $rate['total_charge'] ?? $rate['totalCharge'] ?? null;
+        $savedFee = $rate['breakdown']['handling_fee'] ?? $rate['handling_fee'] ?? $rate['handlingFee'] ?? null;
+        $isSameRate = is_numeric($savedTotal) && abs((float) $savedTotal - $stored) < 0.0000005;
+
+        $total = round($stored, $decimals);
+        $fee = $isSameRate && is_numeric($savedFee) ? round(min(max(0.0, (float) $savedFee), $stored), $decimals) : 0.0;
+        $show = $rate['show_handling_fee_separately'] ?? $rate['showHandlingFeeSeparately'] ?? false;
+
+        return [
+            'shippingCharge'            => round($total - $fee, $decimals),
+            'handlingFee'               => $fee,
+            'showHandlingFeeSeparately' => $isSameRate && $fee > 0 && (bool) $show,
+        ];
     }
 
     /**
