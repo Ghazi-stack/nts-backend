@@ -802,7 +802,7 @@ class CheckoutShippingController extends Controller
             | Validate request
             |--------------------------------------------------------------------------
             */
-            $validated = validator($this->legacyRateInput($request->all()), [
+            $validated = validator($this->storefrontRateProducts($request, $this->legacyRateInput($request->all())), [
                 'destination' => 'required|array',
 
                 'destination.country_code' => 'required|string|size:2',
@@ -848,7 +848,18 @@ class CheckoutShippingController extends Controller
                     'products.*.name'       => 'exclude_unless:products.*.custom,true|required|string|max:255',
                     'products.*.sku'        => 'exclude_unless:products.*.custom,true|nullable|string|max:255',
                 ]
-                : []))->validate();
+                /*
+                * Website (optional, multi-address checkout): one destination's
+                * cart products. Only these cart lines are quoted, as
+                * order-calculate quotes each destination (BigCommerce quotes
+                * every consignment for its own items). Without it the whole
+                * cart is quoted, as before.
+                */
+                : [
+                    'products'             => 'sometimes|array|min:1',
+                    'products.*.productId' => 'required|integer|min:1',
+                    'products.*.quantity'  => 'required|integer|min:1',
+                ]))->validate();
 
             // The address fields the country needs (BigCommerce): always the
             // country; the state/province only where the country requires it;
@@ -1029,6 +1040,18 @@ class CheckoutShippingController extends Controller
                 );
 
                 $cartItems = $cartQuery->get();
+
+                // Multi-address checkout: only this destination's cart lines.
+                if (!empty($validated['products']) && $cartItems->isNotEmpty()) {
+                    $cartItems = $this->destinationCartItems($cartItems, $validated['products']);
+                    if ($cartItems->isEmpty()) {
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'The selected products are not in the cart.',
+                            'data'    => ['rates' => []],
+                        ], 422);
+                    }
+                }
 
                 /*
                 |--------------------------------------------------------------------------
@@ -1537,6 +1560,59 @@ class CheckoutShippingController extends Controller
             'errorCode' => 'SHIPPING_DESTINATION_INCOMPLETE',
             'errors'    => $errors,
         ], 422);
+    }
+
+    /**
+     * Website request only: products[].product_id is also accepted as
+     * productId (the order-calculate destination format). The dashboard
+     * products keep their own product_id rules.
+     */
+    private function storefrontRateProducts(Request $request, array $input): array
+    {
+        if ($request->is('api/dashboard/*') || !isset($input['products']) || !is_array($input['products'])) {
+            return $input;
+        }
+        foreach ($input['products'] as $index => $line) {
+            if (is_array($line) && !array_key_exists('productId', $line) && array_key_exists('product_id', $line)) {
+                $input['products'][$index]['productId'] = $line['product_id'];
+            }
+        }
+
+        return $input;
+    }
+
+    /**
+     * The cart lines of one destination: each requested product's quantity,
+     * taken from this cart's lines of that product (never more than the cart
+     * holds). Products not in the cart are left out. The cart rows are not
+     * changed; copies carry the destination quantity.
+     */
+    private function destinationCartItems($cartItems, array $products)
+    {
+        $wanted = [];
+        foreach ($products as $line) {
+            $productId = (int) ($line['productId'] ?? 0);
+            $wanted[$productId] = ($wanted[$productId] ?? 0) + (int) ($line['quantity'] ?? 0);
+        }
+
+        $result = collect();
+        foreach ($cartItems as $cartItem) {
+            $productId = (int) $cartItem->product_id;
+            $remaining = $wanted[$productId] ?? 0;
+            if ($remaining <= 0) {
+                continue;
+            }
+            $take = min($remaining, (int) $cartItem->quantity);
+            if ($take <= 0) {
+                continue;
+            }
+            $copy = clone $cartItem;
+            $copy->quantity = $take;
+            $result->push($copy);
+            $wanted[$productId] = $remaining - $take;
+        }
+
+        return $result;
     }
 
     private function legacyRateInput(array $input): array

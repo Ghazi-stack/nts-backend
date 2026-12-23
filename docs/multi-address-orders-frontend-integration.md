@@ -20,6 +20,24 @@ Single-address orders behave exactly as before. Every new key below is **additiv
 
 ## 1. Storefront checkout
 
+### 1.0 Shipping options per destination: `POST /api/web/checkout/get-shipping-rates`
+
+Each destination has its own shipping rates, quoted only for that destination's items (as in BigCommerce). Send that destination's products in the new optional `products` field:
+
+```json
+{
+  "destination": { "country_code": "US", "state": "CA", "postal_code": "90001", "city": "aba" },
+  "currency": "USD",
+  "products": [ { "productId": 95157, "quantity": 1 }, { "productId": 95287, "quantity": 1 } ]
+}
+```
+
+- `productId` may also be sent as `product_id`.
+- Only cart products are quoted. A quantity is never more than the cart holds.
+- If none of the products is in the cart, the response is 422 `"The selected products are not in the cart."`.
+- Without `products`, the whole cart is quoted. This is the single-address checkout, unchanged.
+- Show the destination card's price from this response, or from `order-calculate` `matchedRate[i]`. Both return the same amount for that destination.
+
 ### 1.1 `POST /api/web/orders/order-calculate`
 
 **No request change.** Send the same `isMultiAddress: true` + `destinations[]` payload as today. `data.amount` is still the one charge for every destination.
