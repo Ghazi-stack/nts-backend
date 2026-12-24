@@ -102,6 +102,13 @@ class ShipmentController extends Controller
         // orderIdFrom / orderIdTo: an order-number range.
         $this->whereOrderNumberRange($query, $request->input('orderIdFrom'), $request->input('orderIdTo'));
 
+        // orderId: only this order's shipments (order number, as on the
+        // order page). A number that matches no placed order lists nothing.
+        if ($request->filled('orderId')) {
+            $orderNumber = trim((string) $request->input('orderId'));
+            $query->whereHas('order', fn ($order) => $order->whereOrderNumber($orderNumber));
+        }
+
         if ($request->filled('shippingDate')) {
             $query->whereDate('date_shipped', $request->shippingDate);
         }

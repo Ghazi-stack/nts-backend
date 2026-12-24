@@ -311,3 +311,13 @@ New optional `?shipmentId=`. Without it the PDF is unchanged: one slip per shipp
 - `?shipmentId=49`: only that shipment's slip. For a multi-address order this is that address and its items.
 - The shipment must belong to the order in the path. Otherwise 404 `"Shipment not found for this order."`.
 - A value that is not a whole number returns 422.
+
+## Shipments of one order: `GET /api/dashboard/shipments/list-shipment?orderId=` (24 December 2026)
+
+New optional `orderId` filter. Without it the list is unchanged (every shipment of the store).
+
+- Example: `?page=1&perPage=50&orderId=600349`.
+- `orderId` is the order number shown on the order page.
+- The list contains only that order's shipments. A multi-address order returns one row per shipment.
+- If the number matches no placed order, the list is empty (200, no error).
+- The row shape, pagination, sorting and the other filters are the same as before. `orderId` can be combined with them.
