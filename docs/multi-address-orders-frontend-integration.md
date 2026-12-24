@@ -270,7 +270,7 @@ These are planned next and not built yet:
 
 ## Shipment popup: `GET /api/dashboard/shipments/shipment-by-order` (24 December 2026)
 
-Whenever `shipmentId` is sent, the response is the compact popup view. `order_id` is not needed; if it is sent, it must be the shipment's order (otherwise 404). A request with only `order_id` (no `shipmentId`) is unchanged: one shipment for a single-address order, or the list of shipments for a multi-address order.
+Whenever `shipmentId` is sent, the response is the compact popup view. `order_id` is not needed; if it is sent, it must be the shipment's order (otherwise 404). A request with only `order_id` (no `shipmentId`) returns the same compact shape: for a single-address order `data` is one object; for a multi-address order `data` is a list with one object per shipment, next to `isMultiAddress: true` and `shipmentCount`.
 
 **Request**
 

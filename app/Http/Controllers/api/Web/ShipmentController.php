@@ -302,7 +302,7 @@ class ShipmentController extends Controller
 
         // Multi-address order without a shipment picked: all its shipments.
         if ($order && (bool) $order->is_multi_address && !$shipmentId && !$consignmentId) {
-            $shipments = Shipment::with(['order.items.product.seo'])
+            $shipments = Shipment::with(['order.items.product.seo', 'order.billingInformation'])
                 ->where('store_id', $storeId)
                 ->where('order_id', $order->id)
                 ->orderBy('id')
@@ -318,16 +318,21 @@ class ShipmentController extends Controller
             return response()->json([
                 'status'         => true,
                 'message'        => 'Shipment details fetched.',
-                // New: data is a list here (one entry per shipped address).
+                // data is a list here (one entry per shipped address), each
+                // in the popup's compact shape (ShipmentDetailResource).
                 'isMultiAddress' => true,
                 'shipmentCount'  => $shipments->count(),
-                'data'           => ShipmentResource::collection($shipments)->resolve($request),
+                'data'           => $shipments
+                    ->map(fn ($shipment) => \App\Http\Resources\ShipmentDetailResource::make($shipment, $request))
+                    ->values()
+                    ->all(),
             ]);
         }
 
         $shipment = ($order || ($shipmentId && !$request->filled('order_id')))
             ? Shipment::with([
-                'order.items.product.seo'
+                'order.items.product.seo',
+                'order.billingInformation',
             ])
                 ->where('store_id', $storeId)
                 ->when($order, fn ($query) => $query->where('order_id', $order->id))
@@ -346,10 +351,11 @@ class ShipmentController extends Controller
             ], 404);
         }
 
+        // The popup's compact shape (ShipmentDetailResource), as with shipmentId.
         return response()->json([
             'status' => true,
             'message' => 'Shipment details fetched.',
-            'data' => new ShipmentResource($shipment)
+            'data' => \App\Http\Resources\ShipmentDetailResource::make($shipment, $request),
         ]);
     }
 
