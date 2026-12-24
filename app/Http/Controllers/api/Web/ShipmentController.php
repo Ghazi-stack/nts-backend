@@ -265,6 +265,35 @@ class ShipmentController extends Controller
         $shipmentId = $request->input('shipmentId', $request->input('shipment_id'));
         $consignmentId = $request->input('consignmentId');
 
+        // Shipment popup: shipmentId, plus consignmentId for a multi-address
+        // order, always returns the compact view (ShipmentDetailResource).
+        // consignmentId must be the shipment's consignment; an order_id
+        // sent with it must be the shipment's order. Without shipmentId
+        // (order_id only) the response is unchanged.
+        if ($shipmentId) {
+            $shipment = Shipment::with(['order.items.product.seo', 'order.billingInformation'])
+                ->where('store_id', $storeId)
+                ->whereKey((int) $shipmentId)
+                ->when($consignmentId && \App\Models\OrderConsignment::installed(), fn ($query) => $query->where('consignment_id', (int) $consignmentId))
+                ->first();
+
+            $orderMismatch = $shipment && $shipment->order && $request->filled('order_id')
+                && (string) $shipment->order->public_id !== trim((string) $request->input('order_id'));
+
+            if (!$shipment || !$shipment->order || $orderMismatch) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Shipment not found for this shipment / address.',
+                ], 404);
+            }
+
+            return response()->json([
+                'status'  => true,
+                'message' => 'Shipment details fetched.',
+                'data'    => \App\Http\Resources\ShipmentDetailResource::make($shipment, $request),
+            ]);
+        }
+
         $order = $request->filled('order_id')
             ? Order::where('store_id', $storeId)
                 ->whereOrderNumber($request->input('order_id'))
@@ -637,9 +666,49 @@ class ShipmentController extends Controller
             ], 404);
         }
 
+        $consignmentsReady = \App\Models\OrderConsignment::installed();
+
+        // Optional ?shipmentId=: the slip of that one shipment only (the
+        // "View shipment" popup; a multi-address shipment prints its own
+        // address and items). Without it every slip of the orders is
+        // printed, as before.
+        $slipShipmentId = request()->input('shipmentId', request()->input('shipment_id'));
+        if ($slipShipmentId && !ctype_digit((string) $slipShipmentId)) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'shipmentId must be a whole number.',
+            ], 422);
+        }
+
+        if ($slipShipmentId) {
+            $slipShipment = Shipment::where('store_id', $storeId)
+                ->whereIn('order_id', $orders->pluck('id'))
+                ->whereKey((int) $slipShipmentId)
+                ->first();
+
+            if (!$slipShipment) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Shipment not found for this order.',
+                ], 404);
+            }
+
+            $slipOrder = $orders->firstWhere('id', $slipShipment->order_id);
+            $slipShipment->setRelation('order', $slipOrder);
+            if ($consignmentsReady && $slipOrder->is_multi_address && $slipShipment->consignment_id) {
+                $consignments = $slipOrder->consignments()->get();
+                $consignment = $consignments->firstWhere('id', (int) $slipShipment->consignment_id);
+                if ($consignment) {
+                    $slipShipment->setRelation('consignment', $consignment);
+                    $slipShipment->setAttribute('consignment_count', $consignments->count());
+                }
+            }
+
+            return $this->renderPackingSlips(collect([$slipShipment]), $storeId);
+        }
+
         // Shipment ho to latest use karo, na ho to order se temporary shipment object
         // taake existing packing-slip view break na ho
-        $consignmentsReady = \App\Models\OrderConsignment::installed();
         $shipments = $orders->flatMap(function ($order) use ($consignmentsReady) {
             // Multi-address order: one slip per consignment (shipping
             // address), with only that consignment's items, as BigCommerce.

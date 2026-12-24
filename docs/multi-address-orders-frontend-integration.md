@@ -265,3 +265,49 @@ These are planned next and not built yet:
 
 - Editing a multi-address order (`PUT /api/dashboard/orders/update-order/{id}`): changing or deleting a consignment. Editing still works for the order as a whole, but it does not change its consignments.
 - Consignment blocks on the invoice PDF and the packing slip.
+
+---
+
+## Shipment popup: `GET /api/dashboard/shipments/shipment-by-order` (24 December 2026)
+
+Whenever `shipmentId` is sent, the response is the compact popup view. `order_id` is not needed; if it is sent, it must be the shipment's order (otherwise 404). A request with only `order_id` (no `shipmentId`) is unchanged: one shipment for a single-address order, or the list of shipments for a multi-address order.
+
+**Request**
+
+- Multi-address order: `?shipmentId=49&consignmentId=47`
+- Single-address order: `?shipmentId=51`
+
+`consignmentId` is checked against the shipment. A shipment of another address returns 404 `"Shipment not found for this shipment / address."`.
+
+**`data` keys**
+
+| Key | Meaning |
+|---|---|
+| `shipmentId`, `consignmentId` | The shipment, and its consignment (null for a single-address order). |
+| `orderId`, `customerId` | The order number and the order's customer id. |
+| `orderDate` | Order date, ISO-8601. |
+| `createdAt`, `createdAtIso` | When the shipment was created (store format / ISO-8601). |
+| `dateShipped`, `dateShippedFormatted` | The ship date (calendar date / store format). |
+| `billingAddress` | The order's billing address (as `order.billingAddress`). |
+| `consignment` | The shipped address. See below. |
+| `products[]` | That address's products: `id`, `orderItemId`, `isCustom`, `name`, `slug`, `sku`, `quantity`, `price`, `retailPrice`, `msrp`, `pageTitle`, `productUrl`. |
+
+**`consignment`**
+
+- **Multi-address order:** the consignment exactly as in `order.consignments[]`, without the `shippingRate` object. It always carries `shippingCharge`, `handlingFee` and `showHandlingFeeSeparately`.
+- **Single-address order:** the same keys, with `id` null and `sequence` 1:
+  - `shippingAddress` and `shippingMethod` come from the order's `billingInformation`.
+  - `shippingCost`, `shippingCharge` and `handlingFee` are the order's charges.
+  - `items` lists every order item.
+- `consignment.itemCount` is the total quantity (for "N items").
+- The tracking number is in `consignment.shipments[0].trackingNumber`.
+
+**Custom product:** `id`, `slug`, `pageTitle` and `productUrl` are null, and `isCustom` is true.
+
+## Packing slip of one shipment: `GET /api/dashboard/shipments/packing-slip/{orderNumber}` (24 December 2026)
+
+New optional `?shipmentId=`. Without it the PDF is unchanged: one slip per shipping address of the order (or orders).
+
+- `?shipmentId=49`: only that shipment's slip. For a multi-address order this is that address and its items.
+- The shipment must belong to the order in the path. Otherwise 404 `"Shipment not found for this order."`.
+- A value that is not a whole number returns 422.
