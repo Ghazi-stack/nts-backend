@@ -1282,7 +1282,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         Route::post('/return-order', 'submitReturnRequest');
         Route::post('/order-details', 'showByOrderId');
         Route::delete('/draft-orders/{id}', 'deleteDraftOrder');
-        Route::get('/customer/invoices/{ids}', 'downloadCustomerInvoice');
+        Route::get('/customer/invoices/{ids}', 'downloadCustomerInvoice'); 
         Route::get('/customer-return-requests', 'listReturnRequestsForCustomer');
     });
 

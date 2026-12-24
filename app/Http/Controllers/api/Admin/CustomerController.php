@@ -466,7 +466,13 @@ class CustomerController extends Controller
                 'taxExemptCode'         => 'nullable|string|max:50',
                 'receiveReviewEmails'   => 'nullable|boolean',
                 'forcePasswordReset'    => 'nullable|boolean',
-                'password'              => 'nullable|string|confirmed',
+                // Optional, as in BigCommerce (the customer can set their own
+                // with the reset link / "Forgot password"). When given: the
+                // same rule as every customer password, at least 8 characters.
+                'password'              => 'nullable|string|min:8|confirmed',
+                // Staff notes on the customer (BigCommerce Customer details
+                // > Notes), as update-customer already accepts.
+                'notes'                 => 'nullable|string',
                 'addresses'             => 'nullable|array',
                 'addresses.*.addressLine1' => 'required|string|max:255',
                 'addresses.*.addressLine2' => 'nullable|string|max:255',
@@ -564,13 +570,25 @@ class CustomerController extends Controller
             $sendWelcomeEmail = app(\App\Services\TransactionalEmailService::class)
                 ->isEnabled($storeId, 'account_created');
 
-            if (!empty($customer->email) && $rawPassword) {
+            // Without a password (BigCommerce: the password is optional) the
+            // login is still created, with a random password nobody knows, so
+            // the customer can set their own through the welcome email's link
+            // or "Forgot password". An existing login of this email is kept.
+            $createLogin = !empty($customer->email) && (
+                $rawPassword
+                || !User::on('tenant')
+                    ->whereRaw('LOWER(email) = ?', [strtolower((string) $customer->email)])
+                    ->where('store_id', $storeId)
+                    ->exists()
+            );
+
+            if ($createLogin) {
                 // ECOMAPI-12: shopper logins live in the tenant database; on
                 // api/dashboard/* the User model would otherwise use central.
                 $storeUser = User::on('tenant')->create([
                     'name'        => trim(($customer->first_name ?? '') . ' ' . ($customer->last_name ?? '')),
                     'email'       => $customer->email,
-                    'password'    => Hash::make($rawPassword),
+                    'password'    => Hash::make($rawPassword ?: \Illuminate\Support\Str::random(40)),
                     'customer_id' => $customer->id,
                     'store_id'    => $storeId,
                     'userRole'    => 2,
@@ -1488,6 +1506,16 @@ class CustomerController extends Controller
                 ], 400);
             }
 
+            // File format: csv (default, unchanged) or xml (BigCommerce
+            // Export > File format offers CSV and XML).
+            $format = strtolower(trim((string) $request->input('format', 'csv')));
+            if (!in_array($format, ['csv', 'xml'], true)) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'format must be csv or xml.',
+                ], 422);
+            }
+
             // Normalize optional customer IDs.
             $customerIds = $request->input('customer_ids', []);
 
@@ -1544,9 +1572,22 @@ class CustomerController extends Controller
             }
 
             $exporter = new \App\Exports\CustomerExport();
+            $headings = $exporter->headings();
 
-            // Write CSV headings.
-            fputcsv($handle, $exporter->headings());
+            // XML: the same columns and values as the CSV, one <customer>
+            // element per row, each column as an element named after its
+            // heading (Customer ID -> <Customer_ID>).
+            $xmlTags = array_map(
+                fn ($heading) => trim(preg_replace('/[^A-Za-z0-9]+/', '_', (string) $heading), '_'),
+                $headings
+            );
+
+            if ($format === 'xml') {
+                fwrite($handle, '<?xml version="1.0" encoding="UTF-8"?>' . "\n<customers>\n");
+            } else {
+                // Write CSV headings.
+                fputcsv($handle, $headings);
+            }
 
             $exportQuery = Customer::query()
                 ->where('store_id', $storeId)
@@ -1559,14 +1600,30 @@ class CustomerController extends Controller
             // Process customers in chunks while the tenant DB is connected.
             $exportQuery->chunkById(200, function ($customers) use (
                 $handle,
-                $exporter
+                $exporter,
+                $format,
+                $xmlTags
             ) {
                 foreach ($customers as $customer) {
-                    fputcsv($handle, $exporter->map($customer));
+                    $row = $exporter->map($customer);
+                    if ($format === 'xml') {
+                        $xml = "  <customer>\n";
+                        foreach ($xmlTags as $index => $tag) {
+                            $value = htmlspecialchars((string) ($row[$index] ?? ''), ENT_XML1 | ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+                            $xml .= "    <{$tag}>{$value}</{$tag}>\n";
+                        }
+                        fwrite($handle, $xml . "  </customer>\n");
+                    } else {
+                        fputcsv($handle, $row);
+                    }
                 }
 
                 unset($customers);
             });
+
+            if ($format === 'xml') {
+                fwrite($handle, "</customers>\n");
+            }
 
             fclose($handle);
             $handle = null;
@@ -1578,14 +1635,14 @@ class CustomerController extends Controller
                 'Customer',
                 null,
                 null,
-                ['exported' => $total, 'selectedOnly' => !empty($customerIds)]
+                ['exported' => $total, 'selectedOnly' => !empty($customerIds), 'format' => $format]
             );
 
-            // The CSV is complete. It is now safe for tenant middleware
+            // The file is complete. It is now safe for tenant middleware
             // to disconnect before the file is sent to the client.
             return response()
-                ->download($filePath, 'customers.csv', [
-                    'Content-Type' => 'text/csv; charset=UTF-8',
+                ->download($filePath, $format === 'xml' ? 'customers.xml' : 'customers.csv', [
+                    'Content-Type' => $format === 'xml' ? 'application/xml; charset=UTF-8' : 'text/csv; charset=UTF-8',
                     'Cache-Control' => 'no-store, no-cache, must-revalidate',
                     'Pragma' => 'no-cache',
                     'X-Total-Rows' => (string) $total,
