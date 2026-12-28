@@ -9806,7 +9806,7 @@ class OrderController extends Controller
                 // The draft's customer is the coupon user, as when that
                 // customer places the draft (never the staff account).
                 $couponUser = $staffDraft->user_id
-                    ? \App\Models\User::query()->where('store_id', $storeId)->find($staffDraft->user_id)
+                    ? \App\Models\User::on('tenant')->where('store_id', $storeId)->find($staffDraft->user_id)
                     : null;
                 $draftManualDiscount = $pricing->draftManualDiscount($staffDraft, $currency);
             } elseif ($staffUser) {

@@ -186,11 +186,11 @@ class ProductImportController extends Controller
 
         // One product import per store (IC-02), as the original import.
         $progressKey = 'import_progress_s' . (int) $storeId . '_' . Str::uuid();
-        // if (!ProductImportLock::acquire($storeHash, $progressKey)) {
-        //     return response()->json([
-        //         'error' => 'A product import is already running for this store. Wait for it to finish, then try again.',
-        //     ], 409);
-        // }
+        if (!ProductImportLock::acquire($storeHash, $progressKey)) {
+            return response()->json([
+                'error' => 'A product import is already running for this store. Wait for it to finish, then try again.',
+            ], 409);
+        }
 
         try {
             Cache::put($progressKey, ['current' => 0, 'status' => 'queued'], 7200);

@@ -249,16 +249,16 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $this->assertArrayNotHasKey('session_token', $data);
 
         // Updated products, quantities, coupon and currency: the saved discount follows them.
-        // EUR: 2 x 68.05 + 3 x 18.00 + 11.25 shipping - coupon 4.50 - manual 9.00 (10 USD)
+        // EUR: 2 x 68.05 + 3 x 18.00 + 11.25 shipping - coupon 5.00 (a EUR coupon) - manual 9.00 (10 USD)
         $data = $this->dashboardCalculate([
             'sessionToken' => $session,
             'products' => [['product_id' => self::LAMP, 'quantity' => 2], ['product_id' => $this->mug, 'quantity' => 3]],
-            'coupon' => $this->coupon('SAVE5', 'per_total_discount', 5),
+            'coupon' => $this->coupon('SAVE5', 'per_total_discount', 5, 'EUR'),
             'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '0.9'],
         ], $token)->json('data');
         $this->assertEquals(9.0, $data['manualDiscount']);
-        $this->assertEquals(4.5, $data['convertedCouponDiscount']);
-        $this->assertEquals(187.85, $data['amountDecimal']);
+        $this->assertEquals(5.0, $data['convertedCouponDiscount']);
+        $this->assertEquals(187.35, $data['amountDecimal']);
 
         // Multi-address: applied once. 75.61 + 40 + 2 x 12.50 - 10
         $data = $this->dashboardCalculate([
@@ -802,15 +802,15 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         $this->assertSame(7811, $data['amount']);
         $this->assertArrayNotHasKey('sessionToken', $data);
         $this->assertArrayNotHasKey('session_token', $data);
-        // EUR: 2 x 68.05 + 11.25 - coupon 4.50 - 9.00 (10 USD)
+        // EUR: 2 x 68.05 + 11.25 - coupon 5.00 (a EUR coupon) - 9.00 (10 USD)
         $data = $this->dashboardCalculate([
             'orderId' => (string) $draft->id,
             'products' => [['product_id' => self::LAMP, 'quantity' => 2]],
-            'coupon' => $this->coupon('SAVE5', 'per_total_discount', 5),
+            'coupon' => $this->coupon('SAVE5', 'per_total_discount', 5, 'EUR'),
             'selectedCurrency' => ['id' => $this->eur, 'exchangeRate' => '0.9'],
         ], $token)->json('data');
         $this->assertEquals(9.0, $data['manualDiscount']);
-        $this->assertEquals(133.85, $data['amountDecimal']);
+        $this->assertEquals(133.35, $data['amountDecimal']);
 
         // The customer opens the existing draft link (unchanged): the draft's discount, never a client value.
         $this->assertStringContainsString('quoteToken=', (string) $draft->isdrafturl);
@@ -1862,11 +1862,11 @@ class OrderCalculateManualDiscountTest extends MysqlIntegrationTestCase
         ]);
     }
 
-    private function coupon(string $code, string $type, float $amount): array
+    private function coupon(string $code, string $type, float $amount, ?string $currencyCode = null): array
     {
         $id = DB::table('coupon_code')->insertGetId([
             'store_id' => self::STORE_ID, 'couponCode' => $code, 'discountType' => $type,
-            'discountAmount' => $amount, 'enabled' => 1, 'created_at' => now(), 'updated_at' => now(),
+            'discountAmount' => $amount, 'currencyCode' => $currencyCode, 'enabled' => 1, 'created_at' => now(), 'updated_at' => now(),
         ]);
 
         return ['id' => $id, 'couponCode' => $code];

@@ -44,6 +44,8 @@ class OwnerRegistrationStoreHashTest extends TestCase
             'database.connections.central' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
             'database.connections.tenant'  => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
             'database.default' => 'central',
+            // Not from the developer's .env: tests of the admin copy set it.
+            'mail.admin_notification_address' => null,
         ]);
         DB::purge('central');
         DB::purge('tenant');

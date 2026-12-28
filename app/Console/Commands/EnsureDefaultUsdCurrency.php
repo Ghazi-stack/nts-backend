@@ -70,7 +70,8 @@ class EnsureDefaultUsdCurrency extends Command
 
                     $result = $seeder->run($legacyStoreId);
                     $miscellaneousResult = $miscellaneousSeeder->run($legacyStoreId);
-                    if ($miscellaneousResult === DefaultMiscellaneousSettingsSeeder::NO_TABLE) {
+                    // A store without the currencies table is not migrated yet: skipped below, not failed.
+                    if ($result !== DefaultCurrencySeeder::NO_TABLE && $miscellaneousResult === DefaultMiscellaneousSettingsSeeder::NO_TABLE) {
                         throw new RuntimeException('Tenant store_settings table is missing (run app:migrate-all-tenants first).');
                     }
 

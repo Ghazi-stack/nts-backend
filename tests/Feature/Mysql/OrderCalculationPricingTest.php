@@ -302,18 +302,18 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
     {
         $couponId = DB::table('coupon_code')->insertGetId([
             'store_id' => self::STORE_ID, 'couponCode' => 'SAVE10', 'discountType' => 'per_total_discount',
-            'discountAmount' => 10, 'enabled' => 1, 'created_at' => now(), 'updated_at' => now(),
+            'discountAmount' => 10, 'currencyCode' => 'EUR', 'enabled' => 1, 'created_at' => now(), 'updated_at' => now(),
         ]);
 
         $data = $this->calculate([[self::PRODUCT_ID, 1]], self::FLAT, self::US, $this->eur, [
             'coupon' => ['id' => $couponId, 'couponCode' => 'SAVE10'],
         ]);
 
-        // 68.05 + shipping 12.50 x 0.9 = 11.25 - coupon 10 x 0.9 = 9.00
+        // 68.05 + shipping 12.50 x 0.9 = 11.25 - coupon 10.00 (already in EUR, not converted)
         $this->assertEquals(11.25, $data['shippingCost']);
-        $this->assertEquals(9.0, $data['convertedCouponDiscount']);
-        $this->assertEquals(70.30, $data['amountDecimal']);
-        $this->assertSame(7030, $data['amount']);
+        $this->assertEquals(10.0, $data['convertedCouponDiscount']);
+        $this->assertEquals(69.30, $data['amountDecimal']);
+        $this->assertSame(6930, $data['amount']);
     }
 
     // ------------------------------------------------------------ shipping

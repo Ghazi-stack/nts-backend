@@ -249,7 +249,7 @@ class OrderDetailAccessTest extends MysqlIntegrationTestCase
                 'currency_code' => $case['currency'],
             ]);
             $order = DB::table('orders')->where('order_number', $case['order'])->first();
-            DB::table('billing_informations')->where('id', $order->billing_information_id)->update([
+            DB::table('billing_information')->where('id', $order->billing_information_id)->update([
                 'payment_method' => 'Cash on delivery',
                 'country' => $case['currency'] === 'EUR' ? 'AF' : 'US',
             ]);
@@ -268,13 +268,14 @@ class OrderDetailAccessTest extends MysqlIntegrationTestCase
         // is the persisted per-order checkout destination in this schema.
         $orderId = $this->order('600084', sessionId: self::SESSION, attributes: ['currency_code' => 'EUR']);
         $order = DB::table('orders')->where('id', $orderId)->first();
-        DB::table('billing_informations')->where('id', $order->billing_information_id)->update([
+        DB::table('billing_information')->where('id', $order->billing_information_id)->update([
             'payment_method' => 'Cash on delivery', 'country' => 'US',
         ]);
         $blocked = $this->detail('600084', session: self::SESSION)->assertOk()->json('data.paymentMethod');
         $this->assertTrue($blocked['isConfigured']);
         $this->assertFalse($blocked['isAvailable']);
-        $this->assertNull($blocked['deliveryInformation']);
+        // The order is already placed with this method: the customer still needs the instructions.
+        $this->assertSame('EUR payment instructions', $blocked['deliveryInformation']);
     }
 
     // ------------------------------------------------------------ helpers

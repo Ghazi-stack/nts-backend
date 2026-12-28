@@ -173,10 +173,9 @@ class EmailTemplatesRenderTest extends MysqlIntegrationTestCase
         $this->assertStringContainsString('Grace Hopper', $this->render(new UserRegistrationMail($user, self::STORE_ID)));
         $this->assertStringContainsString('Grace Hopper', $this->render(new PasswordResetSuccessMail($user)));
         $this->assertStringContainsString('reset-password?token=tok123', $this->render(new ResetPasswordMail('tok123', self::STORE_ID)));
-        // One cell per digit.
         $otp = $this->render(new TwoFactorOtpMail('482913', 'Grace', self::STORE_ID));
         $this->assertStringContainsString('Grace', $otp);
-        $this->assertSame(6, preg_match_all('/>\s*[0-9]\s*</', $otp));
+        $this->assertStringContainsString('482913 is your verification code.', $otp);
         $this->assertStringContainsString('Plain text body', $this->render(new TransactionalTemplatedMail('Subject', '<p>Html</p>', 'Plain text body', storeId: self::STORE_ID), text: true));
     }
 

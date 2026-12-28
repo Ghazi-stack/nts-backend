@@ -15,9 +15,9 @@
           <tr>
             <td align="center" style="padding-bottom:24px; border-bottom:1px solid #d0d0d0;">
               @if($logoUrl)
-              <img src="{{ $logoUrl }}" alt="{{ $store?->name ?? 'Store' }}" style="display:block; margin:0 auto; max-width:300px; max-height:150px; width:auto; height:auto; border:0;">
+              <img src="{{ $logoUrl }}" alt="{{ $store?->name ?: platform_name() }}" style="display:block; margin:0 auto; max-width:300px; max-height:150px; width:auto; height:auto; border:0;">
               @else
-              <span style="font-size:28px; font-weight:600; color:#333;">{{ $store?->name ?? 'Store' }}</span>
+              <span style="font-size:28px; font-weight:600; color:#333;">{{ $store?->name ?: platform_name() }}</span>
               @endif
             </td>
           </tr>
@@ -78,7 +78,7 @@
             <td style="padding-top:24px; border-top:1px solid #d0d0d0; font-size:12px; color:#777;">
               You receive this email because email notifications are on in your store's order notification settings.
               <br>
-              <strong style="color:#333;">{{ $store?->name ?? 'Store' }}</strong>
+              <strong style="color:#333;">{{ $store?->name ?: platform_name() }}</strong>
               @if($storePath)
               &middot; <a href="{{ $storePath }}" target="_blank" style="color:#777; text-decoration:none;">{{ str_replace(['https://', 'http://'], '', $storePath) }}</a>
               @endif

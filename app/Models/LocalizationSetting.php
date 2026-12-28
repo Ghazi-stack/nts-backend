@@ -86,8 +86,8 @@ class LocalizationSetting extends Model
             ],
 
             'physical_dimensions' => [
-                'length_unit' => 'in',
-                'weight_unit' => 'oz',
+                'length_unit' => 'cm',
+                'weight_unit' => 'lbs',
                 'decimal_token' => '.',
                 'decimal_places' => 2,
                 'thousands_token' => ',',
@@ -96,9 +96,9 @@ class LocalizationSetting extends Model
 
             'date_timezone' => [
                 'timezone' => 'America/New_York',
-                'date_format' => 'M jS Y',
+                'date_format' => 'n/j/y',
                 'dst_enabled' => true,
-                'extended_date_time_format' => 'M jS Y @ g:i A',
+                'extended_date_time_format' => 'n/j/y \\ @ g:i A',
             ],
         ];
     }

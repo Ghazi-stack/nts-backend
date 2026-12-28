@@ -42,6 +42,12 @@ class DefaultUsdCurrencyTest extends TestCase
             $table->unsignedBigInteger('legacy_store_id')->nullable();
             $table->string('tenant_database')->nullable();
             $table->string('provisioning_status', 30)->nullable();
+            $table->unsignedBigInteger('user_id')->nullable();
+        });
+        // The command also fills the store's miscellaneous defaults (owner email).
+        Schema::connection('central')->create('users', function (Blueprint $table) {
+            $table->id();
+            $table->string('email')->nullable();
         });
 
         $manager = Mockery::mock(TenantDatabaseManager::class);
@@ -102,6 +108,12 @@ class DefaultUsdCurrencyTest extends TestCase
                 $table->boolean('enabled')->default(true);
                 $table->timestamps();
                 $table->unique(['store_id', 'code']);
+            });
+            Schema::connection('tenant')->create('store_settings', function (Blueprint $table) {
+                $table->id();
+                $table->unsignedBigInteger('store_id')->index();
+                $table->json('miscellaneous')->nullable();
+                $table->timestamps();
             });
             DB::purge('tenant');
             config(['database.connections.tenant.database' => ':memory:']);

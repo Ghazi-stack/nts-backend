@@ -111,7 +111,7 @@ class TransactionalEmailTemplatesTest extends TestCase
         $this->assertStringContainsString('Brake Pad', $out['html']);
         $this->assertStringContainsString('BP-1', $out['html']);
         $this->assertStringContainsString('Bosch', $out['html']);
-        $this->assertStringContainsString('https://aws-backend-assets.s3.us-east-2.amazonaws.com/products/bp.jpg', $out['html']);
+        $this->assertStringContainsString(\Illuminate\Support\Facades\Storage::disk('s3')->url('products/bp.jpg'), $out['html']);
         $this->assertStringContainsString('$25.00', $out['html']);   // unit price
         $this->assertStringContainsString('Qty: 2', $out['html']);
         $this->assertStringContainsString('$50.00', $out['html']);   // line total + subtotal

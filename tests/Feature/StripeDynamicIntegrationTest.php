@@ -1783,7 +1783,8 @@ class StripeDynamicIntegrationTest extends TestCase
     public function test_webhook_settings_give_this_stores_url_and_the_secret_is_verified_by_a_signed_event(): void
     {
         $this->stripeMethod();
-        $url = url('/api/stripe/webhook/' . self::STORE_HASH . '/test');
+        // The host of the dashboard request (saveWebhook), whatever APP_URL the .env has.
+        $url = 'http://localhost/api/stripe/webhook/' . self::STORE_HASH . '/test';
         $events = config('stripe_payment.initial_webhook_events');
         $this->assertContains('charge.refunded', $events);
 

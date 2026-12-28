@@ -220,12 +220,12 @@
                         @if(!empty($billing['phone']))Phone: {{ $billing['phone'] }}@endif
                         @else
                         <strong>{{ $shipping->first_name ?? '' }} {{ $shipping->last_name ?? '' }}</strong><br>
-                        @if($shipping->company_name){{ $shipping->company_name }}<br>@endif
+                        @if($shipping?->company_name){{ $shipping->company_name }}<br>@endif
                         {{ $shipping->address_line_1 ?? '' }}<br>
-                        @if($shipping->address_line_2){{ $shipping->address_line_2 }}<br>@endif
-                        {{ $shipping->city ?? '' }}{{ $shipping->state ? ', ' . $shipping->state : '' }} {{ $shipping->zip ?? '' }}<br>
+                        @if($shipping?->address_line_2){{ $shipping->address_line_2 }}<br>@endif
+                        {{ $shipping->city ?? '' }}{{ $shipping?->state ? ', ' . $shipping->state : '' }} {{ $shipping->zip ?? '' }}<br>
                         {{ $shipping->country ?? '' }}<br>
-                        @if($shipping->phone)Phone: {{ $shipping->phone }}@endif
+                        @if($shipping?->phone)Phone: {{ $shipping->phone }}@endif
                         @endif
                     </div>
                 </td>

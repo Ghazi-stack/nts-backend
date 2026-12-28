@@ -65,6 +65,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->app->instance(TenantCredentialResolver::class, $resolver);
 
         $shipping = Mockery::mock(ShippingRateService::class);
+        $shipping->shouldReceive('withinQuote')->andReturnUsing(fn (callable $work) => $work());
         $shipping->shouldReceive('getCheckoutShippingRates')
             ->byDefault()
             ->andReturn(['success' => true, 'rates' => [[
@@ -1706,7 +1707,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame(1, DB::table('order_calculations')->count());
     }
 
-    public function test_an_existing_order_without_a_calculation_is_reported_as_missing_not_filled_in(): void
+    public function test_an_existing_order_without_a_calculation_shows_its_own_total_and_creates_no_row(): void
     {
         $this->customerWithUser('ada@example.test');
         $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
@@ -1715,9 +1716,9 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         DB::table('order_calculations')->delete();
 
         $this->getJson('/api/web/orders/order-detail?orderId=1001', ['X-Store-Hash' => self::STORE_HASH])
-            ->assertOk()->assertJsonPath('data.amountDecimal', null);
+            ->assertOk()->assertJsonPath('data.amountDecimal', 25);
         $myOrders = $this->getJson('/api/web/customers/my-orders', ['X-Store-Hash' => self::STORE_HASH])->assertOk()->json('orders');
-        $this->assertNull($myOrders[0]['amountDecimal']);
+        $this->assertEquals(25.0, $myOrders[0]['amountDecimal']);
         $this->assertSame(0, DB::table('order_calculations')->count(), 'Reading never creates a row.');
     }
 
@@ -2136,6 +2137,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
     {
         $seen = [];
         $shipping = Mockery::mock(ShippingRateService::class);
+        $shipping->shouldReceive('withinQuote')->andReturnUsing(fn (callable $work) => $work());
         $shipping->shouldReceive('getCheckoutShippingRates')->andReturnUsing(function ($destination) use (&$seen) {
             $seen[] = $destination;
 
@@ -3098,6 +3100,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
     private function shippingCharge(float $charge): void
     {
         $shipping = Mockery::mock(ShippingRateService::class);
+        $shipping->shouldReceive('withinQuote')->andReturnUsing(fn (callable $work) => $work());
         $shipping->shouldReceive('getCheckoutShippingRates')->andReturn(['success' => true, 'rates' => [[
             'method_id' => 1, 'service_type' => 'GROUND', 'display_name' => 'Ground', 'total_charge' => $charge,
         ]]]);

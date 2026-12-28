@@ -3551,7 +3551,7 @@ All routes below are under `/api/web/...` and need `X-Store-Hash`. Send `Accept:
 | `GET orders/my-orders` | none (list) | `id` = order number |
 | `GET orders/my-orders-list` | none (list) | `id` = order number |
 | `GET customers/my-orders` | none (list) | `id` = order number (internal id for drafts) |
-| `GET order-items/order-items/{orderId}` | order number (`?isDraft=1`: a draft's internal id) | A legacy internal `orders.id` is still accepted when no order has that number, only for the caller's own order |
+| `GET order-items/order-items/{orderId}` | order number (`?isDraft=1`: a draft's internal id) | Only the caller's own order. The internal `orders.id` of a placed order is not accepted (404) |
 | `POST orders/track-order` | `orderNumber` + email | |
 | `GET shipments` | none (list) | `orderId` = order number |
 | `GET orders/customer/invoices/{ids}` | comma-separated order numbers | |
@@ -4000,8 +4000,8 @@ The public order identifier is `orderNumber`, a string that may be zero-padded (
 - **Purpose:** The line items of one of the shopper's orders.
 - **Auth:** Bearer required. Scoped to the token's user (of this store) and the store.
 - **Headers:** `X-Store-Hash`, `Authorization: Bearer <token>`.
-- **Path parameter `{orderId}`:** the **order number** of a placed order. With `?isDraft=1`: a draft's internal id. Backward compatibility: when no order with that number exists (and no `isDraft` hint), a legacy internal `orders.id` is still accepted, only for an order the caller owns in this store. The order number always wins over the legacy id.
-- **Query parameters:** `isDraft` (`1`/`0`, optional; `0` = order number only, no legacy fallback; invalid → 422 `{"status":false,"message":"isDraft must be 1 or 0."}`). **Request body:** None.
+- **Path parameter `{orderId}`:** the **order number** of a placed order. With `?isDraft=1`: a draft's internal id. Only the caller's own orders. The internal `orders.id` of a placed order is not accepted (404).
+- **Query parameters:** `isDraft` (`1`/`0`, optional; `0` or omitted = order number; invalid → 422 `{"status":false,"message":"isDraft must be 1 or 0."}`). **Request body:** None.
 - **Success response:** `200`
 ```json
 {

@@ -219,7 +219,7 @@ class StorefrontOrderAfterPlacementTest extends MysqlIntegrationTestCase
 
     // ------------------------------------------------------------ #2 order-items
 
-    public function test_order_items_accept_the_order_number_and_the_owned_legacy_id_only(): void
+    public function test_order_items_accept_the_callers_own_order_number_only(): void
     {
         $id = $this->order('1001', userId: $this->ada->id);
         $graceId = $this->order('1002', userId: $this->grace->id);
@@ -230,8 +230,8 @@ class StorefrontOrderAfterPlacementTest extends MysqlIntegrationTestCase
             ->assertJsonPath('data.0.productId', $this->productId);
         $this->assertArrayNotHasKey('costPrice', $response->json('data.0.product'));
 
-        // Legacy internal id: only the caller's own order.
-        $this->getJson('/api/web/order-items/order-items/' . $id, $this->headers())->assertOk()->assertJsonPath('orderNumber', '1001');
+        // An internal id is not an order number, even for the caller's own order.
+        $this->getJson('/api/web/order-items/order-items/' . $id, $this->headers())->assertNotFound();
         $this->getJson('/api/web/order-items/order-items/' . $graceId, $this->headers())->assertNotFound();
         $this->getJson('/api/web/order-items/order-items/1002', $this->headers())->assertNotFound();
     }

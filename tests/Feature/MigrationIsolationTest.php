@@ -61,13 +61,13 @@ class MigrationIsolationTest extends TestCase
         $this->assertSame(0, Artisan::call('app:migrate-central', ['--force' => true]));
 
         foreach ([
-            'failed_jobs', 'migrations', 'password_reset_tokens', 'permissions',
+            'failed_jobs', 'jobs', 'migrations', 'password_reset_tokens', 'permissions',
             'personal_access_tokens', 'plans', 'roles', 'store_subscriptions',
             'store_user', 'stores', 'user_permissions', 'users',
         ] as $table) {
             $this->assertTrue(Schema::connection('central')->hasTable($table), "Missing central table {$table}");
         }
-        foreach (['jobs', 'staff_logs', 'products', 'orders', 'payments'] as $tenantTable) {
+        foreach (['staff_logs', 'products', 'orders', 'payments'] as $tenantTable) {
             $this->assertFalse(Schema::connection('central')->hasTable($tenantTable), "Unexpected central table {$tenantTable}");
         }
         $this->assertSame(1, DB::connection('central')->table('migrations')->where('migration', 'previous_central_history_marker')->count());

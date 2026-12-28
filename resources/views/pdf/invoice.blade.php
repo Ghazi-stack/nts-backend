@@ -274,13 +274,13 @@
                         @if(!empty($billing['email']))Email: {{ $billing['email'] }}@endif
                         @else
                         <strong>{{ $shipping->first_name ?? '' }} {{ $shipping->last_name ?? '' }}</strong><br>
-                        @if($shipping->company_name){{ $shipping->company_name }}<br>@endif
+                        @if($shipping?->company_name){{ $shipping->company_name }}<br>@endif
                         {{ $shipping->address_line_1 ?? '' }}<br>
-                        @if($shipping->address_line_2){{ $shipping->address_line_2 }}<br>@endif
-                        {{ $shipping->city ?? '' }}{{ $shipping->state ? ', ' . $shipping->state : '' }} {{ $shipping->zip ?? '' }}<br>
+                        @if($shipping?->address_line_2){{ $shipping->address_line_2 }}<br>@endif
+                        {{ $shipping->city ?? '' }}{{ $shipping?->state ? ', ' . $shipping->state : '' }} {{ $shipping->zip ?? '' }}<br>
                         {{ $shipping->country ?? '' }}<br><br>
-                        @if($shipping->phone)Phone: {{ $shipping->phone }}<br>@endif
-                        @if($shipping->email)Email: {{ $shipping->email }}@endif
+                        @if($shipping?->phone)Phone: {{ $shipping->phone }}<br>@endif
+                        @if($shipping?->email)Email: {{ $shipping->email }}@endif
                         @endif
                     </div>
                 </td>
@@ -292,13 +292,13 @@
                         See the items for each address below.
                         @else
                         <strong>{{ $shipping->first_name ?? '' }} {{ $shipping->last_name ?? '' }}</strong><br>
-                        @if($shipping->company_name){{ $shipping->company_name }}<br>@endif
+                        @if($shipping?->company_name){{ $shipping->company_name }}<br>@endif
                         {{ $shipping->address_line_1 ?? '' }}<br>
-                        @if($shipping->address_line_2){{ $shipping->address_line_2 }}<br>@endif
-                        {{ $shipping->city ?? '' }}{{ $shipping->state ? ', ' . $shipping->state : '' }} {{ $shipping->zip ?? '' }}<br>
+                        @if($shipping?->address_line_2){{ $shipping->address_line_2 }}<br>@endif
+                        {{ $shipping->city ?? '' }}{{ $shipping?->state ? ', ' . $shipping->state : '' }} {{ $shipping->zip ?? '' }}<br>
                         {{ $shipping->country ?? '' }}<br><br>
-                        @if($shipping->phone)Phone: {{ $shipping->phone }}<br>@endif
-                        @if($shipping->email)Email: {{ $shipping->email }}@endif
+                        @if($shipping?->phone)Phone: {{ $shipping->phone }}<br>@endif
+                        @if($shipping?->email)Email: {{ $shipping->email }}@endif
                         @endif
                     </div>
                 </td>

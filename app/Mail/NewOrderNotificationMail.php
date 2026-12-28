@@ -49,7 +49,7 @@ class NewOrderNotificationMail extends StoreMailable
         $customerEmail = $billing?->email ?? $billingAddress['email'] ?? $this->order->email ?? null;
 
         return $this->setStoreSender($this->store)
-            ->subject('New order #' . $this->order->order_number . ' - ' . ($this->store?->name ?? 'Store'))
+            ->subject('New order #' . $this->order->order_number . ' - ' . ($this->store?->name ?: platform_name()))
             ->view('emails.new-order-notification')
             ->with([
                 'order'         => $this->order,

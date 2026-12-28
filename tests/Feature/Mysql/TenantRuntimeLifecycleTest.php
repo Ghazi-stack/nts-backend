@@ -265,12 +265,12 @@ class TenantRuntimeLifecycleTest extends MysqlIntegrationTestCase
 
         $search = $this->getJson('/api/web/products/search-product?query=BXG16185', ['X-Store-Hash' => self::HASH_A])
             ->assertOk();
-        $searchProduct = $search->json('data.data.0');
+        $searchProduct = $search->json('data.0');
         $this->assertSame($productId, (int) $searchProduct['id']);
         $this->assertEquals(300.00, (float) $searchProduct['msrp']);
         $this->assertEquals(63.57, (float) $searchProduct['retailPrice']);
         $this->assertEquals(236.43, (float) $searchProduct['price']);
-        $this->assertEquals(51.25, (float) $searchProduct['costPrice']);
+        $this->assertArrayNotHasKey('costPrice', $searchProduct, 'The cost is never shown to shoppers.');
         $this->assertEquals(199.99, (float) $searchProduct['salePrice']);
 
         $detail = $this->getJson('/api/web/products/get-product/BXG16185', ['X-Store-Hash' => self::HASH_A])
@@ -279,7 +279,7 @@ class TenantRuntimeLifecycleTest extends MysqlIntegrationTestCase
         $this->assertEquals(63.57, (float) $detail['retailPrice']);
 
         $list = $this->getJson('/api/web/products/products', ['X-Store-Hash' => self::HASH_A])
-            ->assertOk()->json('data.data');
+            ->assertOk()->json('data');
         $listedProduct = collect($list)->firstWhere('id', $productId);
         $this->assertNotNull($listedProduct);
         $this->assertEquals(300.00, (float) $listedProduct['msrp']);
@@ -299,7 +299,7 @@ class TenantRuntimeLifecycleTest extends MysqlIntegrationTestCase
         foreach ([[$zeroId, 'MSRP-ZERO'], [$nullId, 'MSRP-NULL']] as [$id, $sku]) {
             $response = $this->getJson('/api/web/products/search-product?query=' . $sku, ['X-Store-Hash' => self::HASH_A])
                 ->assertOk();
-            $product = $response->json('data.data.0');
+            $product = $response->json('data.0');
             $this->assertSame($id, (int) $product['id']);
             $this->assertEquals(0, (float) $product['msrp']);
             $this->assertEquals(0, (float) $product['retailPrice']);

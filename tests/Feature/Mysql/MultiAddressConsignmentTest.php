@@ -72,6 +72,11 @@ class MultiAddressConsignmentTest extends MysqlIntegrationTestCase
     public function test_dashboard_order_with_two_addresses_is_one_order_with_two_consignments(): void
     {
         $this->actingAsAdmin();
+        // A dashboard order needs a customer with a storefront account.
+        DB::table('users')->insert([
+            'store_id' => self::STORE_ID, 'customer_id' => $this->customerId, 'name' => 'Ada Lovelace', 'email' => 'ada@example.test',
+            'password' => bcrypt('secret123'), 'userRole' => 2, 'created_at' => now(), 'updated_at' => now(),
+        ]);
         $address = fn (string $firstName, string $line1) => [
             'firstName' => $firstName, 'lastName' => 'Lovelace', 'addressLine1' => $line1,
             'city' => 'Los Angeles', 'state' => 'CA', 'zip' => '90001', 'country' => 'US',
