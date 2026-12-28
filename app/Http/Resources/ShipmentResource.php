@@ -9,20 +9,20 @@ class ShipmentResource extends JsonResource
     public function toArray($request)
     {
         // The products in this shipment: "quantity" is what it ships.
-        $products = ($this->order?->items ?? collect())->map(function ($item) {
-            $product = $item->product;
-            $quantity = \App\Services\OrderFulfillment::shippedQuantity($this->resource, (int) $item->product_id, (int) $item->quantity);
+        $products = \App\Services\OrderFulfillment::shipmentLines($this->resource, $this->order?->items ?? [])->map(function ($line) {
+            ['item' => $item, 'quantity' => $quantity] = $line;
 
             return [
                 'productId'       => $item->product_id,
-                'productName'     => $product->name ?? '',
+                // A custom product has its own name (no catalog product).
+                'productName'     => $item->displayName(),
                 'quantity'        => $quantity,
                 'orderedQuantity' => $item->quantity,
                 'price'           => $item->price,
                 'total'           => $quantity * $item->price,
-                'productUrl'      => $product?->seo?->product_url ?? null,
+                'productUrl'      => $item->product?->seo?->product_url ?? null,
             ];
-        })->filter(fn ($row) => $row['quantity'] > 0)->values();
+        });
 
         return [
             'id'               => $this->id,
@@ -48,7 +48,11 @@ class ShipmentResource extends JsonResource
             'createdAtIso'     => \App\Support\StorefrontOrderAccess::iso($this->created_at),
             'orderDateIso'     => \App\Support\StorefrontOrderAccess::iso(optional($this->order)->created_at),
 
-            // Units in this shipment (all products).
+            // Multi-address orders: the consignment this shipment covers (null otherwise).
+            'consignmentId'    => $this->consignment_id ?? null,
+
+            // Units in this shipment (all products). A consignment shipment
+            // lists only that consignment's items.
             'totalItems'       => (int) $products->sum('quantity'),
             'orderProducts'    => $products,
 

@@ -120,6 +120,63 @@ class OrderTrackingImportController extends Controller
         ]);
     }
 
+    // GET /api/dashboard/orders-tracking/tracking/export
+    // The store's placed orders that have a tracking number, as a CSV with
+    // the import template's columns (so the file can be imported back).
+    // Optional query: dateFrom, dateTo (order created date, Y-m-d).
+    public function export(Request $request)
+    {
+        $validated = $request->validate([
+            'dateFrom' => 'nullable|date',
+            'dateTo'   => 'nullable|date|after_or_equal:dateFrom',
+        ]);
+
+        $storeId = current_store_id();
+        abort_unless($storeId, 403, 'Store not found or unauthorized.');
+
+        $query = Order::query()
+            ->where('store_id', $storeId)
+            ->where('is_draft', false)
+            ->whereNotNull('tracking_number')
+            ->where('tracking_number', '!=', '')
+            ->when($validated['dateFrom'] ?? null, fn ($q, $from) => $q->whereDate('created_at', '>=', $from))
+            ->when($validated['dateTo'] ?? null, fn ($q, $to) => $q->whereDate('created_at', '<=', $to));
+
+        $fileName = 'tracking_export_' . now()->format('Y-m-d_His') . '.csv';
+
+        return response()->streamDownload(function () use ($query) {
+            $out = fopen('php://output', 'w');
+            fputcsv($out, ['orderId', 'orderNumber', 'trackingNumber', 'carrierCode', 'carrierName', 'shippedAt']);
+
+            $query->chunkById(500, function ($orders) use ($out) {
+                foreach ($orders as $order) {
+                    $attributes = $order->getAttributes();
+                    $shippedAt = $attributes['shipped_at'] ?? null;
+                    fputcsv($out, array_map([self::class, 'csvSafe'], [
+                        $order->public_id,
+                        $order->order_number,
+                        $attributes['tracking_number'] ?? null,
+                        $attributes['tracking_carrier_code'] ?? null,
+                        $attributes['tracking_carrier_name'] ?? ($attributes['shipping_provider'] ?? null),
+                        $shippedAt ? \Illuminate\Support\Carbon::parse($shippedAt)->format('Y-m-d H:i:s') : null,
+                    ]));
+                }
+            });
+
+            fclose($out);
+        }, $fileName, ['Content-Type' => 'text/csv']);
+    }
+
+    /** A CSV cell that a spreadsheet will not run as a formula. */
+    private static function csvSafe(mixed $value): string
+    {
+        $value = (string) ($value ?? '');
+
+        return $value !== '' && in_array($value[0], ['=', '+', '-', '@', "\t", "\r"], true)
+            ? "'" . $value
+            : $value;
+    }
+
     // GET /api/admin/orders/tracking/template
     public function template()
     {

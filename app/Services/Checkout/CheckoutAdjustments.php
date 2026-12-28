@@ -113,6 +113,9 @@ class CheckoutAdjustments
         $result = new PromotionResult();
         $requested = array_map(fn ($line) => (int) ($line['product_id'] ?? 0), $requestedLines);
         foreach ($draft->items as $item) {
+            if ($item->isCustomLine()) {
+                continue; // a custom product of price 0 is not a gift
+            }
             if ((float) $item->price <= 0 && !in_array((int) $item->product_id, $requested, true)) {
                 $result->freeItems[$item->product_id] = [
                     'productId' => (int) $item->product_id, 'name' => (string) $item->product?->name, 'sku' => $item->product?->sku, 'quantity' => (int) $item->quantity,
@@ -295,6 +298,13 @@ class CheckoutAdjustments
      */
     public function addFreeItems(Order $order, PromotionResult $result, callable $reserve): void
     {
+        if ($result->freeItems === []) {
+            return;
+        }
+        // Multi-address order: gifts ship to the first address.
+        $consignmentId = $order->is_multi_address && \App\Models\OrderConsignment::installed()
+            ? \App\Models\OrderConsignment::query()->where('order_id', $order->id)->orderBy('sequence')->value('id')
+            : null;
         foreach ($result->freeItems as $gift) {
             $product = \App\Models\Product::query()->where('store_id', $order->store_id)->find($gift['productId']);
             if (!$product) {
@@ -302,7 +312,7 @@ class CheckoutAdjustments
             }
             $line = $order->items()->create([
                 'store_id' => $order->store_id, 'product_id' => $product->id, 'quantity' => $gift['quantity'], 'price' => 0,
-            ]);
+            ] + ($consignmentId ? ['consignment_id' => $consignmentId] : []));
             if (!$order->is_draft && !$reserve($order, $line, $product)) {
                 $line->delete();
             }

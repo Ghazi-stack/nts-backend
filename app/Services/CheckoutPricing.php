@@ -96,7 +96,13 @@ class CheckoutPricing
      */
     public function draftShipping(?Order $draft, array $products, mixed $methodId, Currency $currency): ?array
     {
-        if (!$draft || empty($products)) {
+        if (!$draft) {
+            return null;
+        }
+        // A draft of custom products only has no cart lines: its quote is
+        // unchanged while the shopper sends no products either.
+        $customOnly = empty($products) && $this->isCustomOnlyDraft($draft);
+        if (empty($products) && !$customOnly) {
             return null;
         }
 
@@ -115,6 +121,13 @@ class CheckoutPricing
         $snapshot = is_array($snapshot) ? $snapshot : [];
         $draftCost = (float) ($draft->shipping_cost ?? 0);
         if (empty($snapshot) && $draftCost <= 0) {
+            return null;
+        }
+        // The merchant's shipping counts only while it is still the draft's
+        // (as BigCommerce): a cart change resets the draft's shipping and a
+        // shopper's newly saved rate replaces it; the checkout then quotes.
+        $savedTotal = $snapshot['total_charge'] ?? null;
+        if (is_numeric($savedTotal) && abs((float) $savedTotal - $draftCost) > 0.005) {
             return null;
         }
 
@@ -141,7 +154,7 @@ class CheckoutPricing
             ->all();
         ksort($requested);
         ksort($draftLines);
-        if ($draftLines === [] || $draftLines !== $requested) {
+        if (($draftLines === [] && !$customOnly) || $draftLines !== $requested) {
             return null;
         }
 
@@ -163,6 +176,206 @@ class CheckoutPricing
                 'currency'     => strtoupper((string) $currency->code),
             ]),
         ];
+    }
+
+    /**
+     * Multi-address draft (dashboard): each checkout destination that is
+     * still one of the draft's consignments (same address, same products
+     * and quantities, same shipping method) keeps the merchant's shipping
+     * for it, handling fee included, instead of the new quote, as a
+     * single-address draft keeps its shipping (draftShipping). Any other
+     * destination keeps its quote. Destinations are returned unchanged for
+     * any other order.
+     *
+     * @param array $destinations quoted destinations (resolveMultiDestinationQuotes)
+     */
+    public function draftConsignmentShipping(?Order $draft, array $destinations, Currency $currency): array
+    {
+        try {
+            if (!$draft || !$draft->is_draft || !$draft->is_multi_address || !\App\Models\OrderConsignment::installed()) {
+                return $destinations;
+            }
+            $consignments = \App\Models\OrderConsignment::where('order_id', $draft->id)->orderBy('sequence')->orderBy('id')->get();
+            if ($consignments->isEmpty()) {
+                return $destinations;
+            }
+            // Only while the merchant's shipping is still the draft's: a
+            // cart change resets the draft's shipping, then every address
+            // is quoted (as BigCommerce re-quotes a changed draft).
+            if (abs((float) $consignments->sum(fn ($consignment) => (float) $consignment->shipping_cost) - (float) $draft->shipping_cost) > 0.005) {
+                return $destinations;
+            }
+            $items = \App\Models\OrderItem::where('order_id', $draft->id)->get();
+            $used = [];
+
+            foreach ($destinations as $index => $destination) {
+                foreach ($consignments as $consignment) {
+                    if (isset($used[$consignment->id]) || !$this->sameConsignment($destination, $consignment, $items)) {
+                        continue;
+                    }
+                    $used[$consignment->id] = true;
+                    $draftCost = (float) $consignment->shipping_cost;
+                    // Saved in the draft's currency; converted only for another one.
+                    $cost = $this->savedManualDiscount(
+                        $draftCost,
+                        $draft->currency_code,
+                        (float) ($draft->exchange_rate ?? 0),
+                        $draft->store_id,
+                        $currency
+                    )['charge'];
+                    $ratio = $draftCost > 0 ? $cost / $draftCost : 1.0;
+                    $snapshot = is_array($consignment->shipping_data) ? $consignment->shipping_data : [];
+                    foreach (['shipping_charge', 'handling_fee'] as $amountKey) {
+                        if (isset($snapshot[$amountKey]) && is_numeric($snapshot[$amountKey])) {
+                            $snapshot[$amountKey] = round((float) $snapshot[$amountKey] * $ratio, 6);
+                        }
+                    }
+                    if (isset($snapshot['breakdown']['handling_fee']) && is_numeric($snapshot['breakdown']['handling_fee'])) {
+                        $snapshot['breakdown']['handling_fee'] = round((float) $snapshot['breakdown']['handling_fee'] * $ratio, 6);
+                    }
+                    $snapshot = array_merge($snapshot, [
+                        'method_id'    => (int) $consignment->shipping_method_id,
+                        'total_charge' => $cost,
+                        'currency'     => strtoupper((string) $currency->code),
+                    ]);
+
+                    $destinations[$index]['shippingCost']   = $cost;
+                    $destinations[$index]['shippingData']   = $snapshot;
+                    $destinations[$index]['shippingMethod'] = $consignment->shipping_method ?? ($destination['shippingMethod'] ?? null);
+                    $destinations[$index]['serviceType']    = $consignment->service_type ?? ($destination['serviceType'] ?? null);
+                    $destinations[$index]['isDraftShipping'] = true;
+                    break;
+                }
+            }
+
+            return $destinations;
+        } catch (\Throwable $e) {
+            // The quoted shipping stays: a checkout never fails on this.
+            report($e);
+
+            return $destinations;
+        }
+    }
+
+    /**
+     * Whether a checkout destination is still this consignment of the draft:
+     * the same address (country, state, postal code, and city when both
+     * have one), the same shipping method and the same products and
+     * quantities (catalog products by id, custom products by customItemId).
+     */
+    private function sameConsignment(array $destination, \App\Models\OrderConsignment $consignment, $items): bool
+    {
+        $to = is_array($destination['destination'] ?? null) ? $destination['destination'] : [];
+        $norm = static fn ($value) => strtoupper(preg_replace('/\s+/', '', trim((string) $value)));
+
+        $country = $to['country_code'] ?? $to['countryCode'] ?? $destination['countryCode'] ?? $destination['country'] ?? null;
+        $state = $to['state'] ?? $destination['state'] ?? null;
+        $zip = $to['postal_code'] ?? $to['postalCode'] ?? $destination['zip'] ?? null;
+        $city = $to['city'] ?? $destination['city'] ?? null;
+        if ($norm($country) !== $norm($consignment->country)
+            || $norm($state) !== $norm($consignment->state)
+            || $norm($zip) !== $norm($consignment->zip)) {
+            return false;
+        }
+        if ($norm($city) !== '' && $norm($consignment->city) !== '' && strtolower(trim((string) $city)) !== strtolower(trim((string) $consignment->city))) {
+            return false;
+        }
+
+        $methodId = $destination['methodId'] ?? $destination['method_id'] ?? null;
+        if (!is_numeric($methodId) || (int) $methodId !== (int) $consignment->shipping_method_id) {
+            return false;
+        }
+
+        $wanted = [];
+        foreach ($destination['products'] ?? [] as $line) {
+            $quantity = (int) ($line['quantity'] ?? 0);
+            if (!empty($line['customItemId'])) {
+                $key = 'c' . (int) $line['customItemId'];
+            } elseif (!empty($line['custom'])) {
+                return false; // A new custom line, not one of the draft's.
+            } else {
+                $key = 'p' . (int) ($line['product_id'] ?? $line['productId'] ?? 0);
+            }
+            $wanted[$key] = ($wanted[$key] ?? 0) + $quantity;
+        }
+        $saved = [];
+        foreach ($items->where('consignment_id', $consignment->id) as $item) {
+            $key = $item->isCustomLine() ? 'c' . (int) $item->id : 'p' . (int) $item->product_id;
+            $saved[$key] = ($saved[$key] ?? 0) + (int) $item->quantity;
+        }
+        ksort($wanted);
+        ksort($saved);
+
+        return $wanted !== [] && $wanted === $saved;
+    }
+
+    /**
+     * A merchant draft of custom products only (dashboard "Add a custom
+     * product", no catalog product): it has custom order items and no cart
+     * lines under its quote token. Such a draft is checked out with no cart
+     * products, as BigCommerce allows. False for any other draft or order.
+     */
+    /**
+     * The signed-in shopper's current draft (merchant quote opened from its
+     * link) in this store, or null: a guest, a normal cart, or a quote token
+     * of another store or user. Never read from the request body.
+     */
+    public function currentDraftFor(int $storeId, ?object $user): ?Order
+    {
+        if (!$storeId || !$user) {
+            return null;
+        }
+        try {
+            $quoteToken = app(\App\Services\CartContextService::class)->getCurrentQuoteToken($storeId, $user, null);
+            if (!is_string($quoteToken) || $quoteToken === '') {
+                return null;
+            }
+            $payload = app(\App\Services\DraftQuoteService::class)->decode($quoteToken);
+        } catch (\Throwable $e) {
+            return null;
+        }
+        if ((int) ($payload['store_id'] ?? 0) !== $storeId
+            || (int) ($payload['user_id'] ?? 0) !== (int) $user->id
+            || (int) ($payload['order_id'] ?? 0) <= 0) {
+            return null;
+        }
+
+        return Order::query()
+            ->where('id', (int) $payload['order_id'])
+            ->where('store_id', $storeId)
+            ->where('user_id', $user->id)
+            ->where('is_draft', 1)
+            ->first();
+    }
+
+    public function isCustomOnlyDraft(?Order $draft): bool
+    {
+        if (!$draft || !(bool) $draft->is_draft || !\App\Models\OrderItem::customInstalled()) {
+            return false;
+        }
+
+        $hasCustom = \App\Models\OrderItem::query()
+            ->where('order_id', $draft->id)
+            ->where('is_custom', true)
+            ->exists();
+        if (!$hasCustom) {
+            return false;
+        }
+
+        $draftUrl = (string) ($draft->isdrafturl ?? '');
+        $quoteToken = str_contains($draftUrl, 'quoteToken=')
+            ? substr($draftUrl, strpos($draftUrl, 'quoteToken=') + 11)
+            : null;
+        if (!$quoteToken) {
+            return true;
+        }
+
+        return !\App\Models\Cart::query()
+            ->where('store_id', $draft->store_id)
+            ->where('user_id', $draft->user_id)
+            ->where('quote_token', $quoteToken)
+            ->where('isdraftcart', 1)
+            ->exists();
     }
 
     public function draftItemPrices(?Order $draft): array

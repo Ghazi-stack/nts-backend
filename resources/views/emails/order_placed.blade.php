@@ -420,6 +420,8 @@
     $orderComments = $orderData->comments ?? null;
     $items = $orderData->items ?? collect([]);
     $billing = $orderData->billingInformation ?? $orderData->billing_information ?? null;
+    // Multi-address order: one block per consignment (shipping address).
+    $consignments = \App\Http\Resources\OrderResource::consignmentsFor($order);
     @endphp
 
     <table class="body">
@@ -548,10 +550,12 @@
                                                             @endif
 
                                                             <th class="products__content">
-                                                                <p><strong>{{ $product->name ?? 'Product' }}</strong></p>
+                                                                <p><strong>{{ $product->name ?? (($item->product_name ?? null) ?: 'Product') }}</strong></p>
 
                                                                 @if($product && $product->sku)
                                                                 <p class="products__sku">{{ $product->sku }}</p>
+                                                                @elseif(!$product && !empty($item->product_sku))
+                                                                <p class="products__sku">{{ $item->product_sku }}</p>
                                                                 @endif
 
                                                                 @if($product && $product->brand)
@@ -786,6 +790,8 @@
                             </table>
                             @endif
                             @endforeach
+
+                            @include('emails.partials.consignments', ['consignments' => $consignments, 'moneyFmt' => $moneyFmt])
 
                             <!-- Order Comments -->
                             @if($orderComments)

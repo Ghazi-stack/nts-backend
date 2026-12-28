@@ -3,8 +3,10 @@
 namespace App\Services;
 
 use App\Models\Order;
+use App\Models\OrderItem;
 use App\Models\Shipment;
 use App\Models\ShipmentItem;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 
@@ -47,35 +49,66 @@ class OrderFulfillment
     }
 
     /**
+     * $consignmentId: only that shipping address of a multi-address order.
+     * A shipment with a consignment holds units of that address; one without
+     * counts for the whole order. Custom products (no catalog product) are
+     * counted together under product id 0.
+     *
      * @return array{ordered: array<int,int>, shipped: array<int,int>, remaining: array<int,int>,
-     *   totalOrdered: int, totalShipped: int, totalRemaining: int, hasShipment: bool}
+     *   totalOrdered: int, totalShipped: int, totalRemaining: int, hasShipment: bool,
+     *   lineShipped: array<int,int>}  lineShipped: order item id => units shipped
      */
-    public function progress(Order $order): array
+    public function progress(Order $order, ?int $consignmentId = null): array
     {
         $order->loadMissing('items');
-        $ordered = [];
-        foreach ($order->items as $item) {
-            $ordered[(int) $item->product_id] = ($ordered[(int) $item->product_id] ?? 0) + (int) $item->quantity;
-        }
-
         $order->loadMissing(self::itemsReady() ? 'shipments.items' : 'shipments');
-        $shipped = [];
-        $wholeOrder = false;
+
+        // Units shipped per address (0: not tied to one address).
+        $shippedUnits = [];
+        $wholeAddresses = [];
+        $hasShipment = false;
         foreach ($order->shipments as $shipment) {
-            $items = self::itemsReady() ? $shipment->items : collect();
-            if ($items->isEmpty()) {
-                $wholeOrder = true; // made before partial shipments existed
+            $address = (int) $shipment->consignment_id;
+            $hasShipment = $hasShipment || $consignmentId === null || $address === 0 || $address === $consignmentId;
+            $rows = self::itemsReady() ? $shipment->items : collect();
+            if ($rows->isEmpty()) {
+                $wholeAddresses[$address] = true; // everything of the address (or of the order)
                 continue;
             }
-            foreach ($items as $item) {
-                $shipped[$item->product_id] = ($shipped[$item->product_id] ?? 0) + $item->quantity;
+            foreach ($rows as $row) {
+                $shippedUnits[$address][(int) $row->product_id] = ($shippedUnits[$address][(int) $row->product_id] ?? 0) + (int) $row->quantity;
             }
         }
 
+        $ordered = [];
         $done = [];
+        $lineShipped = [];
+        foreach ($order->items as $item) {
+            $address = (int) $item->consignment_id;
+            $productId = (int) $item->product_id;
+            $quantity = (int) $item->quantity;
+            if (isset($wholeAddresses[0]) || isset($wholeAddresses[$address])) {
+                $units = $quantity;
+            } else {
+                $units = 0;
+                foreach (array_unique([$address, 0]) as $source) {
+                    $taken = min($quantity - $units, $shippedUnits[$source][$productId] ?? 0);
+                    if ($taken > 0) {
+                        $shippedUnits[$source][$productId] -= $taken;
+                        $units += $taken;
+                    }
+                }
+            }
+            if ($consignmentId !== null && $address !== $consignmentId) {
+                continue;
+            }
+            $ordered[$productId] = ($ordered[$productId] ?? 0) + $quantity;
+            $done[$productId] = ($done[$productId] ?? 0) + $units;
+            $lineShipped[(int) $item->id] = $units;
+        }
+
         $remaining = [];
         foreach ($ordered as $productId => $quantity) {
-            $done[$productId] = $wholeOrder ? $quantity : min($quantity, $shipped[$productId] ?? 0);
             $remaining[$productId] = $quantity - $done[$productId];
         }
 
@@ -86,7 +119,8 @@ class OrderFulfillment
             'totalOrdered'   => array_sum($ordered),
             'totalShipped'   => array_sum($done),
             'totalRemaining' => array_sum($remaining),
-            'hasShipment'    => $order->shipments->isNotEmpty(),
+            'hasShipment'    => $hasShipment,
+            'lineShipped'    => $lineShipped,
         ];
     }
 
@@ -103,13 +137,14 @@ class OrderFulfillment
      * The product quantities of a new shipment: those sent, or everything
      * left when none are sent (the earlier whole-order request).
      *
-     * @param  array<int, array<string, mixed>>|null  $lines  productId + quantity
+     * @param  array<int, array<string, mixed>>|null  $lines  productId + quantity (productId 0: custom products)
+     * @param  ?int  $consignmentId  the shipping address of a multi-address order
      * @return array<int, int>  product id => quantity (> 0)
      * @throws ValidationException
      */
-    public function quantitiesToShip(Order $order, ?array $lines): array
+    public function quantitiesToShip(Order $order, ?array $lines, ?int $consignmentId = null): array
     {
-        $remaining = $this->progress($order)['remaining'];
+        $remaining = $this->progress($order, $consignmentId)['remaining'];
         if ($lines === null) {
             return array_filter($remaining);
         }
@@ -132,6 +167,13 @@ class OrderFulfillment
                         : 'Only ' . $remaining[$productId] . ' left to ship.',
                 ]);
             }
+        }
+        // Several custom products share product id 0, so a part of them could
+        // not be told apart on the packing slip: they ship together.
+        $customLines = $order->items->filter(fn ($item) => (int) $item->product_id === 0
+            && ($consignmentId === null || (int) $item->consignment_id === $consignmentId));
+        if (isset($quantities[0]) && $quantities[0] < $remaining[0] && $customLines->count() > 1) {
+            throw ValidationException::withMessages(['products' => 'Ship the custom products of this order together (' . $remaining[0] . ' left).']);
         }
         if ($quantities === []) {
             throw ValidationException::withMessages(['products' => 'Enter a quantity to ship for at least one product.']);
@@ -158,13 +200,49 @@ class OrderFulfillment
     }
 
     /**
-     * Units of a product in a shipment: its own quantity, or the ordered
-     * quantity when the shipment has no items (whole order).
+     * The order lines a shipment holds and the units of each: its saved
+     * quantities, or every unit when it has none (the whole order, or the
+     * whole address of a consignment shipment).
+     *
+     * @param  iterable<OrderItem>  $orderItems
+     * @return Collection<int, array{item: OrderItem, quantity: int}>
      */
-    public static function shippedQuantity(Shipment $shipment, int $productId, int $orderedQuantity): int
+    public static function shipmentLines(Shipment $shipment, iterable $orderItems): Collection
     {
-        $items = self::itemsReady() ? $shipment->items : collect();
+        $address = (int) $shipment->consignment_id;
+        $orderItems = collect($orderItems)
+            ->filter(fn ($item) => $address === 0 || (int) $item->consignment_id === $address)
+            ->values();
+        $rows = self::itemsReady() ? $shipment->items : collect();
+        if ($rows->isEmpty()) {
+            return $orderItems->map(fn ($item) => ['item' => $item, 'quantity' => (int) $item->quantity])
+                ->filter(fn ($line) => $line['quantity'] > 0)->values();
+        }
 
-        return $items->isEmpty() ? $orderedQuantity : (int) $items->where('product_id', $productId)->sum('quantity');
+        $units = $rows->groupBy('product_id')->map(fn ($group) => (int) $group->sum('quantity'))->all();
+        $linesLeft = $orderItems->countBy(fn ($item) => (int) $item->product_id)->all();
+
+        return $orderItems->map(function ($item) use (&$units, &$linesLeft) {
+            $productId = (int) $item->product_id;
+            $left = $units[$productId] ?? 0;
+            // The product's last line takes what is left, also when the
+            // order was edited to fewer units after it shipped.
+            $quantity = --$linesLeft[$productId] === 0 ? $left : min($left, (int) $item->quantity);
+            $units[$productId] = $left - $quantity;
+
+            return ['item' => $item, 'quantity' => $quantity];
+        })->filter(fn ($line) => $line['quantity'] > 0)->values();
+    }
+
+    /** "2 x Widget, 1 x Gadget" of a shipment, for the order timeline. */
+    public static function describe(Shipment $shipment, Order $order): string
+    {
+        $items = $order->items()->with('product:id,name')->get();
+
+        return self::shipmentLines($shipment, $items)
+            ->groupBy(fn ($line) => $line['item']->product_id ?: 'custom-' . $line['item']->id)
+            ->map(fn ($lines) => $lines->sum('quantity') . ' x '
+                . ($lines[0]['item']->displayName() ?: 'Product #' . $lines[0]['item']->product_id))
+            ->implode(', ');
     }
 }

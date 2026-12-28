@@ -362,15 +362,14 @@
                         <th>
                           @php
                           // What this shipment holds, and what is still to come.
-                          $shipmentItems = ($order->items ?? collect())->unique('product_id')->map(function ($item) use ($order, $shipment) {
-                              $ordered = (int) $order->items->where('product_id', $item->product_id)->sum('quantity');
-                              return [
-                                  'name' => $item->product->name ?? 'Product',
-                                  'sku' => $item->product->sku ?? null,
-                                  'ordered' => $ordered,
-                                  'quantity' => \App\Services\OrderFulfillment::shippedQuantity($shipment, (int) $item->product_id, $ordered),
-                              ];
-                          });
+                          $shipmentItems = \App\Services\OrderFulfillment::shipmentLines($shipment, $order->items ?? collect())
+                              ->groupBy(fn ($line) => $line['item']->product_id ?: 'custom-' . $line['item']->id)
+                              ->map(fn ($lines) => [
+                                  'name' => $lines[0]['item']->displayName() ?: 'Product',
+                                  'sku' => $lines[0]['item']->displaySku(),
+                                  'ordered' => (int) $lines->sum(fn ($line) => (int) $line['item']->quantity),
+                                  'quantity' => (int) $lines->sum('quantity'),
+                              ]);
                           $shippedItems = $shipmentItems->where('quantity', '>', 0);
                           $unitsLeft = app(\App\Services\OrderFulfillment::class)->progress($order)['totalRemaining'];
                           @endphp
@@ -505,6 +504,23 @@
                                       <p><strong>{{ $shipment->shipped_to }}</strong></p>
                                     </th>
                                   </tr>
+
+                                  {{-- Multi-address order: the address this shipment went to. --}}
+                                  @php $shipmentConsignment = !empty($shipment->consignment_id) ? $shipment->consignment : null; @endphp
+                                  @if($shipmentConsignment)
+                                  <tr>
+                                    <th style="width: 140px; padding-right: 30px;">
+                                      <p>Shipping Address:</p>
+                                    </th>
+                                    <th>
+                                      <p><strong>
+                                        {{ $shipmentConsignment->address_line_1 }}@if($shipmentConsignment->address_line_2), {{ $shipmentConsignment->address_line_2 }}@endif,
+                                        {{ $shipmentConsignment->city }}{{ $shipmentConsignment->state ? ', ' . $shipmentConsignment->state : '' }} {{ $shipmentConsignment->zip }},
+                                        {{ $shipmentConsignment->country }}
+                                      </strong></p>
+                                    </th>
+                                  </tr>
+                                  @endif
 
                                   <tr>
                                     <th style="width: 140px; padding-right: 30px;">

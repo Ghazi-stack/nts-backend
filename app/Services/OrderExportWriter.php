@@ -60,6 +60,8 @@ class OrderExportWriter
                     'shipment:id,order_id,tracking_number,tracking_carrie,date_shipped,shipping_method,shipped_by,packing_slip_note',
                     'manualDiscounts:id,order_id,discount_amount',
                     OrderFulfillment::itemsReady() ? 'shipments.items' : 'shipments',
+                    // The "Shipping Addresses" column of multi-address orders.
+                    ...(\App\Models\OrderConsignment::installed() ? ['consignments'] : []),
                 ])
                 ->where('store_id', $storeId)
                 ->where('is_draft', 0)

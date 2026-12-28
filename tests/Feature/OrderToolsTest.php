@@ -131,7 +131,7 @@ class OrderToolsTest extends TestCase
     {
         $columns = OrderExportWriter::columns(self::STORE);
         $this->assertSame('Order ID', $columns['orderId']);
-        $this->assertCount(54, $columns, 'every heading has its own key');
+        $this->assertCount(55, $columns, 'every heading has its own key');
 
         $exports = app(OrderExportController::class);
         $this->assertSame(201, $exports->saveTemplate($this->request(['name' => 'Short', 'format' => 'xml', 'columns' => ['orderId', 'orderStatus']]))->status());

@@ -40,4 +40,24 @@ class CartShippingRate extends Model
         'handling_fee' => 'float',
         'show_handling_fee_separately' => 'boolean',
     ];
+
+    /**
+     * Address columns that are NOT NULL in the table but optional in the
+     * address: the state is not needed for every country (DE, GB, PK...),
+     * and some countries have no postal code (HK, AE...). Laravel turns an
+     * empty request value into null, which the column rejects, so a missing
+     * value is stored as an empty string instead. No schema change.
+     */
+    private const OPTIONAL_ADDRESS_COLUMNS = ['country', 'state', 'city', 'zip'];
+
+    protected static function booted(): void
+    {
+        static::saving(function (self $rate) {
+            foreach (self::OPTIONAL_ADDRESS_COLUMNS as $column) {
+                if ($rate->getAttribute($column) === null) {
+                    $rate->setAttribute($column, '');
+                }
+            }
+        });
+    }
 }

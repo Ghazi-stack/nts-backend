@@ -245,8 +245,10 @@ class MarketingIssuesTest extends MysqlIntegrationTestCase
         $this->assertEquals(38, $this->calculate([], $extra, false)['amount']);
 
         $this->place([], 3800, $extra, false)->assertOk()->assertJsonPath('status', true);
+        // One order with a consignment per address, holding the whole charge.
         $orders = DB::table('orders')->get();
-        $this->assertCount(2, $orders);
+        $this->assertCount(1, $orders);
+        $this->assertSame(2, DB::table('order_consignments')->where('order_id', $orders[0]->id)->count());
         $this->assertEquals(38, round($orders->sum('total_amount'), 2));
         $this->assertEquals(7, round($orders->sum('promotion_discount'), 2));
         $this->assertEquals(10, round($orders->sum('gift_certificate_amount'), 2));

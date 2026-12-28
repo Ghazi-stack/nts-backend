@@ -802,7 +802,7 @@ class CheckoutShippingController extends Controller
             | Validate request
             |--------------------------------------------------------------------------
             */
-            $validated = validator($this->legacyRateInput($request->all()), [
+            $validated = validator($this->storefrontRateProducts($request, $this->legacyRateInput($request->all())), [
                 'destination' => 'required|array',
 
                 'destination.country_code' => 'required|string|size:2',
@@ -839,11 +839,27 @@ class CheckoutShippingController extends Controller
                     'products'              => 'required|array|min:1',
                     // Must be one of this store's products: checked by the
                     // package builder below (422), on the store's tenant data.
-                    'products.*.product_id' => 'required|integer|min:1',
+                    // A custom product line ({custom: true, name, sku?, price,
+                    // quantity}, as order-calculate takes it) has no product_id.
+                    'products.*.product_id' => 'exclude_if:products.*.custom,true|required|integer|min:1',
                     'products.*.quantity'   => 'required|integer|min:1',
-                    'products.*.price'      => 'nullable|numeric|min:0',
+                    'products.*.price'      => 'required_if:products.*.custom,true|nullable|numeric|min:0',
+                    'products.*.custom'     => 'sometimes|boolean',
+                    'products.*.name'       => 'exclude_unless:products.*.custom,true|required|string|max:255',
+                    'products.*.sku'        => 'exclude_unless:products.*.custom,true|nullable|string|max:255',
                 ]
-                : []))->validate();
+                /*
+                * Website (optional, multi-address checkout): one destination's
+                * cart products. Only these cart lines are quoted, as
+                * order-calculate quotes each destination (BigCommerce quotes
+                * every consignment for its own items). Without it the whole
+                * cart is quoted, as before.
+                */
+                : [
+                    'products'             => 'sometimes|array|min:1',
+                    'products.*.productId' => 'required|integer|min:1',
+                    'products.*.quantity'  => 'required|integer|min:1',
+                ]))->validate();
 
             // The address fields the country needs (BigCommerce): always the
             // country; the state/province only where the country requires it;
@@ -1030,6 +1046,18 @@ class CheckoutShippingController extends Controller
 
                 $cartItems = $cartQuery->get();
 
+                // Multi-address checkout: only this destination's cart lines.
+                if (!empty($validated['products']) && $cartItems->isNotEmpty()) {
+                    $cartItems = $this->destinationCartItems($cartItems, $validated['products']);
+                    if ($cartItems->isEmpty()) {
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'The selected products are not in the cart.',
+                            'data'    => ['rates' => []],
+                        ], 422);
+                    }
+                }
+
                 /*
                 |--------------------------------------------------------------------------
                 | Log cart information
@@ -1063,6 +1091,18 @@ class CheckoutShippingController extends Controller
                 | Empty cart
                 |--------------------------------------------------------------------------
                 */
+                // A draft of custom products only (dashboard "Add a custom
+                // product"): no cart lines, and its shipping is the one the
+                // store set on the draft, returned as the only rate (kept by
+                // order-calculate and place-order, as BigCommerce keeps a
+                // draft order's shipping).
+                if ($cartItems->isEmpty() && $user) {
+                    $draftRateResponse = $this->customOnlyDraftRateResponse((int) $storeId, $user, (string) $rateCurrency, $displayCurrency, $chargeCurrency, $destination);
+                    if ($draftRateResponse !== null) {
+                        return $draftRateResponse;
+                    }
+                }
+
                 if ($cartItems->isEmpty()) {
 
                     Log::warning(
@@ -1309,9 +1349,18 @@ class CheckoutShippingController extends Controller
             | Final package validation
             |--------------------------------------------------------------------------
             */
+            // Dashboard order of custom products only: no weight, as in
+            // BigCommerce and as order-calculate quotes it. Flat, free and
+            // price-based methods still quote; weight-based and carrier
+            // methods return no rate for it.
+            $customOnlyPackage = $dashboardLines !== null
+                && $dashboardLines !== []
+                && count(array_filter($dashboardLines, static fn ($line) => !empty($line['custom']))) === count($dashboardLines);
+
             if (
-                empty($packageInfo['total_weight'])
-                || $packageInfo['total_weight'] <= 0
+                !$customOnlyPackage
+                && (empty($packageInfo['total_weight'])
+                || $packageInfo['total_weight'] <= 0)
             ) {
                 return response()->json([
                     'status'  => false,
@@ -1518,6 +1567,59 @@ class CheckoutShippingController extends Controller
         ], 422);
     }
 
+    /**
+     * Website request only: products[].product_id is also accepted as
+     * productId (the order-calculate destination format). The dashboard
+     * products keep their own product_id rules.
+     */
+    private function storefrontRateProducts(Request $request, array $input): array
+    {
+        if ($request->is('api/dashboard/*') || !isset($input['products']) || !is_array($input['products'])) {
+            return $input;
+        }
+        foreach ($input['products'] as $index => $line) {
+            if (is_array($line) && !array_key_exists('productId', $line) && array_key_exists('product_id', $line)) {
+                $input['products'][$index]['productId'] = $line['product_id'];
+            }
+        }
+
+        return $input;
+    }
+
+    /**
+     * The cart lines of one destination: each requested product's quantity,
+     * taken from this cart's lines of that product (never more than the cart
+     * holds). Products not in the cart are left out. The cart rows are not
+     * changed; copies carry the destination quantity.
+     */
+    private function destinationCartItems($cartItems, array $products)
+    {
+        $wanted = [];
+        foreach ($products as $line) {
+            $productId = (int) ($line['productId'] ?? 0);
+            $wanted[$productId] = ($wanted[$productId] ?? 0) + (int) ($line['quantity'] ?? 0);
+        }
+
+        $result = collect();
+        foreach ($cartItems as $cartItem) {
+            $productId = (int) $cartItem->product_id;
+            $remaining = $wanted[$productId] ?? 0;
+            if ($remaining <= 0) {
+                continue;
+            }
+            $take = min($remaining, (int) $cartItem->quantity);
+            if ($take <= 0) {
+                continue;
+            }
+            $copy = clone $cartItem;
+            $copy->quantity = $take;
+            $result->push($copy);
+            $wanted[$productId] = $remaining - $take;
+        }
+
+        return $result;
+    }
+
     private function legacyRateInput(array $input): array
     {
         foreach (['destination' => self::DESTINATION_FIELDS, 'package' => self::PACKAGE_FIELDS] as $group => $fields) {
@@ -1696,6 +1798,123 @@ class CheckoutShippingController extends Controller
      * Returns [currency to quote rates in, display Currency|null, charge Currency|null].
      * Display/charge are only set when the requested currency is display-only.
      */
+    /**
+     * The get-shipping-rates response for the signed-in shopper's draft of
+     * custom products only: the draft's own shipping as the only rate, in
+     * the same response shape. Null for any other cart, or when the draft
+     * has no shipping set (then the usual "Cart is empty." answer stays).
+     */
+    private function customOnlyDraftRateResponse(int $storeId, object $user, string $rateCurrency, $displayCurrency, $chargeCurrency, array $destination = []): ?\Illuminate\Http\JsonResponse
+    {
+        $quoteToken = app(ShippingPackageBuilder::class)->currentQuoteToken($storeId, $user, null);
+        if (!$quoteToken) {
+            return null;
+        }
+        try {
+            $payload = app(\App\Services\DraftQuoteService::class)->decode($quoteToken);
+        } catch (\Throwable $e) {
+            return null;
+        }
+        if ((int) ($payload['store_id'] ?? 0) !== $storeId || (int) ($payload['user_id'] ?? 0) !== (int) $user->id) {
+            return null;
+        }
+        $draft = \App\Models\Order::query()
+            ->where('id', (int) ($payload['order_id'] ?? 0))
+            ->where('store_id', $storeId)
+            ->where('user_id', $user->id)
+            ->where('is_draft', 1)
+            ->first();
+        $pricing = app(\App\Services\CheckoutPricing::class);
+        if (!$pricing->isCustomOnlyDraft($draft)) {
+            return null;
+        }
+        $currency = \App\Models\Currency::query()
+            ->where('store_id', $storeId)
+            ->where('code', $rateCurrency)
+            ->first();
+        $draftShipping = $currency ? $pricing->draftShipping($draft, [], null, $currency) : null;
+
+        $itemCount = (int) \App\Models\OrderItem::query()
+            ->where('order_id', $draft->id)
+            ->where('is_custom', true)
+            ->sum('quantity');
+        $packageInfo = [
+            'total_weight' => 0,
+            'weight_unit'  => ShippingPackageBuilder::storeWeightUnit($storeId),
+            'item_count'   => $itemCount,
+        ];
+
+        // Every method the store offers for these custom products (no
+        // weight), as BigCommerce lists them for such a draft; the store's
+        // own shipping on the draft is pre-selected, not the only choice.
+        $rates = null;
+        if ($currency && $destination !== []) {
+            try {
+                $draftRate = (float) ($draft->exchange_rate ?? 0) > 0 ? (float) $draft->exchange_rate : 1.0;
+                $lines = \App\Models\OrderItem::query()
+                    ->where('order_id', $draft->id)
+                    ->where('is_custom', true)
+                    ->get()
+                    ->map(fn ($item) => [
+                        'custom'     => true,
+                        'name'       => (string) $item->product_name,
+                        'quantity'   => (int) $item->quantity,
+                        // Draft currency to the store default currency.
+                        'unit_price' => max(0.0, (float) $item->price) / $draftRate,
+                    ])
+                    ->all();
+                $package = app(ShippingPackageBuilder::class)->build($storeId, $lines, (float) $pricing->draftManualDiscount($draft, $currency)['base']);
+                $quoted = $this->shippingRateService->getCheckoutShippingRates($destination, $package, $storeId, null, $rateCurrency);
+                if (is_array($quoted) && ($quoted['success'] ?? true) !== false && !empty($quoted['rates'])) {
+                    $rates = $quoted;
+                    $packageInfo = $package;
+                }
+            } catch (\Throwable $e) {
+                Log::warning('Custom-only draft shipping quote failed.', ['store_id' => $storeId, 'order_id' => $draft->id, 'error' => $e->getMessage()]);
+                $rates = null;
+            }
+        }
+
+        if ($rates === null) {
+            if (!$draftShipping) {
+                return null;
+            }
+            // No quote: the store's shipping on the draft only (as before).
+            $rates = ['success' => true, 'rates' => [$draftShipping['snapshot']]];
+        } elseif ($draftShipping) {
+            // The store's method keeps the store's charge on the draft.
+            $found = false;
+            foreach ($rates['rates'] as $index => $rate) {
+                if ((int) ($rate['method_id'] ?? 0) === (int) $draftShipping['methodId']) {
+                    $rates['rates'][$index] = array_merge($rate, $draftShipping['snapshot']);
+                    $found = true;
+                    break;
+                }
+            }
+            if (!$found) {
+                array_unshift($rates['rates'], $draftShipping['snapshot']);
+            }
+        }
+
+        if ($displayCurrency && $chargeCurrency) {
+            $rates = $this->convertRatesForDisplay($rates, $displayCurrency, $chargeCurrency);
+        }
+
+        return response()->json([
+            'status'  => true,
+            'message' => 'Shipping rates retrieved successfully.',
+            'data'    => [
+                'rates'   => $this->legacyRatesResponse($rates),
+                'package' => self::packageResponse($packageInfo),
+                // New: a draft of custom products only. Every quoted method
+                // is offered; draftMethodId (the store's method on the draft,
+                // null once the draft changed) is the one to pre-select.
+                'isDraftShipping' => true,
+                'draftMethodId'   => $draftShipping ? (int) $draftShipping['methodId'] : null,
+            ],
+        ], 200);
+    }
+
     private function resolveShippingCurrencies($storeId, string $currency): array
     {
         return app(\App\Services\Shipping\ShippingDisplayCurrency::class)->resolve($storeId, $currency);

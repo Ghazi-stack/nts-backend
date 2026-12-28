@@ -53,8 +53,9 @@ Each order returns `fraudStatus`, `fraudStatusLabel` and `isHighRisk` (also insi
 - **Payment methods.** `GET orders/payment-options?currencyCode=GBP` lists every method with `isAvailable` and
   `unavailableReason`. Show the reason instead of hiding the method.
 - **Multiple addresses.** `POST orders/existing-customer` accepts several `shippingDestinations`, each with `address`
-  and `products`. One order is created per address, all or none, and the response lists them in `orders`. Only manual
-  and offline payments are possible; card payments, drafts and fixed-amount coupons are refused with `422`.
+  and `products`. They make **one order** with a consignment per address; see `multi-address-orders-frontend-integration.md`.
+  `orders` in the response lists that order. A store whose database does not have the consignment tables yet still gets
+  one order per address, all or none, with manual or offline payment only.
 
 `order-calculate` (dashboard and storefront) returns two new lists. Both are empty when there is nothing to report.
 

@@ -254,7 +254,20 @@ class CheckoutFormDataController extends Controller
                     });
             }
 
-            return !$cartQuery->exists();
+            if ($cartQuery->exists()) {
+                return false;
+            }
+
+            // A draft of custom products only has no cart rows: its form is
+            // kept, as CartController keeps it.
+            if ($quoteToken && $user) {
+                $pricing = app(\App\Services\CheckoutPricing::class);
+                if ($pricing->isCustomOnlyDraft($pricing->currentDraftFor($storeId, $user))) {
+                    return false;
+                }
+            }
+
+            return true;
         } catch (\Throwable $exception) {
             report($exception);
 

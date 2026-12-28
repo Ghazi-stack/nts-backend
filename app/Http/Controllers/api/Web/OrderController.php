@@ -96,7 +96,7 @@ class OrderController extends Controller
             $query = Order::query()
                 ->with([
                     'items' => function ($q) {
-                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price', ...\App\Services\StockPolicy::orderItemColumns(), ...\App\Support\OrderItemChoices::columns())
+                        $q->select(\App\Models\OrderItem::summaryColumns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([
@@ -209,6 +209,13 @@ class OrderController extends Controller
                             $p->where('name', 'like', "%{$keyword}%")
                                 ->orWhere('sku', 'like', "%{$keyword}%");
                         });
+                        // Custom products: their own name and SKU.
+                        if (\App\Models\OrderItem::customInstalled()) {
+                            $query->orWhereHas('items', function ($i) use ($keyword) {
+                                $i->where('product_name', 'like', "%{$keyword}%")
+                                    ->orWhere('product_sku', 'like', "%{$keyword}%");
+                            });
+                        }
                     });
                 });
 
@@ -537,7 +544,7 @@ class OrderController extends Controller
             $orders = Order::query()
                 ->with([
                     'items' => function ($q) {
-                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price', ...\App\Services\StockPolicy::orderItemColumns(), ...\App\Support\OrderItemChoices::columns())
+                        $q->select(\App\Models\OrderItem::summaryColumns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([
@@ -917,7 +924,8 @@ class OrderController extends Controller
                     // checkout calculation no longer matches it).
                     'amountDecimal' => $calculation
                         ? \App\Support\OrderMoney::currentTotal($order, $calculation->amount_decimal)
-                        : null,
+                        // Without a checkout calculation (dashboard orders): the order total.
+                        : \App\Support\OrderMoney::number($order->total_amount, $moneyDecimals),
                     'currencyCode' => $order->currency_code,
                     'currencySymbol' => $order->currency_symbol,
                     'exchangeRate' => $order->exchange_rate,
@@ -972,8 +980,15 @@ class OrderController extends Controller
                     ] : null,
 
                     'products' => $order->items
-                        ->filter(fn ($item) => $item->product)
+                        ->filter(fn ($item) => $item->product || $item->isCustomLine())
                         ->map(function ($item) use ($order, $toDisplay) {
+                            if ($item->isCustomLine()) {
+                                // Custom product added by staff: its own name, SKU and price.
+                                return array_merge($item->customProductArray(), [
+                                    'displayPrice'  => $toDisplay($item->price),
+                                    'consignmentId' => $item->consignment_id,
+                                ]);
+                            }
 
                             $override = \App\Models\OrderCartItemProduct::query()
                                 ->where('order_id', $order->id)
@@ -992,10 +1007,22 @@ class OrderController extends Controller
                             $product['quantity'] = $qty;
                             $product['price'] = $price;
                             $product['displayPrice'] = $toDisplay($price);
+                            // New: the item's consignment (multi-address orders), else null.
+                            $product['consignmentId'] = $item->consignment_id;
 
                             // New: as when the order was placed or last edited.
                             return array_merge($product, \App\Support\OrderBackorder::line($item), \App\Support\OrderItemChoices::line($item));
                         })->values(),
+
+                    // New (ISSUE-000209): a multi-address order is one order
+                    // with one consignment per shipping address (its items,
+                    // shipping method and cost). [] for every other order.
+                    'isMultiAddress' => (bool) $order->is_multi_address,
+                    'consignments' => collect(\App\Http\Resources\OrderResource::consignmentsFor($order))
+                        ->map(fn ($consignment) => $consignment + [
+                            'displayShippingCost' => $toDisplay($consignment['shippingCost']),
+                            'displaySubtotal'     => $toDisplay($consignment['subtotal']),
+                        ])->all(),
 
                 ],
             ]);
@@ -1036,7 +1063,7 @@ class OrderController extends Controller
             $orderQuery = Order::query()
                 ->with([
                     'items' => function ($q) {
-                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price', ...\App\Services\StockPolicy::orderItemColumns(), ...\App\Support\OrderItemChoices::columns())
+                        $q->select(\App\Models\OrderItem::summaryColumns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([
@@ -1184,6 +1211,25 @@ class OrderController extends Controller
                     ];
                 })->values();
 
+            // Multi-address order (ISSUE-000209): one destination per
+            // consignment, each with its own address, items and shipping
+            // (same keys as above, plus the consignment's shipping).
+            $consignments = \App\Http\Resources\OrderResource::consignmentsFor($order);
+            if ($consignments !== []) {
+                $shippingDestinations = collect($consignments)->map(fn ($consignment) => [
+                    'consignmentId'  => $consignment['id'],
+                    'sequence'       => $consignment['sequence'],
+                    'address'        => $consignment['shippingAddress'],
+                    'products'       => collect($consignment['items'])->map(fn ($item) => [
+                        'productId' => $item['productId'],
+                        'quantity'  => $item['quantity'],
+                        'price'     => $item['price'],
+                    ])->values(),
+                    'shippingMethod' => $consignment['shippingMethod'],
+                    'shippingCost'   => $consignment['shippingCost'],
+                ])->values();
+            }
+
             // shippingCostAfterDiscount: shipping after a shipping coupon.
             $couponShipping = \App\Support\OrderCouponShipping::display(
                 $order,
@@ -1270,22 +1316,28 @@ class OrderController extends Controller
                 // Items whose product was deleted are skipped (they used to
                 // fail the whole response); merchant-only catalog fields removed.
                 "products" => $order->items
-                    ->filter(fn ($item) => $item->product)
-                    ->map(fn ($item) => array_merge(
-                        \App\Http\Resources\StorefrontOrderResource::sanitizeProduct(
-                            (new ProductListResource($item->product))->resolve($request)
-                        ),
-                        // New: as when the order was placed or last edited.
-                        \App\Support\OrderBackorder::line($item),
-                        \App\Support\OrderItemChoices::line($item)
-                    ))
+                    ->filter(fn ($item) => $item->product || $item->isCustomLine())
+                    ->map(fn ($item) => $item->isCustomLine()
+                        // Custom product added by staff: its own name, SKU and price.
+                        ? $item->customProductArray()
+                        : array_merge(
+                            \App\Http\Resources\StorefrontOrderResource::sanitizeProduct(
+                                (new ProductListResource($item->product))->resolve($request)
+                            ),
+                            // New: as when the order was placed or last edited.
+                            \App\Support\OrderBackorder::line($item),
+                            \App\Support\OrderItemChoices::line($item)
+                        ))
                     ->values(),
                 "shippingDestinations" => $shippingDestinations,
                 "shippingMethod" => [
                     "provider" => $order->shipping_provider,
                     "cost" => $order->shipping_cost,
                     "method" => $order->shipping_method
-                ]
+                ],
+                // New: multi-address orders (one order, a consignment per address).
+                "isMultiAddress" => (bool) $order->is_multi_address,
+                "consignments" => $consignments,
             ];
 
             return response()->json([
@@ -4980,8 +5032,14 @@ class OrderController extends Controller
                 $offlineMethodCode = self::NOTHING_TO_PAY_METHOD;
             }
             $isOfflinePayment = $offlineMethodCode !== null;
-            $this->allowCertificateOnlyCart($request);
-            $isCertificateOnly = $this->isCertificateOnlyCart($request);
+            // The shopper's draft of custom products only: no cart products
+            // are sent (the draft's custom products are charged and shipped,
+            // so it is never a gift-certificate-only cart).
+            $customOnlyDraft = $this->storefrontCustomOnlyDraft();
+            if (!$customOnlyDraft) {
+                $this->allowCertificateOnlyCart($request);
+            }
+            $isCertificateOnly = !$customOnlyDraft && $this->isCertificateOnlyCart($request);
 
             $validated = $request->validate([
                 // Not used by the Checkout Session flow (Stripe collects it).
@@ -5083,12 +5141,18 @@ class OrderController extends Controller
                 'destinations.*.destination.postal_code' => 'nullable|string|max:50',
                 'destinations.*.destination.postalCode' => 'nullable|string|max:50',
                 'destinations.*.products'       => 'required|array|min:1',
-                'destinations.*.products.*.product_id' => 'required|integer|exists:products,id',
+                'destinations.*.products.*.product_id' => 'exclude_with:destinations.*.products.*.customItemId|required|integer|exists:products,id',
                 'destinations.*.products.*.quantity'   => 'required|integer|min:1',
-                'products'          => $isCertificateOnly ? 'present|array' : 'required_if:isMultiAddress,false|array|min:1',
+                // One of the shopper's draft custom products (its
+                // orderItemId) assigned to this address.
+                'destinations.*.products.*.customItemId' => 'nullable|integer|min:1',
+                'products'          => $isCertificateOnly ? 'present|array' : ($customOnlyDraft ? 'nullable|array' : 'required_if:isMultiAddress,false|array|min:1'),
                 'products.*.product_id' => 'required|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
             ]);
+            if ($customOnlyDraft && !$validated['isMultiAddress']) {
+                $validated['products'] = $validated['products'] ?? [];
+            }
 
             $orderEmail = \App\Services\GuestCheckoutCustomerResolver::normalizeEmail($validated['email']);
             $validated['email'] = $orderEmail;
@@ -5460,7 +5524,8 @@ class OrderController extends Controller
                             ->where('isdraftcart', 1)
                             ->exists();
 
-                        if (!$hasActiveDraftItems) {
+                        // A draft of custom products only has no cart lines.
+                        if (!$hasActiveDraftItems && !$pricing->isCustomOnlyDraft($existingDraft)) {
                             $this->cartContext->setNormalCart($storeId, $currentUser, null);
                             return response()->json(['status' => false, 'message' => 'Draft cart is empty.'], 404);
                         }
@@ -5495,6 +5560,26 @@ class OrderController extends Controller
                     ? (float) $line['convertedPrice']
                     : round(\App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product, $pricingQuantities[(int) $product->id] ?? 1) * $exchangeRate, $decimalPlaces);
             };
+            // The draft's custom products (dashboard "Add a custom product"):
+            // not in the cart, charged with it, as order-calculate prices them.
+            $draftCustomLines = $this->draftCustomLines($existingDraft, $currency);
+            // Multi-address: the shopper may assign the draft's custom
+            // products to the addresses (else they go with the first one).
+            $customAllocated = false;
+            if ($validated['isMultiAddress']) {
+                $allocation = $this->allocateDraftCustomItems($validated['destinations'], $draftCustomLines, $existingDraft, $currency);
+                if ($allocation instanceof \Illuminate\Http\JsonResponse) {
+                    return $allocation;
+                }
+                [$validated['destinations'], $customAllocated] = $allocation;
+                if ($customAllocated) {
+                    // Custom products count in their address's shipping
+                    // conditions by price (no weight).
+                    foreach ($validated['destinations'] as $destinationKey => $destinationRow) {
+                        $validated['destinations'][$destinationKey]['products'] = self::withCustomUnitPrices($destinationRow['products'] ?? [], (float) $exchangeRate);
+                    }
+                }
+            }
 
             // ===== COUPON FETCH =====
             $discount = 0;
@@ -5569,6 +5654,13 @@ class OrderController extends Controller
                             (float) $manualDiscountBase + $multiPromotionBase
                         )
                     );
+                    // The shopper's multi-address draft keeps the merchant's
+                    // shipping per address while that address is unchanged
+                    // (same rule as order-calculate, so the amounts agree).
+                    if ($existingDraft) {
+                        $validated['destinations'] = $pricing->draftConsignmentShipping($existingDraft, $validated['destinations'], $currency);
+                        $multiRates = array_map(fn ($d) => $d['shippingData'], $validated['destinations']);
+                    }
                     $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
                     $matchedRate = $multiRates;
                 } catch (\RuntimeException $e) {
@@ -5609,6 +5701,11 @@ class OrderController extends Controller
                     $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $line['convertedPrice']];
                     $calculationItems[] = ['productId' => $product->id, 'name' => $product->name, 'sku' => $product->sku, 'basePrice' => $product->price, 'convertedPrice' => $line['convertedPrice'], 'quantity' => $item['quantity'], 'lineTotal' => $line['lineTotal']];
                 }
+                foreach ($draftCustomLines as $customLine) {
+                    $calculatedTotal += $customLine['lineTotal'];
+                    $couponLines[] = ['product_id' => 0, 'quantity' => $customLine['quantity'], 'price' => $customLine['convertedPrice']];
+                    $calculationItems[] = ['productId' => null, 'isCustom' => true, 'name' => $customLine['name'], 'sku' => $customLine['sku'], 'basePrice' => null, 'convertedPrice' => $customLine['convertedPrice'], 'quantity' => $customLine['quantity'], 'lineTotal' => $customLine['lineTotal']];
+                }
 
                 if ($draftShipping) {
                     // The merchant's shipping on the draft, not a new quote.
@@ -5621,7 +5718,7 @@ class OrderController extends Controller
                     try {
                         $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
                             (int) $storeId,
-                            $validated['products'],
+                            array_merge($validated['products'], self::draftCustomPackageLines($draftCustomLines, (float) $exchangeRate)),
                             $this->shippingMerchandiseDiscount($coupon ?? null, $couponLines, $couponContext + ['countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase + $evaluatePromotions($couponLines, [\App\Services\Checkout\CheckoutAdjustments::shipment(null, 0.0, $validated['destination'], $validated['method_id'])])->itemDiscount / $exchangeRate)
                         );
                     } catch (\RuntimeException $e) {
@@ -5701,6 +5798,15 @@ class OrderController extends Controller
                 foreach ($validated['destinations'] as $destIndexForGross => $dest) {
                     $destinationGross[$destIndexForGross] = 0.0;
                     foreach ($dest['products'] as $item) {
+                        if (self::isCustomProductLine($item)) {
+                            // A draft custom product assigned to this address.
+                            $calculatedTotal += $item['lineTotal'];
+                            $destinationGross[$destIndexForGross] += (float) $item['lineTotal'];
+                            $couponLines[] = ['product_id' => 0, 'quantity' => $item['quantity'], 'price' => $item['price']];
+                            $calculationItems[] = ['productId' => null, 'isCustom' => true, 'name' => $item['name'], 'sku' => $item['sku'], 'basePrice' => null, 'convertedPrice' => $item['price'], 'quantity' => $item['quantity'], 'lineTotal' => $item['lineTotal']];
+                            $destinationItems[$destIndexForGross][] = end($calculationItems);
+                            continue;
+                        }
                         $product = Product::where('store_id', $storeId)->find($item['product_id']);
                         if (!$product) {
                             return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
@@ -5715,6 +5821,16 @@ class OrderController extends Controller
                     $calculatedTotal += ($dest['shippingCost'] ?? 0);
                     $multiShipping += (float) ($dest['shippingCost'] ?? 0);
                     $destinationGross[$destIndexForGross] += (float) ($dest['shippingCost'] ?? 0);
+                }
+                // The draft's custom products ship with the first destination
+                // (unless the shopper assigned them to the addresses above).
+                $firstDestinationKey = array_key_first($validated['destinations']);
+                foreach ($customAllocated ? [] : $draftCustomLines as $customLine) {
+                    $calculatedTotal += $customLine['lineTotal'];
+                    $destinationGross[$firstDestinationKey] = ($destinationGross[$firstDestinationKey] ?? 0.0) + (float) $customLine['lineTotal'];
+                    $couponLines[] = ['product_id' => 0, 'quantity' => $customLine['quantity'], 'price' => $customLine['convertedPrice']];
+                    $calculationItems[] = ['productId' => null, 'isCustom' => true, 'name' => $customLine['name'], 'sku' => $customLine['sku'], 'basePrice' => null, 'convertedPrice' => $customLine['convertedPrice'], 'quantity' => $customLine['quantity'], 'lineTotal' => $customLine['lineTotal']];
+                    $destinationItems[$firstDestinationKey][] = end($calculationItems);
                 }
 
                 $promotions = $evaluatePromotions($couponLines, $this->promotionShipments($validated, 0.0, null));
@@ -6105,6 +6221,11 @@ class OrderController extends Controller
                 'isdrafturl' => null,
             ];
 
+            // Multi-address (ISSUE-000209/210): one order with a consignment
+            // per address, as BigCommerce. A tenant whose consignment
+            // migration has not run yet keeps one order per address.
+            $singleOrderMultiAddress = $isMulti && \App\Models\OrderConsignment::installed();
+
             if (!$isMulti) {
                 $totalAmount = $totalAmountFromPayload;
 
@@ -6152,7 +6273,9 @@ class OrderController extends Controller
                 ], $commonOrderFields, $displayCurrencyFields, \App\Services\Checkout\CheckoutAdjustments::orderColumns($promotions->discount(), $redemption['total'], $giftPurchaseTotal, $existingDraft));
 
                 if ($existingDraft) {
-                    $existingDraft->items()->delete();
+                    // Its custom products stay (not in the checkout cart).
+                    $this->rebuildDraftItems($existingDraft, $draftCustomLines);
+                    $this->clearDraftConsignments($existingDraft);
                     $existingDraft->update(array_merge(
                         $orderPayload,
                         $draftConvertFields,
@@ -6187,6 +6310,144 @@ class OrderController extends Controller
                                 'message'   => "Insufficient stock for {$product->name}.",
                                 'productId' => (int) $product->id,
                             ], 422);
+                        }
+                    }
+                }
+
+                $orders[] = $order;
+                $totalOrderAmount = $totalAmount;
+            } elseif ($singleOrderMultiAddress) {
+                // One order for every destination: the whole charge, the
+                // shipping of all destinations and the discounts once. Each
+                // destination is a consignment with its own address,
+                // shipping method, shipping cost and items.
+                $totalAmount = $totalAmountFromPayload;
+                $primaryDestination = reset($validated['destinations']);
+
+                // billing_information keeps the first destination, as the
+                // first order did before: readers of a single shipping
+                // address still get one. The consignments hold every address.
+                $billing = BillingInformation::create([
+                    'store_id'        => $storeId,
+                    'first_name'      => $primaryDestination['firstName'],
+                    'last_name'       => $primaryDestination['lastName'],
+                    'customer_id'     => $customer->id,
+                    'company_name'    => $primaryDestination['companyName'] ?? null,
+                    'email'           => $validated['email'],
+                    'phone'           => $primaryDestination['phone'] ?? null,
+                    'address_line_1'  => $primaryDestination['addressLine1'],
+                    'address_line_2'  => $primaryDestination['addressLine2'] ?? null,
+                    'city'            => $primaryDestination['city'],
+                    'state'           => $primaryDestination['state'],
+                    'zip'             => $primaryDestination['zip'],
+                    'country'         => $primaryDestination['country'],
+                    'payment_method'  => $storedPaymentMethod,
+                    'shipping_method' => $primaryDestination['shippingMethod'],
+                    'shipping_data'   => $primaryDestination['shippingData'] ?? null,
+                ]);
+
+                $orderPayload = array_merge([
+                    'store_id'               => $storeId,
+                    'user_id'                => $user?->id ?? $existingDraft?->user_id,
+                    'customer_id'            => $customer->id,
+                    'billing_information_id' => $billing->id,
+                    'billing_address'        => $checkoutBilling ?? $this->billingAddressSnapshot($billing),
+                    'status'                 => $localOrderStatus,
+                    // Every destination's shipping (resolveMultiDestinationQuotes).
+                    'shipping_cost'          => $shippingCost,
+                    'comments'               => $validated['comments'] ?? null,
+                    'device_type'            => $validated['deviceType'] ?? null,
+                    'user_type'              => $isGuest ? 'guest' : ($validated['userType'] ?? null),
+                    'total_amount'           => $totalAmount,
+                    'currency_code'          => $currencyCode,
+                    'currency_symbol'        => $currencySymbol,
+                    'exchange_rate'          => $exchangeRate,
+                    'discountAmount'         => $convertedDiscount,
+                    'manual_discount'        => $manualDiscount,
+                    'coupon_code'            => $couponCode,
+                    'newsletter'             => $validated['newsletter'] ?? false,
+                ], $commonOrderFields, $displayCurrencyFields, \App\Services\Checkout\CheckoutAdjustments::orderColumns($promotions->discount(), $redemption['total'], $giftPurchaseTotal, $existingDraft));
+
+                if ($existingDraft) {
+                    // Its custom products stay (first consignment, set below).
+                    $this->rebuildDraftItems($existingDraft, $draftCustomLines);
+                    $this->clearDraftConsignments($existingDraft);
+                    $existingDraft->update(array_merge(
+                        $orderPayload,
+                        $draftConvertFields,
+                        ['order_number' => null]
+                    ));
+                    $order = $existingDraft->fresh();
+                } else {
+                    $order = Order::create(array_merge(
+                        $orderPayload,
+                        ['order_number' => null]
+                    ));
+                }
+
+                // Numbered after the payment is verified (see below).
+                $order->refresh();
+
+                $consignments = app(\App\Services\OrderConsignmentWriter::class)->create(
+                    $order,
+                    (int) $storeId,
+                    collect($validated['destinations'])->map(fn ($dest) => [
+                        'firstName'        => $dest['firstName'] ?? null,
+                        'lastName'         => $dest['lastName'] ?? null,
+                        'companyName'      => $dest['companyName'] ?? null,
+                        'email'            => $validated['email'] ?? null,
+                        'phone'            => $dest['phone'] ?? null,
+                        'addressLine1'     => $dest['addressLine1'] ?? null,
+                        'addressLine2'     => $dest['addressLine2'] ?? null,
+                        'city'             => $dest['city'] ?? null,
+                        'state'            => $dest['state'] ?? null,
+                        'zip'              => $dest['zip'] ?? null,
+                        'country'          => $dest['country'] ?? null,
+                        'shippingMethod'   => $dest['shippingMethod'] ?? null,
+                        'shippingProvider' => $dest['shippingData']['method_type'] ?? null,
+                        'shippingMethodId' => $dest['methodId'] ?? null,
+                        'serviceType'      => $dest['serviceType'] ?? null,
+                        'shippingCost'     => (float) ($dest['shippingCost'] ?? 0),
+                        'shippingData'     => $dest['shippingData'] ?? null,
+                    ])->all()
+                );
+
+                // The draft's custom products ship with the first consignment,
+                // unless the shopper assigned them to the addresses.
+                if ($existingDraft && $draftCustomLines !== []) {
+                    $this->rebuildDraftItems($existingDraft, $customAllocated ? [] : $draftCustomLines, (int) reset($consignments)->id);
+                }
+
+                foreach ($validated['destinations'] as $destKey => $dest) {
+                    foreach ($dest['products'] as $item) {
+                        if (self::isCustomProductLine($item)) {
+                            // A draft custom product assigned to this address
+                            // (the draft's own rows were replaced above).
+                            $order->items()->create(array_merge([
+                                'store_id'       => $storeId,
+                                'quantity'       => $item['quantity'],
+                                'price'          => $item['price'],
+                                'consignment_id' => $consignments[$destKey]->id,
+                            ], self::customOrderItemColumns($item)));
+                            continue;
+                        }
+                        $product = Product::where('store_id', $storeId)->find($item['product_id']);
+                        if ($product) {
+                            $orderItem = $order->items()->create([
+                                'store_id'       => $storeId,
+                                'product_id'     => $product->id,
+                                'quantity'       => $item['quantity'],
+                                'price'          => $resolvePrice($product),
+                                'consignment_id' => $consignments[$destKey]->id,
+                            ]);
+                            if (!$this->reserveCheckoutStock($order, $orderItem, $product)) {
+                                // The finally block rolls the checkout transaction back.
+                                return response()->json([
+                                    'status'    => false,
+                                    'message'   => "Insufficient stock for {$product->name}.",
+                                    'productId' => (int) $product->id,
+                                ], 422);
+                            }
                         }
                     }
                 }
@@ -6249,7 +6510,9 @@ class OrderController extends Controller
                     ));
 
                     if ($existingDraft && $destIndex === 0) {
-                        $existingDraft->items()->delete();
+                        // Its custom products stay on this first order.
+                        $this->rebuildDraftItems($existingDraft, $draftCustomLines);
+                        $this->clearDraftConsignments($existingDraft);
                         $existingDraft->update(array_merge(
                             $orderPayload,
                             $draftConvertFields,
@@ -6756,7 +7019,10 @@ class OrderController extends Controller
             // legacy store ID) in this transaction: committed with the order,
             // rolled back with a failed checkout. Same values as order-calculate.
             $calculationRecorder = app(\App\Services\OrderCalculationRecorder::class);
-            $destinationKeys = $isMulti ? array_keys($validated['destinations']) : [];
+            // One order per destination (consignments not installed): each
+            // order records its own share. A single multi-address order
+            // records the whole checkout, like a single-address order.
+            $destinationKeys = ($isMulti && !$singleOrderMultiAddress) ? array_keys($validated['destinations']) : [];
             foreach ($orders as $orderIndex => $ord) {
                 // Multi-address: each order's own share of the checkout.
                 $destinationKey = $destinationKeys[$orderIndex] ?? null;
@@ -7683,6 +7949,522 @@ class OrderController extends Controller
         ];
     }
 
+    /**
+     * Shipping of every destination of a dashboard multi-address order, as
+     * BigCommerce lets staff choose it per destination: a "Custom" (staff
+     * name and cost) or "None" shippingMethod, else the server quote of its
+     * methodId (resolveMultiDestinationQuotes, as the storefront). Used by
+     * dashboard order-calculate and by the dashboard order endpoints, so
+     * both charge the same shipping. With $allowUnquoted (drafts), a
+     * destination without any method ships for 0.
+     *
+     * @return array{0: array, 1: array} destinations (keys kept) and their rates
+     * @throws \RuntimeException with a message safe to show
+     */
+    private function quoteDashboardDestinations(int $storeId, string $currencyCode, array $destinations, float $merchandiseDiscount, bool $allowUnquoted = false): array
+    {
+        $options = [];
+        $quoted = [];
+        $position = 0;
+        foreach ($destinations as $key => $destination) {
+            $position++;
+            $option = $this->dashboardShippingOption($destination['shippingMethod'] ?? null);
+            if ($option instanceof \Illuminate\Http\JsonResponse) {
+                throw new \RuntimeException('Destination ' . $position . ': A custom shipping cost of 0 or more is required.');
+            }
+            if ($option) {
+                $options[$key] = $option;
+                continue;
+            }
+            $hasMethod = !empty($destination['methodId'] ?? $destination['method_id'] ?? null)
+                || is_numeric($destination['shippingMethod'] ?? null);
+            if (!$hasMethod && $allowUnquoted) {
+                continue;
+            }
+            if (!$hasMethod) {
+                throw new \RuntimeException('Destination ' . $position . ': Choose a shipping method.');
+            }
+            $quoted[$key] = $destination;
+        }
+
+        $resolvedQuotes = [];
+        if ($quoted !== []) {
+            [$list] = $this->resolveMultiDestinationQuotes($storeId, $currencyCode, $quoted, $merchandiseDiscount, true);
+            $resolvedQuotes = array_combine(array_keys($quoted), $list);
+        }
+
+        $decimals = app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $currencyCode);
+        $resolved = [];
+        $rates = [];
+        foreach ($destinations as $key => $destination) {
+            if (isset($options[$key])) {
+                $cost = round((float) $options[$key]['cost'], $decimals);
+                $destination['methodId'] = null;
+                $destination['serviceType'] = null;
+                $destination['shippingMethod'] = $options[$key]['name'];
+                $destination['shippingProvider'] = $options[$key]['type'];
+                $destination['shippingCost'] = $cost;
+                $destination['shippingData'] = self::dashboardShippingOptionData($options[$key], $cost);
+            } elseif (isset($resolvedQuotes[$key])) {
+                $destination = $resolvedQuotes[$key];
+                $destination['shippingProvider'] = $destination['shippingData']['method_type'] ?? null;
+            } else {
+                $destination['methodId'] = null;
+                $destination['serviceType'] = null;
+                $destination['shippingMethod'] = null;
+                $destination['shippingProvider'] = null;
+                $destination['shippingCost'] = 0.0;
+                $destination['shippingData'] = null;
+            }
+            $resolved[$key] = $destination;
+            $rates[] = $destination['shippingData'];
+        }
+
+        return [$resolved, $rates];
+    }
+
+    /**
+     * A dashboard order with two or more shippingDestinations, as one order
+     * with a consignment per destination (ISSUE-000210). Each destination:
+     * {address: {...}, products: [{productId|product_id, quantity, price?}],
+     * and its shipping: methodId + serviceType + destination, or a
+     * shippingMethod "custom" {name, cost} / "none"}.
+     *
+     * When no destination names its own shipping, the order-level shipping
+     * ($fallbackShipping) is charged once, on the first destination, as a
+     * single-address order charges it.
+     *
+     * @return array|\Illuminate\Http\JsonResponse
+     *   destinations: per destination (keys 0..n-1) its address and shipping
+     *   in OrderConsignmentWriter's shape plus its staff-priced products;
+     *   products: every line, in order; lineConsignment: line index =>
+     *   destination key; shippingCost: all destinations' shipping.
+     */
+    private function dashboardMultiAddressPlan(
+        array $rawDestinations,
+        int $storeId,
+        string $currencyCode,
+        float $exchangeRate,
+        callable $mapProducts,
+        float $merchandiseDiscount,
+        bool $isDraft,
+        array $fallbackShipping
+    ) {
+        $rawDestinations = array_values($rawDestinations);
+        $rows = [];
+        $anyShipping = false;
+        foreach ($rawDestinations as $index => $raw) {
+            $address = is_array($raw['address'] ?? null) ? $raw['address'] : [];
+            $lines = is_array($raw['products'] ?? null) ? array_values($raw['products']) : [];
+            if ($lines === []) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Destination ' . ($index + 1) . ': add at least one product.',
+                ], 422);
+            }
+            foreach ($lines as $line) {
+                if (self::isCustomProductLine($line)) {
+                    // Custom product: a name, a price of 0 or more and a quantity.
+                    $customPrice = $line['price'] ?? null;
+                    if (trim((string) ($line['name'] ?? '')) === '' || (int) ($line['quantity'] ?? 0) < 1
+                        || $customPrice === null || $customPrice === '' || !is_numeric($customPrice) || (float) $customPrice < 0) {
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'Destination ' . ($index + 1) . ': a custom product needs a name, a price of 0 or more and a quantity of 1 or more.',
+                        ], 422);
+                    }
+                    if (!\App\Models\OrderItem::customInstalled()) {
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'Custom products are not available on this store yet: the store database needs its latest update.',
+                        ], 422);
+                    }
+                    continue;
+                }
+                $lineProductId = (int) ($line['product_id'] ?? $line['productId'] ?? 0);
+                if ($lineProductId < 1 || (int) ($line['quantity'] ?? 0) < 1
+                    || !Product::where('store_id', $storeId)->whereKey($lineProductId)->exists()) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'Destination ' . ($index + 1) . ': every product needs a product of this store and a quantity of 1 or more.',
+                    ], 422);
+                }
+            }
+            $destination = isset($raw['destination']) && is_array($raw['destination'])
+                ? \App\Support\CheckoutDestination::normalize($raw['destination'])
+                : null;
+            $methodId = $raw['methodId'] ?? $raw['method_id'] ?? null;
+            $hasOwnShipping = !empty($methodId) || is_array($raw['shippingMethod'] ?? null);
+            $anyShipping = $anyShipping || $hasOwnShipping;
+
+            $rows[$index] = [
+                'firstName'      => $address['firstName'] ?? null,
+                'lastName'       => $address['lastName'] ?? null,
+                'companyName'    => $address['companyName'] ?? null,
+                'email'          => $address['email'] ?? null,
+                'phone'          => $address['phone'] ?? null,
+                'addressLine1'   => $address['addressLine1'] ?? null,
+                'addressLine2'   => $address['addressLine2'] ?? null,
+                'city'           => $address['city'] ?? null,
+                'state'          => $address['state'] ?? null,
+                'zip'            => $address['zip'] ?? null,
+                'country'        => $address['country'] ?? null,
+                'methodId'       => $methodId,
+                'serviceType'    => $raw['serviceType'] ?? $raw['service_type'] ?? null,
+                'shippingMethod' => $raw['shippingMethod'] ?? null,
+                // Quoted with the staff prices, as order-calculate quotes them.
+                'products'       => self::withCustomUnitPrices(array_map(fn ($line) => array_filter([
+                    'product_id' => (int) ($line['product_id'] ?? $line['productId'] ?? 0),
+                    'quantity'   => (int) ($line['quantity'] ?? 0),
+                    'price'      => (isset($line['price']) && $line['price'] !== '' && is_numeric($line['price'])) ? (float) $line['price'] : null,
+                    // Custom product: priced by its own price, no weight.
+                    'custom'     => self::isCustomProductLine($line) ? true : null,
+                    'name'       => self::isCustomProductLine($line) ? (string) ($line['name'] ?? '') : null,
+                ], fn ($value) => $value !== null), $lines), $exchangeRate),
+                'rawProducts'    => $lines,
+            ];
+            if ($destination !== null) {
+                $rows[$index]['destination'] = $destination;
+            }
+        }
+
+        if ($anyShipping) {
+            foreach ($rows as $index => $row) {
+                if (empty($row['methodId']) && !is_array($row['shippingMethod']) && !$isDraft) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'Destination ' . ($index + 1) . ': Choose a shipping method.',
+                    ], 422);
+                }
+            }
+            try {
+                [$rows] = $this->quoteDashboardDestinations($storeId, $currencyCode, $rows, $merchandiseDiscount, $isDraft);
+            } catch (\RuntimeException $e) {
+                return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
+            }
+        } else {
+            foreach ($rows as $index => $row) {
+                $first = $index === 0;
+                $rows[$index]['methodId'] = $first ? ($fallbackShipping['methodId'] ?? null) : null;
+                $rows[$index]['serviceType'] = $first ? ($fallbackShipping['serviceType'] ?? null) : null;
+                $rows[$index]['shippingMethod'] = $first ? ($fallbackShipping['label'] ?? null) : null;
+                $rows[$index]['shippingProvider'] = $first ? ($fallbackShipping['provider'] ?? null) : null;
+                $rows[$index]['shippingCost'] = $first ? (float) ($fallbackShipping['cost'] ?? 0) : 0.0;
+                $rows[$index]['shippingData'] = $first ? ($fallbackShipping['data'] ?? null) : null;
+            }
+        }
+
+        $destinations = [];
+        $products = [];
+        $lineConsignment = [];
+        $shippingCost = 0.0;
+        foreach ($rows as $index => $row) {
+            $mapped = $mapProducts($row['rawProducts']);
+            foreach ($mapped as $line) {
+                $lineConsignment[count($products)] = $index;
+                $products[] = $line;
+            }
+            $shippingCost += (float) $row['shippingCost'];
+            $destinations[$index] = [
+                'firstName'        => $row['firstName'],
+                'lastName'         => $row['lastName'],
+                'companyName'      => $row['companyName'],
+                'email'            => $row['email'],
+                'phone'            => $row['phone'],
+                'addressLine1'     => $row['addressLine1'],
+                'addressLine2'     => $row['addressLine2'],
+                'city'             => $row['city'],
+                'state'            => $row['state'],
+                'zip'              => $row['zip'],
+                'country'          => $row['country'],
+                'shippingMethod'   => is_string($row['shippingMethod'] ?? null) ? $row['shippingMethod'] : null,
+                'shippingProvider' => $row['shippingProvider'] ?? null,
+                'shippingMethodId' => $row['methodId'] ?? null,
+                'serviceType'      => $row['serviceType'] ?? null,
+                'shippingCost'     => (float) $row['shippingCost'],
+                'shippingData'     => is_array($row['shippingData'] ?? null) ? $row['shippingData'] : null,
+                'destination'      => $row['destination'] ?? null,
+            ];
+        }
+
+        return [
+            'destinations'    => $destinations,
+            'products'        => $products,
+            'rawProducts'     => array_merge(...array_map(fn ($row) => $row['rawProducts'], array_values($rows))),
+            'lineConsignment' => $lineConsignment,
+            'shippingCost'    => $shippingCost,
+        ];
+    }
+
+    /**
+     * Order edit of a multi-address order, or of an order split into several
+     * addresses (as BigCommerce's edit order): shippingDestinations become
+     * the order's consignments. Each destination is as in add order, plus an
+     * optional consignmentId: the consignment it changes. A destination with
+     * a consignmentId and no shipping of its own keeps that consignment's
+     * shipping; a new one needs its own (drafts excepted). Consignments left
+     * out are deleted, unless they were shipped.
+     *
+     * Nothing is written here: the caller syncs the consignments
+     * (OrderConsignmentWriter::sync) and the items.
+     *
+     * @return array|\Illuminate\Http\JsonResponse dashboardMultiAddressPlan()'s
+     *   plan, its destinations carrying their consignmentId
+     */
+    private function editedConsignmentPlan(
+        Order $order,
+        array $rawDestinations,
+        int $storeId,
+        string $currencyCode,
+        float $exchangeRate,
+        int $lineDecimals,
+        bool $isDraft,
+        Request $request,
+        Customer $customer
+    ) {
+        $rawDestinations = array_values($rawDestinations);
+        $existing = \App\Models\OrderConsignment::where('order_id', $order->id)->get()->keyBy('id');
+        $shippedIds = \App\Models\Shipment::where('order_id', $order->id)
+            ->whereNotNull('consignment_id')
+            ->pluck('consignment_id')
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->all();
+
+        if (!$order->is_multi_address && \App\Models\Shipment::where('order_id', $order->id)->exists()) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'This order already has a shipment and cannot be split into several addresses.',
+            ], 422);
+        }
+
+        $referenced = [];
+        $kept = [];
+        foreach ($rawDestinations as $index => $raw) {
+            $consignmentId = (int) ($raw['consignmentId'] ?? $raw['consignment_id'] ?? 0);
+            $hasOwnShipping = !empty($raw['methodId'] ?? $raw['method_id'] ?? null) || is_array($raw['shippingMethod'] ?? null);
+
+            if ($consignmentId > 0) {
+                if (!$existing->has($consignmentId) || isset($referenced[$consignmentId])) {
+                    return response()->json([
+                        'status'  => false,
+                        'message' => 'Destination ' . ($index + 1) . ': this shipping address does not belong to the order.',
+                    ], 422);
+                }
+                $referenced[$consignmentId] = true;
+                if (!$hasOwnShipping) {
+                    // Keeps the consignment's shipping (restored after the plan).
+                    $consignment = $existing->get($consignmentId);
+                    $kept[$index] = $consignment;
+                    $rawDestinations[$index]['shippingMethod'] = [
+                        'method' => self::DASHBOARD_SHIPPING_CUSTOM,
+                        'name'   => $consignment->shipping_method ?: 'Custom',
+                        'cost'   => (float) $consignment->shipping_cost,
+                    ];
+                    unset($rawDestinations[$index]['methodId'], $rawDestinations[$index]['method_id']);
+                }
+            } elseif (!$hasOwnShipping && !$isDraft) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Destination ' . ($index + 1) . ': Choose a shipping method.',
+                ], 422);
+            }
+        }
+
+        foreach ($existing as $id => $consignment) {
+            if (!isset($referenced[$id]) && in_array((int) $id, $shippedIds, true)) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'Shipping address ' . $consignment->sequence . ' has been shipped and cannot be removed.',
+                ], 422);
+            }
+        }
+
+        // A line without a price keeps the price the order was placed with.
+        $oldPrice = $order->items()->get(['product_id', 'price'])
+            ->keyBy('product_id')
+            ->map(fn ($row) => (float) $row->price);
+        // Units per product over all addresses: they decide the bulk pricing tier.
+        $lineQuantities = \App\Services\ProductPricing::quantities(collect($rawDestinations)->flatMap(fn ($d) => array_filter((array) ($d['products'] ?? []), 'is_array'))->all());
+        $mapLines = fn (array $lines) => collect($lines)->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals, $oldPrice, $lineQuantities) {
+            if (self::isCustomProductLine($item)) {
+                return self::customProductLine($item, $lineDecimals);
+            }
+            $productId = (int) ($item['product_id'] ?? $item['productId']);
+            $hasPrice  = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '' && is_numeric($item['price']);
+            $price = $hasPrice
+                ? round((float) $item['price'], $lineDecimals)
+                : ($oldPrice[$productId] ?? round(
+                    \App\Services\Shipping\ShippingPackageBuilder::catalogPrice(Product::where('store_id', $storeId)->findOrFail($productId), $lineQuantities[$productId] ?? 1) * $exchangeRate,
+                    $lineDecimals
+                ));
+
+            return ['product_id' => $productId, 'quantity' => (int) $item['quantity'], 'price' => $price];
+        })->all();
+
+        // The coupon and manual discount the edit will apply, for the
+        // shipping quotes (free shipping over an amount, ...).
+        $planCoupon = null;
+        if ($request->exists('coupon')) {
+            $couponInput = $request->input('coupon');
+            if (is_array($couponInput) && !empty($couponInput['id'])) {
+                $planCoupon = \App\Models\CouponCode::where('store_id', $storeId)
+                    ->where('id', $couponInput['id'])
+                    ->where('couponCode', $couponInput['couponCode'] ?? null)
+                    ->where('enabled', true)
+                    ->first();
+            }
+        } elseif ($order->coupon_code) {
+            $planCoupon = \App\Models\CouponCode::where('store_id', $storeId)
+                ->where('couponCode', $order->coupon_code)
+                ->where('enabled', true)
+                ->first();
+        }
+        $planManualDiscount = $request->exists('manualDiscount')
+            ? round((float) $request->input('manualDiscount', 0), $lineDecimals)
+            : (float) ($order->manual_discount ?? 0);
+        $allLines = [];
+        foreach ($rawDestinations as $raw) {
+            foreach ((array) ($raw['products'] ?? []) as $line) {
+                if (is_array($line) && ((int) ($line['product_id'] ?? $line['productId'] ?? 0) > 0 || self::isCustomProductLine($line)) && (int) ($line['quantity'] ?? 0) > 0) {
+                    $allLines[] = $line;
+                }
+            }
+        }
+        $safeRate = $exchangeRate > 0 ? $exchangeRate : 1.0;
+        try {
+            $merchandiseDiscount = $this->shippingMerchandiseDiscount(
+                $planCoupon,
+                $this->couponItems($mapLines($allLines)),
+                ['exchangeRate' => $exchangeRate, 'currencyCode' => $currencyCode, 'manualDiscount' => $planManualDiscount, 'userId' => $customer->user_id],
+                $exchangeRate,
+                $planManualDiscount / $safeRate
+            );
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException $e) {
+            $merchandiseDiscount = 0.0; // An unknown product is reported by the plan.
+        }
+
+        $plan = $this->dashboardMultiAddressPlan(
+            $rawDestinations,
+            $storeId,
+            $currencyCode,
+            $exchangeRate,
+            $mapLines,
+            $merchandiseDiscount,
+            $isDraft,
+            ['cost' => 0.0]
+        );
+        if ($plan instanceof \Illuminate\Http\JsonResponse) {
+            return $plan;
+        }
+
+        $plan['shippingCost'] = 0.0;
+        foreach ($plan['destinations'] as $index => $destination) {
+            $consignmentId = (int) ($rawDestinations[$index]['consignmentId'] ?? $rawDestinations[$index]['consignment_id'] ?? 0);
+            $destination['consignmentId'] = $consignmentId > 0 ? $consignmentId : null;
+            if (isset($kept[$index])) {
+                $consignment = $kept[$index];
+                $destination['shippingMethod']   = $consignment->shipping_method;
+                $destination['shippingProvider'] = $consignment->shipping_provider;
+                $destination['shippingMethodId'] = $consignment->shipping_method_id;
+                $destination['serviceType']      = $consignment->service_type;
+                $destination['shippingCost']     = (float) $consignment->shipping_cost;
+                $destination['shippingData']     = $consignment->shipping_data;
+            }
+            $plan['destinations'][$index] = $destination;
+            $plan['shippingCost'] += (float) $destination['shippingCost'];
+        }
+
+        return $plan;
+    }
+
+    /**
+     * Checkout form data of a multi-address draft (dashboard), merged into
+     * the draft's saved shipping_form_data so the draft link fills the
+     * storefront's multi-address checkout: isMultiAddress and one
+     * shippingDestinations entry per consignment (address in the checkout
+     * form's keys, products, shipping). [] for every other order, so a
+     * single-address draft's form is unchanged.
+     */
+    private function draftMultiAddressFormData(Order $order): array
+    {
+        try {
+            if (!\App\Models\OrderConsignment::installed() || !$order->fresh()?->is_multi_address) {
+                return [];
+            }
+            $consignments = \App\Models\OrderConsignment::where('order_id', $order->id)->orderBy('sequence')->orderBy('id')->get();
+            if ($consignments->isEmpty()) {
+                return [];
+            }
+            $items = OrderItem::where('order_id', $order->id)->get();
+            $decimals = \App\Support\OrderMoney::decimalsFor($order);
+
+            $destinations = $consignments->map(function (\App\Models\OrderConsignment $consignment) use ($items, $decimals) {
+                return [
+                    'consignmentId'  => $consignment->id,
+                    'sequence'       => $consignment->sequence,
+                    // Same keys as the single-address shippingFormData.
+                    'address'        => [
+                        'firstName' => $consignment->first_name,
+                        'lastName'  => $consignment->last_name,
+                        'company'   => $consignment->company_name,
+                        'email'     => $consignment->email,
+                        'phone'     => $consignment->phone,
+                        'address1'  => $consignment->address_line_1,
+                        'address2'  => $consignment->address_line_2,
+                        'city'      => $consignment->city,
+                        'state'     => $consignment->state,
+                        'zip'       => $consignment->zip,
+                        'country'   => $consignment->country,
+                    ],
+                    'methodId'       => $consignment->shipping_method_id,
+                    'serviceType'    => $consignment->service_type,
+                    'shippingMethod' => $consignment->shipping_method,
+                    'shippingCost'   => round((float) $consignment->shipping_cost, $decimals),
+                    'products'       => $items->where('consignment_id', $consignment->id)->values()->map(
+                        fn (OrderItem $item) => $item->isCustomLine()
+                            ? [
+                                'isCustom'     => true,
+                                'customItemId' => $item->id,
+                                'name'         => $item->displayName() ?: null,
+                                'sku'          => $item->displaySku(),
+                                'quantity'     => (int) $item->quantity,
+                                'price'        => round((float) $item->price, $decimals),
+                            ]
+                            : [
+                                'isCustom'  => false,
+                                'productId' => (int) $item->product_id,
+                                'quantity'  => (int) $item->quantity,
+                                'price'     => round((float) $item->price, $decimals),
+                            ]
+                    )->all(),
+                ];
+            })->all();
+
+            return ['isMultiAddress' => true, 'shippingDestinations' => $destinations];
+        } catch (\Throwable $e) {
+            // The draft is saved either way; only the auto-fill is skipped.
+            report($e);
+
+            return [];
+        }
+    }
+
+    /**
+     * A draft placed at checkout is rebuilt from the checkout: its old
+     * consignments (a multi-address draft from the dashboard) are removed,
+     * so the placed order holds only the checkout's addresses. Nothing
+     * happens to other drafts or before the consignment migration.
+     */
+    private function clearDraftConsignments(Order $draft): void
+    {
+        if (!$draft->is_multi_address || !\App\Models\OrderConsignment::installed()) {
+            return;
+        }
+        \App\Models\OrderConsignment::where('order_id', $draft->id)->delete();
+        $draft->forceFill(['is_multi_address' => false])->save();
+    }
+
     /** Dashboard "Manual payment": recorded by staff, no payment gateway. */
     public const DASHBOARD_MANUAL_PAYMENT = 'manual_payment';
 
@@ -7964,6 +8746,15 @@ class OrderController extends Controller
         )];
     }
 
+    /** One promotion shipment per address of a dashboard multi-address plan. */
+    private function planShipments(array $plan): array
+    {
+        return $this->promotionShipments(['isMultiAddress' => true, 'destinations' => array_map(fn ($dest) => $dest + [
+            'countryCode' => \App\Services\CouponDiscountCalculator::countryCode($dest['country'] ?? null),
+            'methodId'    => $dest['shippingMethodId'] ?? null,
+        ], $plan['destinations'])], 0.0, null);
+    }
+
     /**
      * Automatic promotions of a dashboard order (none for an order without a
      * store currency). Manual discounts are additional, as in BigCommerce.
@@ -7991,7 +8782,8 @@ class OrderController extends Controller
         $catalogPrices = collect($this->couponLinesFor($storeId, $lines, $exchangeRate, $decimals))->pluck('price', 'product_id');
 
         return array_map(fn ($line) => $line + [
-            'custom' => abs((float) $line['price'] - (float) ($catalogPrices[$line['product_id']] ?? $line['price'])) > 0.004,
+            // A custom product (no catalog product) only has a staff price.
+            'custom' => (int) $line['product_id'] < 1 || abs((float) $line['price'] - (float) ($catalogPrices[$line['product_id']] ?? $line['price'])) > 0.004,
         ], $lines);
     }
 
@@ -8017,6 +8809,282 @@ class OrderController extends Controller
         }
 
         return $items;
+    }
+
+    /**
+     * Whether a dashboard order line is a custom product, as BigCommerce's
+     * "Add a custom product": {custom: true, name, sku?, price, quantity},
+     * not in the catalog. Staff only, on the dashboard order endpoints.
+     */
+    private static function isCustomProductLine(mixed $line): bool
+    {
+        return is_array($line) && filter_var($line['custom'] ?? false, FILTER_VALIDATE_BOOLEAN);
+    }
+
+    /**
+     * Validation rules of custom product lines under $prefix (for example
+     * "products.*"). The line's product id rules must start with
+     * "exclude_if:{$prefix}.custom,true", so a custom line needs no product.
+     * $staffPriceRule: the endpoint already validates "{$prefix}.price" for
+     * every line (dashboard order endpoints); otherwise only a custom line
+     * keeps a price (order-calculate never reads a storefront price).
+     */
+    private static function customProductRules(string $prefix, bool $staffPriceRule): array
+    {
+        return [
+            "{$prefix}.custom" => 'sometimes|boolean',
+            "{$prefix}.name"   => "exclude_unless:{$prefix}.custom,true|required|string|max:255",
+            "{$prefix}.sku"    => "exclude_unless:{$prefix}.custom,true|nullable|string|max:255",
+            "{$prefix}.price"  => $staffPriceRule
+                ? "required_if:{$prefix}.custom,true|nullable|numeric|min:0"
+                : "exclude_unless:{$prefix}.custom,true|required|numeric|min:0",
+        ];
+    }
+
+    /**
+     * 422 for custom product lines where they cannot be used: outside the
+     * dashboard (staff), or before the custom-product migration has run on
+     * this store. Null when every line may be used.
+     */
+    private function customProductRefusal(array $lines, bool $allowed): ?\Illuminate\Http\JsonResponse
+    {
+        $hasCustom = false;
+        foreach ($lines as $line) {
+            if (self::isCustomProductLine($line)) {
+                $hasCustom = true;
+                break;
+            }
+        }
+        if (!$hasCustom) {
+            return null;
+        }
+        if (!$allowed) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Custom products can only be added by staff on dashboard orders.',
+            ], 422);
+        }
+        if (!\App\Models\OrderItem::customInstalled()) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'Custom products are not available on this store yet: the store database needs its latest update.',
+            ], 422);
+        }
+
+        return null;
+    }
+
+    /** Every line of a request's products and destinations' products. */
+    private static function allRequestLines(array $products, array $destinations): array
+    {
+        $lines = array_values(array_filter($products, 'is_array'));
+        foreach ($destinations as $destination) {
+            foreach ((array) ($destination['products'] ?? []) as $line) {
+                if (is_array($line)) {
+                    $lines[] = $line;
+                }
+            }
+        }
+
+        return $lines;
+    }
+
+    /**
+     * A custom product line in the shape the order paths use: product_id 0
+     * (no catalog product), its own name, SKU, price and quantity.
+     */
+    private static function customProductLine(array $line, int $lineDecimals): array
+    {
+        $sku = trim((string) ($line['sku'] ?? ''));
+
+        return [
+            'product_id' => 0,
+            'custom'     => true,
+            'name'       => mb_substr(trim((string) ($line['name'] ?? '')), 0, 255),
+            'sku'        => $sku === '' ? null : mb_substr($sku, 0, 255),
+            'quantity'   => (int) ($line['quantity'] ?? 0),
+            'price'      => round(max(0.0, (float) ($line['price'] ?? 0)), $lineDecimals),
+        ];
+    }
+
+    /**
+     * Custom products of a merchant-created draft (dashboard "Add a custom
+     * product"), priced in the charge currency as the draft's staff-set
+     * prices are. The draft link's checkout charges them with the cart, as
+     * BigCommerce's draft checkout does. [] without a draft or custom lines.
+     *
+     * @return array<int, array{orderItemId: int, name: string, sku: ?string, quantity: int, convertedPrice: float, lineTotal: float}>
+     */
+    private function draftCustomLines(?Order $draft, \App\Models\Currency $currency): array
+    {
+        if (!$draft || !\App\Models\OrderItem::customInstalled()) {
+            return [];
+        }
+        $pricing = app(\App\Services\CheckoutPricing::class);
+
+        return \App\Models\OrderItem::query()
+            ->where('order_id', $draft->id)
+            ->where('is_custom', true)
+            ->orderBy('id')
+            ->get()
+            ->map(function (\App\Models\OrderItem $item) use ($pricing, $draft, $currency) {
+                $line = $pricing->draftLine((float) $item->price, $draft, (int) $item->quantity, $currency);
+
+                return [
+                    'orderItemId'    => (int) $item->id,
+                    'name'           => (string) $item->product_name,
+                    'sku'            => $item->product_sku,
+                    'quantity'       => (int) $item->quantity,
+                    'convertedPrice' => (float) $line['convertedPrice'],
+                    'lineTotal'      => (float) $line['lineTotal'],
+                ];
+            })
+            ->all();
+    }
+
+    /**
+     * Shipping-quote lines of draftCustomLines(): no weight, their price
+     * (store default currency) in the subtotal of price-based conditions.
+     */
+    private static function draftCustomPackageLines(array $customLines, float $chargeRate): array
+    {
+        $rate = $chargeRate > 0 ? $chargeRate : 1.0;
+
+        return array_map(fn ($line) => [
+            'custom'     => true,
+            'name'       => $line['name'],
+            'quantity'   => $line['quantity'],
+            'unit_price' => $line['convertedPrice'] / $rate,
+        ], $customLines);
+    }
+
+    /**
+     * A draft placed through its link is rebuilt from the checkout cart: its
+     * catalog items are removed, its custom products stay (they are not in
+     * the cart), priced in the charge currency, on $consignmentId when set.
+     */
+    /**
+     * Storefront multi-address checkout of a draft: the shopper may split the
+     * draft's custom products between the addresses, as BigCommerce
+     * allocates every line item, with destination lines
+     * {customItemId: <the custom product's orderItemId>, quantity}. Each
+     * becomes a priced custom line (the draft's price, in the charge
+     * currency). Every custom product's full quantity must be assigned.
+     * Without any customItemId line nothing changes (they ship with the
+     * first address, as before).
+     *
+     * @return array{0: array, 1: bool}|\Illuminate\Http\JsonResponse [destinations, allocated]
+     */
+    private function allocateDraftCustomItems(array $destinations, array $draftCustomLines, ?Order $draft, \App\Models\Currency $currency)
+    {
+        $allocated = [];
+        foreach ($destinations as $destinationKey => $destination) {
+            foreach ($destination['products'] ?? [] as $lineKey => $line) {
+                if (is_array($line) && isset($line['customItemId'])) {
+                    $allocated[(int) $line['customItemId']] = ($allocated[(int) $line['customItemId']] ?? 0) + (int) ($line['quantity'] ?? 0);
+                }
+            }
+        }
+        if ($allocated === []) {
+            return [$destinations, false];
+        }
+        if (!$draft || $draftCustomLines === []) {
+            return response()->json(['status' => false, 'message' => 'This checkout has no custom products to assign to an address.'], 422);
+        }
+        if (!\App\Models\OrderConsignment::installed()) {
+            return response()->json(['status' => false, 'message' => 'Assigning custom products to addresses is not available on this store yet: the store database needs its latest update.'], 422);
+        }
+
+        $draftLines = collect($draftCustomLines)->keyBy('orderItemId');
+        foreach ($allocated as $itemId => $quantity) {
+            if (!$draftLines->has($itemId)) {
+                return response()->json(['status' => false, 'message' => 'A custom product sent for an address is not part of this quote.', 'customItemId' => $itemId], 422);
+            }
+        }
+        foreach ($draftLines as $itemId => $draftLine) {
+            if (($allocated[$itemId] ?? 0) !== (int) $draftLine['quantity']) {
+                return response()->json([
+                    'status'       => false,
+                    'message'      => 'Assign the full quantity of "' . $draftLine['name'] . '" (' . (int) $draftLine['quantity'] . ') to the addresses.',
+                    'customItemId' => (int) $itemId,
+                ], 422);
+            }
+        }
+
+        $pricing = app(\App\Services\CheckoutPricing::class);
+        foreach ($destinations as $destinationKey => $destination) {
+            foreach ($destination['products'] ?? [] as $lineKey => $line) {
+                if (!is_array($line) || !isset($line['customItemId'])) {
+                    continue;
+                }
+                $draftLine = $draftLines->get((int) $line['customItemId']);
+                $quantity = (int) $line['quantity'];
+                $priced = $pricing->customLine((float) $draftLine['convertedPrice'], $quantity, $currency);
+                $destinations[$destinationKey]['products'][$lineKey] = [
+                    'product_id'   => 0,
+                    'custom'       => true,
+                    'customItemId' => (int) $line['customItemId'],
+                    'name'         => $draftLine['name'],
+                    'sku'          => $draftLine['sku'],
+                    'quantity'     => $quantity,
+                    'price'        => (float) $draftLine['convertedPrice'],
+                    'lineTotal'    => (float) $priced['lineTotal'],
+                ];
+            }
+        }
+
+        return [$destinations, true];
+    }
+
+    private function rebuildDraftItems(Order $draft, array $customLines = [], ?int $consignmentId = null): void
+    {
+        if (!\App\Models\OrderItem::customInstalled()) {
+            $draft->items()->delete();
+            return;
+        }
+        $draft->items()->where('is_custom', false)->delete();
+        foreach ($customLines as $line) {
+            \App\Models\OrderItem::query()
+                ->where('order_id', $draft->id)
+                ->whereKey($line['orderItemId'])
+                ->update(['price' => $line['convertedPrice']]
+                    + (\App\Models\OrderConsignment::installed() ? ['consignment_id' => $consignmentId] : []));
+        }
+        // Custom products the checkout did not price (none expected) leave the order.
+        \App\Models\OrderItem::query()
+            ->where('order_id', $draft->id)
+            ->where('is_custom', true)
+            ->whereNotIn('id', array_map(fn ($line) => $line['orderItemId'], $customLines) ?: [0])
+            ->delete();
+    }
+
+    /** order_items columns of a custom product line (customProductLine()). */
+    private static function customOrderItemColumns(array $line): array
+    {
+        return [
+            'product_id'   => null,
+            'product_name' => $line['name'] ?? '',
+            'product_sku'  => $line['sku'] ?? null,
+            'is_custom'    => true,
+        ];
+    }
+
+    /**
+     * Shipping-quote lines: a custom product line carries its price as
+     * unit_price in the store default currency ($chargeRate units per
+     * default currency unit), so price-based shipping conditions count it.
+     */
+    private static function withCustomUnitPrices(array $lines, float $chargeRate): array
+    {
+        $rate = $chargeRate > 0 ? $chargeRate : 1.0;
+        foreach ($lines as $key => $line) {
+            if (self::isCustomProductLine($line)) {
+                $lines[$key]['custom'] = true;
+                $lines[$key]['unit_price'] = max(0.0, (float) ($line['price'] ?? 0)) / $rate;
+            }
+        }
+
+        return $lines;
     }
 
     private function couponItems(array $lines): array
@@ -8090,6 +9158,23 @@ class OrderController extends Controller
      * The authenticated shopper's current draft order (merchant-created
      * quote), or null. Never read from the request.
      */
+    /**
+     * Whether the signed-in shopper's current draft is one of custom
+     * products only (no cart products): its checkout sends no products.
+     * False for a guest, a normal cart or any other draft.
+     */
+    private function storefrontCustomOnlyDraft(): bool
+    {
+        $storeId = (int) current_store_id();
+        $user = auth('sanctum')->user();
+        if (!$storeId || !$user) {
+            return false;
+        }
+
+        return app(\App\Services\CheckoutPricing::class)
+            ->isCustomOnlyDraft($this->trustedDraft($storeId, $user));
+    }
+
     private function trustedDraft(int $storeId, $user): ?Order
     {
         if (!$user) {
@@ -8239,6 +9324,15 @@ class OrderController extends Controller
         $quantities = \App\Services\ProductPricing::quantities($products);
         $lines = [];
         foreach ($products as $item) {
+            if (self::isCustomProductLine($item)) {
+                // Custom product: its own price (order currency), no product.
+                $lines[] = [
+                    'product_id' => 0,
+                    'quantity'   => (int) ($item['quantity'] ?? 0),
+                    'price'      => round(max(0.0, (float) ($item['price'] ?? 0)), $decimals),
+                ];
+                continue;
+            }
             $productId = (int) ($item['product_id'] ?? $item['productId'] ?? 0);
             $product = $catalog !== null
                 ? $catalog->get($productId)
@@ -8388,7 +9482,13 @@ class OrderController extends Controller
     {
         $timer = new \App\Support\StageTimer();
         try {
-            $this->allowCertificateOnlyCart($request, $isDashboard);
+            // The shopper's draft of custom products only: it has no cart
+            // products, so none are required (they come from the draft).
+            $customOnlyDraft = !$isDashboard && $this->storefrontCustomOnlyDraft();
+            if (!$customOnlyDraft) {
+                $this->allowCertificateOnlyCart($request, $isDashboard);
+            }
+            $isCertificateOnly = !$customOnlyDraft && $this->isCertificateOnlyCart($request);
             $validated = $request->validate([
                 'shippingCost'     => 'nullable|numeric',
                 'discountAmount'   => 'nullable|numeric',
@@ -8436,11 +9536,17 @@ class OrderController extends Controller
                 'destinations.*.destination' => 'nullable|array',
                 'destinations.*.destination.country_code' => 'nullable|string|size:2',
                 'destinations.*.products'       => 'required|array|min:1',
-                'destinations.*.products.*.product_id' => 'required|integer|exists:products,id',
+                'destinations.*.products.*.product_id' => 'exclude_if:destinations.*.products.*.custom,true|exclude_with:destinations.*.products.*.customItemId|required|integer|exists:products,id',
                 'destinations.*.products.*.quantity'   => 'required|integer|min:1',
-                'products'         => $this->isCertificateOnlyCart($request) ? 'present|array' : 'required_if:isMultiAddress,false|array|min:1',
-                'products.*.product_id' => 'required|integer|exists:products,id',
+                // Storefront: one of the shopper's draft custom products
+                // (its orderItemId) assigned to this address.
+                'destinations.*.products.*.customItemId' => 'nullable|integer|min:1',
+                'products'         => $isCertificateOnly ? 'present|array' : ($customOnlyDraft ? 'nullable|array' : 'required_if:isMultiAddress,false|array|min:1'),
+                'products.*.product_id' => 'exclude_if:products.*.custom,true|required|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
+                // Dashboard custom products (staff only; refused below otherwise).
+                ...self::customProductRules('products.*', false),
+                ...self::customProductRules('destinations.*.products.*', false),
 
                 // Optional orderId: a draft's ID or a placed order's number,
                 // which may have leading zeros ("0004").
@@ -8465,6 +9571,10 @@ class OrderController extends Controller
             $storeId = current_store_id();
             if (!$storeId) {
                 return response()->json(['status' => false, 'message' => 'Store not selected'], 400);
+            }
+
+            if ($customOnlyDraft && !$validated['isMultiAddress']) {
+                $validated['products'] = $validated['products'] ?? [];
             }
 
             // Dashboard endpoint: authenticated and authorized on every call.
@@ -8559,8 +9669,13 @@ class OrderController extends Controller
             $requestedLines = $validated['isMultiAddress']
                 ? collect($validated['destinations'] ?? [])->flatMap(fn ($d) => $d['products'] ?? [])->all()
                 : ($validated['products'] ?? []);
+            // Custom products ("Add a custom product"): dashboard staff only.
+            $customRefusal = $this->customProductRefusal($requestedLines, $isDashboard && (bool) $staffUser);
+            if ($customRefusal) {
+                return $customRefusal;
+            }
             $catalog = Product::where('store_id', $storeId)
-                ->whereIn('id', array_values(array_unique(array_map(fn ($line) => (int) $line['product_id'], $requestedLines))))
+                ->whereIn('id', array_values(array_unique(array_map(fn ($line) => (int) ($line['product_id'] ?? 0), array_filter($requestedLines, fn ($line) => !self::isCustomProductLine($line))))))
                 ->get()
                 ->keyBy('id');
             // A quote's own lines are kept as the merchant made them.
@@ -8744,9 +9859,10 @@ class OrderController extends Controller
             $storefrontDraftPrices = $pricing->draftItemPrices($storefrontDraft);
             // Units per product over all addresses: they decide the bulk pricing tier.
             $pricingQuantities = \App\Services\ProductPricing::quantities($requestedLines);
-            $pricedLine = function (array $item, Product $product) use ($pricing, $currency, $storefrontDraft, $storefrontDraftPrices, $pricingQuantities): array {
-                if (isset($item['price'])) {
-                    return $pricing->customLine((float) $item['price'], (int) $item['quantity'], $currency);
+            $pricedLine = function (array $item, ?Product $product) use ($pricing, $currency, $storefrontDraft, $storefrontDraftPrices, $pricingQuantities): array {
+                if (isset($item['price']) || !$product) {
+                    // A staff price; a custom product always has one.
+                    return $pricing->customLine((float) ($item['price'] ?? 0), (int) $item['quantity'], $currency);
                 }
                 if ($storefrontDraft && array_key_exists((int) $product->id, $storefrontDraftPrices)) {
                     return $pricing->draftLine($storefrontDraftPrices[(int) $product->id], $storefrontDraft, (int) $item['quantity'], $currency);
@@ -8765,6 +9881,32 @@ class OrderController extends Controller
             $draftShipping = (!$isMulti && $storefrontDraft)
                 ? $pricing->draftShipping($storefrontDraft, $validated['products'] ?? [], $validated['method_id'] ?? null, $currency)
                 : null;
+            // The shopper's draft's custom products (dashboard "Add a custom
+            // product"): not in the cart, charged with it as place-order does.
+            $draftCustomLines = $this->draftCustomLines($storefrontDraft, $currency);
+            $draftCustomItems = array_map(fn ($customLine) => [
+                'productId'      => null,
+                'isCustom'       => true,
+                'name'           => $customLine['name'],
+                'sku'            => $customLine['sku'],
+                'basePrice'      => null,
+                'convertedPrice' => $customLine['convertedPrice'],
+                'quantity'       => $customLine['quantity'],
+                'lineTotal'      => $customLine['lineTotal'],
+            ], $draftCustomLines);
+            // Multi-address: the shopper may assign the draft's custom
+            // products to the addresses (else they go with the first one).
+            if ($isMulti && !$isDashboard) {
+                $allocation = $this->allocateDraftCustomItems($validated['destinations'], $draftCustomLines, $storefrontDraft, $currency);
+                if ($allocation instanceof \Illuminate\Http\JsonResponse) {
+                    return $allocation;
+                }
+                [$validated['destinations'], $customAllocated] = $allocation;
+                if ($customAllocated) {
+                    $draftCustomLines = [];
+                    $draftCustomItems = [];
+                }
+            }
             $timer->mark('currencyCouponDiscount');
 
             // Automatic promotions come before the coupon and the manual
@@ -8791,19 +9933,36 @@ class OrderController extends Controller
                     $this->couponLinesFor((int) $storeId, $requestedLines, (float) $exchangeRate, (int) $decimalPlaces, $catalog), []
                 )->itemDiscount / $exchangeRate;
                 try {
-                    [$validated['destinations'], $multiRates] = $this->resolveMultiDestinationQuotes(
-                        (int) $storeId,
-                        (string) $currency->code,
-                        $validated['destinations'],
-                        $this->shippingMerchandiseDiscount(
-                            $coupon ?? null,
-                            $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces, $catalog),
-                            ['exchangeRate' => $exchangeRate, 'currencyCode' => $currency->code, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email],
-                            (float) $exchangeRate,
-                            (float) $manualDiscountBase + $multiPromotionBase
-                        ),
-                        true
+                    $multiMerchandiseDiscount = $this->shippingMerchandiseDiscount(
+                        $coupon ?? null,
+                        $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces, $catalog),
+                        ['exchangeRate' => $exchangeRate, 'currencyCode' => $currency->code, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email],
+                        (float) $exchangeRate,
+                        (float) $manualDiscountBase + $multiPromotionBase
                     );
+                    // Custom products count in each destination's subtotal
+                    // for price-based shipping conditions (no weight).
+                    foreach ($validated['destinations'] as $destinationKey => $destinationRow) {
+                        $validated['destinations'][$destinationKey]['products'] = self::withCustomUnitPrices($destinationRow['products'] ?? [], (float) $exchangeRate);
+                    }
+                    // Dashboard (staff): a destination may also ship "Custom"
+                    // or "None", as the dashboard order endpoints charge it.
+                    // The storefront only ever gets server quotes.
+                    [$validated['destinations'], $multiRates] = ($isDashboard && $staffUser)
+                        ? $this->quoteDashboardDestinations((int) $storeId, (string) $currency->code, $validated['destinations'], $multiMerchandiseDiscount)
+                        : $this->resolveMultiDestinationQuotes(
+                            (int) $storeId,
+                            (string) $currency->code,
+                            $validated['destinations'],
+                            $multiMerchandiseDiscount,
+                            true
+                        );
+                    // A shopper's multi-address draft keeps the merchant's
+                    // shipping per address while that address is unchanged.
+                    if (!$isDashboard && $storefrontDraft) {
+                        $validated['destinations'] = $pricing->draftConsignmentShipping($storefrontDraft, $validated['destinations'], $currency);
+                        $multiRates = array_map(fn ($d) => $d['shippingData'], $validated['destinations']);
+                    }
                     $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
                     $matchedRate = $multiRates;
                 } catch (\RuntimeException $e) {
@@ -8847,6 +10006,22 @@ class OrderController extends Controller
                 // Product subtotal from this store's catalog prices only; it
                 // never depends on a shipping match.
                 foreach ($validated['products'] as $item) {
+                    if (self::isCustomProductLine($item)) {
+                        // Custom product: its own name, SKU and price.
+                        $line = $pricedLine($item, null);
+                        $calculatedTotal += $line['lineTotal'];
+                        $items[] = [
+                            'productId'      => null,
+                            'isCustom'       => true,
+                            'name'           => (string) $item['name'],
+                            'sku'            => $item['sku'] ?? null,
+                            'basePrice'      => null,
+                            'convertedPrice' => $line['convertedPrice'],
+                            'quantity'       => $item['quantity'],
+                            'lineTotal'      => $line['lineTotal'],
+                        ];
+                        continue;
+                    }
                     $product = $catalog->get((int) $item['product_id']);
                     if (!$product) {
                         return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
@@ -8865,6 +10040,11 @@ class OrderController extends Controller
                     ];
                 }
 
+                foreach ($draftCustomItems as $draftCustomItem) {
+                    $calculatedTotal += $draftCustomItem['lineTotal'];
+                    $items[] = $draftCustomItem;
+                }
+
                 // ===== METHOD_ID MATCHING =====
                 if (!$draftShipping && !empty($validated['method_id']) && !empty($validated['destination'])) {
 
@@ -8876,7 +10056,10 @@ class OrderController extends Controller
                         // and order creation (storefront lines never have one).
                         $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
                             (int) $storeId,
-                            \App\Services\Shipping\ShippingPackageBuilder::dashboardLines($validated['products'], (float) $exchangeRate),
+                            array_merge(
+                                \App\Services\Shipping\ShippingPackageBuilder::dashboardLines($validated['products'], (float) $exchangeRate),
+                                self::draftCustomPackageLines($draftCustomLines, (float) $exchangeRate)
+                            ),
                             $this->shippingMerchandiseDiscount($coupon ?? null, $this->couponItems($items), ['exchangeRate' => $exchangeRate, 'currencyCode' => $currency->code, 'decimals' => $decimalPlaces, 'manualDiscount' => $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase + $evaluatePromotions($this->couponItems($items), [\App\Services\Checkout\CheckoutAdjustments::shipment(null, 0.0, $validated['destination'], $validated['method_id'])])->itemDiscount / $exchangeRate)
                         );
                     } catch (\RuntimeException $e) {
@@ -8963,6 +10146,22 @@ class OrderController extends Controller
             } else {
                 foreach ($validated['destinations'] as $dest) {
                     foreach ($dest['products'] as $item) {
+                        if (self::isCustomProductLine($item)) {
+                            // Custom product: its own name, SKU and price.
+                            $line = $pricedLine($item, null);
+                            $calculatedTotal += $line['lineTotal'];
+                            $items[] = [
+                                'productId'      => null,
+                                'isCustom'       => true,
+                                'name'           => (string) $item['name'],
+                                'sku'            => $item['sku'] ?? null,
+                                'basePrice'      => null,
+                                'convertedPrice' => $line['convertedPrice'],
+                                'quantity'       => $item['quantity'],
+                                'lineTotal'      => $line['lineTotal'],
+                            ];
+                            continue;
+                        }
                         $product = $catalog->get((int) $item['product_id']);
                         if (!$product) {
                             return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
@@ -8982,6 +10181,11 @@ class OrderController extends Controller
                     }
 
                     $calculatedTotal += ($dest['shippingCost'] ?? 0);
+                }
+                // The shopper's draft's custom products (first destination).
+                foreach ($draftCustomItems as $draftCustomItem) {
+                    $calculatedTotal += $draftCustomItem['lineTotal'];
+                    $items[] = $draftCustomItem;
                 }
 
                 $promotions = $evaluatePromotions($this->couponItems($items), $this->promotionShipments($validated, 0.0, null));
@@ -10089,6 +11293,12 @@ class OrderController extends Controller
                 ->where('is_draft', 0)
                 ->orderBy('id');
 
+            // Multi-address orders list every shipping address (after the
+            // consignment migration only).
+            if (\App\Models\OrderConsignment::installed()) {
+                $exportQuery->with('consignments');
+            }
+
             if (!empty($orderIds)) {
                 $exportQuery->whereIn('order_number', $orderIds);
             }
@@ -10562,7 +11772,7 @@ class OrderController extends Controller
                 throw (new ModelNotFoundException())->setModel(Order::class);
             }
 
-            $productNames = $order->items->map(fn($item) => optional($item->product)->name)->filter()->values();
+            $productNames = $order->items->map(fn($item) => $item->displayName())->filter()->values();
 
             return response()->json([
                 'status'  => true,
@@ -11055,16 +12265,29 @@ class OrderController extends Controller
     public function storeFromDashboard(Request $request)
     {
         $destinations = $request->input('shippingDestinations');
-        if (is_array($destinations) && count($destinations) > 1) {
+        $isMultiAddress = is_array($destinations) && count($destinations) > 1;
+        // Before the consignment migration has run on the store: one order
+        // per address. After it: one order with a consignment per address.
+        if ($isMultiAddress && !\App\Models\OrderConsignment::installed()) {
             return $this->withManualDiscountSession($request, fn (?\App\Models\PendingManualDiscount $discountSession) => $this->storeDashboardDestinations($request, $discountSession));
         }
 
-        return $this->withManualDiscountSession($request, fn (?\App\Models\PendingManualDiscount $discountSession) => $this->storeFromDashboardOrder($request, $discountSession));
+        $response = $this->withManualDiscountSession($request, fn (?\App\Models\PendingManualDiscount $discountSession) => $this->storeFromDashboardOrder($request, $discountSession));
+        if ($isMultiAddress && $response instanceof \Illuminate\Http\JsonResponse && $response->isSuccessful()) {
+            // "orders" is answered for several addresses either way.
+            $payload = $response->getData();
+            if (isset($payload->data) && !isset($payload->orders)) {
+                $payload->orders = [$payload->data];
+                $response->setData($payload);
+            }
+        }
+
+        return $response;
     }
 
     /**
-     * "New multiple address": one Add order request shipped to several
-     * addresses. As everywhere in this application, each address becomes its
+     * "New multiple address" on a store without the consignment migration: one
+     * Add order request shipped to several addresses. Each address becomes its
      * own order (own shipping, shipments and status); all are created or none.
      * Each shippingDestinations entry: address, products and, optionally, its
      * own shippingMethod, methodId, serviceType and destination.
@@ -11315,12 +12538,29 @@ class OrderController extends Controller
                 'paymentMethod.description'      => 'nullable|string|max:1000',
 
                 'products'              => 'required|array|min:1',
-                'products.*.productId'  => 'required_without:products.*.product_id|integer|exists:products,id',
-                'products.*.product_id' => 'required_without:products.*.productId|integer|exists:products,id',
+                'products.*.productId'  => 'exclude_if:products.*.custom,true|required_without:products.*.product_id|integer|exists:products,id',
+                'products.*.product_id' => 'exclude_if:products.*.custom,true|required_without:products.*.productId|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
                 'products.*.price'      => 'nullable|numeric|min:0',
+                // Custom products ("Add a custom product"): {custom: true,
+                // name, sku?, price, quantity}, not in the catalog.
+                ...self::customProductRules('products.*', true),
 
                 'shippingDestinations'  => 'nullable|array',
+                // Multi-address (2+ destinations): one order with a
+                // consignment per destination (ISSUE-000210). Optional keys:
+                // this endpoint used to accept (and ignore) any shape here.
+                'shippingDestinations.*.address'  => 'nullable|array',
+                'shippingDestinations.*.products' => 'nullable|array',
+                'shippingDestinations.*.products.*.productId'  => 'nullable|integer',
+                'shippingDestinations.*.products.*.product_id' => 'nullable|integer',
+                'shippingDestinations.*.products.*.quantity'   => 'nullable|integer|min:1',
+                'shippingDestinations.*.products.*.price'      => 'nullable|numeric|min:0',
+                ...self::customProductRules('shippingDestinations.*.products.*', true),
+                'shippingDestinations.*.methodId'       => 'nullable|integer|min:1',
+                'shippingDestinations.*.serviceType'    => 'nullable|string|max:255',
+                'shippingDestinations.*.destination'    => 'nullable|array',
+                'shippingDestinations.*.shippingMethod' => 'nullable',
                 'shippingMethod'        => 'nullable|array',
                 'shippingMethod.provider' => 'nullable|string',
                 'shippingMethod.method'   => 'nullable',
@@ -11348,6 +12588,12 @@ class OrderController extends Controller
             $shippingOption = $this->dashboardShippingOption($validated['shippingMethod'] ?? null);
             if ($shippingOption instanceof \Illuminate\Http\JsonResponse) {
                 return $shippingOption;
+            }
+
+            // Custom products: only once this store's database has their columns.
+            $customRefusal = $this->customProductRefusal(self::allRequestLines($validated['products'] ?? [], $validated['shippingDestinations'] ?? []), true);
+            if ($customRefusal) {
+                return $customRefusal;
             }
 
             $isDraft = (bool) ($validated['isDraft'] ?? false);
@@ -11548,6 +12794,10 @@ class OrderController extends Controller
             $lineDecimals = app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $currencyCode);
             $pricingQuantities = \App\Services\ProductPricing::quantities($validated['products']);
             $products = collect($validated['products'])->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals, $pricingQuantities) {
+                if (self::isCustomProductLine($item)) {
+                    // Custom product: its own name, SKU and price; no catalog product.
+                    return self::customProductLine($item, $lineDecimals);
+                }
                 $productId = $item['product_id'] ?? $item['productId'];
                 $hasPrice  = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '';
                 if ($hasPrice) {
@@ -11566,7 +12816,9 @@ class OrderController extends Controller
 
             $cartTotal = 0;
             foreach ($products as $item) {
-                Product::where('store_id', $storeId)->findOrFail($item['product_id']);
+                if (empty($item['custom'])) {
+                    Product::where('store_id', $storeId)->findOrFail($item['product_id']);
+                }
                 $cartTotal += $item['price'] * $item['quantity'];
             }
 
@@ -11657,10 +12909,116 @@ class OrderController extends Controller
                 $shippingData = $shippingMethod['data'] ?? $shippingMethod['display_name'] ?? $shippingMethod['method'] ?? $shippingProvider;
             }
 
-            $promotions = $this->dashboardPromotions((int) $storeId, $currency ?? null, (float) $exchangeRate, $products, $this->promotionShipments(
+            // Two or more shipping destinations, each with products
+            // (ISSUE-000210): one order with a consignment per destination,
+            // as BigCommerce. The destinations' products and shipping are
+            // the order's. Other shippingDestinations input is ignored, as
+            // before, and so is every multi-address request on a tenant
+            // whose consignment migration has not run yet.
+            $multiAddressPlan = null;
+            $rawPlanDestinations = array_values(array_filter((array) $request->input('shippingDestinations', []), 'is_array'));
+            $planReady = count($rawPlanDestinations) > 1
+                && collect($rawPlanDestinations)->every(fn ($d) => is_array($d['address'] ?? null) && !empty($d['products']) && is_array($d['products']));
+            if ($planReady && \App\Models\OrderConsignment::installed()) {
+                // Units per product over all addresses: they decide the bulk pricing tier.
+                $planQuantities = \App\Services\ProductPricing::quantities(collect($rawPlanDestinations)->flatMap(fn ($d) => $d['products'])->all());
+                $mapPlanLines = fn (array $lines) => collect($lines)->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals, $planQuantities) {
+                    if (self::isCustomProductLine($item)) {
+                        return self::customProductLine($item, $lineDecimals);
+                    }
+                    $productId = $item['product_id'] ?? $item['productId'];
+                    $hasPrice  = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '';
+                    $price = $hasPrice
+                        ? round((float) $item['price'], $lineDecimals)
+                        : round(\App\Services\ProductPricing::unitPrice(Product::where('store_id', $storeId)->findOrFail($productId), $planQuantities[(int) $productId] ?? 1) * $exchangeRate, $lineDecimals);
+
+                    return ['product_id' => $productId, 'quantity' => (int) $item['quantity'], 'price' => $price];
+                })->all();
+
+                $allPlanLines = $mapPlanLines(collect($rawPlanDestinations)->flatMap(fn ($d) => $d['products'])->all());
+                $planPromotionBase = $this->dashboardPromotions((int) $storeId, $currency ?? null, (float) $exchangeRate, $allPlanLines, [], $promotionOptions)->itemDiscount / ((float) $exchangeRate ?: 1.0);
+                $multiAddressPlan = $this->dashboardMultiAddressPlan(
+                    $rawPlanDestinations,
+                    (int) $storeId,
+                    (string) $currencyCode,
+                    (float) $exchangeRate,
+                    $mapPlanLines,
+                    $this->shippingMerchandiseDiscount(
+                        $coupon ?? null,
+                        $this->couponItems($allPlanLines),
+                        ['exchangeRate' => $exchangeRate, 'currencyCode' => $couponCurrencyCode, 'manualDiscount' => (float) $manualDiscount, 'userId' => $customerUser->id],
+                        (float) $exchangeRate,
+                        (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0) + $planPromotionBase
+                    ),
+                    $isDraft,
+                    [
+                        'cost'        => $shippingCost,
+                        'label'       => $shippingOption ? $shippingOption['name'] : ($shippingMethod['display_name'] ?? $shippingData),
+                        'provider'    => $shippingProvider,
+                        'methodId'    => $validated['method_id'] ?? null,
+                        'serviceType' => $validated['service_type'] ?? null,
+                        'data'        => $shippingOption
+                            ? self::dashboardShippingOptionData($shippingOption, (float) $shippingCost)
+                            : (!empty($matchedRate) ? $this->shippingRateSnapshot($matchedRate) : null),
+                    ]
+                );
+                if ($multiAddressPlan instanceof \Illuminate\Http\JsonResponse) {
+                    DB::rollBack();
+                    return $multiAddressPlan;
+                }
+
+                $products = $multiAddressPlan['products'];
+                $cartTotal = 0;
+                foreach ($products as $item) {
+                    $cartTotal += $item['price'] * $item['quantity'];
+                }
+                $firstPlanDestination = reset($multiAddressPlan['destinations']);
+                $shippingCost = $multiAddressPlan['shippingCost'];
+                $shippingProvider = $firstPlanDestination['shippingProvider'];
+                $shippingData = $firstPlanDestination['shippingMethod'];
+                // billing_information keeps the first destination's address
+                // and shipping, as the storefront does.
+                $shippingInfo = array_merge($shippingInfo, array_filter([
+                    'firstName'    => $firstPlanDestination['firstName'],
+                    'lastName'     => $firstPlanDestination['lastName'],
+                    'companyName'  => $firstPlanDestination['companyName'],
+                    'email'        => $firstPlanDestination['email'],
+                    'phone'        => $firstPlanDestination['phone'],
+                    'addressLine1' => $firstPlanDestination['addressLine1'],
+                    'addressLine2' => $firstPlanDestination['addressLine2'],
+                    'city'         => $firstPlanDestination['city'],
+                    'state'        => $firstPlanDestination['state'],
+                    'zip'          => $firstPlanDestination['zip'],
+                    'country'      => $firstPlanDestination['country'],
+                ], fn ($value) => $value !== null));
+            }
+
+            $promotions = $this->dashboardPromotions((int) $storeId, $currency ?? null, (float) $exchangeRate, $products, $multiAddressPlan ? $this->planShipments($multiAddressPlan) : $this->promotionShipments(
                 ['method_id' => $validated['method_id'] ?? null, 'destination' => ($validated['destination'] ?? null) ?: array_filter(['country_code' => \App\Services\CouponDiscountCalculator::countryCode($shippingInfo['country'] ?? null), 'state' => $shippingInfo['state'] ?? null, 'postal_code' => $shippingInfo['zip'] ?? null])],
                 (float) $shippingCost, $shippingOption ? null : ($matchedRate ?? null)
             ), $promotionOptions);
+
+            // Every consignment's address must be allowed by the coupon.
+            if ($multiAddressPlan && !empty($validated['coupon']) && !empty($coupon)) {
+                foreach ($multiAddressPlan['destinations'] as $planIndex => $planDestination) {
+                    $planCheck = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItemsAfterPromotions((int) $storeId, $products, $promotions), [
+                        'shippingCost'     => max(0.0, (float) $shippingCost - $promotions->shippingDiscount),
+                        'exchangeRate'     => $exchangeRate,
+                        'currencyCode'     => $couponCurrencyCode,
+                        'manualDiscount'   => $manualDiscount + $promotions->discount(),
+                        'userId'           => $customerUser->id,
+                        'email'            => $billingInfo['email'] ?? $customer->email,
+                        'countryCode'      => $planDestination['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($planDestination['country'] ?? null),
+                        'state'            => $planDestination['destination']['state'] ?? ($planDestination['state'] ?? null),
+                        'postalCode'       => $planDestination['destination']['postal_code'] ?? ($planDestination['zip'] ?? null),
+                        'shippingMethodId' => $planDestination['shippingMethodId'] ?? null,
+                    ]);
+                    if (!$planCheck['valid']) {
+                        DB::rollBack();
+                        return response()->json(['status' => false, 'message' => 'Destination ' . ($planIndex + 1) . ': ' . $planCheck['message']], 422);
+                    }
+                }
+            }
 
             // Coupon: discount only on the coupon's products/categories, by its type.
             if (!empty($validated['coupon']) && !empty($coupon)) {
@@ -11731,7 +13089,7 @@ class OrderController extends Controller
                     'amount' => round((float) $totalAmount, $lineDecimals),
                     'currency' => strtoupper((string) $currencyCode),
                     'method' => $paymentChoice['code'] ?? null,
-                    'products' => collect($validated['products'])->map(fn ($p) => [(int) ($p['productId'] ?? $p['product_id'] ?? 0), (int) $p['quantity'], $p['price'] ?? null])->all(),
+                    'products' => collect($validated['products'])->map(fn ($p) => array_merge([(int) ($p['productId'] ?? $p['product_id'] ?? 0), (int) $p['quantity'], $p['price'] ?? null], self::isCustomProductLine($p) ? [$p['name'] ?? null, $p['sku'] ?? null] : []))->all(),
                     'shipping' => [$validated['method_id'] ?? null, $validated['service_type'] ?? null],
                 ]);
                 $offlineScope = $offlineIdempotency->dashboardScope($request, (int) $user->id, $offlineRequestHash);
@@ -11896,6 +13254,14 @@ class OrderController extends Controller
                     ]),
             ]);
 
+            if ($multiAddressPlan) {
+                // As the storefront: the first consignment's shipping.
+                $billing->update([
+                    'shipping_method' => $firstPlanDestination['shippingMethod'],
+                    'shipping_data'   => $firstPlanDestination['shippingData'],
+                ]);
+            }
+
             $addressName = $billingInfo['name'] ?? trim(($billingInfo['firstName'] ?? '') . ' ' . ($billingInfo['lastName'] ?? ''));
             $billingAddressJson = [
                 'name'         => $addressName ?: null,
@@ -11957,6 +13323,11 @@ class OrderController extends Controller
                 $order->refresh();
             }
 
+            // Multi-address: one consignment per destination.
+            $planConsignments = $multiAddressPlan
+                ? app(\App\Services\OrderConsignmentWriter::class)->create($order, (int) $storeId, $multiAddressPlan['destinations'])
+                : [];
+
             if ($saveBilling || $saveShipping) {
                 $shippingAddressJson = [
                     'name'         => trim(($shippingInfo['firstName'] ?? '') . ' ' . ($shippingInfo['lastName'] ?? '')) ?: null,
@@ -11992,14 +13363,26 @@ class OrderController extends Controller
                 }
             }
 
-            foreach ($products as $item) {
+            foreach (array_values($products) as $lineIndex => $item) {
+                $lineConsignmentColumns = $planConsignments
+                    ? ['consignment_id' => $planConsignments[$multiAddressPlan['lineConsignment'][$lineIndex]]->id]
+                    : [];
+                if (!empty($item['custom'])) {
+                    // Custom product: no catalog product, no stock.
+                    $order->items()->create(array_merge([
+                        'store_id' => $storeId,
+                        'quantity' => $item['quantity'],
+                        'price'    => $item['price'],
+                    ], self::customOrderItemColumns($item), $lineConsignmentColumns));
+                    continue;
+                }
                 $product = Product::where('store_id', $storeId)->findOrFail($item['product_id']);
-                $orderItem = $order->items()->create([
+                $orderItem = $order->items()->create(array_merge([
                     'store_id'   => $storeId,
                     'product_id' => $product->id,
                     'quantity'   => $item['quantity'],
                     'price'      => $item['price'],
-                ]);
+                ], $lineConsignmentColumns));
                 if (!$isDraft && !$this->reserveCheckoutStock($order, $orderItem, $product)) {
                     // ECOMAPI-08: tracked inventory cannot go negative.
                     DB::rollBack();
@@ -12034,6 +13417,11 @@ class OrderController extends Controller
                 }
                 if ($cartUser) {
                     foreach ($validated['products'] as $raw) {
+                        if (self::isCustomProductLine($raw)) {
+                            // Custom products stay on the draft's order items
+                            // (no catalog product for a cart row).
+                            continue;
+                        }
                         $productId = $raw['product_id'] ?? $raw['productId'];
                         $qty = (int) $raw['quantity'];
                         $hasPrice = array_key_exists('price', $raw) && $raw['price'] !== null && $raw['price'] !== '';
@@ -12089,7 +13477,8 @@ class OrderController extends Controller
                     'session_id' => null,
                     'quote_token' => $quoteToken,
                     'billing_form_data' => $billingFormData,
-                    'shipping_form_data' => $shippingFormData,
+                    // Multi-address draft: its addresses for the link's auto-fill.
+                    'shipping_form_data' => $shippingFormData + $this->draftMultiAddressFormData($order),
                 ]);
                 $cartIds = [];
                 if ($cartUser) {
@@ -12136,7 +13525,7 @@ class OrderController extends Controller
                     'user_id'         => $customerUser->id,
                     'customer_id'     => $customer->id,
                     'order_id'        => $order->id,
-                    'product_id'      => $item['product_id'] ?? null,
+                    'product_id'      => ($item['product_id'] ?? null) ?: null,
                     'discount_amount' => $manualDiscount,
                     'total_amount'    => $totalAmount,
                 ]);
@@ -12571,7 +13960,9 @@ class OrderController extends Controller
                 ->where('isdraftcart', 1)
                 ->exists();
 
-            if (!$draftCartExists) {
+            // A draft of custom products only (dashboard "Add a custom
+            // product") has no cart lines: its products are on the draft.
+            if (!$draftCartExists && !app(\App\Services\CheckoutPricing::class)->isCustomOnlyDraft($order)) {
                 return response()->json([
                     'status'  => false,
                     'message' => 'Draft cart is no longer available',
@@ -12667,6 +14058,28 @@ class OrderController extends Controller
 
             $data['isDraft']    = true;
             $data['isDraftUrl'] = $order->isdrafturl;
+
+            // New: the draft's custom products (same shape as cart/list's
+            // draftCustomItems), only when it has some. isCustomOnly: a
+            // draft of custom products only (its cart has no products).
+            $draftCustomItems = $order->items
+                ->filter(fn ($item) => $item->isCustomLine())
+                ->values()
+                ->map(fn ($item) => [
+                    'orderItemId'  => (int) $item->id,
+                    'isCustom'     => true,
+                    'name'         => (string) $item->product_name,
+                    'sku'          => $item->product_sku,
+                    'quantity'     => (int) $item->quantity,
+                    'price'        => (float) $item->price,
+                    'lineTotal'    => round((float) $item->price * (int) $item->quantity, 6),
+                    'currencyCode' => $order->currency_code,
+                ])
+                ->all();
+            if ($draftCustomItems !== []) {
+                $data['draftCustomItems'] = $draftCustomItems;
+                $data['isCustomOnly'] = !$draftCartExists;
+            }
 
             /*
             |--------------------------------------------------------------------------
@@ -13211,7 +14624,7 @@ class OrderController extends Controller
             $orders = Order::query()
                 ->with([
                     'items' => function ($q) {
-                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price', ...\App\Services\StockPolicy::orderItemColumns(), ...\App\Support\OrderItemChoices::columns())
+                        $q->select(\App\Models\OrderItem::summaryColumns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([
@@ -13353,12 +14766,24 @@ class OrderController extends Controller
             'paymentMethod' => 'nullable|array',
 
             'products' => 'nullable|array|min:1',
-            'products.*.productId'  => 'required_without:products.*.product_id|exists:products,id',
-            'products.*.product_id' => 'required_without:products.*.productId|exists:products,id',
+            'products.*.productId'  => 'exclude_if:products.*.custom,true|required_without:products.*.product_id|exists:products,id',
+            'products.*.product_id' => 'exclude_if:products.*.custom,true|required_without:products.*.productId|exists:products,id',
             'products.*.quantity'   => 'required_with:products|integer|min:1',
             'products.*.price'      => 'nullable|numeric|min:0',
+            // Custom products, as in add order.
+            ...self::customProductRules('products.*', true),
 
             'shippingDestinations' => 'nullable|array',
+            // Multi-address edit (consignments): as add order, plus the
+            // consignmentId of the shipping address a destination changes.
+            'shippingDestinations.*.consignmentId' => 'nullable|integer',
+            'shippingDestinations.*.address' => 'nullable|array',
+            'shippingDestinations.*.products' => 'nullable|array',
+            ...self::customProductRules('shippingDestinations.*.products.*', true),
+            'shippingDestinations.*.methodId' => 'nullable|integer|min:1',
+            'shippingDestinations.*.serviceType' => 'nullable|string|max:255',
+            'shippingDestinations.*.destination' => 'nullable|array',
+            'shippingDestinations.*.shippingMethod' => 'nullable|array',
             'shippingMethod' => 'nullable|array',
             'shippingMethod.name' => 'nullable|string|max:255',
             'shippingMethod.type' => 'nullable|string|max:50',
@@ -13399,6 +14824,11 @@ class OrderController extends Controller
         if ($shippingOption instanceof \Illuminate\Http\JsonResponse) {
             return $shippingOption;
         }
+        // Custom products: only once this store's database has their columns.
+        $customRefusal = $this->customProductRefusal(self::allRequestLines($validated['products'] ?? [], $validated['shippingDestinations'] ?? []), true);
+        if ($customRefusal) {
+            return $customRefusal;
+        }
         $isPreview = (bool) ($validated['preview'] ?? false);
 
         try {
@@ -13433,7 +14863,8 @@ class OrderController extends Controller
             \App\Services\Catalog\PriceContext::forCustomer($customer);
             \App\Services\Catalog\PriceContext::useCurrency($orderCurrencyCode);
             // Lines already on the order are kept as they are.
-            if ($problem = $this->optionsProblem((int) $storeId, $validated['products'] ?? [], $order->items()->pluck('product_id')->map(fn ($id) => (int) $id)->all())) {
+            $editedLines = array_merge($validated['products'] ?? [], collect((array) $request->input('shippingDestinations', []))->flatMap(fn ($d) => array_filter((array) (is_array($d) ? ($d['products'] ?? []) : []), 'is_array'))->all());
+            if ($problem = $this->optionsProblem((int) $storeId, $editedLines, $order->items()->pluck('product_id')->map(fn ($id) => (int) $id)->all())) {
                 return $problem;
             }
 
@@ -13508,6 +14939,76 @@ class OrderController extends Controller
                 ]);
             }
 
+            // ===================== MULTI-ADDRESS (consignments) =====================
+            // A multi-address order is edited per shipping address
+            // (shippingDestinations), as in BigCommerce; so is a single
+            // order split into two or more addresses. Other orders, and
+            // every order before the consignment migration, as before.
+            $consignmentPlan = null;
+            $planConsignmentIds = [];
+            if (\App\Models\OrderConsignment::installed()) {
+                $rawPlanDestinations = array_values(array_filter((array) $request->input('shippingDestinations', []), 'is_array'));
+                $isMultiOrder = (bool) $order->is_multi_address;
+                $splitsOrder = !$isMultiOrder && count($rawPlanDestinations) > 1
+                    && collect($rawPlanDestinations)->every(fn ($d) => is_array($d['address'] ?? null) && !empty($d['products']) && is_array($d['products']));
+
+                if ($isMultiOrder && $rawPlanDestinations === []) {
+                    $topLevelShippingEdit = $shippingOption || $quoteMethodId
+                        || isset($shippingMethod['cost']) || isset($shippingMethod['total_charge']);
+                    if (!empty($validated['products']) || $topLevelShippingEdit) {
+                        DB::rollBack();
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'This order ships to several addresses: send its products and shipping per address in shippingDestinations.',
+                        ], 422);
+                    }
+                } elseif ($isMultiOrder || $splitsOrder) {
+                    $consignmentPlan = $this->editedConsignmentPlan(
+                        $order,
+                        $rawPlanDestinations,
+                        (int) $storeId,
+                        $orderCurrencyCode,
+                        $orderExchangeRate,
+                        (int) $lineDecimals,
+                        $isDraft,
+                        $request,
+                        $customer
+                    );
+                    if ($consignmentPlan instanceof \Illuminate\Http\JsonResponse) {
+                        DB::rollBack();
+                        return $consignmentPlan;
+                    }
+
+                    $syncedConsignments = app(\App\Services\OrderConsignmentWriter::class)
+                        ->sync($order, (int) $storeId, $consignmentPlan['destinations']);
+                    $planConsignmentIds = array_map(fn ($consignment) => $consignment->id, $syncedConsignments);
+
+                    // The destinations' products are the order's; the
+                    // destinations' shipping replaces the order-level one.
+                    $validated['products'] = $consignmentPlan['products'];
+                    $shippingOption   = null;
+                    $quoteMethodId    = null;
+                    $quoteDestination = null;
+
+                    // billing_information keeps the first address, as add order.
+                    $firstPlanDestination = reset($consignmentPlan['destinations']);
+                    if ($order->billingInformation) {
+                        $order->billingInformation->update(array_filter([
+                            'first_name'     => $firstPlanDestination['firstName'],
+                            'last_name'      => $firstPlanDestination['lastName'],
+                            'company_name'   => $firstPlanDestination['companyName'],
+                            'phone'          => $firstPlanDestination['phone'],
+                            'address_line_1' => $firstPlanDestination['addressLine1'],
+                            'address_line_2' => $firstPlanDestination['addressLine2'],
+                            'city'           => $firstPlanDestination['city'],
+                            'state'          => $firstPlanDestination['state'],
+                            'zip'            => $firstPlanDestination['zip'],
+                            'country'        => $firstPlanDestination['country'],
+                        ], fn ($value) => $value !== null));
+                    }
+                }
+            }
+
             $products = [];
             $itemsTotal = (float) $order->items()->sum(\DB::raw('price * quantity'));
 
@@ -13534,7 +15035,24 @@ class OrderController extends Controller
                 $newQuantity = [];
                 $editedQuantities = \App\Services\ProductPricing::quantities($validated['products']);
 
-                foreach ($validated['products'] as $item) {
+                foreach (array_values($validated['products']) as $lineIndex => $item) {
+                    $lineConsignmentColumns = $consignmentPlan
+                        ? ['consignment_id' => $planConsignmentIds[$consignmentPlan['lineConsignment'][$lineIndex] ?? -1] ?? null]
+                        : [];
+                    if (self::isCustomProductLine($item)) {
+                        // Custom product: its own name, SKU and price; no
+                        // catalog product and no stock.
+                        $customLine = self::customProductLine($item, (int) $lineDecimals);
+                        OrderItem::create([
+                            'order_id' => $order->id,
+                            'quantity' => $customLine['quantity'],
+                            'price'    => $customLine['price'],
+                            'store_id' => $storeId,
+                        ] + self::customOrderItemColumns($customLine) + $lineConsignmentColumns);
+                        $itemsTotal += $customLine['price'] * $customLine['quantity'];
+                        $products[] = $customLine;
+                        continue;
+                    }
                     $productId = $item['productId'] ?? $item['product_id'];
                     $product   = Product::where('store_id', $storeId)->findOrFail($productId);
                     $qty       = (int) $item['quantity'];
@@ -13553,7 +15071,7 @@ class OrderController extends Controller
                         'price'      => $price,
                         'total'      => $price * $qty,
                         'store_id'   => $storeId,
-                    ] + ($oldChoices[$product->id] ?? []));
+                    ] + ($oldChoices[$product->id] ?? []) + $lineConsignmentColumns);
 
                     $itemsTotal += $price * $qty;
                     $products[] = [
@@ -13596,11 +15114,21 @@ class OrderController extends Controller
                     $stock->refreshOrder($order);
                 }
             } else {
-                $products = $order->items->map(fn($i) => [
-                    'product_id' => $i->product_id,
-                    'quantity'   => $i->quantity,
-                    'price'      => $i->price,
-                ])->all();
+                $products = $order->items->map(fn($i) => $i->isCustomLine()
+                    ? [
+                        // Custom product: priced by its own price, no weight.
+                        'product_id' => 0,
+                        'custom'     => true,
+                        'name'       => $i->product_name,
+                        'sku'        => $i->product_sku,
+                        'quantity'   => $i->quantity,
+                        'price'      => $i->price,
+                    ]
+                    : [
+                        'product_id' => $i->product_id,
+                        'quantity'   => $i->quantity,
+                        'price'      => $i->price,
+                    ])->all();
             }
 
             // ===================== RECALCULATION (as add order) =====================
@@ -13714,6 +15242,18 @@ class OrderController extends Controller
                 $shippingEdited = true;
             }
 
+            // Multi-address: every consignment's shipping, once.
+            if ($consignmentPlan) {
+                $firstPlanDestination = reset($consignmentPlan['destinations']);
+                $shippingCost     = round((float) $consignmentPlan['shippingCost'], $lineDecimals);
+                $shippingProvider = $firstPlanDestination['shippingProvider'] ?? $shippingProvider;
+                $shippingMethodId = $firstPlanDestination['shippingMethodId'] ?? $shippingMethodId;
+                $shippingSnapshot = is_array($firstPlanDestination['shippingData'] ?? null)
+                    ? $firstPlanDestination['shippingData']
+                    : $shippingSnapshot;
+                $shippingEdited   = true;
+            }
+
             // The order's own coupon is recalculated when products or shipping change.
             if ($couponMode === 'keep' && ($productsEdited || $shippingEdited) && $originalCouponCode) {
                 $couponModel = \App\Models\CouponCode::where('store_id', $storeId)
@@ -13775,6 +15315,31 @@ class OrderController extends Controller
                 }
             }
 
+            // A coupon applied to a multi-address order must allow every address.
+            if ($consignmentPlan && $couponMode === 'apply' && $couponModel) {
+                foreach ($consignmentPlan['destinations'] as $planIndex => $planDestination) {
+                    $planCheck = app(\App\Services\CouponDiscountCalculator::class)->calculate($couponModel, $this->couponItems($products), [
+                        'shippingCost'     => (float) $shippingCost,
+                        'exchangeRate'     => $orderExchangeRate,
+                        'currencyCode'     => $orderCurrencyCode,
+                        'manualDiscount'   => $manualDiscount,
+                        'userId'           => $customer->user_id,
+                        'email'            => data_get($order->billing_address, 'email') ?? $customer->email,
+                        'countryCode'      => $planDestination['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($planDestination['country'] ?? null),
+                        'state'            => $planDestination['destination']['state'] ?? ($planDestination['state'] ?? null),
+                        'postalCode'       => $planDestination['destination']['postal_code'] ?? ($planDestination['zip'] ?? null),
+                        'shippingMethodId' => $planDestination['shippingMethodId'] ?? null,
+                    ]);
+                    if (!$planCheck['valid']) {
+                        DB::rollBack();
+                        return response()->json([
+                            'status'  => false,
+                            'message' => 'Destination ' . ($planIndex + 1) . ': ' . $planCheck['message'],
+                        ], 422);
+                    }
+                }
+            }
+
             $staffNotes = $validated['staffNotes'] ?? $validated['staff_notes'] ?? $order->staff_notes;
 
             // The total is recalculated only when an amount was edited
@@ -13833,11 +15398,14 @@ class OrderController extends Controller
                         'currencyCode'   => $orderCurrencyCode,
                         'currencySymbol' => $order->currency_symbol,
                         'products'       => array_map(fn ($line) => [
-                            'productId' => (int) $line['product_id'],
+                            'productId' => !empty($line['custom']) ? null : (int) $line['product_id'],
                             'quantity'  => (int) $line['quantity'],
                             'price'     => (float) $line['price'],
                             'lineTotal' => round((float) $line['price'] * (int) $line['quantity'], $lineDecimals),
-                        ], $products),
+                        ] + (!empty($line['custom'])
+                            // New keys, custom products only.
+                            ? ['isCustom' => true, 'name' => $line['name'], 'sku' => $line['sku'] ?? null]
+                            : []), $products),
                         'subtotal'       => round($itemsTotal, $lineDecimals),
                         'shippingCost'   => round((float) $shippingCost, $lineDecimals),
                         'shippingMethod' => $shippingSnapshot['display_name'] ?? $shippingProvider,
@@ -13847,6 +15415,21 @@ class OrderController extends Controller
                         'totalAmount'    => round((float) $totalAmount, $lineDecimals),
                         'previousTotal'  => round((float) ($logOrderBefore['total_amount'] ?? 0), $lineDecimals),
                         'couponWarning'  => $couponWarning,
+                        // New: per shipping address (multi-address orders), else [].
+                        'consignments'   => $consignmentPlan
+                            ? array_values(array_map(fn ($destination) => [
+                                'consignmentId'  => $destination['consignmentId'] ?? null,
+                                'shippingAddress' => [
+                                    'firstName' => $destination['firstName'], 'lastName' => $destination['lastName'],
+                                    'companyName' => $destination['companyName'], 'phone' => $destination['phone'],
+                                    'addressLine1' => $destination['addressLine1'], 'addressLine2' => $destination['addressLine2'],
+                                    'city' => $destination['city'], 'state' => $destination['state'],
+                                    'zip' => $destination['zip'], 'country' => $destination['country'],
+                                ],
+                                'shippingMethod' => $destination['shippingMethod'],
+                                'shippingCost'   => round((float) $destination['shippingCost'], $lineDecimals),
+                            ], $consignmentPlan['destinations']))
+                            : [],
                     ],
                 ]);
             }
@@ -13904,6 +15487,10 @@ class OrderController extends Controller
 
                     $keptCartIds = [];
                     foreach ($products as $item) {
+                        if (!empty($item['custom'])) {
+                            // Custom products stay on the draft's order items.
+                            continue;
+                        }
                         $draftCart = Cart::where('store_id', $storeId)
                             ->where('user_id', $cartUser->id)
                             ->where('quote_token', $quoteToken)
@@ -13969,7 +15556,10 @@ class OrderController extends Controller
                         'session_id'         => $sessionId,
                         'quote_token'        => $quoteToken ?? null,
                         'billing_form_data'  => $formAddress,
-                        'shipping_form_data' => $billingInput,
+                        // Multi-address draft: its addresses for the link's auto-fill.
+                        'shipping_form_data' => is_array($billingInput)
+                            ? $billingInput + $this->draftMultiAddressFormData($order)
+                            : $billingInput,
                     ]);
 
                     $cartIds = [];
@@ -14004,6 +15594,12 @@ class OrderController extends Controller
                         'total_charge' => (float) ($shippingMethod['total_charge'] ?? $shippingMethod['cost'] ?? $shippingCost),
                     ]);
                 }
+            }
+
+            // Multi-address: the status follows the consignments' shipments
+            // (an address added to a shipped order makes it Partially Shipped).
+            if ($consignmentPlan && !$isDraft) {
+                app(\App\Services\ConsignmentShipmentStatus::class)->sync($order);
             }
 
             DB::commit();
@@ -15038,14 +16634,28 @@ class OrderController extends Controller
                 'paymentMethod.cardType'             => 'nullable|string',
 
                 'products'              => 'required|array|min:1',
-                'products.*.productId'  => 'required_without:products.*.product_id|integer|exists:products,id',
-                'products.*.product_id' => 'required_without:products.*.productId|integer|exists:products,id',
+                'products.*.productId'  => 'exclude_if:products.*.custom,true|required_without:products.*.product_id|integer|exists:products,id',
+                'products.*.product_id' => 'exclude_if:products.*.custom,true|required_without:products.*.productId|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
                 'products.*.price'      => 'nullable|numeric|min:0',
+                // Custom products ("Add a custom product"): {custom: true,
+                // name, sku?, price, quantity}, not in the catalog.
+                ...self::customProductRules('products.*', true),
 
                 'shippingDestinations'            => 'nullable|array',
                 'shippingDestinations.*.address'  => 'required|array',
                 'shippingDestinations.*.products' => 'required|array',
+                // Multi-address (2+ destinations): each destination's own
+                // products and shipping, as order-calculate takes them.
+                'shippingDestinations.*.products.*.productId'  => 'nullable|integer',
+                'shippingDestinations.*.products.*.product_id' => 'nullable|integer',
+                'shippingDestinations.*.products.*.quantity'   => 'required|integer|min:1',
+                'shippingDestinations.*.products.*.price'      => 'nullable|numeric|min:0',
+                ...self::customProductRules('shippingDestinations.*.products.*', true),
+                'shippingDestinations.*.methodId'       => 'nullable|integer|min:1',
+                'shippingDestinations.*.serviceType'    => 'nullable|string|max:255',
+                'shippingDestinations.*.destination'    => 'nullable|array',
+                'shippingDestinations.*.shippingMethod' => 'nullable',
 
                 'shippingMethod'          => 'nullable|array',
                 'shippingMethod.provider' => 'nullable|string',
@@ -15074,6 +16684,12 @@ class OrderController extends Controller
             $shippingOption = $this->dashboardShippingOption($validated['shippingMethod'] ?? null);
             if ($shippingOption instanceof \Illuminate\Http\JsonResponse) {
                 return $shippingOption;
+            }
+
+            // Custom products: only once this store's database has their columns.
+            $customRefusal = $this->customProductRefusal(self::allRequestLines($validated['products'] ?? [], $validated['shippingDestinations'] ?? []), true);
+            if ($customRefusal) {
+                return $customRefusal;
             }
 
             $isDraft = (bool) ($validated['isDraft'] ?? false);
@@ -15210,7 +16826,7 @@ class OrderController extends Controller
                     'email' => strtolower(trim((string) $request->input('email', ''))),
                     'currency' => strtoupper((string) $currencyCode),
                     'method' => $paymentChoice['code'] ?? null,
-                    'products' => collect($validated['products'])->map(fn ($p) => [(int) ($p['productId'] ?? $p['product_id'] ?? 0), (int) $p['quantity'], $p['price'] ?? null])->all(),
+                    'products' => collect($validated['products'])->map(fn ($p) => array_merge([(int) ($p['productId'] ?? $p['product_id'] ?? 0), (int) $p['quantity'], $p['price'] ?? null], self::isCustomProductLine($p) ? [$p['name'] ?? null, $p['sku'] ?? null] : []))->all(),
                     'destinations' => $request->input('shippingDestinations'),
                     'shipping' => [$validated['method_id'] ?? null, $validated['service_type'] ?? null],
                     'coupon' => $validated['coupon']['id'] ?? null,
@@ -15423,6 +17039,10 @@ class OrderController extends Controller
             $mapProducts = function ($items) use ($storeId, $exchangeRate, $lineDecimals) {
                 $pricingQuantities = \App\Services\ProductPricing::quantities($items);
                 return collect($items)->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals, $pricingQuantities) {
+                    if (self::isCustomProductLine($item)) {
+                        // Custom product: its own name, SKU and price; no catalog product.
+                        return self::customProductLine($item, $lineDecimals);
+                    }
                     $productId = $item['product_id'] ?? $item['productId'];
                     $hasPrice = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '';
 
@@ -15448,6 +17068,60 @@ class OrderController extends Controller
                 $shippingDestinations = [[
                     'address'    => $billingInput,
                     'products'   => $validated['products'],
+                    'staffNotes' => '',
+                ]];
+            }
+
+            // Two or more destinations (ISSUE-000210): one order with a
+            // consignment per destination, as BigCommerce, instead of one
+            // order per destination. Until the tenant's consignment
+            // migration has run, the orders are placed as before.
+            $multiAddressPlan = null;
+            $couponCheckDestinations = $shippingDestinations;
+            if (count($shippingDestinations) > 1 && \App\Models\OrderConsignment::installed()) {
+                $rawPlanDestinations = $request->input('shippingDestinations', []);
+                $planLines = collect($rawPlanDestinations)->flatMap(fn ($d) => $d['products'] ?? [])->all();
+                $planPromotionBase = $this->dashboardPromotions((int) $storeId, $currency ?? null, (float) $exchangeRate, $mapProducts($planLines), [], ['hasCoupon' => !empty($validated['coupon']) && !empty($coupon), 'userId' => $storeUser->id ?? null, 'email' => $validated['email']])->itemDiscount / ((float) $exchangeRate ?: 1.0);
+                $multiAddressPlan = $this->dashboardMultiAddressPlan(
+                    $rawPlanDestinations,
+                    (int) $storeId,
+                    (string) $currencyCode,
+                    (float) $exchangeRate,
+                    $mapProducts,
+                    $this->shippingMerchandiseDiscount(
+                        $coupon ?? null,
+                        $this->couponItems($mapProducts($planLines)),
+                        ['exchangeRate' => $exchangeRate, 'currencyCode' => $couponCurrencyCode, 'manualDiscount' => (float) $manualDiscount, 'userId' => null],
+                        (float) $exchangeRate,
+                        (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0) + $planPromotionBase
+                    ),
+                    $isDraft,
+                    [
+                        'cost'        => $shippingCost,
+                        'label'       => $shippingOption ? $shippingOption['name'] : ($shippingMethod['display_name'] ?? $shippingData ?? $shippingProvider),
+                        'provider'    => $shippingProvider,
+                        'methodId'    => $validated['method_id'] ?? null,
+                        'serviceType' => $validated['service_type'] ?? null,
+                        'data'        => $shippingOption
+                            ? self::dashboardShippingOptionData($shippingOption, (float) $shippingCost)
+                            : (!empty($matchedRate) ? $this->shippingRateSnapshot($matchedRate) : null),
+                    ]
+                );
+                if ($multiAddressPlan instanceof \Illuminate\Http\JsonResponse) {
+                    DB::rollBack();
+                    return $multiAddressPlan;
+                }
+
+                // The order is placed once: every destination's products and
+                // shipping. The coupon is still checked against each address.
+                $couponCheckDestinations = array_map(fn ($d) => ['address' => $d, 'products' => []], $multiAddressPlan['destinations']);
+                $firstPlanDestination = reset($multiAddressPlan['destinations']);
+                $shippingCost = $multiAddressPlan['shippingCost'];
+                $shippingProvider = $firstPlanDestination['shippingProvider'];
+                $shippingData = $firstPlanDestination['shippingMethod'];
+                $shippingDestinations = [[
+                    'address'    => $firstPlanDestination,
+                    'products'   => $multiAddressPlan['rawProducts'],
                     'staffNotes' => '',
                 ]];
             }
@@ -15489,7 +17163,8 @@ class OrderController extends Controller
                 foreach ($shippingDestinations as $destination) {
                     $allCouponItems = array_merge($allCouponItems, $this->couponItems($mapProducts($destination['products'] ?? $validated['products'])));
                 }
-                foreach ($shippingDestinations as $destination) {
+                // Multi-address: every consignment's address must be allowed.
+                foreach ($couponCheckDestinations as $destination) {
                     $couponCheck = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $allCouponItems, $couponContext($destination['address'] ?? $billingInput));
                     if (!$couponCheck['valid']) {
                         DB::rollBack();
@@ -15504,11 +17179,13 @@ class OrderController extends Controller
 
                 $cartTotal = 0;
                 foreach ($products as $item) {
-                    Product::where('store_id', $storeId)->findOrFail($item['product_id']);
+                    if (empty($item['custom'])) {
+                        Product::where('store_id', $storeId)->findOrFail($item['product_id']);
+                    }
                     $cartTotal += $item['price'] * $item['quantity'];
                 }
 
-                $promotions = $this->dashboardPromotions((int) $storeId, $currency ?? null, (float) $exchangeRate, $products, $this->promotionShipments(
+                $promotions = $this->dashboardPromotions((int) $storeId, $currency ?? null, (float) $exchangeRate, $products, $multiAddressPlan ? $this->planShipments($multiAddressPlan) : $this->promotionShipments(
                     ['method_id' => $validated['method_id'] ?? $shippingMethodId, 'destination' => ($validated['destination'] ?? null) ?: array_filter(['country_code' => \App\Services\CouponDiscountCalculator::countryCode($shippingAddress['country'] ?? null), 'state' => $shippingAddress['state'] ?? null, 'postal_code' => $shippingAddress['zip'] ?? null])],
                     (float) $shippingCost, $matchedRate ?? null
                 ), ['hasCoupon' => !empty($validated['coupon']) && !empty($coupon), 'userId' => $storeUser->id ?? null, 'email' => $validated['email']]);
@@ -15587,6 +17264,14 @@ class OrderController extends Controller
                             'data'         => $shippingMethod['data'] ?? $shippingLabel,
                         ]),
                 ]);
+
+                if ($multiAddressPlan) {
+                    // As the storefront: the first consignment's shipping.
+                    $billing->update([
+                        'shipping_method' => $firstPlanDestination['shippingMethod'],
+                        'shipping_data'   => $firstPlanDestination['shippingData'],
+                    ]);
+                }
 
                 $billFirst = $formAddress['firstName'] ?? $validated['firstName'] ?? $customer->first_name;
                 $billLast  = $formAddress['lastName'] ?? $validated['lastName'] ?? $customer->last_name;
@@ -15783,6 +17468,11 @@ class OrderController extends Controller
                     $order->refresh();
                 }
 
+                // Multi-address: one consignment per destination.
+                $planConsignments = $multiAddressPlan
+                    ? app(\App\Services\OrderConsignmentWriter::class)->create($order, (int) $storeId, $multiAddressPlan['destinations'])
+                    : [];
+
                 // ===== ADDRESS BOOK (original logic kept) =====
                 $saveBilling = (bool) ($formAddress['saveToAddressBook'] ?? $validated['isSaveAddressForBilling'] ?? false);
                 $saveShipping = (bool) ($billingInput['saveToAddressBook'] ?? $validated['isSaveAddressForShipping'] ?? false);
@@ -15859,17 +17549,31 @@ class OrderController extends Controller
                 }
 
                 // ===== ORDER ITEMS =====
-                foreach ($products as $item) {
+                foreach (array_values($products) as $lineIndex => $item) {
+                    if (!empty($item['custom'])) {
+                        // Custom product: no catalog product, no stock, no sold count.
+                        OrderItem::create(array_merge([
+                            'order_id' => $order->id,
+                            'quantity' => $item['quantity'],
+                            'price'    => $item['price'],
+                            'store_id' => $storeId,
+                        ], self::customOrderItemColumns($item), $planConsignments
+                            ? ['consignment_id' => $planConsignments[$multiAddressPlan['lineConsignment'][$lineIndex]]->id]
+                            : []));
+                        continue;
+                    }
                     $product = Product::where('store_id', $storeId)->findOrFail($item['product_id']);
 
-                    $orderItem = OrderItem::create([
+                    $orderItem = OrderItem::create(array_merge([
                         'order_id'   => $order->id,
                         'product_id' => $product->id,
                         'quantity'   => $item['quantity'],
                         'price'      => $item['price'],
                         'total'      => $item['price'] * $item['quantity'],
                         'store_id'   => $storeId,
-                    ]);
+                    ], $planConsignments
+                        ? ['consignment_id' => $planConsignments[$multiAddressPlan['lineConsignment'][$lineIndex]]->id]
+                        : []));
 
                     if (!$isDraft) {
                         // ECOMAPI-08: tracked inventory cannot go negative.
@@ -15912,6 +17616,10 @@ class OrderController extends Controller
 
                     if (!empty($storeUser?->id)) {
                         foreach ($validated['products'] as $raw) {
+                            if (self::isCustomProductLine($raw)) {
+                                // Custom products stay on the draft's order items.
+                                continue;
+                            }
                             $productId = $raw['product_id'] ?? $raw['productId'];
                             $qty = (int) $raw['quantity'];
                             $hasPrice = array_key_exists('price', $raw) && $raw['price'] !== null && $raw['price'] !== '';
@@ -15964,7 +17672,8 @@ class OrderController extends Controller
                                 'shippingMethod' => $shippingMethod['method'] ?? $shippingMethod['data'] ?? $shippingMethod['provider'] ?? '',
                                 'billingSame'    => $validated['billingSame'] ?? true,
                                 'orderComment'   => $validated['orderComment'] ?? $validated['comments'] ?? '',
-                            ],
+                            // Multi-address draft: its addresses for the link's auto-fill.
+                            ] + $this->draftMultiAddressFormData($order),
                             'billing_form_data' => [
                                 'billingFirstName' => $formAddress['firstName'] ?? $validated['firstName'] ?? '',
                                 'billingLastName'  => $formAddress['lastName'] ?? $validated['lastName'] ?? '',
@@ -16035,7 +17744,7 @@ class OrderController extends Controller
                         'user_id'         => $storeUser->id,
                         'customer_id'     => $customer->id,
                         'order_id'        => $order->id,
-                        'product_id'      => $item['product_id'] ?? null,
+                        'product_id'      => ($item['product_id'] ?? null) ?: null,
                         'discount_amount' => $manualDiscount,
                         'total_amount'    => $totalAmount,
                     ]);
@@ -16576,6 +18285,13 @@ class OrderController extends Controller
                         $p->where('name', 'like', "%{$keywords}%")
                             ->orWhere('sku', 'like', "%{$keywords}%");
                     });
+                    // Custom products: their own name and SKU.
+                    if (\App\Models\OrderItem::customInstalled()) {
+                        $q->orWhereHas('items', function ($i) use ($keywords) {
+                            $i->where('product_name', 'like', "%{$keywords}%")
+                                ->orWhere('product_sku', 'like', "%{$keywords}%");
+                        });
+                    }
                 });
             }
 

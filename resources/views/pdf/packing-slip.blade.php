@@ -160,6 +160,8 @@
     @foreach ($slipList as $shipment)
     @php
     $order = $shipment->order;
+    // Multi-address order: this slip is one consignment (shipping address).
+    $consignment = $shipment->relationLoaded('consignment') ? $shipment->consignment : null;
     @endphp
 
     <div class="slip-wrap">
@@ -176,6 +178,9 @@
         {{-- Packing Slip Title Bar --}}
         <div class="slip-bar">
             {{ $store?->name ?? 'Store' }} packing slip for order #{{ $order->order_number }}
+            @if($consignment)
+            (Shipping address {{ $consignment->sequence }} of {{ $shipment->consignment_count }})
+            @endif
         </div>
 
         {{-- Store Address --}}
@@ -196,6 +201,8 @@
         @php
         $billing = $order->billing_address ?? [];
         $shipping = $order->billingInformation;
+        // The shipping column shows the consignment's address (same column names).
+        $shipTo = $consignment ?? $shipping;
         @endphp
 
         <table class="two-column">
@@ -225,13 +232,13 @@
                 <td>
                     <div class="section-title">Shipping Details</div>
                     <div class="address-block">
-                        <strong>{{ $shipping->first_name ?? '' }} {{ $shipping->last_name ?? '' }}</strong><br>
-                        @if($shipping->company_name){{ $shipping->company_name }}<br>@endif
-                        {{ $shipping->address_line_1 ?? '' }}<br>
-                        @if($shipping->address_line_2){{ $shipping->address_line_2 }}<br>@endif
-                        {{ $shipping->city ?? '' }}{{ $shipping->state ? ', ' . $shipping->state : '' }} {{ $shipping->zip ?? '' }}<br>
-                        {{ $shipping->country ?? '' }}<br>
-                        @if($shipping->phone)Phone: {{ $shipping->phone }}@endif
+                        <strong>{{ $shipTo->first_name ?? '' }} {{ $shipTo->last_name ?? '' }}</strong><br>
+                        @if($shipTo->company_name){{ $shipTo->company_name }}<br>@endif
+                        {{ $shipTo->address_line_1 ?? '' }}<br>
+                        @if($shipTo->address_line_2){{ $shipTo->address_line_2 }}<br>@endif
+                        {{ $shipTo->city ?? '' }}{{ $shipTo->state ? ', ' . $shipTo->state : '' }} {{ $shipTo->zip ?? '' }}<br>
+                        {{ $shipTo->country ?? '' }}<br>
+                        @if($shipTo->phone)Phone: {{ $shipTo->phone }}@endif
                     </div>
                 </td>
             </tr>
@@ -244,14 +251,14 @@
                 <td>#{{ $order->order_number }}</td>
                 <td><strong>Shipping Method:</strong></td>
                 @php
-                $shippingData = $shipping->shipping_data ?? null;
+                $shippingData = $shipTo->shipping_data ?? null;
 
                 if (is_string($shippingData)) {
                 $shippingData = json_decode($shippingData, true);
                 }
 
                 $shippingMethodDisplay = $shippingData['display_name']
-                ?? \App\Support\ShippingMethodLabel::for($shipping->shipping_method ?? null, $order)
+                ?? \App\Support\ShippingMethodLabel::for($shipTo->shipping_method ?? null, $order)
                 ?? 'N/A';
                 @endphp
 
@@ -278,18 +285,22 @@
                 </tr>
             </thead>
             <tbody>
-                @foreach ($order->items as $item)
                 @php
-                // The slip of one shipment lists what that shipment holds.
-                $slipQuantity = !empty($onlyShipment)
-                    ? \App\Services\OrderFulfillment::shippedQuantity($shipment, (int) $item->product_id, (int) $item->quantity)
-                    : $item->quantity;
+                // The slip of one shipment lists what that shipment holds;
+                // otherwise the whole order, or the whole consignment.
+                $slipLines = !empty($onlyShipment)
+                    ? \App\Services\OrderFulfillment::shipmentLines($shipment, $order->items)
+                    : ($consignment ? $order->items->where('consignment_id', $consignment->id) : $order->items)
+                        ->map(fn ($item) => ['item' => $item, 'quantity' => $item->quantity]);
                 @endphp
-                @continue($slipQuantity < 1)
+                @foreach ($slipLines as $slipLine)
+                @php
+                $item = $slipLine['item'];
+                @endphp
                 <tr>
-                    <td class="text-center">{{ $slipQuantity }}</td>
-                    <td>{{ $item->product->sku ?? 'N/A' }}</td>
-                    <td>{{ $item->product->name ?? 'N/A' }}</td>
+                    <td class="text-center">{{ $slipLine['quantity'] }}</td>
+                    <td>{{ $item->product->sku ?? (($item->product_sku ?? null) ?: 'N/A') }}</td>
+                    <td>{{ $item->product->name ?? (($item->product_name ?? null) ?: 'N/A') }}</td>
                     <td class="text-right">{{ $item->product->identifiers->bpn ?? 'N/A' }}</td>
                 </tr>
                 @endforeach

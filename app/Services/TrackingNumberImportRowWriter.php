@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\Order;
 use App\Models\OrderTimeline;
+use App\Models\OrderConsignment;
 use App\Models\Shipment;
 use App\Support\ShippingMethodLabel;
 use App\Support\TrackingCarriers;
@@ -112,7 +113,7 @@ final class TrackingNumberImportRowWriter
                 return [$this->result('failed', null, 'Orders with the status "' . $order->status . '" cannot be shipped.', $details), null, null, null];
             }
 
-            $shipment = $this->createShipment($order, $progress, $trackingNumber, $carrier);
+            $shipment = $this->createShipments($order, $progress, $trackingNumber, $carrier);
             $previousStatus = $this->updateOrder($order, $trackingNumber, $carrier, $statusToSet, true);
 
             return [$this->result('imported', self::ACTION_SHIPMENT_CREATED, null, $details), $order, $previousStatus, $shipment];
@@ -155,8 +156,28 @@ final class TrackingNumberImportRowWriter
         return [$this->result('imported', self::ACTION_TRACKING_OVERRIDDEN, null, $details), $order, $previousStatus, null];
     }
 
+    /**
+     * Everything left to ship: one shipment, or one per address of a
+     * multi-address order (each address is shipped on its own).
+     */
+    private function createShipments(Order $order, array $progress, string $trackingNumber, string $carrier): Shipment
+    {
+        $consignments = $order->is_multi_address && OrderConsignment::installed()
+            ? $order->consignments()->get()
+            : collect();
+        $shipment = null;
+        foreach ($consignments as $consignment) {
+            $addressProgress = $this->fulfillment->progress($order, (int) $consignment->id);
+            if ($addressProgress['totalRemaining'] > 0) {
+                $shipment = $this->createShipment($order, $addressProgress, $trackingNumber, $carrier, $consignment);
+            }
+        }
+
+        return $shipment ?? $this->createShipment($order, $progress, $trackingNumber, $carrier);
+    }
+
     /** A shipment of every unit left, as "Ship items" with nothing chosen. */
-    private function createShipment(Order $order, array $progress, string $trackingNumber, string $carrier): Shipment
+    private function createShipment(Order $order, array $progress, string $trackingNumber, string $carrier, ?OrderConsignment $consignment = null): Shipment
     {
         $quantities = array_filter($progress['remaining']);
         $billing = $order->billingInformation;
@@ -164,22 +185,20 @@ final class TrackingNumberImportRowWriter
         $shipment = Shipment::create([
             'order_id'        => $order->id,
             'store_id'        => $this->storeId,
-            'shipped_to'      => trim(optional($order->customer)->first_name . ' ' . optional($order->customer)->last_name)
+            'shipped_to'      => trim($consignment?->first_name . ' ' . $consignment?->last_name)
+                ?: trim(optional($order->customer)->first_name . ' ' . optional($order->customer)->last_name)
                 ?: trim(optional($billing)->first_name . ' ' . optional($billing)->last_name)
                 ?: 'Unknown',
             'date_shipped'    => $this->localization->today($this->storeId),
-            'shipping_method' => $billing?->shipping_method,
+            'shipping_method' => $consignment ? $consignment->shipping_method : $billing?->shipping_method,
             'tracking_carrie' => $carrier !== '' ? $carrier : null,
             'shipped_by'      => TrackingCarriers::name($carrier),
             'tracking_number' => $trackingNumber,
-        ]);
+        ] + ($consignment ? ['consignment_id' => $consignment->id] : []));
         $this->fulfillment->saveItems($shipment, $quantities);
         $order->unsetRelation('shipments');
 
-        $items = $order->items()->with('product:id,name')->get()->unique('product_id')
-            ->filter(fn ($item) => isset($quantities[$item->product_id]))
-            ->map(fn ($item) => $quantities[$item->product_id] . ' x ' . ($item->product->name ?? 'Product #' . $item->product_id))
-            ->implode(', ');
+        $items = OrderFulfillment::describe($shipment, $order);
 
         OrderTimeline::addEvent($order->id, $this->storeId, 'shipment_created', 'Shipment created', array_filter([
             'items'            => $items,

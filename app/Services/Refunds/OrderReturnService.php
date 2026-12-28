@@ -128,8 +128,8 @@ class OrderReturnService
             return [
                 'orderItemId'        => (int) $item->id,
                 'productId'          => $item->product_id ? (int) $item->product_id : null,
-                'name'               => $item->product?->name,
-                'sku'                => $item->product?->sku,
+                'name'               => $item->displayName() ?: null,
+                'sku'                => $item->displaySku(),
                 'image'              => $this->imageOf($item),
                 'imageUrl'           => $this->imageUrlOf($item),
                 'unitPrice'          => $item->price !== null ? round((float) $item->price, 6) : null,
@@ -384,8 +384,8 @@ class OrderReturnService
             ? $order->loadMissing('items.product.images')->items->map(fn (OrderItem $item) => [
                 'orderItemId'      => (int) $item->id,
                 'productId'        => $item->product_id ? (int) $item->product_id : null,
-                'name'             => $item->product?->name,
-                'sku'              => $item->product?->sku,
+                'name'             => $item->displayName() ?: null,
+                'sku'              => $item->displaySku(),
                 'image'            => $this->imageOf($item),
                 'imageUrl'         => $this->imageUrlOf($item),
                 'unitPrice'        => $item->price !== null ? round((float) $item->price, 6) : null,

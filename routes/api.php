@@ -199,6 +199,8 @@ Route::middleware('auth:sanctum')->group(function () {
 // ===============================
 
 
+
+
 Route::prefix('dashboard')->middleware([
     'store.hash',
     'tenant.database',
@@ -1411,6 +1413,8 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     // ðŸ”€ Cart Transfer (auth required)
     Route::prefix('cart')->middleware(['auth:sanctum'])->controller(CartController::class)->group(function () {
         Route::post('/transfer', 'transferGuestCartToUser');
+        // Quantity of a custom product on the shopper's open draft.
+        Route::put('/update-custom-item/{orderItemId}', 'updateCustomItem')->middleware('store.purchasing');
     });
 
     Route::prefix('cart')->middleware('auth:sanctum')->controller(OrderController::class)->group(function () {
@@ -1458,7 +1462,7 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         Route::post('/return-order', 'submitReturnRequest');
         Route::post('/order-details', 'showByOrderId');
         Route::delete('/draft-orders/{id}', 'deleteDraftOrder');
-        Route::get('/customer/invoices/{ids}', 'downloadCustomerInvoice');
+        Route::get('/customer/invoices/{ids}', 'downloadCustomerInvoice'); 
         Route::get('/customer-return-requests', 'listReturnRequestsForCustomer');
     });
 

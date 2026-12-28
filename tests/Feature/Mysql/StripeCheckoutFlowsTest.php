@@ -2034,7 +2034,7 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame('Historical duplicate', DB::table('customers')->where('id', $historicalDuplicate)->value('first_name'), 'Historical duplicate rows remain untouched.');
     }
 
-    public function test_multi_address_offline_orders_keep_each_billing_snapshot(): void
+    public function test_multi_address_offline_checkout_is_one_order_with_a_consignment_per_address(): void
     {
         $this->offlineMethod('cash_on_delivery', 'Cash on delivery', ['delivery_information' => 'Pay the courier.']);
         $this->shippingCharge(5.0);
@@ -2055,18 +2055,26 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         ]);
         $this->calculate($payload)->assertOk()->assertJsonPath('data.amount', 8500);
 
-        $this->placeOrder($payload)->assertOk()->assertJsonPath('orderNumbers', ['1001', '1002']);
-        $orders = DB::table('orders')->orderBy('id')->get();
-        $this->assertCount(2, $orders);
-        $billingAddresses = $orders->map(fn ($order) => json_decode((string) $order->billing_address, true))->all();
-        $this->assertSame(['Ada Lovelace', 'Byron Lovelace'], array_column($billingAddresses, 'name'));
-        $this->assertSame(['1 Ada Street', '2 Byron Road'], array_column($billingAddresses, 'addressLine1'));
-        $this->assertSame(['ada@example.test', 'ada@example.test'], array_column($billingAddresses, 'email'));
-        $this->assertSame(2, DB::table('billing_information')->count());
+        // BigCommerce: one order number for the whole checkout.
+        $this->placeOrder($payload)->assertOk()->assertJsonPath('orderNumbers', ['1001']);
+        $order = DB::table('orders')->sole();
+        $this->assertSame(1, (int) $order->is_multi_address);
+        $this->assertSame('Ada Lovelace', json_decode((string) $order->billing_address, true)['name']);
+        $this->assertSame(1, DB::table('billing_information')->count());
+
+        $consignments = DB::table('order_consignments')->where('order_id', $order->id)->orderBy('sequence')->get();
+        $this->assertSame([1, 2], $consignments->pluck('sequence')->map(fn ($v) => (int) $v)->all());
+        $this->assertSame(['1 Ada Street', '2 Byron Road'], $consignments->pluck('address_line_1')->all());
+        $this->assertSame(['Ada', 'Byron'], $consignments->pluck('first_name')->all());
+
+        // Every item belongs to its address's consignment.
+        $items = DB::table('order_items')->where('order_id', $order->id)->orderBy('id')->get();
+        $this->assertSame([1, 2], $items->pluck('quantity')->map(fn ($v) => (int) $v)->all());
+        $this->assertSame($consignments->pluck('id')->all(), $items->pluck('consignment_id')->all());
         $this->assertSame(0, DB::table('payments')->count(), 'Offline orders do not create Stripe payments.');
     }
 
-    public function test_multi_address_orders_store_their_own_totals_and_one_payment_for_the_charge(): void
+    public function test_multi_address_checkout_is_one_order_with_one_payment_for_the_charge(): void
     {
         $this->shippingCharge(5.0);
         $destination = fn (string $name, int $quantity) => [
@@ -2086,17 +2094,22 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
             ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
             ->on('POST', '/v1/payment_intents', array_replace($this->intent('pi_ok', 'requires_capture'), ['amount' => 8500]));
         $this->placeOrder($multi + ['amount' => 8500])->assertOk()
-            ->assertJsonPath('orderNumbers', ['1001', '1002']);
+            ->assertJsonPath('orderNumbers', ['1001']);
 
-        $orders = DB::table('orders')->orderBy('id')->get();
-        $this->assertSame([30.0, 55.0], $orders->map(fn ($o) => (float) $o->total_amount)->all());
-        $this->assertSame([5.0, 5.0], $orders->map(fn ($o) => (float) $o->shipping_cost)->all());
+        // One order holds the whole charge; each consignment keeps its own shipping.
+        $order = DB::table('orders')->sole();
+        $this->assertEquals(85.0, (float) $order->total_amount);
+        $this->assertEquals(10.0, (float) $order->shipping_cost);
+        $this->assertSame(
+            [5.0, 5.0],
+            DB::table('order_consignments')->where('order_id', $order->id)->orderBy('sequence')->pluck('shipping_cost')->map(fn ($v) => (float) $v)->all()
+        );
         $this->assertEquals(85.0, (float) DB::table('payments')->value('amount'));
         $this->assertSame(1, DB::table('payments')->count());
         $this->assertSame(8500, (int) $this->stripeRequestTo('POST', '/v1/payment_intents')[1]['params']['amount']);
-        // Each order's calculation row is its own share.
+        // One calculation row for the one order.
         $this->assertSame(
-            [3000, 5500],
+            [8500],
             DB::table('order_calculations')->orderBy('id')->pluck('amount_cents')->map(fn ($v) => (int) $v)->all()
         );
     }

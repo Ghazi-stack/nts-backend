@@ -135,8 +135,16 @@ class OrderResource extends JsonResource
             // ====================== OPTIMIZED PRODUCTS (NO ProductResource) ======================
             'products' => $this->whenLoaded('items', function () use ($request, $fulfillment, $refundedUnits) {
                 return $this->items
-                    ->filter(fn($item) => $item->product)
+                    // Custom products (no catalog product) are listed too.
+                    ->filter(fn($item) => $item->product || $item->isCustomLine())
                     ->map(function ($item) use ($request, $fulfillment, $refundedUnits) {
+                        if ($item->isCustomLine()) {
+                            // Custom product: its own name, SKU and price.
+                            return $item->customProductArray() + [
+                                'orderItemId' => $item->id,
+                                'consignmentId' => $item->consignment_id,
+                            ] + $this->shippedUnits($item, $fulfillment);
+                        }
                         $product = $item->product;
 
                         $price = $product->price ?? 0;
@@ -192,15 +200,17 @@ class OrderResource extends JsonResource
 
                             'quantity' => $item->quantity,          // order item quantity
                             // New: units of this product shipped and left to ship.
-                            ...($fulfillment === null ? [] : [
-                                'quantityShipped'   => $fulfillment['shipped'][(int) $item->product_id] ?? 0,
-                                'quantityRemaining' => $fulfillment['remaining'][(int) $item->product_id] ?? 0,
-                            ]),
+                            ...$this->shippedUnits($item, $fulfillment),
                             // New: as when the order was placed or last edited.
                             ...\App\Support\OrderBackorder::line($item, $refundedUnits),
                             // New: chosen options and pre-order details, as ordered.
                             ...\App\Support\OrderItemChoices::line($item),
                             'price' => $item->price,                // order item price (override)
+                            // New: the item's consignment (multi-address orders), else null.
+                            'orderItemId' => $item->id,
+                            'consignmentId' => $item->consignment_id,
+                            // New: true only for a custom product line.
+                            'isCustom' => false,
 
                             'trackInventory' => $product->track_inventory,
                             'currentStock' => $product->current_stock,
@@ -268,6 +278,12 @@ class OrderResource extends JsonResource
 
             'shippingDestinations' => ShippingDestinationResource::collection($this->whenLoaded('shippingDestinations')),
 
+            // New (ISSUE-000209/210): a multi-address order is one order with
+            // one consignment per shipping address, as in BigCommerce. Every
+            // other order: isMultiAddress false and no consignments.
+            'isMultiAddress' => (bool) $this->is_multi_address,
+            'consignments'   => self::consignmentsFor($this->resource),
+
             'createdAt' => $this->created_at?->toDateTimeString(),
             'updatedAt' => $this->updated_at?->toDateTimeString(),
             // ISO-8601 (with offset), the same keys on every order endpoint.
@@ -302,6 +318,27 @@ class OrderResource extends JsonResource
     }
 
     /**
+     * Units shipped and left to ship: per product, and per line for a custom
+     * product or a multi-address order (a product can go to two addresses).
+     */
+    private function shippedUnits(\App\Models\OrderItem $item, ?array $fulfillment): array
+    {
+        if ($fulfillment === null) {
+            return [];
+        }
+        if ($item->isCustomLine() || $item->consignment_id) {
+            $shipped = $fulfillment['lineShipped'][(int) $item->id] ?? 0;
+
+            return ['quantityShipped' => $shipped, 'quantityRemaining' => (int) $item->quantity - $shipped];
+        }
+
+        return [
+            'quantityShipped'   => $fulfillment['shipped'][(int) $item->product_id] ?? 0,
+            'quantityRemaining' => $fulfillment['remaining'][(int) $item->product_id] ?? 0,
+        ];
+    }
+
+    /**
      * Shipments of the order and the actions it allows now (BigCommerce order
      * "Actions" menu). Permissions are still checked by each endpoint.
      */
@@ -325,6 +362,141 @@ class OrderResource extends JsonResource
                 'unarchive'       => $archived,
             ],
         ];
+    }
+
+    /**
+     * The consignments of a multi-address order: each shipping address with
+     * its shipping method and cost and the items shipped there. [] for every
+     * other order (no query is run for them).
+     */
+    public static function consignmentsFor(mixed $order): array
+    {
+        if (!$order instanceof \App\Models\Order || !$order->is_multi_address) {
+            return [];
+        }
+        $decimals = \App\Support\OrderMoney::decimalsFor($order);
+        $consignments = $order->relationLoaded('consignments')
+            ? $order->consignments
+            : $order->consignments()->get();
+        $items = $order->relationLoaded('items')
+            ? $order->items
+            : $order->items()->get();
+
+        // One query for the order's consignment shipments.
+        $shipments = \App\Models\Shipment::where('order_id', $order->id)
+            ->whereNotNull('consignment_id')
+            ->orderBy('id')
+            ->get(['id', 'consignment_id', 'shipped_to', 'date_shipped', 'shipping_method', 'tracking_carrie', 'tracking_number', 'created_at']);
+
+        // On a copy, so the order's loaded relations stay as they are.
+        $progressOrder = (clone $order)->setRelation('items', $items);
+        $fulfillment = app(\App\Services\OrderFulfillment::class);
+
+        return $consignments->map(function (\App\Models\OrderConsignment $consignment) use ($items, $decimals, $shipments, $progressOrder, $fulfillment) {
+            $progress = $fulfillment->progress($progressOrder, (int) $consignment->id);
+            $consignmentItems = $items->where('consignment_id', $consignment->id)->values();
+            $consignmentShipments = $shipments->where('consignment_id', $consignment->id)->values();
+
+            return [
+                // Every unit of the address is shipped (an address can ship in parts).
+                'isShipped'        => $consignmentShipments->isNotEmpty() && $progress['totalRemaining'] === 0,
+                'quantityShipped'  => $progress['totalShipped'],
+                'quantityRemaining' => $progress['totalRemaining'],
+                'shipments'        => $consignmentShipments->map(fn ($shipment) => [
+                    'id'              => $shipment->id,
+                    'shippedTo'       => $shipment->shipped_to,
+                    'dateShipped'     => $shipment->date_shipped,
+                    'shippingMethod'  => $shipment->shipping_method,
+                    'trackingCarrier' => $shipment->tracking_carrie,
+                    'trackingNumber'  => $shipment->tracking_number,
+                ])->all(),
+                'id'               => $consignment->id,
+                'sequence'         => $consignment->sequence,
+                'shippingAddress'  => $consignment->addressArray(),
+                'shippingMethod'   => $consignment->shipping_method,
+                'shippingProvider' => $consignment->shipping_provider,
+                'shippingMethodId' => $consignment->shipping_method_id,
+                'serviceType'      => $consignment->service_type,
+                'shippingCost'     => round((float) $consignment->shipping_cost, $decimals),
+            ] + self::consignmentHandlingFee($consignment, $decimals) + [
+                // New: the rate this consignment was placed with (camelCase),
+                // null when none was saved.
+                'shippingRate'     => self::consignmentShippingRate($consignment, $decimals),
+                'itemCount'        => (int) $consignmentItems->sum('quantity'),
+                'subtotal'         => round((float) $consignmentItems->sum(fn ($item) => (float) $item->price * (int) $item->quantity), $decimals),
+                'items'            => $consignmentItems->map(fn ($item) => [
+                    'orderItemId' => $item->id,
+                    'productId'   => $item->product_id,
+                    'name'        => $item->displayName() ?: null,
+                    'sku'         => $item->displaySku(),
+                    // New: true for a custom product (no catalog product).
+                    'isCustom'    => $item->isCustomLine(),
+                    'quantity'    => (int) $item->quantity,
+                    'price'       => round((float) $item->price, $decimals),
+                    'total'       => round((float) $item->price * (int) $item->quantity, $decimals),
+                ])->all(),
+            ];
+        })->all();
+    }
+
+    /**
+     * The consignment's saved shipping rate in camelCase: method, carrier,
+     * delivery estimate and its charge split into shipping and handling fee
+     * (as get-shipping-rates returns a rate). Null without a saved rate.
+     */
+    private static function consignmentShippingRate(\App\Models\OrderConsignment $consignment, int $decimals): ?array
+    {
+        $rate = $consignment->shipping_data;
+        if (!is_array($rate) || $rate === []) {
+            return null;
+        }
+        $get = static fn (string $snake, string $camel) => $rate[$camel] ?? $rate[$snake] ?? null;
+        $charges = self::consignmentCharges($consignment, $decimals);
+        $isFedex = $get('is_fedex', 'isFedex');
+
+        return [
+            'methodId'                  => is_numeric($get('method_id', 'methodId')) ? (int) $get('method_id', 'methodId') : $consignment->shipping_method_id,
+            'methodType'                => $get('method_type', 'methodType'),
+            'displayName'               => $get('display_name', 'displayName') ?? $consignment->shipping_method,
+            'currency'                  => $get('currency', 'currency'),
+            'transitDays'               => $get('transit_days', 'transitDays'),
+            'deliveryDate'              => $get('delivery_date', 'deliveryDate'),
+            'serviceType'               => $get('service_type', 'serviceType') ?? $consignment->service_type,
+            'isFedex'                   => $isFedex === null ? $consignment->shipping_provider === 'fedex_realtime' : (bool) $isFedex,
+            'totalCharge'               => round((float) $consignment->shipping_cost, $decimals),
+            'shippingCharge'            => $charges['shippingCharge'],
+            'handlingFee'               => $charges['handlingFee'],
+            'showHandlingFeeSeparately' => $charges['showHandlingFeeSeparately'],
+        ];
+    }
+
+    /**
+     * handlingFee and showHandlingFeeSeparately of a consignment, only when
+     * its saved rate has a handling fee ([] otherwise).
+     */
+    private static function consignmentHandlingFee(\App\Models\OrderConsignment $consignment, int $decimals): array
+    {
+        $charges = self::consignmentCharges($consignment, $decimals);
+        if ($charges['handlingFee'] <= 0) {
+            return [];
+        }
+
+        return [
+            'handlingFee'               => $charges['handlingFee'],
+            'showHandlingFeeSeparately' => $charges['showHandlingFeeSeparately'],
+        ];
+    }
+
+    /**
+     * A consignment's shipping cost split into shipping and handling fee,
+     * as OrderShippingCharges splits an order's: the saved fee counts only
+     * while the saved rate's total is still the consignment's cost.
+     *
+     * @return array{shippingCharge: float, handlingFee: float, showHandlingFeeSeparately: bool}
+     */
+    private static function consignmentCharges(\App\Models\OrderConsignment $consignment, int $decimals): array
+    {
+        return \App\Support\OrderShippingCharges::forConsignment($consignment, $decimals);
     }
 
     /**

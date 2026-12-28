@@ -37,7 +37,7 @@ class RealtimeController extends Controller
 
         $captured = Order::query()
             ->with([
-                'items:id,order_id,product_id,quantity,price',
+                'items:' . implode(',', \App\Models\OrderItem::summaryColumns()),
                 'items.product:id,name,sku',
                 'items.product.images',
                 'payment:id,order_id,payment_status,updated_at',
@@ -69,7 +69,7 @@ class RealtimeController extends Controller
                     return [
                         'orderId'   => $order->public_id, // order number (placed orders)
                         'productId' => $item->product_id,
-                        'name'      => $item->product->name ?? null,
+                        'name'      => $item->product->name ?? ($item->displayName() ?: null),
                         'image' => $this->productImageUrl($image),
                         'soldAt'    => $capturedAt,
                     ];
@@ -288,7 +288,7 @@ class RealtimeController extends Controller
 
         $orders = $customer->orders()
             ->with([
-                'items:id,order_id,product_id,quantity,price',
+                'items:' . implode(',', \App\Models\OrderItem::summaryColumns()),
                 'items.product:id,name,sku,price',
             ])
             ->where('store_id', $storeId)
@@ -382,8 +382,8 @@ class RealtimeController extends Controller
                             'ordered'     => $this->localDate($order->created_at),
                             'channel'     => $order->channel ?: 'Direct',
                             'productId'   => $item->product_id,
-                            'product'     => $item->product->name ?? null,
-                            'sku'         => $item->product->sku ?? null,
+                            'product'     => $item->product->name ?? ($item->displayName() ?: null),
+                            'sku'         => $item->product->sku ?? $item->displaySku(),
                             'qty'         => (int) $item->quantity,
                             'revenue'     => round($soldPrice * (int) $item->quantity, 2),
                             'discounted'  => $percent,
@@ -407,7 +407,7 @@ class RealtimeController extends Controller
 
         $order = Order::query()
             ->with([
-                'items:id,order_id,product_id,quantity,price',
+                'items:' . implode(',', \App\Models\OrderItem::summaryColumns()),
                 'items.product:id,name,sku,price',
                 'items.product.images',
                 'customer:id,first_name,last_name,name,email',
@@ -431,8 +431,8 @@ class RealtimeController extends Controller
 
             return [
                 'productId' => $item->product_id,
-                'name'      => $item->product->name ?? null,
-                'sku'       => $item->product->sku ?? null,
+                'name'      => $item->product->name ?? ($item->displayName() ?: null),
+                'sku'       => $item->product->sku ?? $item->displaySku(),
                 'image' => $this->productImageUrl($image),
                 'qty'       => (int) $item->quantity,
                 'price'     => round($sold, 2),
@@ -864,7 +864,7 @@ class RealtimeController extends Controller
     {
         return Order::query()
             ->with([
-                'items:id,order_id,product_id,quantity,price',
+                'items:' . implode(',', \App\Models\OrderItem::summaryColumns()),
                 'items.product:id,price',
             ])
             ->where('store_id', $storeId)

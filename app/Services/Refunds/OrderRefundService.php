@@ -493,8 +493,8 @@ class OrderRefundService
             $lines[$item->id] = [
                 'orderItemId'        => (int) $item->id,
                 'productId'          => $item->product_id ? (int) $item->product_id : null,
-                'name'               => $item->product?->name,
-                'sku'                => $item->product?->sku,
+                'name'               => $item->displayName() ?: null,
+                'sku'                => $item->displaySku(),
                 'quantityOrdered'    => $ordered,
                 'quantityRefunded'   => $refundedQty,
                 'quantityRefundable' => max(0, $ordered - $refundedQty),

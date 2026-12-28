@@ -91,7 +91,7 @@ class LogoController extends Controller
                 'logoText' => 'nullable|string',
                 'logoType' => 'nullable|string',
                 'logoSize' => 'nullable|string',
-                'image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:2048',
+                'image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp,bmp,svg|max:2048',
                 'favicon' => 'nullable|image|mimes:ico,png|max:1024',
                 'dimensions' => 'nullable|array',
                 'dimensions.width' => 'nullable|integer',
@@ -103,6 +103,15 @@ class LogoController extends Controller
 
 
             /* ================= LOGO IMAGE ================= */
+            // An SVG logo must not carry scripts (it is an XML document).
+            if ($request->hasFile('image') && self::unsafeSvg($request->file('image'))) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'The SVG logo contains scripts or unsafe content.',
+                    'errors'  => ['image' => ['The SVG logo contains scripts or unsafe content.']],
+                ], 422);
+            }
+
             if ($request->hasFile('image')) {
 
                 $file = $request->file('image');
@@ -188,7 +197,7 @@ class LogoController extends Controller
                 'logoText' => 'nullable|string',
                 'logoType' => 'nullable|string',
                 'logoSize' => 'nullable|string',
-                'image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:2048',
+                'image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp,bmp,svg|max:2048',
                 'favicon' => 'nullable|image|mimes:ico,png|max:1024',
                 'dimensions' => 'nullable|array',
                 'dimensions.width' => 'nullable|integer',
@@ -210,6 +219,15 @@ class LogoController extends Controller
             }
 
             /* ================= LOGO IMAGE (S3) ================= */
+            // An SVG logo must not carry scripts (it is an XML document).
+            if ($request->hasFile('image') && self::unsafeSvg($request->file('image'))) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'The SVG logo contains scripts or unsafe content.',
+                    'errors'  => ['image' => ['The SVG logo contains scripts or unsafe content.']],
+                ], 422);
+            }
+
             if ($request->hasFile('image')) {
 
                 $file = $request->file('image');
@@ -250,6 +268,26 @@ class LogoController extends Controller
                 'error'   => $e->getMessage()
             ], 500);
         }
+    }
+
+    /**
+     * True for an SVG upload with active content: scripts, event handler
+     * attributes, javascript: links, embedded HTML or external entities.
+     * Other image types are never checked here.
+     */
+    private static function unsafeSvg(\Illuminate\Http\UploadedFile $file): bool
+    {
+        $isSvg = $file->guessExtension() === 'svg'
+            || strtolower((string) $file->getClientOriginalExtension()) === 'svg'
+            || str_contains((string) $file->getMimeType(), 'svg');
+        if (!$isSvg) {
+            return false;
+        }
+
+        $content = (string) @file_get_contents($file->getRealPath());
+
+        return $content === ''
+            || preg_match('/<\s*script\b|\son[a-z]+\s*=|javascript\s*:|<\s*foreignObject\b|<!ENTITY|<\s*iframe\b|<\s*embed\b|<\s*object\b/i', $content) === 1;
     }
 
     /**

@@ -525,9 +525,9 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
         ], ['X-Store-Hash' => self::STORE_HASH, 'X-Session-ID' => 'order-calc-guest-session', 'Idempotency-Key' => 'po-multi'])
             )->assertJsonPath('status', true);
         // The shopper is signed in (Sanctum): authenticated orders never
-        // store the guest session header, one order per destination.
+        // store the guest session header; one order for every destination.
         $this->assertSame(
-            [null, null],
+            [null],
             DB::table('orders')->orderBy('id')->pluck('session_id')->all()
         );
     }

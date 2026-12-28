@@ -543,7 +543,7 @@
                                                         @foreach ($order->items as $index => $item)
                                                         <tr class="products__item">
                                                             <th class="products__content">
-                                                                <p><strong>{{ $index + 1 }}. {{ $item->product->name ?? 'N/A' }}</strong></p>
+                                                                <p><strong>{{ $index + 1 }}. {{ $item->product->name ?? (($item->product_name ?? null) ?: 'N/A') }}</strong></p>
                                                             </th>
 
                                                             <th class="products__quantity">
@@ -563,6 +563,11 @@
                                     </th>
                                 </tr>
                             </table>
+
+                            @include('emails.partials.consignments', [
+                                'consignments' => \App\Http\Resources\OrderResource::consignmentsFor($order),
+                                'moneyFmt' => $moneyFmt,
+                            ])
 
                             <table class="spacer spacer--16">
                                 <tr>

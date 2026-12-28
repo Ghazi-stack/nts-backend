@@ -115,16 +115,15 @@ class ShipmentExport
 
         $parts = [];
 
-        foreach ($order->items as $item) {
+        foreach (\App\Services\OrderFulfillment::shipmentLines($shipment, $order->items) as $line) {
+            $item    = $line['item'];
             $product = $item->product;
             $id      = optional($product)->id ?? $item->product_id ?? 0;
-            $name    = $this->str(optional($product)->name ?? $item->name ?? '');
-            $sku     = $this->str(optional($product)->sku ?? $item->sku ?? '');
+            // A custom product has its own name and SKU (no catalog product).
+            $name    = $this->str(optional($product)->name ?? ($item->displayName() ?: ''));
+            $sku     = $this->str(optional($product)->sku ?? $item->displaySku() ?? '');
             // Units in this shipment, not in the order.
-            $qty     = \App\Services\OrderFulfillment::shippedQuantity($shipment, (int) $item->product_id, (int) ($item->quantity ?? 0));
-            if ($qty === 0) {
-                continue;
-            }
+            $qty     = $line['quantity'];
 
             $parts[] = $id . '|' . $name . '|' . $sku . '|' . $qty;
         }
