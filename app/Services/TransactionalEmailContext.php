@@ -361,6 +361,7 @@ class TransactionalEmailContext
         $manual += $promotionDiscount;
         $giftCertificateAmount = (float) (data_get($order, 'gift_certificate_amount') ?? 0);
         $giftCertificatePurchases = (float) (data_get($order, 'gift_certificate_purchases') ?? 0);
+        $storeCreditAmount = (float) (data_get($order, 'store_credit_amount') ?? 0);
         $total = (float) (data_get($order, 'total_amount') ?? data_get($order, 'totalAmount') ?? 0);
 
 
@@ -395,6 +396,7 @@ class TransactionalEmailContext
             'promotion_discount'         => $promotionDiscount > 0 ? self::money($promotionDiscount, $fmt) : '',
             'gift_certificate_amount'    => $giftCertificateAmount > 0 ? self::money($giftCertificateAmount, $fmt) : '',
             'gift_certificate_purchases' => $giftCertificatePurchases > 0 ? self::money($giftCertificatePurchases, $fmt) : '',
+            'store_credit_amount'        => $storeCreditAmount > 0 ? self::money($storeCreditAmount, $fmt) : '',
             'coupon_code'       => (string) (data_get($order, 'coupon_code') ?? ''),
             'total'             => self::money($total, $fmt),
             'currency'          => ['code' => $fmt['code'], 'symbol' => $fmt['symbol']],
@@ -695,6 +697,7 @@ class TransactionalEmailContext
             'order.promotion_discount' => 'Automatic promotions only; already part of order.manual_discount (empty if none)',
             'order.gift_certificate_amount' => 'Paid with gift certificates (empty if none)',
             'order.gift_certificate_purchases' => 'Gift certificates bought with the order (empty if none)',
+            'order.store_credit_amount' => 'Paid with store credit (empty if none)',
             'order.coupon_code'     => 'Coupon code',
             'order.total'           => 'Order total',
             'order.payment_method'  => 'Payment method',

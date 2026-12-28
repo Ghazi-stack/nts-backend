@@ -17,8 +17,14 @@ final class OrderAdjustments
         $promotions = $amount('promotion_discount');
         $used = $amount('gift_certificate_amount');
         $bought = $amount('gift_certificate_purchases');
+        $storeCredit = $amount('store_credit_amount');
 
         return [
+            // New: what the customer's store credit paid (order currency), and
+            // the payment method as BigCommerce shows it ("Cash on delivery /
+            // Store Credit ($20.00)"); null without store credit.
+            'storeCreditAmount'            => $storeCredit,
+            'paymentMethodDisplay'         => $storeCredit > 0 ? self::paymentMethodDisplay($order, $storeCredit, $decimals) : null,
             'promotionDiscount'            => $promotions,
             'promotions'                   => $promotions > 0 ? $order->orderPromotions->map(fn ($row) => [
                 'id' => $row->promotion_id, 'name' => $row->name, 'code' => $row->code,
@@ -36,5 +42,13 @@ final class OrderAdjustments
                 'recipientEmail' => $row->recipient_email, 'status' => $row->currentStatus(),
             ])->values()->all() : [],
         ];
+    }
+
+    private static function paymentMethodDisplay(Order $order, float $storeCredit, int $decimals): string
+    {
+        $credit = 'Store Credit (' . $order->currency_symbol . number_format($storeCredit, max(0, $decimals), '.', ',') . ')';
+        $method = trim((string) $order->billingInformation?->payment_method);
+
+        return ($method === '' || strcasecmp($method, 'Store Credit') === 0) ? $credit : $method . ' / ' . $credit;
     }
 }

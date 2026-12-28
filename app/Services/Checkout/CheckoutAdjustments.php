@@ -40,13 +40,13 @@ class CheckoutAdjustments
      * New optional request keys: promotionCodes, giftCertificateCodes and
      * giftCertificateItemIds (the cart certificates bought with this order).
      *
-     * @return array{promotionCodes: string[], giftCertificateCodes: string[], giftCertificateItemIds: int[]}
+     * @return array{promotionCodes: string[], giftCertificateCodes: string[], giftCertificateItemIds: int[], useStoreCredit: bool}
      */
     public function input(Request $request): array
     {
         $input = ApiCase::camelInput($request->only([
             'promotionCodes', 'promotion_codes', 'giftCertificateCodes', 'gift_certificate_codes',
-            'giftCertificateItemIds', 'gift_certificate_item_ids',
+            'giftCertificateItemIds', 'gift_certificate_item_ids', 'useStoreCredit', 'use_store_credit',
         ]));
         $validated = validator($input, [
             'promotionCodes'           => 'nullable|array|max:20',
@@ -55,12 +55,15 @@ class CheckoutAdjustments
             'giftCertificateCodes.*'   => 'required|string|max:50',
             'giftCertificateItemIds'   => 'nullable|array|max:50',
             'giftCertificateItemIds.*' => 'required|integer|min:1',
+            // New optional: pay with the signed-in customer's store credit.
+            'useStoreCredit'           => 'nullable|boolean',
         ])->validate();
 
         return [
             'promotionCodes'         => array_values($validated['promotionCodes'] ?? []),
             'giftCertificateCodes'   => array_values($validated['giftCertificateCodes'] ?? []),
             'giftCertificateItemIds' => array_values(array_unique(array_map('intval', $validated['giftCertificateItemIds'] ?? []))),
+            'useStoreCredit'         => (bool) ($validated['useStoreCredit'] ?? false),
         ];
     }
 

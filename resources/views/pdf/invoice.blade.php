@@ -450,6 +450,12 @@
                 <td class="value">-{{ $order->currency_symbol ?? '$' }}{{ number_format((float) $order->gift_certificate_amount, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
             </tr>
             @endif
+            @if((float) ($order->store_credit_amount ?? 0) > 0)
+            <tr>
+                <td class="label">Store Credit:</td>
+                <td class="value">-{{ $order->currency_symbol ?? '$' }}{{ number_format((float) $order->store_credit_amount, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
+            </tr>
+            @endif
             <tr>
                 <td class="label">Tax:</td>
                 <td class="value">{{ $order->currency_symbol ?? '$' }}{{ number_format(0, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>

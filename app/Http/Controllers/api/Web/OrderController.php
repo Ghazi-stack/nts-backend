@@ -5026,8 +5026,11 @@ class OrderController extends Controller
             // "gift_certificate": gift certificates or promotions cover the
             // whole order, so there is nothing to charge. Checked below: the
             // total must be 0.
-            $isNothingToPay = is_string($request->input('paymentMethodCode'))
-                && strtolower(trim($request->input('paymentMethodCode'))) === self::NOTHING_TO_PAY_METHOD;
+            // "store_credit" (new): the same, when store credit covers it.
+            $isStoreCreditOnly = is_string($request->input('paymentMethodCode'))
+                && strtolower(trim($request->input('paymentMethodCode'))) === self::STORE_CREDIT_METHOD;
+            $isNothingToPay = $isStoreCreditOnly || (is_string($request->input('paymentMethodCode'))
+                && strtolower(trim($request->input('paymentMethodCode'))) === self::NOTHING_TO_PAY_METHOD);
             if ($isNothingToPay) {
                 $offlineMethodCode = self::NOTHING_TO_PAY_METHOD;
             }
@@ -5870,6 +5873,12 @@ class OrderController extends Controller
                 return response()->json(['status' => false, 'message' => $redemption['error'], 'reason' => 'gift_certificate_invalid', 'giftCertificateCode' => $redemption['code']], 422);
             }
             $calculatedTotal -= $redemption['total'];
+            // Store credit pays what is left (signed-in shoppers, useStoreCredit), as order-calculate.
+            $storeCreditService = app(\App\Services\Checkout\StoreCredit::class);
+            $storeCreditCustomer = $storeCreditService->customerFor($currentUser, (int) $storeId);
+            $storeCreditTotal = round((float) max(0, $calculatedTotal), $decimalPlaces);
+            $storeCreditQuote = $storeCreditService->quote($storeCreditCustomer, $adjustmentInput['useStoreCredit'], (float) $exchangeRate, $storeCreditTotal, (int) $decimalPlaces);
+            $calculatedTotal -= $storeCreditQuote['amount'];
             // Calculation record: the total in the currency's own precision, as order-calculate saves it.
             $calculationAmountDecimal = round($calculatedTotal, $decimalPlaces);
 
@@ -5921,13 +5930,14 @@ class OrderController extends Controller
                     $destinationGross ?? [],
                     (float) $calculatedTotal,
                     (float) $convertedDiscount,
-                    (float) $manualDiscount + $promotions->discount() + $redemption['total'],
+                    (float) $manualDiscount + $promotions->discount() + $redemption['total'] + $storeCreditQuote['amount'],
                     $isOfflinePayment ? $moneyConverter->decimals($currency) : $moneyConverter->cardDecimals($currency)
                 )
                 : [];
             // The combined discount above, back into its parts.
-            $sharesLeft = ['manual' => (float) $manualDiscount, 'promotion' => $promotions->discount(), 'giftCertificate' => $redemption['total']];
-            if ($sharesLeft['promotion'] + $sharesLeft['giftCertificate'] > 0) {
+            $sharesLeft = ['manual' => (float) $manualDiscount, 'promotion' => $promotions->discount(), 'giftCertificate' => $redemption['total']]
+                + ($storeCreditQuote['amount'] > 0 ? ['storeCredit' => $storeCreditQuote['amount']] : []);
+            if ($sharesLeft['promotion'] + $sharesLeft['giftCertificate'] + ($sharesLeft['storeCredit'] ?? 0) > 0) {
                 $lastShare = array_key_last($destinationTotals);
                 foreach ($destinationTotals as $shareKey => $share) {
                     $destinationTotals[$shareKey] = \App\Services\Checkout\CheckoutAdjustments::splitShare((float) $share['manual'], $sharesLeft, (int) $decimalPlaces, $shareKey === $lastShare) + $share;
@@ -5943,7 +5953,7 @@ class OrderController extends Controller
                     'convertedPrice' => (float) $item->amount, 'lineTotal' => (float) $item->amount,
                 ])->all()),
                 (float) (!empty($validated['isMultiAddress']) ? ($multiShipping ?? 0) : ($shippingCost ?? 0)),
-                (float) $convertedDiscount + (float) $manualDiscount + $promotions->discount() + $redemption['total'],
+                (float) $convertedDiscount + (float) $manualDiscount + $promotions->discount() + $redemption['total'] + $storeCreditQuote['amount'],
                 (int) $calculatedCents,
                 $currency
             );
@@ -6088,6 +6098,20 @@ class OrderController extends Controller
                 $redemption = $lockedRedemption;
             }
 
+            // The store credit balance again, locked until the order is saved.
+            if ($storeCreditQuote['amount'] > 0) {
+                $lockedStoreCredit = $storeCreditService->quote($storeCreditCustomer, true, (float) $exchangeRate, $storeCreditTotal, (int) $decimalPlaces, true);
+                if (abs($lockedStoreCredit['amount'] - $storeCreditQuote['amount']) > 0.000001) {
+                    // The finally block rolls the transaction back.
+                    return response()->json([
+                        'status' => false,
+                        'message' => 'Your store credit balance has changed. Review your order total and try again.',
+                        'reason' => 'store_credit_changed',
+                    ], 422);
+                }
+                $storeCreditQuote = $lockedStoreCredit;
+            }
+
             // Only a signed-in shopper's order belongs to an account. A guest
             // checkout is never attached to an existing account because its
             // email matches (anyone could type that email): it gets a guest
@@ -6186,6 +6210,9 @@ class OrderController extends Controller
             $storedPaymentMethod = $isOfflinePayment
                 ? (app(\App\Services\PaymentMethodLabels::class)->offlineName((int) $storeId, $offlineMethodCode) ?? $validated['paymentMethod'])
                 : $validated['paymentMethod'];
+            if ($isStoreCreditOnly && $storeCreditQuote['amount'] > 0) {
+                $storedPaymentMethod = 'Store Credit';
+            }
 
             // Recorded from the connection, not from the request body. A
             // Stripe Checkout Session completes later (also by webhook): its
@@ -6270,7 +6297,7 @@ class OrderController extends Controller
                     'coupon_code'            => $couponCode,
                     'is_multi_address'       => false,
                     'newsletter'             => $validated['newsletter'] ?? false,
-                ], $commonOrderFields, $displayCurrencyFields, \App\Services\Checkout\CheckoutAdjustments::orderColumns($promotions->discount(), $redemption['total'], $giftPurchaseTotal, $existingDraft));
+                ], $commonOrderFields, $displayCurrencyFields, \App\Services\Checkout\CheckoutAdjustments::orderColumns($promotions->discount(), $redemption['total'], $giftPurchaseTotal, $existingDraft), \App\Services\Checkout\StoreCredit::orderColumns($storeCreditQuote['amount']));
 
                 if ($existingDraft) {
                     // Its custom products stay (not in the checkout cart).
@@ -6366,7 +6393,7 @@ class OrderController extends Controller
                     'manual_discount'        => $manualDiscount,
                     'coupon_code'            => $couponCode,
                     'newsletter'             => $validated['newsletter'] ?? false,
-                ], $commonOrderFields, $displayCurrencyFields, \App\Services\Checkout\CheckoutAdjustments::orderColumns($promotions->discount(), $redemption['total'], $giftPurchaseTotal, $existingDraft));
+                ], $commonOrderFields, $displayCurrencyFields, \App\Services\Checkout\CheckoutAdjustments::orderColumns($promotions->discount(), $redemption['total'], $giftPurchaseTotal, $existingDraft), \App\Services\Checkout\StoreCredit::orderColumns($storeCreditQuote['amount']));
 
                 if ($existingDraft) {
                     // Its custom products stay (first consignment, set below).
@@ -6507,7 +6534,7 @@ class OrderController extends Controller
                         $destinationShare['giftCertificate'] ?? 0.0,
                         $destIndex === 0 ? $giftPurchaseTotal : 0.0,
                         $existingDraft
-                    ));
+                    ), \App\Services\Checkout\StoreCredit::orderColumns((float) ($destinationShare['storeCredit'] ?? 0.0)));
 
                     if ($existingDraft && $destIndex === 0) {
                         // Its custom products stay on this first order.
@@ -6562,6 +6589,18 @@ class OrderController extends Controller
                 return response()->json(['status' => false, 'message' => $promotionProblem, 'reason' => 'promotion_unavailable'], 422);
             }
             $adjustments->giftCertificates()->redeem($redemption['rows'], $orders[0]);
+            if ($storeCreditQuote['amount'] > 0 && !$storeCreditService->redeem(
+                $storeCreditQuote,
+                array_map(fn ($creditOrder) => ['order' => $creditOrder, 'amount' => \App\Services\Checkout\StoreCredit::usedBy($creditOrder)], $orders),
+                (string) $currencyCode
+            )) {
+                // The finally block rolls the transaction back.
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Your store credit balance has changed. Review your order total and try again.',
+                    'reason' => 'store_credit_changed',
+                ], 422);
+            }
 
             // Order number ab available hai
             $generatedOrderNumber = $orders[0]->order_number ?? null;
@@ -6998,6 +7037,11 @@ class OrderController extends Controller
                     \App\Models\OrderTimeline::addEvent($ord->id, $storeId, 'gift_certificate_redeemed', 'Paid with gift certificate', [
                         'amount' => $currencySymbol . app(\App\Services\CurrencyPrecision::class)->number($ord->gift_certificate_amount, $ord->store_id, $ord->currency_code),
                         'codes'  => implode(', ', array_map(fn ($row) => $row['certificate']->code, $redemption['rows'])),
+                    ], 'payment');
+                }
+                if (\App\Services\Checkout\StoreCredit::usedBy($ord) > 0) {
+                    \App\Models\OrderTimeline::addEvent($ord->id, $storeId, 'store_credit_redeemed', 'Paid with store credit', [
+                        'amount' => $currencySymbol . app(\App\Services\CurrencyPrecision::class)->number(\App\Services\Checkout\StoreCredit::usedBy($ord), $ord->store_id, $ord->currency_code),
                     ], 'payment');
                 }
 
@@ -7879,6 +7923,9 @@ class OrderController extends Controller
 
     /** paymentMethodCode of an order fully paid by gift certificates or promotions. */
     public const NOTHING_TO_PAY_METHOD = 'gift_certificate';
+
+    /** paymentMethodCode of an order fully paid by store credit (stored as "Store Credit"). */
+    public const STORE_CREDIT_METHOD = 'store_credit';
 
     /** Dashboard shipping option "Custom": a staff-entered name and cost. */
     public const DASHBOARD_SHIPPING_CUSTOM = 'custom';
@@ -10233,6 +10280,18 @@ class OrderController extends Controller
             }
             $calculatedTotal -= $redemption['total'];
 
+            // Store credit (new optional useStoreCredit, storefront signed-in
+            // shoppers only): pays what is still left, as BigCommerce.
+            $storeCreditService = app(\App\Services\Checkout\StoreCredit::class);
+            $storeCreditQuote = $storeCreditService->quote(
+                $isDashboard ? null : $storeCreditService->customerFor(auth('sanctum')->user(), (int) $storeId),
+                $adjustmentInput['useStoreCredit'],
+                (float) $exchangeRate,
+                round((float) max(0, $calculatedTotal), $decimalPlaces),
+                (int) $decimalPlaces
+            );
+            $calculatedTotal -= $storeCreditQuote['amount'];
+
             // Provider minor units (cents for USD, yen for JPY) of the total
             // in card precision: the `amount` place-order compares.
             $moneyConverter = app(\App\Services\CurrencyConverter::class);
@@ -10347,6 +10406,7 @@ class OrderController extends Controller
                     // New: automatic promotions and gift certificates included in amount.
                 ] + \App\Services\Checkout\CheckoutAdjustments::promotionPayload($promotions)
                   + \App\Services\Checkout\CheckoutAdjustments::giftCertificatePayload($redemption, $giftPurchases)
+                  + \App\Services\Checkout\StoreCredit::payload($storeCreditQuote, $adjustmentInput['useStoreCredit'])
                   + $dashboardSession,
             ])->header('Server-Timing', $timer->header());
         } catch (\Illuminate\Validation\ValidationException $e) {
@@ -15356,7 +15416,9 @@ class OrderController extends Controller
             $totalAmount = $amountsEdited
                 ? max(0, round($itemsTotal + $shippingCost - $discount - $appliedManualDiscount
                     // Kept as placed: promotions, redeemed and bought gift certificates.
-                    - (float) $order->promotion_discount - (float) $order->gift_certificate_amount + (float) $order->gift_certificate_purchases, $lineDecimals))
+                    - (float) $order->promotion_discount - (float) $order->gift_certificate_amount + (float) $order->gift_certificate_purchases
+                    // and the store credit it used.
+                    - \App\Services\Checkout\StoreCredit::usedBy($order), $lineDecimals))
                 : (float) $order->total_amount;
 
             if ($shippingSnapshot !== null && $orderBilling) {

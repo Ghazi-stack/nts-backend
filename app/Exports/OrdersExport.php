@@ -196,7 +196,10 @@ class OrdersExport
             $shipMethod,
             $handlingCost,
             $handlingCost,
-            '0',
+            // Store Credit Redeemed (order currency); '0' as before without any.
+            ((float) ($order->getAttributes()['store_credit_amount'] ?? 0)) > 0
+                ? number_format((float) $order->getAttributes()['store_credit_amount'], 2, '.', '')
+                : '0',
             $couponDetails,
             $orderTotal,
             $orderTotal,

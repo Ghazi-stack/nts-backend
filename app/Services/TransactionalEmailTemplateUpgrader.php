@@ -52,10 +52,11 @@ class TransactionalEmailTemplateUpgrader
      * sha1 of earlier v3 bodies (current design, before a later default
      * change): an untouched one is refreshed to the current default, keeping
      * the owner's phrase values. order_email: before the separate handling
-     * fee line (order.show_handling_fee_separately).
+     * fee line (order.show_handling_fee_separately); before the store credit
+     * line (order.store_credit_amount).
      */
     private const EARLIER_V3_HASHES = [
-        'order_email' => ['e5d8220274f9fde4a478b7407154279bf0ba2d11'],
+        'order_email' => ['e5d8220274f9fde4a478b7407154279bf0ba2d11', '7b536077fca06a530d35ea41e14d690f66e63296'],
     ];
 
     /**
