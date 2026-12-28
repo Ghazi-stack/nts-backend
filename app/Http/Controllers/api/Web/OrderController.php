@@ -6144,6 +6144,8 @@ class OrderController extends Controller
                         'state'          => $primary['state'] ?? null,
                         'zip'            => $primary['zip'] ?? null,
                         'country'        => $primary['country'] ?? null,
+                        // BigCommerce "Default group for new customers".
+                        'customer_group' => \App\Services\Customers\CustomerGroups::defaultName((int) $storeId),
                     ]);
                     $user->customer_id = $customer->id;
                     $user->save();

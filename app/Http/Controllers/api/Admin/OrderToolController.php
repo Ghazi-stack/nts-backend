@@ -154,9 +154,17 @@ class OrderToolController extends Controller
     /** GET /api/dashboard/orders/customer-groups: for the Add order "Customer group" select. */
     public function customerGroups(): JsonResponse
     {
-        $groups = Customer::query()->where('store_id', current_store_id())
+        $storeId = current_store_id();
+        $groups = Customer::query()->where('store_id', $storeId)
             ->whereNotNull('customer_group')->where('customer_group', '!=', '')
             ->distinct()->orderBy('customer_group')->pluck('customer_group');
+        // Groups of Customers > Customer Groups too, also those without customers yet.
+        if (\App\Services\Customers\CustomerGroups::installed()) {
+            $known = $groups->map(fn ($group) => mb_strtolower(trim($group)))->all();
+            $extra = \App\Models\CustomerGroup::query()->where('store_id', $storeId)->orderBy('name')->pluck('name')
+                ->reject(fn ($name) => in_array(mb_strtolower(trim($name)), $known, true));
+            $groups = $groups->concat($extra)->sortBy(fn ($group) => mb_strtolower($group))->values();
+        }
 
         return response()->json(['status' => true, 'data' => $groups->map(fn ($group) => ['value' => $group, 'label' => Str::headline($group)])->values()]);
     }

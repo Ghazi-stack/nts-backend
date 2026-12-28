@@ -238,6 +238,9 @@ class ProductController extends Controller
                 $query->where('visible_on_storefront', $request->boolean('isVisible'));
             }
 
+            // Storefront: the shopper's customer group category access.
+            \App\Services\Catalog\CategoryAccess::applyToProducts($query);
+
             // backorderLimitMin/Max, qtyBackorderedMin/Max, availableToSellMin/Max.
             \App\Services\ProductInventoryFields::filter($query, $request);
 
@@ -594,7 +597,9 @@ class ProductController extends Controller
                     ->first();
             });
 
-            if (!$product) {
+            // A product outside the shopper's customer group category access
+            // is not found, as on BigCommerce.
+            if (!$product || !\App\Services\Catalog\CategoryAccess::allowsProduct((int) $product->id)) {
                 return response()->json([
                     'status' => false,
                     'error' => 'Product not found',
@@ -685,6 +690,7 @@ class ProductController extends Controller
         $products = Product::whereIn('id', $ids)
             ->where('store_id', $storeId)
             ->where('visible_on_storefront', 1)
+            ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))
             ->with([
                 'brand:id,name,logo',
                 'images:id,product_id,path,is_primary',
@@ -763,7 +769,7 @@ class ProductController extends Controller
                 return $product;
             });
 
-            if (!$product) {
+            if (!$product || !\App\Services\Catalog\CategoryAccess::allowsProduct((int) $product->id)) {
                 return response()->json([
                     'status' => false,
                     'error'  => 'Product not found',
@@ -1993,7 +1999,7 @@ class ProductController extends Controller
             $pageSize = (int) $request->input('pageSize', 50);
 
             // Cache key with query + page
-            $cacheKey = \App\Services\ProductCache::key($storeId, "product_search_store_{$storeId}_query_" . md5($queryStr) . "_page_{$page}_size_{$pageSize}_v2");
+            $cacheKey = \App\Services\ProductCache::key($storeId, "product_search_store_{$storeId}_query_" . md5($queryStr) . "_page_{$page}_size_{$pageSize}_v2" . \App\Services\Catalog\CategoryAccess::cacheSuffix());
 
             // Cache results for 30 seconds
             $products = Cache::remember($cacheKey, 30, function () use ($queryStr, $storeId, $page, $pageSize) {
@@ -2015,6 +2021,7 @@ class ProductController extends Controller
 
                 $query = Product::where('store_id', $storeId)
                     ->where('visible_on_storefront', 1)
+                    ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))
                     ->where(function ($q) use ($likeQuery, $matchingCategoryIds, $matchingBrandIds) {
                         $q->where('name', 'like', $likeQuery)
                             ->orWhere('sku', 'like', $likeQuery)
@@ -2125,6 +2132,7 @@ class ProductController extends Controller
 
             $products = Product::where('store_id', $storeId)
                 ->where('visible_on_storefront', 1)
+                ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))
                 ->where('is_featured', true)
                 ->with([
                     'categories',
@@ -2186,6 +2194,7 @@ class ProductController extends Controller
 
             $baseQuery = Product::where('store_id', $storeId)
                 ->where('visible_on_storefront', 1)
+                ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))
                 ->with([
                     'categories',
                     'brand',
@@ -2265,13 +2274,14 @@ class ProductController extends Controller
 
             $brandId = $request->brand_id;
 
-            $cacheKey = \App\Services\ProductCache::key($storeId, "brand_products_full_store_{$storeId}_brand_{$brandId}");
+            $cacheKey = \App\Services\ProductCache::key($storeId, "brand_products_full_store_{$storeId}_brand_{$brandId}" . \App\Services\Catalog\CategoryAccess::cacheSuffix());
 
             $products = Cache::remember($cacheKey, 300, function () use ($storeId, $brandId) {
 
                 // 🔥 STEP 1: PRODUCTS (LIGHT)
                 $products = Product::where('store_id', $storeId)
                     ->where('brand_id', $brandId)
+                    ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))
                     ->select('id') // ONLY ID FIRST
                     ->orderByDesc('id')
                     ->limit(10)
@@ -2455,6 +2465,7 @@ class ProductController extends Controller
         if ($productIds->isNotEmpty()) {
             $products = Product::whereIn('id', $productIds)
                 ->where('visible_on_storefront', 1)
+                ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))
                 ->with([
                     'categories',
                     'brand',
@@ -2469,6 +2480,7 @@ class ProductController extends Controller
             // Fallback to latest products
             $products = Product::where('store_id', $storeId)
                 ->where('visible_on_storefront', 1)
+                ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))
                 ->with([
                     'categories',
                     'brand',
@@ -2575,6 +2587,7 @@ class ProductController extends Controller
                 ->pluck('id');
 
             $productsQuery = Product::where('store_id', $storeId)
+                ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))
                 ->with([
                     'brand:id,name',
                     'categories:id,name',
@@ -2725,10 +2738,11 @@ class ProductController extends Controller
             $perPage = request()->get('per_page', 20); // default 20, max 100
             $perPage = min((int) $perPage, 100);
 
-            $cacheKey = \App\Services\ProductCache::key($storeId, "last_week_products_store_{$storeId}_page_{$page}_per_{$perPage}");
+            $cacheKey = \App\Services\ProductCache::key($storeId, "last_week_products_store_{$storeId}_page_{$page}_per_{$perPage}" . \App\Services\Catalog\CategoryAccess::cacheSuffix());
 
             $products = Cache::remember($cacheKey, 10, function () use ($storeId, $perPage) {
                 return Product::where('store_id', $storeId)->where('visible_on_storefront', 1)
+                    ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))
                     ->where(function ($q) {
                         $q->where('created_at', '>=', Carbon::now()->subWeek())
                             ->orWhere('updated_at', '>=', Carbon::now()->subWeek());

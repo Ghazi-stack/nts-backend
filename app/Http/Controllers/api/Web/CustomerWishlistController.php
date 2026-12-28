@@ -214,7 +214,8 @@ class CustomerWishlistController extends Controller
     private function visibleProductId(int $productId): int
     {
         $catalogId = $this->catalogId($productId);
-        $exists = $catalogId && Product::where('store_id', current_store_id())->where('visible_on_storefront', 1)->whereKey($catalogId)->exists();
+        $exists = $catalogId && Product::where('store_id', current_store_id())->where('visible_on_storefront', 1)->whereKey($catalogId)
+            ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))->exists();
 
         return $exists ? $catalogId : abort($this->fail('Product not found.', 404));
     }

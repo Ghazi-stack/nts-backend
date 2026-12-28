@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Product;
+use App\Services\Catalog\CustomerGroupDiscounts;
 use App\Services\Catalog\ModifierPricing;
 use App\Services\Catalog\PriceLists;
 use App\Services\Catalog\SellableItems;
@@ -109,6 +110,9 @@ class ProductPricing
             'priceTiers'      => self::tiersOf($prices),
             // Set when the shopper's price list decides the price.
             'priceListId'     => $prices['priceListId'],
+            // Per unit, before modifiers: what the shopper's customer group
+            // discount took off (null: none).
+            'customerGroupDiscount' => $prices['groupDiscount'],
         ];
     }
 
@@ -127,6 +131,27 @@ class ProductPricing
         }
         $isOnSale = $salePrice > 0 && $salePrice < $price;
 
+        // The shopper's customer group discount (BigCommerce: after the sale
+        // price, before bulk pricing and modifiers; a price list replaces it).
+        $groupDiscount = null;
+        if (!$isQuoted && !$record) {
+            $storeId = (int) $source->getAttribute('store_id');
+            if (CustomerGroupDiscounts::hasRules($storeId)) {
+                $before = $isOnSale ? $salePrice : $price;
+                $after = CustomerGroupDiscounts::apply($storeId, (int) $source->catalog_id, $before);
+                if (abs($after - $before) > 0.0000001) {
+                    $groupDiscount = round($before - $after, 6);
+                    if ($isOnSale && $after < $price) {
+                        $salePrice = $after;
+                    } else {
+                        // A group's fixed price at or above the price is the price.
+                        $price = $after;
+                        $isOnSale = false;
+                    }
+                }
+            }
+        }
+
         if ($source !== $product) {
             $selections = $product->configuration?->selections;
             $price = ModifierPricing::price($price, $selections);
@@ -139,6 +164,7 @@ class ProductPricing
             'discountType' => strtolower(trim((string) ($record ? $record['discountType'] : $source->getAttribute('discount_type')))),
             'tiers'        => is_array($tiers) ? $tiers : [],
             'priceListId'  => $record['priceListId'] ?? null,
+            'groupDiscount' => $groupDiscount,
         ];
     }
 

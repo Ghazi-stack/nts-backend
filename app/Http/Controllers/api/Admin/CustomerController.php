@@ -116,6 +116,16 @@ class CustomerController extends Controller
                 $query->where('customer_group', $request->input('customerGroup'));
             }
 
+            // Customer Groups > "View customers": the customers of one group.
+            if ($request->filled('customerGroupId')) {
+                $group = \App\Services\Customers\CustomerGroups::installed()
+                    ? \App\Models\CustomerGroup::query()->where('store_id', $storeId)->find((int) $request->input('customerGroupId'))
+                    : null;
+                $group
+                    ? $query->whereRaw('LOWER(TRIM(customer_group)) = ?', [mb_strtolower(trim($group->name))])
+                    : $query->whereRaw('1 = 0');
+            }
+
             // dateJoined (BigCommerce "Date joined") and orderCountFrom /
             // orderCountTo (BigCommerce "Number of orders").
             if ($problem = $this->applyJoinedAndOrderCountFilters($query, $request)) {
@@ -226,6 +236,7 @@ class CustomerController extends Controller
                     'zip'                 => $customer->zip,
                     'country'             => $customer->country,
                     'customerGroup'       => $customer->customer_group,
+                    'customerGroupId'     => \App\Services\Customers\CustomerGroups::named((int) $customer->store_id, $customer->customer_group)?->id,
                     'storeCredit'         => $customer->store_credit,
                     'receiveReviewEmails' => $customer->receive_review_emails,
                     'joinDate'            => \App\Support\StoreFormat::date($customer->created_at, $customer->store_id),
@@ -435,6 +446,8 @@ class CustomerController extends Controller
                 'phone'                 => 'nullable|string|max:20',
                 'companyName'           => 'nullable|string|max:255',
                 'customerGroup'         => 'nullable|string|max:255',
+                // Customer Groups dropdown: the group's id (wins over customerGroup).
+                'customerGroupId'       => 'nullable|integer',
                 'storeCredit'           => 'nullable|numeric',
                 'country'               => 'nullable|string|max:100',
                 'state'                 => 'nullable|string|max:100',
@@ -466,6 +479,12 @@ class CustomerController extends Controller
             ]);
 
             $validated['store_id'] = $storeId;
+
+            // customerGroupId (dropdown) or customerGroup (name). Neither
+            // sent: the "default group for new customers", as BigCommerce.
+            if ($problem = $this->resolveCustomerGroup($validated, $request, $storeId, true)) {
+                return $problem;
+            }
 
             $map = [
                 'firstName'           => 'first_name',
@@ -704,7 +723,7 @@ class CustomerController extends Controller
                         'message' => 'You can only update your own account.',
                     ], 403);
                 }
-                foreach (['storeCredit', 'customerGroup', 'forcePasswordReset', 'taxExemptCode', 'notes'] as $merchantField) {
+                foreach (['storeCredit', 'customerGroup', 'customerGroupId', 'forcePasswordReset', 'taxExemptCode', 'notes'] as $merchantField) {
                     $request->request->remove($merchantField);
                     if ($request->isJson()) {
                         $request->json()->remove($merchantField);
@@ -725,6 +744,8 @@ class CustomerController extends Controller
                 'phone'                 => 'nullable|string|max:20',
                 'companyName'           => 'nullable|string|max:255',
                 'customerGroup'         => 'nullable|string|max:255',
+                // Customer Groups dropdown: the group's id; null removes the group.
+                'customerGroupId'       => 'nullable|integer',
                 'storeCredit'           => 'nullable|numeric',
                 'country'               => 'nullable|string|max:100',
                 'state'                 => 'nullable|string|max:100',
@@ -752,6 +773,10 @@ class CustomerController extends Controller
                 'addresses.*.zip'          => 'nullable|string|max:20',
                 'addresses.*.country'      => 'nullable|string|max:100',
             ]);
+
+            if (!$isStorefront && ($problem = $this->resolveCustomerGroup($validated, $request, $storeId, false))) {
+                return $problem;
+            }
 
             $map = [
                 'firstName' => 'first_name',
@@ -1900,6 +1925,51 @@ class CustomerController extends Controller
      *
      * @return \Illuminate\Http\JsonResponse|null a 422 for an invalid filter
      */
+    /**
+     * The customer's group from customerGroupId (Customer Groups dropdown)
+     * or customerGroup (a name, as before). A new customer without either
+     * joins the "default group for new customers" (BigCommerce). Sets
+     * $validated['customer_group']; returns a 422 for an unknown id.
+     */
+    private function resolveCustomerGroup(array &$validated, Request $request, int $storeId, bool $isNew): ?\Illuminate\Http\JsonResponse
+    {
+        $groups = \App\Services\Customers\CustomerGroups::class;
+        if (array_key_exists('customerGroupId', $validated)) {
+            $groupId = $validated['customerGroupId'];
+            unset($validated['customerGroupId'], $validated['customerGroup']);
+            if ($groupId === null) {
+                $validated['customer_group'] = null;
+
+                return null;
+            }
+            $group = $groups::installed()
+                ? \App\Models\CustomerGroup::query()->where('store_id', $storeId)->find((int) $groupId)
+                : null;
+            if (!$group) {
+                return response()->json([
+                    'status'  => false,
+                    'message' => 'The selected customer group does not exist.',
+                    'errors'  => ['customerGroupId' => ['The selected customer group does not exist.']],
+                ], 422);
+            }
+            $validated['customer_group'] = $group->name;
+
+            return null;
+        }
+
+        $name = trim((string) ($validated['customerGroup'] ?? ''));
+        if ($name !== '') {
+            $groups::ensure($storeId, $name);
+        } elseif ($isNew && !$request->exists('customerGroup') && !$request->exists('customer_group')) {
+            $default = $groups::defaultName($storeId);
+            if ($default !== null) {
+                $validated['customer_group'] = $default;
+            }
+        }
+
+        return null;
+    }
+
     private function applyJoinedAndOrderCountFilters($query, Request $request): ?\Illuminate\Http\JsonResponse
     {
         $invalid = fn (string $message) => response()->json(['status' => false, 'message' => $message], 422);

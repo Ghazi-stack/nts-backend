@@ -86,7 +86,8 @@ class StorefrontProductOptionController extends Controller
 
     private function product(int $productId): Product
     {
-        return Product::query()->where('store_id', current_store_id())->where('visible_on_storefront', 1)->find($productId)
+        return Product::query()->where('store_id', current_store_id())->where('visible_on_storefront', 1)
+            ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))->find($productId)
             ?? abort(response()->json(['status' => false, 'message' => 'Product not found.'], 404));
     }
 }

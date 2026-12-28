@@ -1373,6 +1373,7 @@ class CartController extends Controller
             $product = Product::withVariants()
                 ->where('store_id', $storeId)
                 ->where('visible_on_storefront', 1)
+                ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))
                 ->where('sku', $validated['sku'])
                 ->first();
 
@@ -1930,6 +1931,7 @@ class CartController extends Controller
             $product = Product::query()
                 ->where('store_id', $storeId)
                 ->where('visible_on_storefront', 1)
+                ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))
                 ->find($validated['productId']);
 
             if (!$product) {

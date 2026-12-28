@@ -67,6 +67,8 @@ class SearchController extends Controller
         // ====================== BASE QUERY (reusable for products, categories, brands) ======================
         $baseQuery = Product::where('store_id', $storeId)
             ->where('visible_on_storefront', 1);
+        // The shopper's customer group category access (BigCommerce).
+        \App\Services\Catalog\CategoryAccess::applyToProducts($baseQuery);
 
         if (!empty($keyword)) {
             $baseQuery->where(function ($q) use ($keyword) {
@@ -193,6 +195,7 @@ class SearchController extends Controller
             ->withCount('products')
             ->where('store_id', $storeId)
             ->whereIn('id', $allCombinedCategoryIds);
+        \App\Services\Catalog\CategoryAccess::applyToCategories($categoriesQuery);
 
         $categories = $categoriesQuery->get();
         $formattedCategories = $categories->map(fn($cat) => $this->formatCategorySafe($cat))
@@ -251,6 +254,8 @@ class SearchController extends Controller
     {
         if (isset($this->visited[$category->id])) return null;
         $this->visited[$category->id] = true;
+        // A subcategory outside the shopper's customer group category access.
+        if (!\App\Services\Catalog\CategoryAccess::allowsCategory((int) $category->id)) return null;
 
         return [
             'id'              => $category->id,

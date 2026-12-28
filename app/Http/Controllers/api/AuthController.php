@@ -1806,6 +1806,8 @@ class AuthController extends Controller
                 'store_credit'          => 0,
                 'receive_review_emails' => false,
                 'force_password_reset'  => false,
+                // BigCommerce "Default group for new customers".
+                'customer_group'        => \App\Services\Customers\CustomerGroups::defaultName((int) $legacyStoreId),
             ]);
 
             $user->customer_id = $customer->id;

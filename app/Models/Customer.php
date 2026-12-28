@@ -47,6 +47,18 @@ class Customer extends Model
         'receive_review_emails' => 'boolean',
         'force_password_reset'  => 'boolean',
     ];
+    protected static function booted(): void
+    {
+        // A group name given anywhere (add/edit, import, Add order) is also
+        // a group in Customers > Customer Groups.
+        static::saved(function (Customer $customer) {
+            if (($customer->wasRecentlyCreated || $customer->wasChanged('customer_group'))
+                && trim((string) $customer->customer_group) !== '') {
+                \App\Services\Customers\CustomerGroups::ensure((int) $customer->store_id, $customer->customer_group);
+            }
+        });
+    }
+
     public function store()
     {
         return $this->belongsTo(Store::class);
