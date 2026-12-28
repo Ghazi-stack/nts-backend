@@ -43,17 +43,21 @@ class OrderItemController extends Controller
             return $order;
         }
 
-        $product = Product::findOrFail($request->product_id);
+        $product = Product::where('store_id', current_store_id())->findOrFail($request->product_id);
 
-        $item = OrderItem::create([
-            'store_id'   => current_store_id(),
-            'order_id'   => $order->id,
-            'product_id' => $product->id,
-            'quantity'   => $request->quantity,
-            'price'      => $product->price,
-        ]);
+        $item = $order->getConnection()->transaction(function () use ($request, $order, $product) {
+            $item = OrderItem::create([
+                'store_id'   => current_store_id(),
+                'order_id'   => $order->id,
+                'product_id' => $product->id,
+                'quantity'   => $request->quantity,
+                'price'      => \App\Services\ProductPricing::unitPrice($product, (int) $request->quantity),
+            ]);
+            $this->moveStock($order, $item, 0, (int) $item->quantity);
+            $this->recalculateOrderTotal($order->id);
 
-        $this->recalculateOrderTotal($order->id);
+            return $item;
+        });
 
         return response()->json([
             'status' => true,
@@ -69,9 +73,10 @@ class OrderItemController extends Controller
             'price'    => 'nullable|numeric|min:0'
         ]);
 
-        $item = OrderItem::findOrFail($id);
+        $item = OrderItem::where('store_id', current_store_id())->findOrFail($id);
+        $held = (int) $item->quantity;
 
-        if ($request->has('quantity')) {
+        if ($request->filled('quantity')) {
             $item->quantity = $request->quantity;
         }
 
@@ -79,8 +84,11 @@ class OrderItemController extends Controller
             $item->price = $request->price;
         }
 
-        $item->save();
-        $this->recalculateOrderTotal($item->order_id);
+        $item->getConnection()->transaction(function () use ($item, $held) {
+            $item->save();
+            $this->moveStock(Order::find($item->order_id), $item, $held, (int) $item->quantity);
+            $this->recalculateOrderTotal($item->order_id);
+        });
 
         return response()->json([
             'status' => true,
@@ -91,11 +99,17 @@ class OrderItemController extends Controller
 
     public function destroy($id)
     {
-        $item = OrderItem::findOrFail($id);
+        $item = OrderItem::where('store_id', current_store_id())->findOrFail($id);
         $orderId = $item->order_id;
-        $item->delete();
-
-        $this->recalculateOrderTotal($orderId);
+        $item->getConnection()->transaction(function () use ($item, $orderId) {
+            $order = Order::find($orderId);
+            $this->moveStock($order, $item, (int) $item->quantity, 0);
+            $item->delete();
+            if ($order) {
+                app(\App\Services\InventoryStock::class)->refreshOrder($order);
+            }
+            $this->recalculateOrderTotal($orderId);
+        });
 
         return response()->json([
             'status' => true,
@@ -124,6 +138,30 @@ class OrderItemController extends Controller
         } catch (ModelNotFoundException $e) {
             return response()->json(['status' => false, 'message' => 'Order not found.'], 404);
         }
+    }
+
+    /**
+     * A placed order holds the stock of its lines; a draft or a cancelled
+     * order holds none. Units on backorder are returned first.
+     *
+     * @throws \Illuminate\Validation\ValidationException when there is not enough stock
+     */
+    private function moveStock(?Order $order, OrderItem $item, int $held, int $wanted): void
+    {
+        if (!$order || $order->is_draft || $held === $wanted || strtolower((string) $order->status) === 'cancelled') {
+            return;
+        }
+        $product = Product::where('store_id', $order->store_id)->find($item->product_id);
+        if (!$product) {
+            return;
+        }
+        $stock = app(\App\Services\InventoryStock::class);
+        $backordered = $stock->change($product, $held, (int) $item->quantity_backordered, $wanted);
+        if ($backordered === null) {
+            throw \Illuminate\Validation\ValidationException::withMessages(['quantity' => ["Insufficient stock for {$product->name}."]]);
+        }
+        $stock->recordLines(collect([$item]), $product, $backordered);
+        $stock->refreshOrder($order);
     }
 
     // $orderId: internal orders.id.

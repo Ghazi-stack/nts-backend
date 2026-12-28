@@ -10,6 +10,8 @@ class OrdersExport
 {
     protected int $storeId;
     protected string $channelName;
+    /** Coupon code => name, looked up once per export. */
+    private array $couponNames = [];
     /** Order-currency precision (each order's own currency settings). */
     private ?\App\Services\CurrencyPrecision $precision = null;
 
@@ -137,9 +139,7 @@ class OrdersExport
         $totalQty = (int) ($order->items?->sum('quantity') ?? 0);
         $shipment = $order->shipment;
 
-        $totalShipped = $shipment && $shipment->id
-            ? (int) $shipment->id
-            : 0;
+        $totalShipped = app(\App\Services\OrderFulfillment::class)->progress($order)['totalShipped'];
 
         $dateShipped = ($shipment && $shipment->date_shipped)
             ? $this->formatDate($shipment->date_shipped)
@@ -159,9 +159,12 @@ class OrdersExport
         $shipMethod = $this->attr($billing, 'shipping_method')
             ?: $this->str($order->shipping_method ?? '')
             ?: $this->attr($shipment, 'shipping_method');
-        if ($shipMethod === '') {
-            $shipMethod = 'None';
-        }
+        $shipMethod = \App\Support\ShippingMethodLabel::for($shipMethod, $order) ?? 'None';
+
+        // Shipping charge and handling fee (together: the order's shipping cost).
+        $charges      = \App\Support\OrderShippingCharges::for($order);
+        $handlingCost = $this->num($charges['handlingFee'] ?? 0);
+        $shippingCost = $handlingCost > 0 ? $this->num($charges['shippingCharge']) : $shippingCost;
 
         $paymentMethod = $this->attr($billing, 'payment_method')
             ?: $this->attr($payment, 'payment_method')
@@ -182,8 +185,8 @@ class OrdersExport
             $shippingCost,
             $shippingCost,
             $shipMethod,
-            '0',
-            '0',
+            $handlingCost,
+            $handlingCost,
             '0',
             $couponDetails,
             $orderTotal,
@@ -276,10 +279,23 @@ class OrdersExport
         return (float) ($product->weight ?? 0);
     }
 
+    /** The coupon's name ('' when the code no longer exists). */
+    private function couponName(string $code): string
+    {
+        if ($code === '') {
+            return '';
+        }
+
+        return $this->couponNames[$code] ??= $this->str(\App\Models\CouponCode::query()
+            ->where('store_id', $this->storeId)
+            ->where('couponCode', $code)
+            ->value('couponName'));
+    }
+
     private function couponDetails($order, $discountAmt): string
     {
         $code = $this->str($order->coupon_code ?? '');
-        $name = $this->str($order->coupon_name ?? $code);
+        $name = $this->couponName($code);
 
         if ($code === '' && (float) $discountAmt <= 0) {
             return '';

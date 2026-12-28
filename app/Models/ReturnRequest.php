@@ -19,6 +19,7 @@ class ReturnRequest extends Model
         'comments',
         'status',
         'is_submit',
+        'staff_notes',
     ];
 
     public function order() {
@@ -39,5 +40,17 @@ class ReturnRequest extends Model
     public function product()
     {
         return $this->belongsTo(Product::class);
+    }
+
+    /** Item lines of the return (none for older requests: the whole order). */
+    public function items()
+    {
+        return $this->hasMany(ReturnRequestItem::class);
+    }
+
+    /** Refunds issued against this return. */
+    public function refunds()
+    {
+        return $this->hasMany(OrderRefund::class);
     }
 }

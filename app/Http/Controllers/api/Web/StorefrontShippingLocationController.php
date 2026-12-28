@@ -74,7 +74,10 @@ class StorefrontShippingLocationController extends Controller
             'success' => true,
             'message' => 'States retrieved successfully.',
             'data' => $states,
-        ] + ShippingAddressRules::forCountry($country));
+        ] + ShippingAddressRules::forCountry($country))
+            // Reference data, the same for every store: the browser reuses it
+            // instead of asking again on every checkout render.
+            ->header('Cache-Control', 'private, max-age=3600');
     }
 
     private function invalidCountry(array $errors): JsonResponse

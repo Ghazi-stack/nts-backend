@@ -41,7 +41,7 @@ class ProductListSearchTest extends TestCase
             $t->unsignedBigInteger('store_id');
             $t->unsignedBigInteger('brand_id')->nullable();
             $t->unsignedBigInteger('parent_id')->nullable();
-            foreach (['name', 'slug', 'sku', 'search_keywords', 'purchasability_status'] as $c) {
+            foreach (['name', 'slug', 'sku', 'search_keywords', 'purchasability_status', 'item_type'] as $c) {
                 $t->string($c)->nullable();
             }
             foreach (['price', 'msrp', 'sale_price', 'cost_price', 'fixed_shipping_cost'] as $c) {

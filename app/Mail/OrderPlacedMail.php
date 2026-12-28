@@ -65,9 +65,12 @@ class OrderPlacedMail extends StoreMailable
                     $billing['email'] ?? data_get($this->customer, 'email'),
                     $billing['full_name'] ?? null
                 ),
-                'links'    => ['order_status' => $this->storePath, 'account' => $this->storePath],
+                'links'    => ['order_status' => TransactionalEmailContext::orderUrl($this->storePath, $this->order), 'account' => $this->storePath],
             ];
         })) {
+            // Payment instructions and the shopper's display currency.
+            $this->html(\App\Support\OrderPaymentEmailNotes::addTo((string) $this->html, $this->order));
+
             return $this;
         }
         $orderNumber = is_array($this->order) ? ($this->order['orderNumber'] ?? $this->order['order_number'] ?? '') : ($this->order->order_number ?? '');

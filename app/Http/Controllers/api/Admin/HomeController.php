@@ -40,23 +40,24 @@ class HomeController extends Controller
             $dateStr = $date->toDateString();
             [$dayStart, $dayEnd] = $localization->utcRange($date->copy()->startOfDay(), $date->copy()->endOfDay());
 
+            // That day's visits (the last 24 hours were counted for every day).
             $visits = VisitorSession::where('store_id', $storeId)
-                ->where('created_at', '>=', now()->subHours(24))
+                ->whereBetween('created_at', [$dayStart, $dayEnd])
                 ->count();
 
             $orders = DB::table('orders')
+                ->whereNull('deleted_at') // archived orders are not counted
                 ->where('store_id', $storeId)
                 ->whereBetween('created_at', [$dayStart, $dayEnd])
                 ->count();
 
             $revenue = DB::table('orders')
+                ->whereNull('deleted_at') // archived orders are not counted
                 ->where('store_id', $storeId)
                 ->whereBetween('created_at', [$dayStart, $dayEnd])
                 ->sum('total_amount');
 
-            $conversion = $visits > 0
-                ? round(($orders / $visits) * 100, 2)
-                : 0;
+            $conversion = $this->conversionRate((int) $storeId, $visits, $dayStart, $dayEnd);
 
             $days->push([
                 'label' => $label,
@@ -78,6 +79,26 @@ class HomeController extends Controller
         ]);
     }
 
+    /**
+     * Conversion rate (%) of a period: its storefront orders / its storefront
+     * visits. Orders entered by staff had no visit and are not conversions.
+     */
+    private function conversionRate(int $storeId, int $visits, $from, $to): float
+    {
+        if ($visits <= 0) {
+            return 0.0;
+        }
+        $orders = DB::table('orders')
+            ->where('store_id', $storeId)
+            ->whereNull('deleted_at')
+            ->where('is_draft', 0)
+            ->where(fn ($query) => $query->whereNull('channel')->orWhere('channel', '!=', 'admin-panel'))
+            ->whereBetween('created_at', [$from, $to])
+            ->count();
+
+        return min(100.0, round(($orders / $visits) * 100, 2));
+    }
+
     public function storeCount(Request $request)
     {
         $storeId = current_store_id();
@@ -97,16 +118,17 @@ class HomeController extends Controller
             ->count();
 
         $orders = DB::table('orders')
+            ->whereNull('deleted_at') // archived orders are not counted
             ->where('store_id', $storeId)
             ->count();
 
         $revenue = DB::table('orders')
+            ->whereNull('deleted_at') // archived orders are not counted
             ->where('store_id', $storeId)
             ->sum('total_amount');
 
-        $conversion = $visits > 0
-            ? round(($orders / $visits) * 100, 2)
-            : 0;
+        // Orders of the same 24 hours ("orders" above is all time).
+        $conversion = $this->conversionRate((int) $storeId, $visits, $cutoff, now());
 
         return response()->json([
             'status' => true,
@@ -205,42 +227,34 @@ class HomeController extends Controller
             ->whereBetween('created_at', [$startDate, $endDate])
             ->count();
 
-        $orders = DB::table('orders')
+        $ordersTotals = DB::table('orders')
+            ->whereNull('deleted_at') // archived orders are not counted
             ->where('store_id', $storeId)
             ->where('is_draft', 0)
             ->whereBetween('created_at', [$startDate, $endDate])
-            ->count();
+            ->selectRaw('COUNT(*) AS orders_count, SUM(total_amount) AS revenue')
+            ->first();
+        $orders = (int) $ordersTotals->orders_count;
+        $revenue = $ordersTotals->revenue ?? 0;
 
-        $revenue = DB::table('orders')
-            ->where('store_id', $storeId)
-            ->where('is_draft', 0)
-            ->whereBetween('created_at', [$startDate, $endDate])
-            ->sum('total_amount');
-
-        $conversion = $visits > 0
-            ? round(($orders / $visits) * 100, 2)
-            : 0;
+        $conversion = $this->conversionRate((int) $storeId, $visits, $startDate, $endDate);
 
         // Previous period (comparison)
         $previousVisits = VisitorSession::where('store_id', $storeId)
             ->whereBetween('created_at', [$previousStart, $previousEnd])
             ->count();
 
-        $previousOrders = DB::table('orders')
+        $previousOrdersTotals = DB::table('orders')
+            ->whereNull('deleted_at') // archived orders are not counted
             ->where('store_id', $storeId)
             ->where('is_draft', 0)
             ->whereBetween('created_at', [$previousStart, $previousEnd])
-            ->count();
+            ->selectRaw('COUNT(*) AS orders_count, SUM(total_amount) AS revenue')
+            ->first();
+        $previousOrders = (int) $previousOrdersTotals->orders_count;
+        $previousRevenue = $previousOrdersTotals->revenue ?? 0;
 
-        $previousRevenue = DB::table('orders')
-            ->where('store_id', $storeId)
-            ->where('is_draft', 0)
-            ->whereBetween('created_at', [$previousStart, $previousEnd])
-            ->sum('total_amount');
-
-        $previousConversion = $previousVisits > 0
-            ? round(($previousOrders / $previousVisits) * 100, 2)
-            : 0;
+        $previousConversion = $this->conversionRate((int) $storeId, $previousVisits, $previousStart, $previousEnd);
 
         return response()->json([
             'status' => true,

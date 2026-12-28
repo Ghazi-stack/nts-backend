@@ -38,14 +38,16 @@ class CheckoutPricing
     }
 
     /**
-     * One checkout line: the product's catalog price (base currency), its
-     * converted unit price and the line total in the charge currency.
+     * One checkout line: the product's selling price (base currency: sale
+     * price and bulk pricing included), its converted unit price and the line
+     * total in the charge currency. $pricingQuantity is the product's quantity
+     * over all addresses, which decides the bulk pricing tier.
      *
      * @return array{unitPrice: float, convertedPrice: float, lineTotal: float}
      */
-    public function line(Product $product, int $quantity, Currency $currency): array
+    public function line(Product $product, int $quantity, Currency $currency, ?int $pricingQuantity = null): array
     {
-        $unitPrice = ShippingPackageBuilder::catalogPrice($product);
+        $unitPrice = ShippingPackageBuilder::catalogPrice($product, $pricingQuantity ?? $quantity);
         $converted = $this->converter->fromDefault($unitPrice, $currency);
         $lineTotal = BigDecimal::of($converted)->multipliedBy($quantity)
             ->toScale($this->decimals($currency), RoundingMode::HALF_UP);

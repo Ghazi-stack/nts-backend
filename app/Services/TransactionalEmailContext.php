@@ -178,6 +178,59 @@ class TransactionalEmailContext
     }
 
     /**
+     * Storefront page of an order ("Check order status"): My Account for a
+     * signed-in shopper's order; a guest has no account page, so the store.
+     */
+    public static function orderUrl(?string $storeUrl, $order): string
+    {
+        $url = rtrim((string) $storeUrl, '/');
+        $number = data_get($order, 'order_number') ?? data_get($order, 'orderNumber');
+
+        return $url !== '' && data_get($order, 'user_id') && $number
+            ? $url . '/my-account/orders/' . rawurlencode((string) $number)
+            : $url;
+    }
+
+    /** Storefront Messages page, under the same rule as orderUrl(). */
+    public static function messagesUrl(?string $storeUrl, $order): string
+    {
+        $url = rtrim((string) $storeUrl, '/');
+
+        return $url !== '' && data_get($order, 'user_id') ? $url . '/my-account/messages' : $url;
+    }
+
+    /**
+     * The order's billing address (orders.billing_address), in the shape of
+     * address(); null when the order has none of its own.
+     */
+    public static function billingAddress($order): ?array
+    {
+        $saved = data_get($order, 'billing_address');
+        $saved = is_string($saved) ? json_decode($saved, true) : $saved;
+        if (!is_array($saved) || trim((string) ($saved['addressLine1'] ?? $saved['address_line_1'] ?? '')) === '') {
+            return null;
+        }
+
+        $get = fn (string $camel, string $snake) => $saved[$camel] ?? $saved[$snake] ?? null;
+        $name = trim((string) ($saved['name'] ?? ''));
+        $first = $get('firstName', 'first_name') ?? (explode(' ', $name, 2)[0] ?? '');
+
+        return self::address([
+            'first_name'     => $first,
+            'last_name'      => $get('lastName', 'last_name') ?? (explode(' ', $name, 2)[1] ?? ''),
+            'company_name'   => $get('companyName', 'company_name') ?? ($saved['company'] ?? null),
+            'email'          => $saved['email'] ?? null,
+            'phone'          => $saved['phone'] ?? null,
+            'address_line_1' => $get('addressLine1', 'address_line_1'),
+            'address_line_2' => $get('addressLine2', 'address_line_2'),
+            'city'           => $saved['city'] ?? null,
+            'state'          => $saved['state'] ?? null,
+            'zip'            => $saved['zip'] ?? null,
+            'country'        => $saved['country'] ?? null,
+        ]);
+    }
+
+    /**
      * Shipping method as shown on the storefront, e.g. "FedEx (FedEx Ground®)".
      * Checkout saves that label in billing_information.shipping_data (as a
      * plain string or as {"display_name": ...}); older orders may only have a
@@ -213,7 +266,12 @@ class TransactionalEmailContext
             return 'FedEx (' . $fedex[$code] . ')';
         }
 
-        // e.g. "flat_rate" -> "Flat rate"
+        $named = \App\Support\ShippingMethodLabel::known($code);
+        if ($named !== null) {
+            return $named;
+        }
+
+        // e.g. "some_code" -> "Some code"
         return preg_match('/^[A-Za-z0-9_]+$/', $code)
             ? ucfirst(strtolower(str_replace('_', ' ', $code)))
             : $code;
@@ -271,6 +329,10 @@ class TransactionalEmailContext
                 'brand'      => (string) (data_get($product, 'brand.name') ?? ''),
                 'image_url'  => self::productImage($product),
                 'quantity'   => $qty,
+                // Set for lines with units on backorder.
+                'quantity_backordered' => (int) data_get($item, 'quantity_backordered', 0),
+                'quantity_ready'       => $qty - (int) data_get($item, 'quantity_backordered', 0),
+                'backorder_message'    => (string) (data_get($item, 'backorder_message') ?? ''),
                 'price'      => self::money($price, $fmt),
                 'price_value' => $price,
                 'total'      => self::money($line, $fmt),
@@ -292,6 +354,12 @@ class TransactionalEmailContext
         $showHandlingFee = (bool) ($split['showHandlingFeeSeparately'] ?? false) && $handlingFee > 0;
         $discount = (float) (data_get($order, 'discountAmount') ?? 0);
         $manual = (float) (data_get($order, 'manual_discount') ?? data_get($order, 'manualDiscount') ?? 0);
+        // Automatic promotions are part of the "Discount" line, so every
+        // template (also the ones stores edited) adds up to the total.
+        $promotionDiscount = (float) (data_get($order, 'promotion_discount') ?? 0);
+        $manual += $promotionDiscount;
+        $giftCertificateAmount = (float) (data_get($order, 'gift_certificate_amount') ?? 0);
+        $giftCertificatePurchases = (float) (data_get($order, 'gift_certificate_purchases') ?? 0);
         $total = (float) (data_get($order, 'total_amount') ?? data_get($order, 'totalAmount') ?? 0);
 
 
@@ -302,7 +370,7 @@ class TransactionalEmailContext
         return [
             'id'                => (string) (data_get($order, 'order_number') ?? data_get($order, 'orderNumber') ?? 'N/A'),
             'status'            => $status,
-            'date'              => $createdAt ? (\App\Support\StoreFormat::dateTime($createdAt, data_get($order, 'store_id')) ?? '') : '',
+            'date'              => $createdAt ? (\App\Support\StoreFormat::dateTimeWithZone($createdAt, data_get($order, 'store_id')) ?? '') : '',
             'items'             => $items,
             'item_count'        => count($items),
             'subtotal'          => self::money($subtotal, $fmt),
@@ -323,6 +391,9 @@ class TransactionalEmailContext
             'discount_value'    => $discount,
             'manual_discount'   => $manual > 0 ? self::money($manual, $fmt) : '',
             'manual_discount_value' => $manual,
+            'promotion_discount'         => $promotionDiscount > 0 ? self::money($promotionDiscount, $fmt) : '',
+            'gift_certificate_amount'    => $giftCertificateAmount > 0 ? self::money($giftCertificateAmount, $fmt) : '',
+            'gift_certificate_purchases' => $giftCertificatePurchases > 0 ? self::money($giftCertificatePurchases, $fmt) : '',
             'coupon_code'       => (string) (data_get($order, 'coupon_code') ?? ''),
             'total'             => self::money($total, $fmt),
             'currency'          => ['code' => $fmt['code'], 'symbol' => $fmt['symbol']],
@@ -332,9 +403,10 @@ class TransactionalEmailContext
             'comments'          => (string) (data_get($order, 'comments') ?? ''),
             'tracking_number'   => (string) (data_get($order, 'tracking_number') ?? ''),
             'tracking_carrier'  => (string) (data_get($order, 'tracking_carrier_name') ?? ''),
-            'billing_address'   => $billing ? self::address($billing) : null,
-            // Orders store one address (billing); no separate shipping address yet.
-            'shipping_address'  => null,
+            // orders.billing_address is the billing address;
+            // billing_information holds the shipping one.
+            'billing_address'   => self::billingAddress($order) ?? ($billing ? self::address($billing) : null),
+            'shipping_address'  => $billing ? self::address($billing) : null,
         ];
     }
 
@@ -391,7 +463,10 @@ class TransactionalEmailContext
         }
 
         return [
-            'method'          => (string) (data_get($shipment, 'shipping_method') ?? ''),
+            'method'          => (string) (\App\Support\ShippingMethodLabel::for(
+                data_get($shipment, 'shipping_method'),
+                $shipment instanceof \App\Models\Shipment ? $shipment->order : null
+            ) ?? ''),
             'shipped_by'      => (string) (data_get($shipment, 'shipped_by') ?? ''),
             'tracking_number' => (string) (data_get($shipment, 'tracking_number') ?? ''),
         ];
@@ -606,7 +681,7 @@ class TransactionalEmailContext
             'order.id'              => 'Order number',
             'order.status'          => 'Order status',
             'order.date'            => 'Order date',
-            '#each order.items'     => 'Loop over items: name, sku, brand, image_url, quantity, price, total',
+            '#each order.items'     => 'Loop over items: name, sku, brand, image_url, quantity, quantity_ready, quantity_backordered, backorder_message, price, total',
             'order.item_count'      => 'Number of line items',
             'order.subtotal'        => 'Items subtotal',
             'order.shipping'        => 'Shipping cost',
@@ -615,7 +690,10 @@ class TransactionalEmailContext
             'order.handling_fee'    => 'Handling fee (empty if none); included in order.shipping and order.total',
             'order.show_handling_fee_separately' => 'True when the shipping zone shows the handling fee as its own line',
             'order.discount'        => 'Coupon/automatic discount (empty if none)',
-            'order.manual_discount' => 'Manual discount (empty if none)',
+            'order.manual_discount' => 'Manual discount and automatic promotions (empty if none)',
+            'order.promotion_discount' => 'Automatic promotions only; already part of order.manual_discount (empty if none)',
+            'order.gift_certificate_amount' => 'Paid with gift certificates (empty if none)',
+            'order.gift_certificate_purchases' => 'Gift certificates bought with the order (empty if none)',
             'order.coupon_code'     => 'Coupon code',
             'order.total'           => 'Order total',
             'order.payment_method'  => 'Payment method',
@@ -669,6 +747,8 @@ class TransactionalEmailContext
                 'gift.from_name'   => 'Sender name',
                 'gift.from_email'  => 'Sender email',
                 'gift.amount'      => 'Gift certificate amount',
+                'gift.code'        => 'Gift certificate code',
+                'gift.message'     => 'Message from the sender',
                 'gift.expiry_date' => 'Expiry date',
                 'links.redeem'     => 'How to redeem link',
             ],

@@ -421,8 +421,8 @@ class ShippingCountryListTest extends TestCase
             foreach (['GET', 'POST'] as $method) {
                 $call($method, null)->assertUnauthorized()->assertExactJson(['message' => 'Unauthenticated.']);
                 $call($method, 'not-a-token')->assertUnauthorized();
-                $call($method, 'owner', null)->assertStatus(400)->assertJsonPath('message', 'The store-hash header is required.');
-                $call($method, 'owner', 'abc')->assertStatus(400)->assertJsonPath('message', 'The store-hash format is invalid.');
+                $call($method, 'owner', null)->assertStatus(400)->assertJsonPath('message', 'The store could not be identified.');
+                $call($method, 'owner', 'abc')->assertStatus(400)->assertJsonPath('message', 'The store could not be identified.');
                 $call($method, 'owner', 'store-cccccccccccc')->assertNotFound()->assertJsonPath('message', 'Store not found.');
                 $call($method, 'noPermission')->assertForbidden()->assertJsonPath('message', 'You do not have permission to access this resource.');
                 // "settings" alone, or manage_shipping of another store, is not enough.

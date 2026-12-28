@@ -30,7 +30,9 @@ return [
 
     'exposed_headers' => [],
 
-    'max_age' => 0,
+    // Seconds a browser may reuse a preflight answer. Every API call sends
+    // X-Store-Hash, so with 0 each call cost an extra OPTIONS round trip.
+    'max_age' => (int) env('CORS_MAX_AGE', 7200),
 
     // Auth uses Bearer tokens, not cookies; set CORS_SUPPORTS_CREDENTIALS=false
     // once no frontend sends credentialed (cookie) requests.

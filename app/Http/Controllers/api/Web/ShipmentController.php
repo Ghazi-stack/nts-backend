@@ -17,6 +17,8 @@ use Illuminate\Support\Facades\Mail;
 use App\Mail\ShipmentTrackingMail;
 use App\Models\OrderTimeline;
 use App\Models\Store;
+use App\Services\OrderFulfillment;
+use App\Support\ShippingMethodLabel;
 use Illuminate\Support\Facades\DB;
 
 class ShipmentController extends Controller
@@ -32,10 +34,11 @@ class ShipmentController extends Controller
         $keyword = is_string($keyword) ? trim($keyword) : $keyword;
 
         $query = Shipment::with([
+            ...$this->shipmentItemsRelation(),
             'order' => function ($q) {
                 $q->with([
                     'items' => function ($item) {
-                        $item->select('id', 'order_id', 'product_id', 'quantity', 'price')
+                        $item->select('id', 'order_id', 'product_id', 'quantity', 'price', ...\App\Services\StockPolicy::orderItemColumns(), ...\App\Support\OrderItemChoices::columns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([
@@ -276,12 +279,29 @@ class ShipmentController extends Controller
         return response()->json([
             'status' => true,
             'message' => 'Shipment details fetched.',
-            'data' => new ShipmentResource($shipment)
+            'data' => new ShipmentResource($shipment),
+            // New: every shipment of the order (an order can ship in parts);
+            // "data" stays the first one.
+            'shipments' => ShipmentResource::collection(
+                Shipment::with(['order.items.product.seo', ...$this->shipmentItemsRelation()])
+                    ->where('store_id', $storeId)
+                    ->where('order_id', $order->id)
+                    ->orderBy('id')
+                    ->get()
+            ),
         ]);
     }
 
+    /** Eager load of shipment_items where this tenant has the table. */
+    private function shipmentItemsRelation(): array
+    {
+        return OrderFulfillment::itemsReady() ? ['items'] : [];
+    }
+
     /**
-     * Create a new shipment for an order (if not already shipped).
+     * Create a shipment for an order: the sent product quantities, or all
+     * that is left when none are sent. An order can have several shipments
+     * until every unit is shipped (then 409, as before).
      */
     public function store(Request $request)
     {
@@ -295,52 +315,101 @@ class ShipmentController extends Controller
             'packingSlipNotes' => 'nullable|string|max:255',
             'dateShipped' => 'nullable|date',
             'trackingId' => 'nullable|string|max:255',
+            // Quantities in this shipment (quantity 0: not in it).
+            'products' => 'nullable|array',
+            'products.*.productId' => 'required|integer',
+            'products.*.quantity' => 'required|integer|min:0',
+            // "Update status and notify customer": true sets Partially
+            // Shipped / Shipped, false also skips the shipment email.
+            'updateStatusAndNotify' => 'nullable|boolean',
         ]);
 
         $storeId = current_store_id();
-        $order = Order::with('customer') // ⬅️ make sure customer is eager-loaded
-            ->where('store_id', $storeId)
+        $fulfillment = app(OrderFulfillment::class);
+        $localization = app(\App\Services\StoreLocalization::class);
+
+        // Unknown order: 404 before anything is locked.
+        $orderId = Order::where('store_id', $storeId)
             ->whereOrderNumber($validated['orderId'])
-            ->firstOrFail();
+            ->firstOrFail()->id;
 
-        $existing = Shipment::where('store_id', $storeId)
-            ->where('order_id', $order->id)
-            ->first();
+        [$order, $shipment, $quantities, $previousStatus] = DB::connection('tenant')->transaction(function () use ($validated, $storeId, $orderId, $fulfillment, $localization) {
+            // Locked, so two requests cannot ship the same units.
+            $order = Order::with('customer')->whereKey($orderId)->lockForUpdate()->firstOrFail();
+            $progress = $fulfillment->progress($order);
+            if ($progress['hasShipment'] && $progress['totalRemaining'] === 0) {
+                return [$order, null, [], null];
+            }
 
-        if ($existing) {
+            $quantities = $fulfillment->quantitiesToShip($order, $validated['products'] ?? null);
+            if (!OrderFulfillment::itemsReady() && array_sum($quantities) < $progress['totalOrdered']) {
+                abort(503, 'Partial shipments need the shipment_items tenant migration.');
+            }
+            $dateShipped = $validated['dateShipped'] ?? $localization->today($storeId);
+
+            $shipment = Shipment::create([
+                'order_id'          => $order->id,
+                'store_id'          => $storeId,
+                'shipped_to'        => ($validated['shippedTo'] ?? null)
+                    ?: trim(optional($order->customer)->first_name . ' ' . optional($order->customer)->last_name)
+                    ?: trim(optional($order->billingInformation)->first_name . ' ' . optional($order->billingInformation)->last_name)
+                    ?: 'Unknown',
+                'date_shipped'      => $dateShipped,
+                'shipping_method'   => $validated['shippingMethod'] ?? null,
+                'tracking_carrie'   => $validated['trackingCarrier'] ?? null,
+                'shipped_by'        => $validated['shippedBy'] ?? null,
+                'packing_slip_note' => $validated['packingSlipNotes'] ?? null,
+                'tracking_number'   => $validated['trackingId'] ?? null,
+            ]);
+            $fulfillment->saveItems($shipment, $quantities);
+
+            $previousStatus = $order->status;
+            $order->tracking_number = ($validated['trackingId'] ?? null) ?: $order->tracking_number;
+            // Start of the ship date in the store's timezone (the order list's shipped-date filter).
+            $order->shipped_at = $localization->dayRangeUtc($dateShipped, $storeId)[0] ?? now();
+            if (!empty($validated['updateStatusAndNotify'])) {
+                $order->status = array_sum($quantities) < $progress['totalRemaining']
+                    ? OrderFulfillment::STATUS_PARTIALLY_SHIPPED
+                    : OrderFulfillment::STATUS_SHIPPED;
+            }
+            $order->save(); // a changed status emails the customer (OrderStatusNotificationObserver)
+            $order->unsetRelation('shipments');
+
+            return [$order, $shipment, $quantities, $previousStatus];
+        });
+
+        if (!$shipment) {
             return response()->json([
                 'status' => false,
                 'message' => 'Shipment already exists for this order.',
-                'data' => new ShipmentResource($existing)
+                'data' => new ShipmentResource($order->shipments()->orderBy('id')->first())
             ], 409); // Conflict
         }
 
-        $shipment = Shipment::create([
-            'order_id'        => $order->id,
-            'store_id'        => $storeId,
-            'shipped_to'      => $validated['shippedTo']
-                ?? trim(optional($order->customer)->first_name . ' ' . optional($order->customer)->last_name)
-                ?? 'Unknown',
-            'date_shipped'    => $validated['dateShipped'],
-            'shipping_method'      => $validated['shippingMethod'] ?? null,
-            'tracking_carrie'      => $validated['trackingCarrier'] ?? null,
-            'shipped_by'      => $validated['shippedBy'] ?? null,
-            'packing_slip_note'      => $validated['packingSlipNotes'] ?? null,
-            'tracking_number'      => $validated['trackingId'] ?? null,
-        ]);
-
-        $order->tracking_number = $validated['trackingId'] ?? null;
-        $order->save();
+        $shipment->setRelation('order', $order);
+        $items = $order->items()->with('product:id,name')->get()->unique('product_id')
+            ->filter(fn ($item) => isset($quantities[$item->product_id]))
+            ->map(fn ($item) => $quantities[$item->product_id] . ' x ' . ($item->product->name ?? 'Product #' . $item->product_id))
+            ->implode(', ');
 
         // ===================== TIMELINE: SHIPMENT CREATED =====================
-        OrderTimeline::addEvent($order->id, $storeId, 'shipment_created', 'Shipment created', [
-            'tracking_number' => $shipment->tracking_number,
-            'shipping_method' => $shipment->shipping_method,
-            'shipped_by' => $shipment->shipped_by,
+        OrderTimeline::addEvent($order->id, $storeId, 'shipment_created', 'Shipment created', array_filter([
+            'items'             => $items,
+            'tracking_number'   => $shipment->tracking_number,
+            'shipping_method'   => ShippingMethodLabel::for($shipment->shipping_method, $order),
+            'shipped_by'        => $shipment->shipped_by,
             'packing_slip_note' => $shipment->packing_slip_note,
-            'shipped_to'      => $shipment->shipped_to,
-            'date_shipped'    => $shipment->date_shipped,
-        ], 'shipping');
+            'shipped_to'        => $shipment->shipped_to,
+            'date_shipped'      => $shipment->date_shipped,
+        ], fn ($value) => $value !== null && $value !== ''), 'shipping');
+
+        if ($order->status !== $previousStatus) {
+            OrderTimeline::addEvent($order->id, $storeId, 'status_changed', 'Order status changed', [
+                'previous_status' => $previousStatus,
+                'new_status'      => $order->status,
+            ], 'dot');
+            app(\App\Services\OrderStatusNotificationService::class)->sendLegacyStatusEmail($order, $previousStatus);
+        }
 
         // ===================== STAFF LOG: SHIPMENT CREATED =====================
         \App\Services\StoreLogService::staffOrderAction(
@@ -359,15 +428,18 @@ class ShipmentController extends Controller
             ]
         );
 
-        event(new ShipmentCreated($shipment));
-        sleep(1);
+        if ($validated['updateStatusAndNotify'] ?? true) {
+            event(new ShipmentCreated($shipment));
+        }
 
         $emailStatus = Cache::pull('shipment_email_status_' . $shipment->store_id . '_' . $shipment->id);
 
         return response()->json([
             'status' => true,
             'message' => 'Shipment created successfully.',
-            'data' => new ShipmentResource($shipment)
+            'data' => new ShipmentResource($shipment),
+            'orderStatus' => $order->status,
+            'isFullyShipped' => $fulfillment->progress($order)['totalRemaining'] === 0,
         ], 201);
     }
 
@@ -390,7 +462,10 @@ class ShipmentController extends Controller
             'shippedBy'         => 'nullable|string|max:255',
             'packingSlipNotes'  => 'nullable|string|max:1000',
             'trackingId'        => 'required|string|max:255',
+            // false: save the new tracking number without emailing the customer.
+            'notifyCustomer'    => 'sometimes|boolean',
         ]);
+        $notifyCustomer = (bool) ($validated['notifyCustomer'] ?? true);
 
         $shipment->update([
             'shipped_to'           => $validated['shippedTo'] ?? $shipment->shipped_to,
@@ -400,19 +475,28 @@ class ShipmentController extends Controller
             // former 'tracking_carrier' key was dropped by $fillable.
             'tracking_carrie'      => $validated['trackingCarrier'] ?? $shipment->tracking_carrie,
             'shipped_by'           => $validated['shippedBy'] ?? $shipment->shipped_by,
-            'packing_slip_notes'   => $validated['packingSlipNotes'] ?? $shipment->packing_slip_notes, // consistent name
+            'packing_slip_note'    => $validated['packingSlipNotes'] ?? $shipment->packing_slip_note,
             'tracking_number'      => $validated['trackingId'],
         ]);
+        // Only a new tracking number or carrier is news to the customer.
+        $trackingChanged = $shipment->wasChanged(['tracking_number', 'tracking_carrie']);
 
         // ===================== TIMELINE =====================
-        OrderTimeline::addEvent($shipment->order_id, $storeId, 'tracking_updated', 'Tracking information updated', [
-            'tracking_number'    => $shipment->tracking_number,
-            'tracking_carrier'   => $shipment->tracking_carrie,
-            'shipped_by'         => $shipment->shipped_by,
-            'packing_slip_notes' => $shipment->packing_slip_notes,
-            'shipping_method'    => $shipment->shipping_method,
-            'shipped_to'         => $shipment->shipped_to,
-        ], 'shipping');
+        OrderTimeline::addEvent(
+            $shipment->order_id,
+            $storeId,
+            $trackingChanged ? 'tracking_updated' : 'shipment_updated',
+            $trackingChanged ? 'Tracking information updated' : 'Shipment updated',
+            array_filter([
+                'tracking_number'    => $shipment->tracking_number,
+                'tracking_carrier'   => $shipment->tracking_carrie,
+                'shipped_by'         => $shipment->shipped_by,
+                'packing_slip_notes' => $shipment->packing_slip_note,
+                'shipping_method'    => ShippingMethodLabel::for($shipment->shipping_method, $shipment->order),
+                'shipped_to'         => $shipment->shipped_to,
+            ], fn ($value) => $value !== null && $value !== ''),
+            'shipping'
+        );
 
         // ===================== EMAIL =====================
         try {
@@ -434,7 +518,7 @@ class ShipmentController extends Controller
                 );
             }
 
-            if ($order && $order->customer && !empty($order->customer->email)) {
+            if ($notifyCustomer && $trackingChanged && $order && $order->customer && !empty($order->customer->email)) {
                 Mail::to($order->customer->email)
                     ->send(new ShipmentTrackingMail($order, $shipment));
                 \App\Services\StoreLogService::orderEmail($order, 'Shipment tracking email', $order->customer->email, null, ['user_id' => auth('sanctum')->id()]);
@@ -478,6 +562,19 @@ class ShipmentController extends Controller
         $deleted = Shipment::where('store_id', $storeId)
             ->whereIn('id', $validated['ids'])
             ->delete();
+
+        // Their units can be shipped again.
+        if (OrderFulfillment::itemsReady()) {
+            \App\Models\ShipmentItem::where('store_id', $storeId)
+                ->whereIn('shipment_id', $logShipments->pluck('id'))
+                ->delete();
+        }
+
+        // An order left without shipments has no ship date.
+        \App\Models\Order::where('store_id', $storeId)
+            ->whereIn('id', $logShipments->pluck('order_id')->unique())
+            ->whereNotIn('id', Shipment::where('store_id', $storeId)->select('order_id'))
+            ->update(['shipped_at' => null]);
 
         // ===================== STAFF LOG: SHIPMENT DELETED =====================
         foreach ($logShipments as $logShipment) {
@@ -528,6 +625,8 @@ class ShipmentController extends Controller
             ->latest()
             ->get()
             ->unique('id')
+            // Pages in the order requested (the dashboard list's order).
+            ->sortBy(fn ($order) => array_search((string) $order->order_number, array_map('strval', $idList), true))
             ->values();
 
         if ($orders->isEmpty()) {
@@ -535,6 +634,16 @@ class ShipmentController extends Controller
                 'status'  => false,
                 'message' => 'No order found.',
             ], 404);
+        }
+
+        // ?shipmentId=: the slip of one shipment, with only its items.
+        $shipmentId = (int) request()->query('shipmentId');
+        if ($shipmentId > 0) {
+            $orders = $orders->filter(fn ($order) => $order->shipments->contains('id', $shipmentId))->values();
+            if ($orders->isEmpty()) {
+                return response()->json(['status' => false, 'message' => 'Shipment not found.'], 404);
+            }
+            $orders->each(fn ($order) => $order->setRelation('shipments', $order->shipments->where('id', $shipmentId)));
         }
 
         // Shipment ho to latest use karo, na ho to order se temporary shipment object
@@ -593,6 +702,7 @@ class ShipmentController extends Controller
             'order'      => $shipments->first()->order,
             'logoBase64' => $logoBase64,
             'store'      => $store,
+            'onlyShipment' => $shipmentId > 0,
         ]);
 
         if ($shipments->count() === 1) {
@@ -639,6 +749,7 @@ class ShipmentController extends Controller
                     ->with([
                         'order.billingInformation',
                         'order.items.product:id,name,sku',
+                        ...$this->shipmentItemsRelation(),
                     ])
                     ->where('store_id', $storeId)
                     ->orderBy('id')
@@ -692,7 +803,7 @@ class ShipmentController extends Controller
             $keyword = null;
         }
 
-        $query = Shipment::with(['order.items.product'])
+        $query = Shipment::with(['order.items.product', ...$this->shipmentItemsRelation()])
             ->where('store_id', $storeId)
             ->where(function ($mainQuery) use ($request, $keyword) {
                 $filtersApplied = false;

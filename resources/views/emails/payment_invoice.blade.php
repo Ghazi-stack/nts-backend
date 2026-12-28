@@ -506,10 +506,8 @@
                                                                         </th>
                                                                         <th>
                                                                             <p><strong>
-                                                                                {{ $order->billingInformation->address_line_1 }},
-                                                                                {{ $order->billingInformation->city }},
-                                                                                {{ $order->billingInformation->state }},
-                                                                                {{ $order->billingInformation->country }}
+                                                                                @php $billTo = \App\Services\TransactionalEmailContext::billingAddress($order) ?? \App\Services\TransactionalEmailContext::address($order->billingInformation); @endphp
+                                                                                {{ implode(', ', array_filter([$billTo['address_line_1'], $billTo['address_line_2'], $billTo['city'], trim($billTo['state'] . ' ' . $billTo['zip']), $billTo['country']])) }}
                                                                             </strong></p>
                                                                         </th>
                                                                     </tr>
@@ -580,7 +578,11 @@
                                             <tr>
                                                 <th>
                                                     <p style="text-align: right; font-size: 18px;">
-                                                        <strong>Total Paid: {{ \App\Services\TransactionalEmailContext::money($order->total_amount ?? 0, $moneyFmt) }}</strong>
+                                                        @php
+                                                        // "Paid" only once the money is taken (card captured, or a payment recorded by staff).
+                                                        $isPaid = in_array($order->payment?->payment_status, ['completed', 'partially_refunded', 'refunded'], true);
+                                                        @endphp
+                                                        <strong>{{ $isPaid ? 'Total Paid' : 'Order Total' }}: {{ \App\Services\TransactionalEmailContext::money($order->total_amount ?? 0, $moneyFmt) }}</strong>
                                                     </p>
                                                 </th>
                                                 <th class="expander"></th>

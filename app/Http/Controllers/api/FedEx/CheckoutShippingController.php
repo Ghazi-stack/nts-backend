@@ -865,6 +865,11 @@ class CheckoutShippingController extends Controller
             // currency with the store's saved rate. This keeps the checkout
             // shipping equal to what order-calculate charges.
             [$rateCurrency, $displayCurrency, $chargeCurrency] = $this->resolveShippingCurrencies($storeId, $currency);
+            // Order-total conditions use the prices order placement uses.
+            \App\Services\Catalog\PriceContext::useCurrency(is_string($rateCurrency) ? $rateCurrency : $rateCurrency?->code);
+            if ($request->is('api/dashboard/*') && $request->filled('customerId')) {
+                \App\Services\Catalog\PriceContext::forCustomer(\App\Models\Customer::where('store_id', $storeId)->find((int) $request->input('customerId')));
+            }
 
             /*
             |--------------------------------------------------------------------------
@@ -1264,7 +1269,7 @@ class CheckoutShippingController extends Controller
 
                     // Same catalog price rule as order placement (a 0 sale
                     // price means no sale price).
-                    $unitPrice = ShippingPackageBuilder::catalogPrice($product);
+                    $unitPrice = ShippingPackageBuilder::catalogPrice($product, $quantity);
 
                     $orderTotal += $unitPrice * $quantity;
                 }

@@ -218,6 +218,22 @@
         {{-- Billing & Shipping Side by Side --}}
         @php
         $billing = $order->billing_address ?? [];
+        // Saved without a street (billing same as shipping): the shipping address.
+        if (trim((string) ($billing['addressLine1'] ?? '')) === '' && $order->billingInformation) {
+            $info = $order->billingInformation;
+            $billing = [
+                'name'         => ($billing['name'] ?? null) ?: trim($info->first_name . ' ' . $info->last_name),
+                'companyName'  => $billing['companyName'] ?? $billing['company'] ?? $info->company_name,
+                'addressLine1' => $info->address_line_1,
+                'addressLine2' => $info->address_line_2,
+                'city'         => $info->city,
+                'state'        => $info->state,
+                'zip'          => $info->zip,
+                'country'      => $info->country,
+                'phone'        => ($billing['phone'] ?? null) ?: $info->phone,
+                'email'        => ($billing['email'] ?? null) ?: $info->email,
+            ];
+        }
         $shipping = $order->billingInformation;
 
         $rawPayment = $shipping->payment_method ?? 'N/A';
@@ -245,7 +261,7 @@
                     <div class="address-block">
                         @if(!empty($billing))
                         <strong>{{ $billing['name'] ?? '' }}</strong><br>
-                        @if(!empty($billing['company'])){{ $billing['company'] }}<br>@endif
+                        @if(!empty($billing['companyName'] ?? $billing['company'] ?? null)){{ $billing['companyName'] ?? $billing['company'] }}<br>@endif
                         {{ $billing['addressLine1'] ?? '' }}<br>
                         @if(!empty($billing['addressLine2'])){{ $billing['addressLine2'] }}<br>@endif
                         {{ $billing['city'] ?? '' }}{{ !empty($billing['state']) ? ', ' . $billing['state'] : '' }} {{ $billing['zip'] ?? '' }}<br>
@@ -300,7 +316,7 @@
                 }
 
                 $shippingMethodDisplay = $shippingData['display_name']
-                ?? $shipping->shipping_method
+                ?? \App\Support\ShippingMethodLabel::for($shipping->shipping_method ?? null, $order)
                 ?? 'N/A';
                 @endphp
 
@@ -371,7 +387,7 @@
             @endif
             @if((float) ($order->discountAmount ?? 0) > 0)
             <tr>
-                <td class="label">Coupon Discount:</td>
+                <td class="label">Coupon{{ $order->coupon_code ? ' (' . $order->coupon_code . ')' : '' }}:</td>
                 <td class="value">-{{ $order->currency_symbol ?? '$' }}{{ number_format((float) $order->discountAmount, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
             </tr>
             @endif
@@ -380,6 +396,24 @@
             <tr>
                 <td class="label">Manual Discount:</td>
                 <td class="value">-{{ $order->currency_symbol ?? '$' }}{{ number_format((float) $order->manual_discount, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
+            </tr>
+            @endif
+            @if((float) ($order->promotion_discount ?? 0) > 0)
+            <tr>
+                <td class="label">Promotions:</td>
+                <td class="value">-{{ $order->currency_symbol ?? '$' }}{{ number_format((float) $order->promotion_discount, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
+            </tr>
+            @endif
+            @if((float) ($order->gift_certificate_purchases ?? 0) > 0)
+            <tr>
+                <td class="label">Gift Certificates Bought:</td>
+                <td class="value">{{ $order->currency_symbol ?? '$' }}{{ number_format((float) $order->gift_certificate_purchases, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
+            </tr>
+            @endif
+            @if((float) ($order->gift_certificate_amount ?? 0) > 0)
+            <tr>
+                <td class="label">Paid With Gift Certificate:</td>
+                <td class="value">-{{ $order->currency_symbol ?? '$' }}{{ number_format((float) $order->gift_certificate_amount, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
             </tr>
             @endif
             <tr>
@@ -391,6 +425,11 @@
                 <td class="value">{{ $order->currency_symbol ?? '$' }}{{ number_format($order->total_amount ?? 0, $decimalPlaces) }} {{ $order->currency_code ?? 'USD' }}</td>
             </tr>
         </table>
+
+        @if(trim((string) $order->comments) !== '')
+        <div class="items-title">Order Comments</div>
+        <div style="white-space: pre-line;">{{ $order->comments }}</div>
+        @endif
 
     </div>
 

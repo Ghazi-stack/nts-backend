@@ -108,7 +108,9 @@ class ReviewController extends Controller
 
         $storeId = current_store_id();
 
-        $orderIds = OrderItem::where('product_id', $request->productId)
+        // A variant's order line lets its buyer review the product.
+        $catalogId = \App\Services\Catalog\SellableItems::roots([(int) $request->productId])[(int) $request->productId] ?? (int) $request->productId;
+        $orderIds = OrderItem::whereIn('product_id', \App\Services\Catalog\SellableItems::family($catalogId))
             ->where('store_id', $storeId)
             ->pluck('order_id');
 
@@ -156,7 +158,7 @@ class ReviewController extends Controller
 
         $review = Review::create([
             'user_id'    => $user->id,
-            'product_id' => $request->productId,
+            'product_id' => $catalogId,
             'rating'     => $request->rating,
             'name'       => $request->name ?? $user->name,
             'email'      => $request->email,
@@ -240,7 +242,7 @@ class ReviewController extends Controller
         ]);
 
         $reviews = Review::where('store_id', $storeId)
-            ->where('product_id', $request->productId)
+            ->where('product_id', \App\Services\Catalog\SellableItems::roots([(int) $request->productId])[(int) $request->productId] ?? $request->productId)
             ->where('approved', 1)
             ->latest()
             ->get();

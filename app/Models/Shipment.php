@@ -32,6 +32,12 @@ class Shipment extends Model
         return $this->belongsTo(Order::class);
     }
 
+    /** Products and quantities of this shipment; none: the whole order. */
+    public function items()
+    {
+        return $this->hasMany(ShipmentItem::class);
+    }
+
     public function store()
     {
         return $this->belongsTo(Store::class);

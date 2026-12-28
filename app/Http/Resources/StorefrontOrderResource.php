@@ -19,10 +19,10 @@ use Illuminate\Http\Request;
 class StorefrontOrderResource extends OrderResource
 {
     /** Order keys the storefront never receives. */
-    private const HIDDEN_ORDER_KEYS = ['ipAddress'];
+    private const HIDDEN_ORDER_KEYS = ['ipAddress', 'availableActions', 'isArchived', 'fraudStatus', 'fraudStatusLabel', 'isHighRisk'];
 
     /** Payment keys the storefront never receives. */
-    private const HIDDEN_PAYMENT_KEYS = ['id', 'payment_intent_id', 'risk_score', 'risk_level', 'paymentMethod', 'description'];
+    private const HIDDEN_PAYMENT_KEYS = ['id', 'payment_intent_id', 'risk_score', 'risk_level', 'paymentMethod', 'description', 'fraudStatus', 'fraudStatusLabel', 'isHighRisk'];
 
     /** Billing-information keys the storefront never receives (internal ids). */
     private const HIDDEN_BILLING_KEYS = ['id', 'storeId', 'customerId', 'userId'];

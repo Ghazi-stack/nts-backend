@@ -49,7 +49,10 @@ class PromotionResource extends JsonResource
             'perCustomerLimit' => $p->per_customer_limit,
             'redemptions'      => $p->redemptions,
             'canCombine'       => (bool) $p->can_combine,
+            'stopProcessing'   => (bool) $p->stop_processing,
             'rules'            => $p->conditions,
+            // New: why the rules cannot apply at checkout; empty when they can.
+            'ruleProblems'     => \App\Services\Promotions\PromotionRules::problems((array) $p->conditions),
             'startDate'         => optional($p->starts_at)->toDateTimeString(),
             'endDate'           => optional($p->ends_at)->toDateTimeString(),
             'schedule'         => $p->schedule,

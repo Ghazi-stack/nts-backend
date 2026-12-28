@@ -76,6 +76,7 @@ class Promotion extends Model
         'per_customer_limit',
         'redemptions',
         'can_combine',
+        'stop_processing',
         'conditions',
         'actions',
         'starts_at',
@@ -88,6 +89,7 @@ class Promotion extends Model
     protected $casts = [
         'is_featured'        => 'boolean',
         'can_combine'        => 'boolean',
+        'stop_processing'    => 'boolean',
         'coupon'             => 'array',
         'conditions'         => 'array',
         'actions'            => 'array',

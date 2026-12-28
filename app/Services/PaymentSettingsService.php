@@ -267,16 +267,18 @@ class PaymentSettingsService
     public function getStorefrontMethods(
         int $storeId,
         ?string $currency = null,
-        ?string $country = null
+        ?string $country = null,
+        // The store's methods when the caller asks for several currencies.
+        ?\Illuminate\Support\Collection $storeMethods = null
     ) {
         $currency = $currency !== null ? strtoupper(trim($currency)) : null;
         $country = $country !== null ? strtoupper(trim($country)) : null;
 
         // Keep this query portable across supported tenant database drivers;
         // the dashboard's getActiveMethods currently orders with MySQL FIELD().
-        return StorePaymentMethod::forStore($storeId)
+        return ($storeMethods ?? StorePaymentMethod::forStore($storeId)
             ->orderBy('id')
-            ->get()
+            ->get())
             ->filter(function (StorePaymentMethod $method) use ($currency, $country) {
                 $effective = $this->getEffectiveSettings($method, $currency);
 

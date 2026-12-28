@@ -690,6 +690,10 @@ class CurrencyModuleTest extends TestCase
                 $table->timestamps();
             });
         }
+        Schema::connection('tenant')->create('shipments', function ($table) {
+            $table->id();
+            $table->unsignedBigInteger('order_id');
+        });
         Schema::connection('tenant')->create('order_calculations', function (Blueprint $table) {
             $table->id();
             $table->string('order_id');

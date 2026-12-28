@@ -86,6 +86,20 @@ class OrderPaymentMethodDetailsTest extends TestCase
         $this->assertSame('Available worldwide', $worldwide['deliveryInformation']);
     }
 
+    public function test_a_placed_order_keeps_its_instructions_in_every_country(): void
+    {
+        $this->method([
+            'EUR' => $this->entry('Pay here', ['countries' => ['AF'], 'all_countries' => false]),
+            'USD' => $this->entry('Disabled', [], false),
+        ]);
+        $details = app(OrderPaymentMethodDetails::class);
+
+        $placed = $details->forOrder(17, 'Cash on delivery', 'EUR', 'US', orderPlaced: true);
+        $this->assertSame('Pay here', $placed['deliveryInformation']);
+        $this->assertFalse($placed['isAvailable']);
+        $this->assertNull($details->forOrder(17, 'Cash on delivery', 'USD', 'US', orderPlaced: true)['deliveryInformation']);
+    }
+
     public function test_disabled_unconfigured_and_missing_currency_entries_never_return_instructions(): void
     {
         $this->method([

@@ -359,7 +359,9 @@ class TransactionalEmailLiveTemplates
             . '{{else}}' . self::totalRow("{{lang 'shipping_label'}}", '{{order.shipping}}') . '{{/if}}'
             . '{{/if}}'
             . '{{#if order.discount}}' . self::totalRow("{{lang 'discount_label'}}", '-{{order.discount}}') . '{{/if}}'
+            . '{{#if order.gift_certificate_purchases}}' . self::totalRow('Gift certificates bought:', '{{order.gift_certificate_purchases}}') . '{{/if}}'
             . '{{#if order.manual_discount}}' . self::totalRow("{{lang 'discount_label'}}", '-{{order.manual_discount}}') . '{{/if}}'
+            . '{{#if order.gift_certificate_amount}}' . self::totalRow('Paid with gift certificate:', '-{{order.gift_certificate_amount}}') . '{{/if}}'
             . self::totalRow("{{lang 'total_label'}}", '{{order.total}}', true)
             . '{{#if order.payment_method}}' . self::totalRow('{{payment_method}}', '{{order.payment_method}}') . '{{/if}}'
             . '{{#if order.shipping_method}}' . self::totalRow('{{shipping_method}}', '{{order.shipping_method}}') . '{{/if}}'

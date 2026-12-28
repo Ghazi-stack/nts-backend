@@ -44,6 +44,7 @@ class ProductExport
             'Redirect Old URL?',
             'Product Tax Code',
             'Product Custom Fields',
+            'Backorder Message ID',
         ];
     }
 
@@ -96,6 +97,7 @@ class ProductExport
             $this->yn(optional($product->seo)->redirect_old_url),
             $product->tax_provider_code ?? $product->tax_class ?? '',
             $this->formatCustomFields($customFields),
+            $product->backorder_message_id ?? '',
         ];
     }
 

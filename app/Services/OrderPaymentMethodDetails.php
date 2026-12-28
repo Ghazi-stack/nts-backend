@@ -10,13 +10,18 @@ class OrderPaymentMethodDetails
     public function __construct(private PaymentSettingsService $settings) {}
 
     /**
+     * $orderPlaced: the shopper already chose the method, so its instructions
+     * (bank account, delivery or payment text) are returned for every country;
+     * isAvailable still tells whether a new order could use it.
+     *
      * @return array<string, mixed>|null
      */
     public function forOrder(
         int $storeId,
         ?string $selectedMethod,
         ?string $currencyCode,
-        ?string $destinationCountry
+        ?string $destinationCountry,
+        bool $orderPlaced = false
     ): ?array {
         $method = $this->findMethod($storeId, $selectedMethod);
         if (!$method) {
@@ -50,7 +55,7 @@ class OrderPaymentMethodDetails
             ? $effective['configuration']
             : [];
         $customerConfiguration = $this->customerConfiguration($method->method_code, $configuration);
-        if (!$isAvailable) {
+        if (!$isAvailable && !($orderPlaced && $isEnabled && $isConfigured)) {
             $customerConfiguration = array_fill_keys(array_keys($customerConfiguration), null);
         }
 

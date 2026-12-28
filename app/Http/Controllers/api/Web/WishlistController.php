@@ -41,7 +41,7 @@ class WishlistController extends Controller
 
         $wishlistItem = Wishlist::firstOrCreate([
             'user_id'    => $request->user()->id,
-            'product_id' => $request->productId,
+            'product_id' => \App\Services\Catalog\SellableItems::roots([(int) $request->productId])[(int) $request->productId] ?? $request->productId,
             'store_id'   => current_store_id(), // ✅ tag store
         ]);
 

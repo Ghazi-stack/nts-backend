@@ -39,7 +39,8 @@ use App\Http\Controllers\api\Admin\{
     OrderStatusController,
     LocalizationController,
     PromotionSettingController,
-    PaymentSettingsController
+    PaymentSettingsController,
+    GeneralController
 };
 use App\Http\Controllers\api\Web\{
     CartController,
@@ -316,6 +317,16 @@ Route::prefix('dashboard')->middleware([
         ->middleware(['store.hash', 'tenant.dashboard', 'staff.settings.log:Store profile']);
 
 
+    // Settings > Checkout
+    Route::prefix('settings/checkout')->middleware(['store.hash', 'tenant.dashboard', 'permission:settings', 'staff.settings.log:Checkout'])->controller(\App\Http\Controllers\api\Admin\CheckoutSettingController::class)->group(function () {
+        Route::get('/', 'show');
+        Route::put('/', 'update');
+    });
+
+    // Settings > Domain: read-only status (DNS and SSL are managed at the provider).
+    Route::get('/settings/domain', [\App\Http\Controllers\api\Admin\DomainStatusController::class, 'show'])
+        ->middleware(['store.hash', 'tenant.dashboard', 'permission:settings', 'throttle:30,1']);
+
     // Route::get('/staff-logs', [StaffLogController::class, 'index']);
 
     Route::get('/staff-logs', [StaffLogController::class, 'index'])
@@ -424,6 +435,60 @@ Route::prefix('dashboard')->middleware([
 
     //     ->middleware('auth:sanctum');
 
+    // Orders — Void transaction, Archive / Unarchive (BigCommerce order actions).
+    // See docs/order-actions-frontend-integration.md.
+    Route::prefix('orders')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_orders'])->controller(\App\Http\Controllers\api\Admin\OrderActionController::class)->group(function () {
+        Route::post('/archive', 'archive')->middleware('permission:delete_orders_restorable');
+        Route::post('/unarchive', 'unarchive')->middleware('permission:delete_orders_restorable');
+        Route::post('/{orderNumber}/void', 'void')->middleware('permission:refund_orders');
+    });
+
+    // Orders — clone, custom products, search options, tracking numbers,
+    // payment options, saved views, exports (docs/order-tools-frontend-integration.md).
+    Route::prefix('orders')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_orders'])->controller(\App\Http\Controllers\api\Admin\OrderToolController::class)->group(function () {
+        Route::get('/search-options', 'searchOptions');
+        Route::get('/tracking-numbers', 'trackingNumbers');
+        Route::get('/customer-groups', 'customerGroups');
+        Route::get('/payment-options', 'paymentOptions')->middleware('permission:add_order');
+        Route::post('/custom-products', 'storeCustomProduct')->middleware('permission:add_order');
+        Route::get('/{orderNumber}/clone', 'cloneData')->middleware('permission:add_order');
+    });
+    Route::prefix('order-views')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_orders'])->controller(\App\Http\Controllers\api\Admin\OrderViewController::class)->group(function () {
+        Route::get('/', 'index');
+        Route::post('/', 'store');
+        Route::put('/{id}', 'update')->whereNumber('id');
+        Route::delete('/{id}', 'destroy')->whereNumber('id');
+    });
+    Route::prefix('order-exports')->middleware(['store.hash', 'tenant.dashboard', 'permission:export_orders'])->controller(\App\Http\Controllers\api\Admin\OrderExportController::class)->group(function () {
+        Route::get('/', 'index');
+        Route::post('/', 'export');
+        Route::get('/options', 'options');
+        Route::post('/templates', 'saveTemplate');
+        Route::put('/templates/{id}', 'saveTemplate')->whereNumber('id');
+        Route::delete('/templates/{id}', 'deleteTemplate')->whereNumber('id');
+        Route::get('/{id}/download', 'download')->whereNumber('id');
+        Route::delete('/{id}', 'destroy')->whereNumber('id');
+    });
+    // Marketing > Gift certificates (settings) and their designs.
+    Route::prefix('gift-certificates')->middleware(['store.hash', 'tenant.dashboard', 'permission:manage_promotions'])->controller(\App\Http\Controllers\api\Admin\GiftCertificateSettingController::class)->group(function () {
+        Route::get('/settings', 'show');
+        Route::put('/settings', 'update')->middleware('permission:edit_promotions');
+        Route::get('/templates', 'templates');
+        Route::get('/templates/{template}', 'template');
+        Route::put('/templates/{template}', 'updateTemplate')->middleware('permission:edit_promotions');
+        Route::post('/templates/{template}/restore', 'restoreTemplate')->middleware('permission:edit_promotions');
+        Route::post('/templates/{template}/preview', 'previewTemplate');
+    });
+    Route::prefix('gift-certificates')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_orders'])->controller(\App\Http\Controllers\api\Admin\GiftCertificateController::class)->group(function () {
+        Route::delete('/bulk', 'bulkDestroy')->middleware('permission:edit_orders');
+        Route::post('/{id}/resend', 'resend')->whereNumber('id')->middleware(['permission:edit_orders', 'throttle:20,1']);
+        Route::get('/', 'index');
+        Route::get('/{id}', 'show')->whereNumber('id');
+        Route::post('/', 'store')->middleware('permission:edit_orders');
+        Route::patch('/{id}', 'update')->whereNumber('id')->middleware('permission:edit_orders');
+        Route::delete('/{id}', 'destroy')->whereNumber('id')->middleware('permission:edit_orders');
+    });
+
     // Orders — Add
     Route::prefix('orders')->middleware(['store.hash', 'tenant.dashboard', 'permission:add_order'])->controller(OrderController::class)->group(function () {
 
@@ -477,12 +542,49 @@ Route::prefix('dashboard')->middleware([
         Route::get('admin-return-requests', [OrderController::class, 'listReturnRequestsForAdmin'])->middleware('permission:return_request');
     });
 
+    // Orders — Refunds (BigCommerce-style: partial / remaining / order level,
+    // quote, multiple methods, history). See docs/refunds-returns-frontend-integration.md.
+    Route::prefix('order-refunds')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_orders'])->controller(\App\Http\Controllers\api\Admin\OrderRefundController::class)->group(function () {
+        Route::get('/{orderNumber}', 'index');
+        Route::get('/{orderNumber}/refundable', 'refundable')->middleware('permission:refund_orders');
+        Route::post('/{orderNumber}/quote', 'quote')->middleware('permission:refund_orders');
+        Route::post('/{orderNumber}', 'store')->middleware('permission:refund_orders');
+    });
+
+    // Orders — Return requests management (list, detail, status, staff note, delete).
+    Route::prefix('return-requests')->middleware(['store.hash', 'tenant.dashboard', 'permission:return_request'])->controller(\App\Http\Controllers\api\Admin\OrderReturnController::class)->group(function () {
+        Route::get('/', 'index');
+        Route::get('/statuses', 'statuses');
+        Route::get('/{id}', 'show')->whereNumber('id');
+        Route::patch('/{id}', 'update')->whereNumber('id');
+        Route::delete('/', 'destroy');
+    });
+
     // Orders — Tracking
     Route::prefix('orders-tracking')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_orders'])->controller(OrderTrackingImportController::class)->group(function () {
         Route::post('/tracking/import', 'import')->middleware('permission:import_tracking_numbers');
         Route::get('/tracking/template', 'template');
-        Route::get('/tracking/export', 'export');
+        Route::get('/tracking/export', [\App\Http\Controllers\api\Admin\OrderToolController::class, 'exportTracking']);
         Route::post('/{order}/tracking', 'setSingle')->middleware('permission:edit_orders');
+        // Route::post('/cancel-import', 'cancelImport');
+
+    });
+
+    Route::prefix('general')->middleware(['store.hash', 'tenant.dashboard'])->controller(GeneralController::class)->group(function () {
+        Route::get('/defaults', 'getDefault');
+        // Route::get('/tracking/template', 'template');
+    });
+    // Import wizard (BigCommerce-style): upload + import details, link fields + start, results, report.
+    // "Import Tracking Numbers" or "Edit Orders" (import_tracking_numbers is hidden from the permission list).
+    Route::prefix('orders-tracking/tracking/import')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_orders', 'permission:import_tracking_numbers,edit_orders'])->controller(\App\Http\Controllers\api\Admin\OrderTrackingImportWizardController::class)->group(function () {
+        Route::get('/fields', 'fields');
+        Route::get('/template', 'template');
+        Route::post('/upload', 'upload');
+        Route::post('/start', 'start');
+        Route::get('/progress/{progressKey}', 'progress');
+        Route::get('/report/{progressKey}', 'report');
+        Route::post('/cancel', 'cancelImport');
+
     });
 
     // Order Items
@@ -541,6 +643,48 @@ Route::prefix('dashboard')->middleware([
     // Products — Export
     Route::prefix('products')->middleware(['store.hash', 'tenant.dashboard', 'permission:export_products'])->controller(ProductController::class)->group(function () {
         Route::get('/export-csv', 'exportCSV');
+    });
+
+    // Products — Options and variants, SKU import/export, price lists, filtering
+    Route::middleware(['store.hash', 'tenant.dashboard', 'permission:all_products'])->group(function () {
+        Route::prefix('products')->controller(\App\Http\Controllers\api\Admin\ProductOptionController::class)->group(function () {
+            Route::get('/{productId}/options', 'show')->whereNumber('productId');
+            Route::put('/{productId}/options', 'update')->whereNumber('productId')->middleware('permission:edit_products');
+            Route::put('/{productId}/variants', 'updateVariants')->whereNumber('productId')->middleware('permission:edit_products');
+        });
+        Route::prefix('shared-options')->controller(\App\Http\Controllers\api\Admin\SharedOptionController::class)->group(function () {
+            Route::get('/', 'index');
+            Route::get('/{id}', 'show')->whereNumber('id');
+            Route::middleware('permission:edit_products')->group(function () {
+                Route::post('/', 'store');
+                Route::put('/{id}', 'update')->whereNumber('id');
+                Route::post('/{id}/copy', 'copy')->whereNumber('id');
+                Route::delete('/', 'destroy');
+            });
+        });
+        Route::prefix('price-lists')->controller(\App\Http\Controllers\api\Admin\PriceListController::class)->group(function () {
+            Route::get('/', 'index');
+            Route::get('/{id}', 'show')->whereNumber('id');
+            Route::get('/{id}/records', 'records')->whereNumber('id');
+            Route::middleware('permission:edit_products')->group(function () {
+                Route::post('/', 'save');
+                Route::put('/{id}', 'save')->whereNumber('id');
+                Route::put('/{id}/records', 'saveRecords')->whereNumber('id');
+                Route::delete('/{id}', 'destroy')->whereNumber('id');
+            });
+        });
+        Route::prefix('product-filters')->controller(\App\Http\Controllers\api\Admin\StorefrontFilterController::class)->group(function () {
+            Route::get('/', 'show');
+            Route::put('/', 'update')->middleware('permission:edit_products');
+            Route::delete('/categories/{categoryId}', 'reset')->whereNumber('categoryId')->middleware('permission:edit_products');
+        });
+    });
+    // Orders are made by staff who may not see Products.
+    Route::post('products/{productId}/selection', [\App\Http\Controllers\api\Admin\ProductOptionController::class, 'select'])
+        ->whereNumber('productId')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_products,all_orders']);
+    Route::prefix('products/skus')->middleware(['store.hash', 'tenant.dashboard'])->controller(\App\Http\Controllers\api\Admin\SkuTransferController::class)->group(function () {
+        Route::get('/export', 'export')->middleware('permission:export_products');
+        Route::post('/import', 'import')->middleware('permission:import_products');
     });
 
     // Products — Categories
@@ -727,6 +871,7 @@ Route::prefix('dashboard')->middleware([
     Route::prefix('webpages')->middleware(['store.hash', 'tenant.dashboard', 'permission:web_pages'])->controller(WebPageController::class)->group(function () {
         Route::get('/dashboard-web-pages', 'dashboardIndex');
         Route::get('/single-page/{id}', 'show');
+        Route::get('/generate-url', 'generateUrl');
         Route::post('/create-page', 'store')->middleware('permission:create_pages');
         Route::put('update/{id}', 'update')->middleware('permission:edit_pages');
         Route::put('update-navigation/{id}', 'updateNavigation')->middleware('permission:edit_pages');
@@ -894,6 +1039,14 @@ Route::prefix('dashboard')->middleware([
     Route::prefix('inventory')->middleware(['store.hash', 'tenant.dashboard', 'permission:settings', 'staff.settings.log:Inventory'])->controller(InventorySettingController::class)->group(function () {
         Route::get('/settings', 'getSettings');
         Route::post('/settings', 'saveSettings');
+    });
+
+    // Products > Edit inventory (stock and backorder fields)
+    Route::prefix('inventory')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_products'])->group(function () {
+        Route::get('/items', [\App\Http\Controllers\api\Admin\InventoryItemController::class, 'index']);
+        Route::put('/items', [\App\Http\Controllers\api\Admin\InventoryItemController::class, 'update'])->middleware('permission:edit_products');
+        Route::get('/backorder-messages', [InventorySettingController::class, 'listBackorderMessages']);
+        Route::post('/backorder-messages', [InventorySettingController::class, 'storeBackorderMessage'])->middleware('permission:edit_products');
     });
 
     // comments Settings Routes (naya)
@@ -1072,6 +1225,8 @@ Route::prefix('dashboard')->middleware([
         Route::prefix('promotions')->controller(PromotionController::class)->group(function () {
             Route::get('/list-promotion', 'index');
             Route::get('/get-promotion/{id}', 'show');
+            Route::get('/priorities', 'priorities');
+            Route::put('/priorities', 'updatePriorities')->middleware('permission:edit_promotions');
             Route::post('/add-promotion', 'store')->middleware('permission:add_promotions');
             Route::post('/update-promotion/{id}', 'update')->middleware('permission:edit_promotions');
             Route::delete('/delete-promotion', 'destroy')->middleware('permission:delete_promotions');
@@ -1176,6 +1331,9 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         'index',
     ]);
 
+    // How stock and backorders are shown
+    Route::get('/inventory/settings', [\App\Http\Controllers\api\Web\StorefrontInventorySettingController::class, 'show']);
+
     // Country and state/province dropdowns of the shipping address
     Route::prefix('shipping')->controller(\App\Http\Controllers\api\Web\StorefrontShippingLocationController::class)->group(function () {
         Route::get('/countries', 'countries');
@@ -1212,10 +1370,12 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     Route::prefix('webpages')->controller(WebPageController::class)->group(function () {
         Route::get('/web-pages', 'index');
         Route::get('/single-page/{id}', 'show');
+        Route::get('/page-by-url', 'showByUrl');
     });
 
     Route::prefix('products')->controller(ProductController::class)->group(function () {
         Route::get('/products', 'index');
+        Route::get('/compare', [\App\Http\Controllers\api\Web\ProductCompareController::class, 'index']);
         Route::get('/get-product/{slug}', 'showProduct');
         Route::get('/get-product-by-url/{slug}', 'showProductByUrl')->where('slug', '.*');
         Route::get('/search-product', 'searchProduct');
@@ -1227,6 +1387,10 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         Route::get('/last-week-product', 'lastWeekProducts');
         Route::get('/product-byIds/{id?}', 'showProductsByIds')
             ->where('id', '[0-9]+');
+    });
+    Route::prefix('products')->controller(\App\Http\Controllers\api\Web\StorefrontProductOptionController::class)->group(function () {
+        Route::post('/{productId}/selection', 'select')->whereNumber('productId')->middleware('throttle:120,1');
+        Route::post('/{productId}/option-files', 'upload')->whereNumber('productId')->middleware('throttle:20,1');
     });
     // ðŸ›’ Cart (Guest + Auth dono)
     Route::prefix('cart')->controller(CartController::class)->group(function () {
@@ -1260,6 +1424,22 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         Route::delete('/remove/{id}', 'destroy');
     });
 
+    // Named wish lists (BigCommerce): private, or shared by link.
+    Route::prefix('wishlists')->controller(\App\Http\Controllers\api\Web\CustomerWishlistController::class)->group(function () {
+        Route::get('/shared/{token}', 'shared')->whereUuid('token');
+
+        Route::middleware('auth:sanctum')->group(function () {
+            Route::get('/', 'index');
+            Route::post('/', 'store');
+            Route::delete('/', 'destroyAll');
+            Route::post('/items', 'addItem');
+            Route::get('/{id}', 'show')->whereNumber('id');
+            Route::put('/{id}', 'update')->whereNumber('id');
+            Route::delete('/{id}', 'destroy')->whereNumber('id');
+            Route::delete('/{id}/items/{itemId}', 'removeItem')->whereNumber('id')->whereNumber('itemId');
+        });
+    });
+
 
 
     Route::prefix('orders')->controller(OrderController::class)->group(function () {
@@ -1281,6 +1461,15 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         Route::get('/customer/invoices/{ids}', 'downloadCustomerInvoice');
         Route::get('/customer-return-requests', 'listReturnRequestsForCustomer');
     });
+
+    // Item-level returns and refunds of the shopper's own orders.
+    Route::prefix('returns')->middleware('auth:sanctum')->controller(\App\Http\Controllers\api\Web\StorefrontReturnController::class)->group(function () {
+        Route::get('/', 'index');
+        Route::get('/order/{orderNumber}', 'returnable');
+        Route::post('/order/{orderNumber}', 'store');
+        Route::get('/{id}', 'show')->whereNumber('id');
+    });
+    Route::get('/refunds/order/{orderNumber}', [\App\Http\Controllers\api\Web\StorefrontReturnController::class, 'refunds'])->middleware('auth:sanctum');
 
 
     Route::prefix('customer-messages')->middleware('auth:sanctum')->controller(CustomerMessageController::class)->group(function () {
@@ -1334,6 +1523,17 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         });
 
     // "Complete Your Order" link of abandoned cart saver emails.
+    // Promotions of the shopper's cart and gift certificates.
+    Route::get('/promotions', [\App\Http\Controllers\api\Web\PromotionController::class, 'index']);
+    Route::prefix('gift-certificates')->controller(\App\Http\Controllers\api\Web\GiftCertificateController::class)->group(function () {
+        Route::get('/settings', 'settings');
+        Route::get('/cart', 'cart');
+        Route::post('/cart', 'add')->middleware('throttle:30,1');
+        Route::put('/cart/{id}', 'update')->whereNumber('id');
+        Route::delete('/cart/{id}', 'remove')->whereNumber('id');
+        Route::post('/preview', 'preview')->middleware('throttle:30,1');
+        Route::post('/check-balance', 'checkBalance')->middleware('throttle:10,1');
+    });
     Route::get('/abandoned-cart/recover', [\App\Http\Controllers\api\Web\AbandonedCartRecoveryController::class, 'recover'])
         ->middleware('throttle:30,1');
     // Checkout email step (as in BigCommerce): a guest's email is kept for
@@ -1421,6 +1621,11 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
         [StripePaymentController::class, 'updateExpressCheckoutIntent']
     )->middleware('store.purchasing');
 
+    // Settings > Checkout for the storefront checkout.
+    Route::get('/checkout/settings', [\App\Http\Controllers\api\Web\StorefrontCheckoutSettingController::class, 'show']);
+    Route::post('/checkout/customer-check', [\App\Http\Controllers\api\Web\StorefrontCheckoutSettingController::class, 'customerCheck'])
+        ->middleware('throttle:20,1');
+
     // Stripe Checkout Session for the re-priced checkout (the order is
     // created by place-order with checkoutSessionId, or by the webhook).
     Route::post('/checkout/stripe-session', [OrderController::class, 'createStripeCheckoutSession'])
@@ -1489,6 +1694,11 @@ Route::prefix('web')
             return response()->json(['redirect' => null]);
         });
     });
+
+// Redirect export files: a signed link that expires, made by the export
+// endpoints (the dashboard opens it in a new tab, without a token).
+Route::get('/redirect-exports/download', [UrlSettingController::class, 'downloadRedirectExport'])
+    ->middleware('signed')->name('redirect-exports.download');
 
 // WebPage current Url (legacy path). The store comes from X-Store-Hash and
 // its own tenant connection; it no longer takes a raw store_id or rewrites

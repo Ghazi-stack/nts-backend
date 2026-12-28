@@ -360,12 +360,31 @@
                     <table>
                       <tr>
                         <th>
-                          <h1>Your Order is Ready to Ship</h1>
+                          @php
+                          // What this shipment holds, and what is still to come.
+                          $shipmentItems = ($order->items ?? collect())->unique('product_id')->map(function ($item) use ($order, $shipment) {
+                              $ordered = (int) $order->items->where('product_id', $item->product_id)->sum('quantity');
+                              return [
+                                  'name' => $item->product->name ?? 'Product',
+                                  'sku' => $item->product->sku ?? null,
+                                  'ordered' => $ordered,
+                                  'quantity' => \App\Services\OrderFulfillment::shippedQuantity($shipment, (int) $item->product_id, $ordered),
+                              ];
+                          });
+                          $shippedItems = $shipmentItems->where('quantity', '>', 0);
+                          $unitsLeft = app(\App\Services\OrderFulfillment::class)->progress($order)['totalRemaining'];
+                          @endphp
+                          <h1>{{ $unitsLeft > 0 ? 'Part of Your Order Has Shipped' : 'Your Order Has Shipped' }}</h1>
 
                           <p>
                             Hello {{ $order->billingInformation->first_name ?? $order->name ?? 'Customer' }},
                             <br /><br />
+                            @if($unitsLeft > 0)
+                            Great news! Part of your order <strong>#{{ $order->order_number }}</strong> has been shipped and is on its way to you.
+                            The remaining {{ $unitsLeft }} {{ $unitsLeft === 1 ? 'item' : 'items' }} will follow in another shipment.
+                            @else
                             Great news! Your order <strong>#{{ $order->order_number }}</strong> has been shipped and is on its way to you.
+                            @endif
                           </p>
                         </th>
                         <th class="expander"></th>
@@ -455,12 +474,28 @@
                                 <table class="details__content">
                                   <tr>
                                     <th style="width: 140px; padding-right: 30px;">
+                                      <p>Shipped Items:</p>
+                                    </th>
+                                    <th>
+                                      @foreach($shippedItems as $shippedItem)
+                                      <p><strong>{{ $shippedItem['quantity'] }} x {{ $shippedItem['name'] }}</strong>{{ $shippedItem['sku'] ? ' (' . $shippedItem['sku'] . ')' : '' }}</p>
+                                      @endforeach
+                                    </th>
+                                  </tr>
+
+                                  @if($shipment->tracking_number)
+                                  <tr>
+                                    <th style="width: 140px; padding-right: 30px;">
                                       <p>Tracking Number:</p>
                                     </th>
                                     <th>
                                       <p><strong>{{ $shipment->tracking_number }}</strong></p>
+                                      @if($trackingUrl = \App\Support\CarrierTracking::url($shipment->tracking_carrie, $shipment->shipping_method, $shipment->tracking_number))
+                                      <p><a href="{{ $trackingUrl }}" target="_blank">Track your package</a></p>
+                                      @endif
                                     </th>
                                   </tr>
+                                  @endif
 
                                   <tr>
                                     <th style="width: 140px; padding-right: 30px;">
@@ -504,7 +539,7 @@
                       <tr>
                         <th>
                           <p>
-                            You will receive another update once your order is out for delivery.<br>
+                            <a href="{{ \App\Services\TransactionalEmailContext::orderUrl($storePath, $order) }}" target="_blank">View your order</a><br>
                             Thank you for shopping with <strong>{{ $store?->name ?: platform_name() }}</strong>!
                           </p>
                         </th>

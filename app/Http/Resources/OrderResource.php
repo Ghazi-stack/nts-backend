@@ -18,12 +18,24 @@ class OrderResource extends JsonResource
         // keep their type: decimal strings stay strings, numbers numbers).
         $decimals = \App\Support\OrderMoney::decimalsFor($this->resource);
 
+        // Shipped / remaining quantities, where the endpoint loaded the
+        // order's shipments and items (order list and detail).
+        $fulfillment = !$this->is_draft && $this->resource->relationLoaded('shipments') && $this->resource->relationLoaded('items')
+            ? app(\App\Services\OrderFulfillment::class)->progress($this->resource)
+            : null;
+        $refundedUnits = $this->resource->relationLoaded('items')
+            ? \App\Support\OrderBackorder::refundedUnits($this->resource)
+            : [];
+
         return [
             // Public order identifier: the order number for placed orders,
             // the internal id for drafts (they have no number yet).
             'id'             => $this->public_id,
             'orderNumber'    => $this->order_number,
             'status'         => $this->status,
+            // New: archived orders are only listed with status=Archived.
+            'isArchived'     => !$this->is_draft && $this->deleted_at !== null,
+            ...($fulfillment === null ? [] : $this->fulfillmentFields($fulfillment)),
             'shippingCost'       => \App\Support\OrderMoney::like($this->shipping_cost, $decimals),
             // New: shippingCost split into the shipping charge and the
             // handling fee saved with the order's shipping rate
@@ -35,6 +47,10 @@ class OrderResource extends JsonResource
             'shippingCostAfterDiscount' => \App\Support\OrderMoney::like(\App\Support\OrderCouponShipping::afterDiscountFor($this->resource), $decimals),
             // New: the applied coupon's discount type (e.g. shipping_discount), null without a coupon.
             'couponType'         => \App\Support\OrderCouponShipping::couponTypeFor($this->resource),
+            // New: zone of the saved shipping rate, null when unknown.
+            'shippingZoneName'   => \App\Support\OrderShippingZone::nameFor($this->resource),
+            // New: message shown when the order has units on backorder, else null.
+            'backorderShippingExpectationMessage' => $this->backorder_shipping_expectation_message,
             'comments'           => $this->comments,
             'staffNotes'         => $this->staff_notes,
             'isDraft'            => (bool) $this->is_draft,
@@ -56,6 +72,8 @@ class OrderResource extends JsonResource
             'manualDiscount' => $this->manual_discount !== null
                 ? round((float) $this->manual_discount, $decimals)
                 : 0,
+            // New: automatic promotions, and gift certificates used / bought.
+            ...\App\Support\OrderAdjustments::for($this->resource, $decimals),
             'newsletter'         => $this->newsletter,
             'ipAddress'          => $this->ip_address,
             'orderPlaceCountry'  => $this->order_place_country,
@@ -73,15 +91,28 @@ class OrderResource extends JsonResource
                     ?? $this->shipment->date_shipped)
                 : $this->shipped_at?->toDateTimeString(),
 
+            // New: refundedAmount, availableFunds and refunds (as GET
+            // order-refunds/{orderNumber}), where the endpoint loaded them.
+            ...(!$this->is_draft && $this->resource->relationLoaded('refunds')
+                ? app(\App\Services\Refunds\OrderRefundService::class)->summaryFromLoaded($this->resource, $decimals)
+                : []),
+
+            // New: fraud check of the order's payment ("not_checked" without one).
+            ...($this->resource->relationLoaded('payment') ? \App\Support\FraudStatus::for($this->payment) : []),
+
             'payment' => $this->whenLoaded('payment', function () {
                 return [
                     'id'                 => $this->payment->id,
                     'payment_intent_id'  => $this->payment->stripe_session_id,
                     'payment_status'     => $this->payment->payment_status,
+                    // New: the status as shown to people (Authorized, Captured, Void, ...).
+                    'paymentStatusLabel' => \App\Support\OrderPaymentState::label($this->payment->payment_status),
                     'amount'             => $this->payment->amount,
                     'discountAmount'     => $this->payment->discountAmount,
                     'risk_score'         => $this->payment->risk_score,
                     'risk_level'         => $this->payment->risk_level,
+                    // New: fraudStatus, fraudStatusLabel, isHighRisk.
+                    ...\App\Support\FraudStatus::for($this->payment),
                     // New: method code of a non-gateway payment
                     // (manual_payment) and its staff description; null for
                     // Stripe payments.
@@ -102,10 +133,10 @@ class OrderResource extends JsonResource
             }),
 
             // ====================== OPTIMIZED PRODUCTS (NO ProductResource) ======================
-            'products' => $this->whenLoaded('items', function () use ($request) {
+            'products' => $this->whenLoaded('items', function () use ($request, $fulfillment, $refundedUnits) {
                 return $this->items
                     ->filter(fn($item) => $item->product)
-                    ->map(function ($item) use ($request) {
+                    ->map(function ($item) use ($request, $fulfillment, $refundedUnits) {
                         $product = $item->product;
 
                         $price = $product->price ?? 0;
@@ -126,7 +157,7 @@ class OrderResource extends JsonResource
                         return [
                             'id' => $product->id,
                             'name' => $product->name,
-                            'slug' => $product->slug,
+                            'slug' => $product->page_slug,
                             'sku' => $product->sku,
                             'price' => $price,
                             'retailPrice' => $retailPrice,
@@ -160,6 +191,15 @@ class OrderResource extends JsonResource
                             // ],
 
                             'quantity' => $item->quantity,          // order item quantity
+                            // New: units of this product shipped and left to ship.
+                            ...($fulfillment === null ? [] : [
+                                'quantityShipped'   => $fulfillment['shipped'][(int) $item->product_id] ?? 0,
+                                'quantityRemaining' => $fulfillment['remaining'][(int) $item->product_id] ?? 0,
+                            ]),
+                            // New: as when the order was placed or last edited.
+                            ...\App\Support\OrderBackorder::line($item, $refundedUnits),
+                            // New: chosen options and pre-order details, as ordered.
+                            ...\App\Support\OrderItemChoices::line($item),
                             'price' => $item->price,                // order item price (override)
 
                             'trackInventory' => $product->track_inventory,
@@ -247,6 +287,46 @@ class OrderResource extends JsonResource
         ];
     }
 
+    /** The order's shipments with their tracking, oldest first. */
+    public static function shipmentRows($order): array
+    {
+        return $order->shipments->sortBy('id')->map(fn ($shipment) => [
+            'id'                   => $shipment->id,
+            'dateShipped'          => $shipment->date_shipped,
+            'dateShippedFormatted' => \App\Support\StoreFormat::calendarDate($shipment->date_shipped, $shipment->store_id),
+            'trackingNumber'       => $shipment->tracking_number,
+            'trackingCarrier'      => $shipment->tracking_carrie,
+            'trackingUrl'          => \App\Support\CarrierTracking::url($shipment->tracking_carrie, $shipment->shipping_method, $shipment->tracking_number),
+            'shippingMethodName'   => \App\Support\ShippingMethodLabel::for($shipment->shipping_method, $order),
+        ])->values()->all();
+    }
+
+    /**
+     * Shipments of the order and the actions it allows now (BigCommerce order
+     * "Actions" menu). Permissions are still checked by each endpoint.
+     */
+    private function fulfillmentFields(array $progress): array
+    {
+        $openAuthorization = \App\Support\OrderPaymentState::isOpenAuthorization($this->resource);
+        $archived = $this->deleted_at !== null;
+
+        return [
+            'totalQuantity'     => $progress['totalOrdered'],
+            'quantityShipped'   => $progress['totalShipped'],
+            'quantityRemaining' => $progress['totalRemaining'],
+            'isFullyShipped'    => $progress['totalOrdered'] > 0 && $progress['totalRemaining'] === 0,
+            'shipments'         => self::shipmentRows($this->resource),
+            'availableActions'  => [
+                'shipItems'       => app(\App\Services\OrderFulfillment::class)->canShip($this->resource, $progress),
+                'viewShipments'   => $progress['hasShipment'],
+                'captureFunds'    => $openAuthorization && !$archived,
+                'voidTransaction' => $openAuthorization && !$archived,
+                'archive'         => !$archived,
+                'unarchive'       => $archived,
+            ],
+        ];
+    }
+
     /**
      * The store default currency's decimals, looked up once per request and
      * store (an order list renders many products of the same store).
@@ -275,20 +355,29 @@ class OrderResource extends JsonResource
         return is_numeric($storeId) && (int) $storeId > 0 ? (int) $storeId : null;
     }
 
+    /** The order's billing address (what "billingAddress" returns). */
+    public static function billingAddressOf(\App\Models\Order $order): ?array
+    {
+        return (new self($order))->resolveBillingAddress();
+    }
+
     protected function resolveBillingAddress(): ?array
     {
         $saved = $this->billing_address;
         if (is_string($saved)) {
             $saved = json_decode($saved, true);
         }
-        if (is_array($saved) && collect($saved)->filter(fn($v) => $v !== null && $v !== '')->isNotEmpty()) {
-            return $this->mapBillingAddress($saved);
+        $saved = collect(is_array($saved) ? $saved : [])->filter(fn($v) => $v !== null && $v !== '');
+        // Saved without a street (billing same as shipping): the rest comes
+        // from the order's address below.
+        if ($saved->isNotEmpty() && ($saved->has('addressLine1') || $saved->has('address_line_1') || !$this->billingInformation)) {
+            return $this->mapBillingAddress($saved->all());
         }
         $info = $this->billingInformation;
         if (!$info) {
             return null;
         }
-        return $this->mapBillingAddress([
+        return $this->mapBillingAddress($saved->all() + [
             'firstName'    => $info->first_name,
             'lastName'     => $info->last_name,
             'companyName'  => $info->company_name,

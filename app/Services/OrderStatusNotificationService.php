@@ -81,6 +81,17 @@ class OrderStatusNotificationService
     }
 
     /**
+     * A store that never saved Settings > Order notifications gets no email
+     * from the observer: sent here after a status change made by the server.
+     */
+    public function sendLegacyStatusEmail(Order $order, ?string $previousStatus): void
+    {
+        if ((string) $order->status !== (string) $previousStatus && !$this->hasSettings($order->store_id)) {
+            $this->sendCustomerStatusEmail($order, $previousStatus, (string) $order->status, true);
+        }
+    }
+
+    /**
      * Emails the customer that their order's status changed.
      *
      * - A store that saved its settings: sent when the status changed to a

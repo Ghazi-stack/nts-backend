@@ -8,6 +8,16 @@ use Illuminate\Http\Resources\Json\JsonResource;
 
 class ProductResource extends JsonResource
 {
+    private bool $withOptions = false;
+
+    /** Product page and product editor: what can be chosen. */
+    public function withOptions(): static
+    {
+        $this->withOptions = true;
+
+        return $this;
+    }
+
     public function toArray(Request $request): array
     {
         $price = $this->price ?? 0;
@@ -34,7 +44,7 @@ class ProductResource extends JsonResource
         return [
             'id' => $this->id,
             'name' => $this->name,
-            'slug' => $this->slug,
+            'slug' => $this->page_slug,
             'sku' => $this->sku,
             'price' => $price,
             'retailPrice' => $retailPrice,
@@ -42,8 +52,11 @@ class ProductResource extends JsonResource
             'bestSelling' => $this->sold_count,
             'condition' => $this->condition,
             'faq' => $this->faq,
-            'costPrice' => $this->cost_price,
+            // Merchant-only: left out of storefront responses.
+            'costPrice' => $this->when(!$request->is('api/web/*'), $this->cost_price),
             'salePrice' => $this->sale_price,
+            // What the shopper pays: sale price and bulk pricing tiers.
+            ...\App\Services\ProductPricing::fields($this->resource),
             'fixedShippingCost' => $this->fixed_shipping_cost,
             'productType' => $this->product_type,
             'optionSet' => $this->option_set,
@@ -79,6 +92,8 @@ class ProductResource extends JsonResource
             'quantity' => $this->additional['quantity'] ?? $this->quantity,
             'trackInventory' => $this->track_inventory,
             'currentStock' => $this->current_stock,
+            // What can be sold: on hand and on backorder.
+            ...app(\App\Services\StockPolicy::class)->productFields($this->resource),
             'callPricing' => $this->call_pricing,
             'callForPricingLabel' => $this->call_Pricing_Label,
             'callForPricingPhone' => $this->call_Pricing_Phone,
@@ -108,7 +123,7 @@ class ProductResource extends JsonResource
             'updatedAt' => $this->updated_at,
             'createdAtFormatted' => $localization->formatDateTime($this->created_at, $storeId),
             'updatedAtFormatted' => $localization->formatDateTime($this->updated_at, $storeId),
-            'image' => ProductImageResource::collection($this->whenLoaded('images')),
+            'image' => ProductImageResource::collection($this->whenLoaded('images', fn () => $this->imagesWithVariantFirst())),
             'description' => optional($this->content)->description,
             'warranty' => optional($this->content)->warranty,
             'availabilityText' => optional($this->content)->availability_text,
@@ -116,10 +131,13 @@ class ProductResource extends JsonResource
             'pageTitle' => optional($this->seo)->page_title,
             'productUrl' => optional($this->seo)->product_url,
             'metaDescription' => optional($this->seo)->meta_description,
-            // 'mpn' => optional($this->identifiers)->mpn,
-            // 'upc' => optional($this->identifiers)->upc,
-            // 'gtin' => optional($this->identifiers)->gtin,
-            // 'bpn' => optional($this->identifiers)->bpn,
+            // Only when loaded, so product lists run no extra query per product.
+            ...($this->resource->relationLoaded('identifiers') ? [
+                'mpn' => $this->identifiers?->mpn,
+                'upc' => $this->identifiers?->upc,
+                'gtin' => $this->identifiers?->gtin,
+                'bpn' => $this->identifiers?->bpn,
+            ] : []),
             'categoryHierarchy' => $this->whenLoaded('categories', function () {
                 $primaryCategory = $this->categories->first();
                 return $primaryCategory ? $this->buildCategoryHierarchy($primaryCategory) : null;
@@ -128,15 +146,43 @@ class ProductResource extends JsonResource
             // 'savingPercent' => $savingPercent,
             // 'profit' => $profit,
             // 'profitMargin' => $profitMargin,
-            'purchasabilityStatus' => $this->purchasability_status,
+            // Storefront: a pre-order released with "remove on this date" is available.
+            'purchasabilityStatus' => $request->is('api/web/*') ? \App\Services\Catalog\PreOrders::status($this->resource) : $this->purchasability_status,
+            ...\App\Services\Catalog\PreOrders::fields($this->resource),
+            // Merchant-only: the text as saved (preOrderMessage is what shoppers read).
+            ...($request->is('api/web/*') ? [] : [
+                'preOrderMessageTemplate' => $this->pre_order_message,
+                'removePreOrderOnRelease' => (bool) $this->remove_pre_order_on_release,
+                'relatedProductIds'       => array_map('intval', $this->related_product_ids ?? []),
+            ]),
+            'hasOptions' => (bool) $this->has_options,
+            'priceRange' => app(\App\Services\Catalog\OptionPresenter::class)->priceRange($this->resource),
+            // A cart or order line of a variant: the product page it belongs to and what was chosen.
+            'catalogProductId' => $this->catalog_id,
+            'productOptions' => \App\Support\OrderItemChoices::choices(\App\Services\Catalog\SellableItems::choices($this->resource)),
+            ...($this->withOptions ? app(\App\Services\Catalog\OptionPresenter::class)->storefront($this->resource) : []),
             'minPurchaseQuantity' => $this->min_purchase_quantity,
             'maxPurchaseQuantity' => $this->max_purchase_quantity,
             'relatedProductsEnabled' => $this->related_products_enabled,
             'taxCode' => $this->tax_code,
             'discountType' => $this->discount_type,
             'bulkPricingTiers' => $this->bulk_pricing_tiers ?? [],
-            'schema' => $this->formatSchema()
+            'schema' => $this->formatSchema(),
+            'breadcrumbSchema' => $this->whenLoaded('categories', fn () => $this->formatBreadcrumbSchema()),
         ];
+    }
+
+    /** A variant with its own photo shows that one first. */
+    private function imagesWithVariantFirst()
+    {
+        $image = $this->resource->isSellableRow() ? \App\Services\Catalog\SellableItems::source($this->resource)->variant?->image : null;
+        if (!$image) {
+            return $this->images;
+        }
+
+        return $this->images->whereNotIn('id', [$image->id])
+            ->map(fn ($other) => (clone $other)->setAttribute('is_primary', false))
+            ->prepend((clone $image)->setAttribute('is_primary', true))->values();
     }
 
     private function buildCategoryHierarchy($category)
@@ -152,6 +198,59 @@ class ProductResource extends JsonResource
         }
 
         return array_reverse($data);
+    }
+
+    private function storefrontUrl(): string
+    {
+        $storefront = rtrim((string) optional(request()->attributes->get('resolved_store'))->base_url, '/');
+
+        return $storefront !== '' && !preg_match('#^https?://#i', $storefront) ? 'https://' . $storefront : $storefront;
+    }
+
+    /** One per request, so a product list reads the currency once. */
+    private function currencyPrecision(): \App\Services\CurrencyPrecision
+    {
+        $attributes = request()->attributes;
+        if (!$attributes->has('schema_currency_precision')) {
+            $attributes->set('schema_currency_precision', app(\App\Services\CurrencyPrecision::class));
+        }
+
+        return $attributes->get('schema_currency_precision');
+    }
+
+    /** "79.64": the currency's decimals, without zeros past the cents. */
+    private function schemaPrice($price): string
+    {
+        $decimals = $this->currencyPrecision()->defaultDecimals($this->store_id);
+        $formatted = number_format((float) $price, $decimals, '.', '');
+
+        return $decimals > 2 ? preg_replace('/(\.\d{2}\d*?)0+$/', '$1', $formatted) : $formatted;
+    }
+
+    /** Home > categories > product, for the page's second JSON-LD script. */
+    private function formatBreadcrumbSchema(): ?array
+    {
+        $storefront = $this->storefrontUrl();
+        if ($storefront === '') {
+            return null;
+        }
+        $category = $this->categories->first();
+        $crumbs = [['name' => 'Home', 'url' => $storefront . '/']];
+        foreach ($category ? $this->buildCategoryHierarchy($category) : [] as $parent) {
+            $crumbs[] = ['name' => $parent['name'], 'url' => $storefront . '/' . trim((string) $parent['slug'], '/') . '/'];
+        }
+        $productUrl = optional($this->seo)->product_url;
+        $crumbs[] = ['name' => $this->name, 'url' => $productUrl ? $storefront . '/' . ltrim($productUrl, '/') : null];
+
+        return [
+            '@context' => 'https://schema.org/',
+            '@type' => 'BreadcrumbList',
+            'itemListElement' => array_map(fn ($crumb, $index) => [
+                '@type' => 'ListItem',
+                'position' => $index + 1,
+                'item' => array_filter(['@id' => $crumb['url'], 'name' => $crumb['name']]),
+            ], $crumbs, array_keys($crumbs)),
+        ];
     }
 
     private function formatSchema(): array
@@ -184,37 +283,56 @@ class ProductResource extends JsonResource
         $averageRating = round($this->reviews->avg('rating') ?? 0, 1);
         $reviewCount = $this->reviews->count();
 
-        return [
+        // Search engines need the storefront pages, not this API.
+        $storefront = $this->storefrontUrl();
+        // Catalog prices are in the store's default currency.
+        $currencyCode = strtoupper((string) ($this->currencyPrecision()->defaultCurrency($this->store_id)?->code ?: 'USD'));
+        $productUrl = optional($this->seo)->product_url;
+        $productUrl = $storefront !== '' && $productUrl ? $storefront . '/' . ltrim($productUrl, '/') : null;
+        $brandName = $this->brand->name ?? '';
+        $fixedShipping = (float) ($this->fixed_shipping_cost ?? 0);
+        $shippingRate = $this->free_shipping ? 0 : ($fixedShipping > 0 ? $fixedShipping : null);
+        $gtin = trim((string) ($this->identifiers?->gtin ?: $this->identifiers?->upc));
+
+        return array_filter([
             "@context" => "https://schema.org/",
             "@type" => "Product",
             "name" => $this->name,
             "sku" => $this->sku,
-            "mpn" => $this->identifiers->mpn ?? $this->sku,
-            "url" => url("/web/products/get-product/{$this->slug}"),
-            "brand" => [
+            "mpn" => $this->identifiers?->mpn ?: $this->sku,
+            "gtin" => $gtin !== '' ? $gtin : null,
+            "url" => $productUrl,
+            "brand" => $brandName === '' ? null : array_filter([
                 "@type" => "Brand",
-                "name" => $this->brand->name ?? '',
-                "url" => url("/web/brands/brand/" . Str::slug($this->brand->name ?? ''))
-            ],
+                "name" => $brandName,
+                "url" => $storefront !== '' ? $storefront . '/brand/' . Str::slug($brandName) : null,
+            ]),
 
-            'description' => strip_tags(optional($this->content)->description),
+            'description' => trim((string) preg_replace('/\s+/u', ' ', str_replace("\u{A0}", ' ', html_entity_decode(
+                strip_tags(str_replace('<', ' <', (string) optional($this->content)->description)),
+                ENT_QUOTES | ENT_HTML5,
+                'UTF-8'
+            )))),
             "image" => $primaryImage,
             // "additionalImage" => $images,
-            "aggregateRating" => [
+            // Google refuses a rating without reviews.
+            "aggregateRating" => $reviewCount === 0 ? null : [
                 "@type" => "AggregateRating",
                 "ratingValue" => $averageRating,
                 "reviewCount" => $reviewCount
             ],
-            "review" => $reviews,
+            "review" => $reviewCount === 0 ? null : $reviews,
             "offers" => [
                 "@type" => "Offer",
-                "priceCurrency" => "USD",
-                "price" => $this->price,
+                "priceCurrency" => $currencyCode,
+                "price" => $this->schemaPrice(\App\Services\ProductPricing::basePrice($this->resource)),
                 "itemCondition" => "https://schema.org/NewCondition",
-                "availability" => $this->current_stock > 0
+                "availability" => \App\Services\Catalog\PreOrders::isPreOrder($this->resource)
+                    ? "https://schema.org/PreOrder"
+                    : ($this->current_stock > 0
                     ? "https://schema.org/InStock"
-                    : "https://schema.org/OutOfStock",
-                "url" => url("/web/products/get-product/{$this->slug}"),
+                    : (app(\App\Services\StockPolicy::class)->canBackorder($this->resource) ? "https://schema.org/BackOrder" : "https://schema.org/OutOfStock")),
+                "url" => $productUrl,
                 "priceValidUntil" => now()->addYear()->format('Y-m-d'),
                 "hasMerchantReturnPolicy" => [
                     "@type" => "MerchantReturnPolicy",
@@ -230,7 +348,9 @@ class ProductResource extends JsonResource
                     "returnMethod" => "https://schema.org/ReturnByMail",
                     "applicableCountry" => "US"
                 ],
-                "shippingDetails" => [[
+                // The product's own shipping cost, when it has one; carrier
+                // rates are only known at checkout.
+                ...($shippingRate === null ? [] : ["shippingDetails" => [[
                     "@type" => "OfferShippingDetails",
                     "shippingDestination" => [[
                         "@type" => "DefinedRegion",
@@ -302,8 +422,8 @@ class ProductResource extends JsonResource
                     ]],
                     "shippingRate" => [
                         "@type" => "MonetaryAmount",
-                        "value" => $this->price,
-                        "currency" => "USD"
+                        "value" => $shippingRate,
+                        "currency" => $currencyCode
                     ],
                     "deliveryTime" => [
                         "handlingTime" => [
@@ -319,7 +439,7 @@ class ProductResource extends JsonResource
                             "unitCode" => "DAY"
                         ]
                     ]
-                ]]
+                ]]])
             ],
             // "minPurchaseQuantity" => $this->min_purchase_quantity,
             // "maxPurchaseQuantity" => $this->max_purchase_quantity,
@@ -330,6 +450,6 @@ class ProductResource extends JsonResource
             //     "returnPolicyCategory" => "https://schema.org/MerchantReturnFiniteReturnWindow",
             //     "merchantReturnDays" => 30
             // ]
-        ];
+        ], fn ($value) => $value !== null);
     }
 }

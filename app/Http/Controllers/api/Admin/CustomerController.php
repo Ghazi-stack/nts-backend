@@ -1182,6 +1182,10 @@ class CustomerController extends Controller
                 ->map->first();
             // ============================================
 
+            // Return settings are read once for the whole list.
+            $returnService  = app(\App\Services\Refunds\OrderReturnService::class);
+            $returnSettings = $returnService->settings((int) current_store_id());
+
             $result = [];
 
             foreach ($orders as $order) {
@@ -1190,7 +1194,8 @@ class CustomerController extends Controller
 
                     // calculatedAmount add karo
                     $calc = $calculations->get(\App\Services\OrderCalculationRecorder::orderNumberKey($order->order_number));
-                    $resource['amountDecimal'] = $calc ? (float) $calc->amount_decimal : null;
+                    // The order's current total, also after a dashboard edit.
+                    $resource['amountDecimal'] = \App\Support\OrderMoney::currentTotal($order, $calc?->amount_decimal);
 
                     // camelCase orderNumber / totalAmount replace the resource's
                     // snake_case order_number / total_amount (no duplicates);
@@ -1205,6 +1210,11 @@ class CustomerController extends Controller
                     if (is_array($resource['returnRequest'] ?? null) && $order->returnRequest) {
                         $resource['returnRequest']['createdAtIso'] = \App\Support\StorefrontOrderAccess::iso($order->returnRequest->created_at);
                     }
+
+                    // Store return settings + order status (Shipped / Completed).
+                    $notReturnableReason = $returnService->settingsAndStatusReason($order, $returnSettings);
+                    $resource['isReturnable']        = $notReturnableReason === null;
+                    $resource['notReturnableReason'] = $notReturnableReason;
 
                     $result[] = $resource;
                 } catch (\Throwable $e) {

@@ -602,6 +602,8 @@ class CouponCodeController extends Controller
             'decimals'         => $chargeCurrency ? $converter->decimals($chargeCurrency) : null,
             // Optional (default currency): lets the response show a shipping / free shipping discount.
             'shippingCost'     => $toCharge($shippingCost),
+            // Optional: the part of shippingCost that is a separate handling fee.
+            'handlingFee'      => is_numeric($request->input('handlingFee')) ? $toCharge(max(0.0, (float) $request->input('handlingFee'))) : 0.0,
             'countryCode'      => $destination !== null ? $destination['countryCode'] : $request->input('countryCode'),
             'state'            => $destination !== null ? $destination['state'] : $request->input('state'),
             'postalCode'       => $destination !== null ? $destination['postalCode'] : $request->input('postalCode'),
@@ -695,8 +697,24 @@ class CouponCodeController extends Controller
             $coupons = $query->orderBy('id', 'desc')
                 ->paginate($request->get('per_page', 10));
 
-            $coupons->getCollection()->transform(function ($coupon) {
-                return $this->formatCoupon($coupon);
+            // New: numberOfUses (placed orders with the coupon, archived ones
+            // included, as the usage limit counts them) and isExpired.
+            $uses = \App\Models\Order::withTrashed()
+                ->where('store_id', $storeId)
+                ->where('is_draft', 0)
+                ->whereIn('coupon_code', $coupons->getCollection()->pluck('couponCode')->filter()->all())
+                ->groupBy('coupon_code')
+                ->selectRaw('coupon_code, COUNT(*) as uses')
+                ->pluck('uses', 'coupon_code')
+                ->mapWithKeys(fn ($count, $code) => [mb_strtolower((string) $code) => (int) $count]);
+            $today = app(\App\Services\StoreLocalization::class)->today(\App\Support\StoreFormat::store($storeId));
+
+            $coupons->getCollection()->transform(function ($coupon) use ($uses, $today) {
+                $coupon = $this->formatCoupon($coupon);
+                $coupon->numberOfUses = $uses[mb_strtolower((string) $coupon->couponCode)] ?? 0;
+                $coupon->isExpired = !empty($coupon->expiration) && strtotime((string) $coupon->expiration) < strtotime($today);
+
+                return $coupon;
             });
 
             return response()->json([
@@ -1173,10 +1191,13 @@ class CouponCodeController extends Controller
             |--------------------------------------------------------------------------
             */
             if (!$coupon->enabled) {
-                return response()->json([
-                    'status'  => false,
-                    'message' => 'This coupon is not enabled.',
-                ], 400);
+                // Shoppers get the unknown-code answer, so codes cannot be probed.
+                return $request->is('api/web/*')
+                    ? response()->json(['status' => false, 'message' => 'Invalid coupon code'], 404)
+                    : response()->json([
+                        'status'  => false,
+                        'message' => 'This coupon is not enabled.',
+                    ], 400);
             }
 
             if (
@@ -1359,10 +1380,18 @@ class CouponCodeController extends Controller
             // the cart), each destination of a multi-address cart included,
             // so "not available for your shipping address" comes from here.
             $rules = null;
+            // A guest's uses per customer are counted by the checkout email:
+            // sent with the request, else the one saved by the checkout form.
+            $customerEmail = $user->email ?? null;
+            if (!$user && filter_var($request->input('email'), FILTER_VALIDATE_EMAIL)) {
+                $customerEmail = $request->input('email');
+            } elseif (!$user) {
+                $customerEmail = \App\Support\CheckoutBillingAddress::guestEmail((int) $storeId, $sessionId, $draftToken);
+            }
             foreach ($this->couponDestinations($request, $storeId, $user, $sessionId, $draftToken) as $destination) {
                 $result = $this->checkCouponRules($coupon, $storeId, $productIds, $request, [
                     'userId' => $userId,
-                    'email'  => $user->email ?? null,
+                    'email'  => $customerEmail,
                     // As order-calculate reads it: "Exclude cart-level
                     // discounts" fails here too when a manual discount is sent.
                     'manualDiscount' => is_numeric($request->input('manualDiscount')) ? max(0.0, (float) $request->input('manualDiscount')) : 0.0,
@@ -1653,10 +1682,13 @@ class CouponCodeController extends Controller
             }
 
             if (!$coupon->enabled) {
-                return response()->json([
-                    'status'  => false,
-                    'message' => 'This coupon is not enabled.',
-                ], 400);
+                // Shoppers get the unknown-code answer, so codes cannot be probed.
+                return $request->is('api/web/*')
+                    ? response()->json(['status' => false, 'message' => 'Invalid coupon code'], 404)
+                    : response()->json([
+                        'status'  => false,
+                        'message' => 'This coupon is not enabled.',
+                    ], 400);
             }
 
             if (!empty($coupon->expiration) && strtotime($coupon->expiration) < strtotime(app(\App\Services\StoreLocalization::class)->today(\App\Support\StoreFormat::store($coupon->store_id ?? null)))) {

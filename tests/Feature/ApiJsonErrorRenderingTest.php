@@ -35,7 +35,18 @@ class ApiJsonErrorRenderingTest extends TestCase
     {
         $response = $this->get('/api/this-route-does-not-exist');
 
-        $response->assertStatus(404);
+        $response->assertStatus(404)->assertExactJson(['status' => false, 'message' => 'Not found.']);
         $this->assertStringContainsString('application/json', (string) $response->headers->get('Content-Type'));
+    }
+
+    public function test_framework_texts_are_not_sent_but_our_own_messages_are(): void
+    {
+        \Illuminate\Support\Facades\Route::get('/api/test-own-404', fn () => abort(404, 'Product not found.'));
+        \Illuminate\Support\Facades\Route::get('/api/test-model-404', fn () => throw (new \Illuminate\Database\Eloquent\ModelNotFoundException())->setModel(\App\Models\Product::class, 5));
+
+        $this->get('/api/test-own-404')->assertStatus(404)->assertJsonPath('message', 'Product not found.');
+        $this->get('/api/test-model-404')->assertStatus(404)->assertExactJson(['status' => false, 'message' => 'Not found.']);
+        $this->delete('/api/test-own-404')->assertStatus(405)->assertHeader('Allow')
+            ->assertExactJson(['status' => false, 'message' => 'Method not allowed.']);
     }
 }

@@ -44,6 +44,7 @@ class ProductImportRowWriter
     /**
      * @param  array{fieldMap: array<string, int|array<int, int>|null>, overwriteExisting?: bool, ignoreBlankValues?: bool, detectCategories?: bool, categoryId?: int|null, deleteExistingImages?: bool}  $options
      * @param  callable(string): int  $resolveCategory  category path ("A/B/C") => category ID, created when missing
+     * @param  ?string  $importMark  marks the written products as this import's (ProductLastImport)
      */
     public function __construct(
         private int $storeId,
@@ -51,6 +52,7 @@ class ProductImportRowWriter
         private ?string $storeHash,
         private array $options,
         private $resolveCategory,
+        private ?string $importMark = null,
     ) {
     }
 
@@ -122,14 +124,18 @@ class ProductImportRowWriter
     private function match(?string $sku, ?string $name): array
     {
         if ($sku !== null) {
-            $product = Product::where('store_id', $this->storeId)->where('sku', $sku)->first();
+            $product = Product::catalog()->where('store_id', $this->storeId)->where('sku', $sku)->first();
             if ($product) {
                 return [$product, 'sku'];
+            }
+            if (\App\Support\CatalogFeatures::ready()
+                && isset(app(\App\Services\Catalog\VariantCatalog::class)->skus((int) $this->storeId)[mb_strtolower($sku)])) {
+                throw new ProductImportRowError('The SKU "' . Str::limit($sku, 80) . '" belongs to a variant. Change variants with Import SKUs.');
             }
         }
 
         if ($name !== null) {
-            $matches = Product::where('store_id', $this->storeId)->where('name', $name)->limit(2)->get();
+            $matches = Product::catalog()->where('store_id', $this->storeId)->where('name', $name)->limit(2)->get();
             if ($matches->count() > 1) {
                 throw new ProductImportRowError('More than one product is named "' . Str::limit($name, 80) . '". Add the SKU to the row to choose one.');
             }
@@ -170,6 +176,9 @@ class ProductImportRowWriter
         $this->put($attributes, 'fixed_shipping_cost', 'fixedShippingCost', $isNew, fn ($v) => $this->money($v, 'Fixed Shipping Cost') ?? 0, 0);
         $this->put($attributes, 'current_stock', 'currentStockLevel', $isNew, fn ($v) => $this->integer($v, 'Current Stock Level') ?? 0, 0);
         $this->put($attributes, 'low_stock', 'lowStockLevel', $isNew, fn ($v) => $this->integer($v, 'Low Stock Level') ?? 0, 0);
+        if (StockPolicy::ready()) {
+            $this->put($attributes, 'backorder_message_id', 'backorderMessageId', $isNew, fn ($v) => $this->backorderMessageId($v));
+        }
         $this->put($attributes, 'sort_order', 'sortOrder', $isNew, fn ($v) => $this->integer($v, 'Sort Order') ?? 0, 0);
         $this->put($attributes, 'min_purchase_quantity', 'minimumPurchaseQuantity', $isNew, fn ($v) => $this->integer($v, 'Minimum Purchase Quantity'));
         $this->put($attributes, 'max_purchase_quantity', 'maximumPurchaseQuantity', $isNew, fn ($v) => $this->integer($v, 'Maximum Purchase Quantity'));
@@ -180,7 +189,8 @@ class ProductImportRowWriter
         $this->put($attributes, 'stop_processing_rules', 'stopProcessingRules', $isNew, fn ($v) => $v !== null && $this->yes($v));
         $this->put($attributes, 'condition', 'productCondition', $isNew, fn ($v) => $v);
         $this->put($attributes, 'product_type', 'productType', $isNew, fn ($v) => $this->productType($v), 'physical');
-        $this->put($attributes, 'item_type', 'itemType', $isNew, fn ($v) => $v);
+        // A file cannot turn a product into one of the application's own rows.
+        $this->put($attributes, 'item_type', 'itemType', $isNew, fn ($v) => in_array(strtolower((string) $v), [Product::ITEM_TYPE_CUSTOM, ...Product::SELLABLE_TYPES], true) ? 'Product' : $v);
         $this->put($attributes, 'tax_class', 'productTaxClass', $isNew, fn ($v) => $v);
         $this->put($attributes, 'tax_provider_code', 'taxProviderTaxCode', $isNew, fn ($v) => $v);
         $this->put($attributes, 'search_keywords', 'searchKeywords', $isNew, fn ($v) => $v);
@@ -191,7 +201,8 @@ class ProductImportRowWriter
         // "Allow Purchases?" sets both the flag and the purchasability status.
         $this->put($attributes, 'allow_purchase', 'allowPurchases', $isNew, fn ($v) => $v === null ? true : $this->yes($v), true);
         if (array_key_exists('allow_purchase', $attributes)) {
-            $attributes['purchasability_status'] = $attributes['allow_purchase'] ? 'available' : 'notAvailable';
+            $isPreOrder = strtolower((string) $product?->purchasability_status) === 'preorder';
+            $attributes['purchasability_status'] = $attributes['allow_purchase'] ? ($isPreOrder ? $product->purchasability_status : 'available') : 'notAvailable';
         }
 
         $dimensions = [];
@@ -221,6 +232,7 @@ class ProductImportRowWriter
         }
 
         $product->fill($attributes);
+        ProductLastImport::mark($product, $this->importMark);
         $product->save();
 
         if ($categoryIds !== null) {
@@ -612,7 +624,8 @@ class ProductImportRowWriter
             return $value->format('Y-m-d');
         }
 
-        return trim((string) $value);
+        // An exported cell protected against running as a formula ("'=1+1").
+        return \App\Support\CsvSafe::import(trim((string) $value));
     }
 
     /**
@@ -682,6 +695,16 @@ class ProductImportRowWriter
         $number = $this->number($value, $label);
 
         return $number === null ? null : (int) round($number);
+    }
+
+    private function backorderMessageId(?string $value): ?int
+    {
+        $id = $this->integer($value, 'Backorder Message ID');
+        if ($id !== null && !in_array($id, ProductInventoryFields::messageIds($this->storeId), true)) {
+            throw new ProductImportRowError('Backorder Message ID ' . $id . ' does not exist in Inventory settings.');
+        }
+
+        return $id;
     }
 
     private function yes(string $value): bool

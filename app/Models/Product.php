@@ -25,6 +25,20 @@ class Product extends Model
 
     protected static function booted(): void
     {
+        static::addGlobalScope(new \App\Models\Scopes\CatalogRowsScope());
+
+        // A variant's row repeats its product's fields: keep both in line.
+        static::updated(function (Product $product): void {
+            if ($product->getAttribute('has_options') && !$product->isSellableRow()) {
+                app(\App\Services\Catalog\VariantCatalog::class)->productChanged($product);
+            }
+        });
+        static::deleting(function (Product $product): void {
+            if (!$product->isSellableRow() && \App\Support\CatalogFeatures::ready()) {
+                app(\App\Services\Catalog\VariantCatalog::class)->productDeleted($product);
+            }
+        });
+
         // The tenant schema has NO foreign key from product_images to
         // products (only an index), so nothing removes a deleted product's
         // image rows. Left behind, they keep "referencing" the S3 objects and
@@ -34,6 +48,10 @@ class Product extends Model
         // and cleanup of their objects is queued after commit (nothing on
         // rollback). Products have no soft deletes: deletion is permanent.
         static::deleting(function (Product $product): void {
+            // A variant shows its product's photos: they are not its own.
+            if ($product->isSellableRow()) {
+                return;
+            }
             $pending = [];
             foreach ($product->images()->get(['id', 'path', 'url']) as $image) {
                 $pending[] = $image->getAttribute('path');
@@ -43,6 +61,9 @@ class Product extends Model
         });
 
         static::deleted(function (Product $product): void {
+            if ($product->isSellableRow()) {
+                return;
+            }
             $pending = $product->getRelation('_pending_product_media_cleanup') ?? [];
             $product->unsetRelation('_pending_product_media_cleanup');
 
@@ -58,6 +79,16 @@ class Product extends Model
         });
     }
 
+    /** item_type of a one-off product made for a dashboard order ("Add custom product"). */
+    public const ITEM_TYPE_CUSTOM = 'custom';
+
+    /** item_type of the rows variants and configured items are sold through (parent_id: their catalog product). */
+    public const ITEM_TYPE_VARIANT = 'variant';
+    public const ITEM_TYPE_CONFIGURED = 'configured';
+    public const SELLABLE_TYPES = [self::ITEM_TYPE_VARIANT, self::ITEM_TYPE_CONFIGURED];
+
+    public const STATUS_PRE_ORDER = 'preOrder';
+
     protected $connection = 'tenant';
     
     protected $fillable = [
@@ -71,6 +102,11 @@ class Product extends Model
         'track_inventory',
         'current_stock',
         'low_stock',
+        'safety_stock',
+        'backorder_limit',
+        'qty_backordered',
+        'backorder_message_id',
+        'inventory_available',
         'is_featured',
         'show_condition',
         'show_shipping',
@@ -120,8 +156,17 @@ class Product extends Model
         'faq',
         'is_redirect',
         'parent_id',
-        'is_duplicate'
+        'is_duplicate',
+        'has_options',
+        'inventory_tracking',
+        'related_product_ids',
+        'release_date',
+        'pre_order_message',
+        'remove_pre_order_on_release',
     ];
+
+    /** Internal: read by the "Last imported" view (ProductLastImport). */
+    protected $hidden = ['last_imported_at'];
 
     protected $casts = [
         'custom_fields' => 'array',
@@ -148,7 +193,112 @@ class Product extends Model
         'use_thumbnail' => 'boolean',
         'dont_use' => 'boolean',
         'manage_customs' => 'boolean',
+        'has_options' => 'boolean',
+        'related_product_ids' => 'array',
+        'release_date' => 'date:Y-m-d',
+        'remove_pre_order_on_release' => 'boolean',
     ];
+
+    public function isCustomItem(): bool
+    {
+        return $this->item_type === self::ITEM_TYPE_CUSTOM;
+    }
+
+    /** The store's catalog: without one-off products made for an order. */
+    public function scopeCatalog($query)
+    {
+        return $query->where(fn ($match) => $match->whereNull($this->qualifyColumn('item_type'))
+            ->orWhere($this->qualifyColumn('item_type'), '!=', self::ITEM_TYPE_CUSTOM));
+    }
+
+    /** A row a variant or configured item is sold through, not a product page. */
+    public function isSellableRow(): bool
+    {
+        return in_array($this->getAttribute('item_type'), self::SELLABLE_TYPES, true);
+    }
+
+    /**
+     * A store's SKUs are unique in the database. Rows with the SKU of another
+     * one (chosen modifiers, a removed variant of an old order) are stored
+     * with a mark and their id behind it, which nobody sees.
+     */
+    public function getSkuAttribute($sku)
+    {
+        return is_string($sku) ? preg_replace('/~~\w+$/', '', $sku) : $sku;
+    }
+
+    public static function sharedSku(?string $sku, string $mark): ?string
+    {
+        return $sku === null || $sku === '' ? null : mb_substr($sku, 0, 255 - strlen($mark) - 2) . '~~' . $mark;
+    }
+
+    /** A variant's own slug is only a key: links go to its product's page. */
+    public function getPageSlugAttribute(): ?string
+    {
+        if (!$this->isSellableRow()) {
+            return $this->getAttribute('slug');
+        }
+        if (!$this->relationLoaded('catalogProduct')) {
+            $this->setRelation('catalogProduct', static::query()->find($this->getAttribute('parent_id'), ['id', 'slug']));
+        }
+
+        return $this->getRelation('catalogProduct')?->getAttribute('slug');
+    }
+
+    /** The product whose page, photos, categories and reviews this row shows: itself, or a variant's product. */
+    public function getCatalogIdAttribute(): ?int
+    {
+        $id = $this->isSellableRow() ? $this->getAttribute('parent_id') : $this->getKey();
+
+        return $id === null ? null : (int) $id;
+    }
+
+    /** catalog_id is computed: in SQL (whereHas, withCount) only catalog rows are asked, by id. */
+    public function qualifyColumn($column)
+    {
+        return parent::qualifyColumn($column === 'catalog_id' ? 'id' : $column);
+    }
+
+    /** Product pages only: a variant is changed through its product. */
+    public function scopeCatalogRows($query)
+    {
+        if (!\App\Support\CatalogFeatures::ready()) {
+            return $query;
+        }
+
+        return $query->where(fn ($match) => $match->whereNull($this->qualifyColumn('item_type'))->orWhereNotIn($this->qualifyColumn('item_type'), self::SELLABLE_TYPES));
+    }
+
+    /** In a keyword search: products with a variant of this SKU match too. */
+    public function scopeOrHasVariantSku($query, string $keyword)
+    {
+        if (!\App\Support\CatalogFeatures::ready()) {
+            return $query;
+        }
+
+        return $query->orWhereIn($this->qualifyColumn('id'), fn ($variants) => $variants->select('variant_rows.parent_id')->from('products as variant_rows')
+            ->where('variant_rows.item_type', self::ITEM_TYPE_VARIANT)->where('variant_rows.sku', 'like', "%{$keyword}%"));
+    }
+
+    /** Catalog products and their variants (Edit inventory, lookups by SKU). */
+    public function scopeWithVariants($query)
+    {
+        return $query->withoutGlobalScope(\App\Models\Scopes\CatalogRowsScope::class)
+            ->where(fn ($match) => $match->whereNull($this->qualifyColumn('item_type'))
+                ->orWhere($this->qualifyColumn('item_type'), '!=', self::ITEM_TYPE_CONFIGURED));
+    }
+
+    /** What a variant's row is made of (null for other rows). */
+    public function variant()
+    {
+        return $this->hasOne(ProductVariant::class, 'sellable_product_id');
+    }
+
+    /** The chosen modifiers of a configured row (null for other rows). */
+    public function configuration()
+    {
+        return $this->hasOne(ProductConfiguration::class, 'sellable_product_id');
+    }
 
     // Relationships
     public function brand()
@@ -158,7 +308,7 @@ class Product extends Model
 
     public function categories()
     {
-        return $this->belongsToMany(Category::class, 'category_product');
+        return $this->belongsToMany(Category::class, 'category_product', 'product_id', 'category_id', 'catalog_id');
     }
 
     public function parentProduct()
@@ -173,12 +323,12 @@ class Product extends Model
 
     public function images()
     {
-        return $this->hasMany(ProductImage::class);
+        return $this->hasMany(ProductImage::class, 'product_id', 'catalog_id');
     }
 
     public function content()
     {
-        return $this->hasOne(ProductContent::class);
+        return $this->hasOne(ProductContent::class, 'product_id', 'catalog_id');
     }
 
     public function identifiers()
@@ -188,7 +338,7 @@ class Product extends Model
 
     public function seo()
     {
-        return $this->hasOne(ProductSeo::class);
+        return $this->hasOne(ProductSeo::class, 'product_id', 'catalog_id');
     }
 
     public function store()
@@ -197,7 +347,7 @@ class Product extends Model
     }
     public function categoriesForCurrentStore()
     {
-        return $this->belongsToMany(Category::class, 'category_product', 'product_id', 'category_id')
+        return $this->belongsToMany(Category::class, 'category_product', 'product_id', 'category_id', 'catalog_id')
             ->where('categories.store_id', current_store_id());
     }
 
@@ -207,7 +357,7 @@ class Product extends Model
     }
     public function reviews()
     {
-        return $this->hasMany(Review::class)
+        return $this->hasMany(Review::class, 'product_id', 'catalog_id')
             ->where('approved', 1); // only approved reviews
     }
     public function extra()

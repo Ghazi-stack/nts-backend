@@ -125,6 +125,18 @@ class StripeExpressCheckoutTest extends MysqlIntegrationTestCase
         $this->assertSame(['4', 'express_checkout'], [$request['params']['metadata']['store_id'], $request['params']['metadata']['checkout_type']]);
     }
 
+    public function test_create_intent_applies_automatic_promotions(): void
+    {
+        \App\Models\Promotion::create([
+            'store_id' => self::STORE_ID, 'name' => '10% off', 'status' => 'active', 'currency' => 'any', 'can_combine' => true,
+            'conditions' => ['condition' => ['type' => 'none'], 'reward' => ['type' => 'discount_subtotal', 'discountType' => 'percentage', 'value' => 10]],
+        ]);
+        $this->stripeApi->on('POST', '/v1/payment_intents', $this->intent('requires_payment_method', 2200));
+
+        // 20.00 GBP - 10% + 4.00 GBP shipping.
+        $this->express('create-intent', ['currency' => 'GBP'])->assertOk()->assertJsonPath('data.amount_cents', 2200);
+    }
+
     public function test_create_intent_defaults_to_the_store_currency_and_refuses_display_only_currencies(): void
     {
         $this->stripeApi->on('POST', '/v1/payment_intents', $this->intent('requires_payment_method', 2900, 'usd'));

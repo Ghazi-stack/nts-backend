@@ -452,7 +452,7 @@
                                                                             <p>Order Date:</p>
                                                                         </th>
                                                                         <th>
-                                                                            <p><strong>{{ \App\Support\StoreFormat::dateTime($order->created_at, $order->store_id) }}</strong></p>
+                                                                            <p><strong>{{ \App\Support\StoreFormat::dateTimeWithZone($order->created_at, $order->store_id) }}</strong></p>
                                                                         </th>
                                                                     </tr>
 

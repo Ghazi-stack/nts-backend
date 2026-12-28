@@ -630,7 +630,7 @@ class AuthController extends Controller
                 if (!$storeHash) {
                     return response()->json([
                         'status'  => false,
-                        'message' => 'The x-store-hash header is required.',
+                        'message' => 'The store could not be identified.',
                     ], 400);
                 }
 
@@ -1402,7 +1402,7 @@ class AuthController extends Controller
             if (!$storeHash) {
                 return response()->json([
                     'status'  => false,
-                    'message' => 'The store-hash header is required.',
+                    'message' => 'The store could not be identified.',
                 ], 400);
             }
 
@@ -2960,7 +2960,7 @@ class AuthController extends Controller
             if (!$store || !$storeHash) {
                 return response()->json([
                     'status'  => false,
-                    'message' => 'A valid X-Store-Hash header is required.',
+                    'message' => 'The store could not be identified.',
                 ], 422);
             }
 
@@ -3093,11 +3093,13 @@ class AuthController extends Controller
                 |--------------------------------------------------------------------------
                 |
                 | Revokes every earlier storefront token of this customer, including
-                | the `auth_token` issued at registration.
+                | the `auth_token` issued at registration. A sign-in on another device
+                | therefore signs this one out; CUSTOMER_SINGLE_SESSION=false keeps
+                | every device signed in until its own token expires.
                 |
                 */
 
-                $existingTokenIds = $customer->tokens()
+                $existingTokenIds = !config('customer_session.single') ? [] : $customer->tokens()
                     ->whereIn('name', self::CUSTOMER_TOKEN_NAMES)
                     ->pluck('id')
                     ->toArray();
@@ -3209,7 +3211,7 @@ class AuthController extends Controller
 
                 return response()->json([
                     'status' => false,
-                    'message' => 'A valid X-Store-Hash header is required.',
+                    'message' => 'The store could not be identified.',
                 ], 422);
             }
 

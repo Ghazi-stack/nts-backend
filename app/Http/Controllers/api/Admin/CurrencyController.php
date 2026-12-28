@@ -81,11 +81,11 @@ class CurrencyController extends Controller
     }
 
     /** Enabled + configured payment methods that accept this currency at checkout. */
-    private function paymentMethodsFor($storeId, string $code): array
+    private function paymentMethodsFor($storeId, string $code, ?\Illuminate\Support\Collection $storeMethods = null): array
     {
         try {
             return app(PaymentSettingsService::class)
-                ->getStorefrontMethods((int) $storeId, $code)
+                ->getStorefrontMethods((int) $storeId, $code, null, $storeMethods)
                 ->map(fn($m) => ['code' => $m->method_code, 'name' => $m->display_name])
                 ->values()
                 ->all();
@@ -102,13 +102,13 @@ class CurrencyController extends Controller
      * method accepts it (the checkout payment-method rules,
      * PaymentSettingsService::getStorefrontMethods).
      */
-    private function storefrontAvailable(Currency $currency): bool
+    private function storefrontAvailable(Currency $currency, ?\Illuminate\Support\Collection $storeMethods = null): bool
     {
         if ($currency->is_default || !$currency->is_transactional) {
             return true;
         }
 
-        return $this->paymentMethodsFor($currency->store_id, (string) $currency->code) !== [];
+        return $this->paymentMethodsFor($currency->store_id, (string) $currency->code, $storeMethods) !== [];
     }
 
     private function paymentAvailability(Currency $currency): array
@@ -281,6 +281,11 @@ class CurrencyController extends Controller
             ->orderBy('code')
             ->get();
 
+        // Read once for all currencies, and only when one needs it.
+        $storeMethods = $currencies->contains(fn ($c) => !$c->is_default && $c->is_transactional)
+            ? \App\Models\StorePaymentMethod::forStore((int) $storeId)->orderBy('id')->get()
+            : null;
+
         // Storefront-safe fields only (the storefront currency object plus
         // the non-internal flags enabled / autoUpdate / rateMode). Internal
         // fields of the dashboard format (storeId, rateSource,
@@ -292,7 +297,7 @@ class CurrencyController extends Controller
                 'enabled'    => $c->enabled,
                 'autoUpdate' => $c->auto_update,
                 'rateMode'   => $c->is_default ? 'base' : ($c->usesDynamicRate() ? 'dynamic' : 'static'),
-                'paymentAvailable' => $this->storefrontAvailable($c),
+                'paymentAvailable' => $this->storefrontAvailable($c, $storeMethods),
             ])->values(),
         ]);
     }

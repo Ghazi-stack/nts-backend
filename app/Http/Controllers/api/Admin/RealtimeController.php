@@ -307,6 +307,7 @@ class RealtimeController extends Controller
         $discountedOrders = $orders->filter(function ($order) {
             return (float) $order->discountAmount > 0
                 || (float) $order->manual_discount > 0
+                || (float) $order->promotion_discount > 0
                 || !empty($order->coupon_code);
         })->count();
 
@@ -354,7 +355,7 @@ class RealtimeController extends Controller
                 ],
                 'orders' => $orders->map(function ($order) {
                     $subtotal = round((float) $order->items->sum(fn($item) => $item->price * $item->quantity), 2);
-                    $discount = round((float) $order->discountAmount + (float) $order->manual_discount, 2);
+                    $discount = round((float) $order->discountAmount + (float) $order->manual_discount + (float) $order->promotion_discount, 2);
 
                     return [
                         'id'          => $order->public_id,
@@ -443,7 +444,7 @@ class RealtimeController extends Controller
         $subtotalBefore = round((float) $items->sum(fn($item) => ($item['price'] * $item['qty']) + $item['discount']), 2);
         $lineDiscounts  = round((float) $items->sum('discount'), 2);
         $itemSubtotal   = round($subtotalBefore - $lineDiscounts, 2);
-        $orderDiscount  = round((float) $order->discountAmount + (float) $order->manual_discount, 2);
+        $orderDiscount  = round((float) $order->discountAmount + (float) $order->manual_discount + (float) $order->promotion_discount, 2);
         $shipping       = round((float) $order->shipping_cost, 2);
         $tax            = round((float) ($order->tax ?? 0), 2);
 
@@ -506,7 +507,7 @@ class RealtimeController extends Controller
             ->where('orders.store_id', $storeId)
             ->where('orders.is_draft', 0)
             ->whereNull('orders.deleted_at')
-            ->where('order_items.product_id', $product->id)
+            ->whereIn('order_items.product_id', \App\Services\Catalog\SellableItems::family((int) $product->id))
             ->get()
             ->map(fn($row) => [
                 'order_id' => $row->order_id,
@@ -886,13 +887,14 @@ class RealtimeController extends Controller
                     'source'            => $order->channel ?: 'Direct',
                     'subtotal'          => $subtotal,
                     'lineItemDiscounts' => $lineDiscount,
-                    'orderDiscounts'    => round((float) $order->discountAmount + (float) $order->manual_discount, 2),
+                    'orderDiscounts'    => round((float) $order->discountAmount + (float) $order->manual_discount + (float) $order->promotion_discount, 2),
                     'shipping'          => round((float) $order->shipping_cost, 2),
                     'tax'               => round((float) ($order->tax ?? 0), 2),
                     'total'             => round((float) $order->total_amount, 2),
                     'units'             => (int) $order->items->sum('quantity'),
                     'discounted'        => (float) $order->discountAmount > 0
                         || (float) $order->manual_discount > 0
+                        || (float) $order->promotion_discount > 0
                         || !empty($order->coupon_code)
                         || $lineDiscount > 0,
                 ];
@@ -1088,6 +1090,9 @@ class RealtimeController extends Controller
             ->whereNull('orders.deleted_at')
             ->whereBetween('orders.created_at', $this->utc($from, $to))
             ->get();
+        // Variants are reported with their product.
+        $roots = \App\Services\Catalog\SellableItems::roots($items->pluck('product_id')->all());
+        $items->each(fn ($item) => $item->product_id = $roots[(int) $item->product_id] ?? $item->product_id);
 
         $products = Product::query()
             ->with('brand:id,name')

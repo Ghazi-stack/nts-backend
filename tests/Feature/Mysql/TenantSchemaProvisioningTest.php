@@ -25,15 +25,20 @@ class TenantSchemaProvisioningTest extends MysqlIntegrationTestCase
 {
     /** name => [table, column, referenced table, referenced column, ON DELETE] */
     private const EXPECTED_FOREIGN_KEYS = [
+        'abandoned_cart_email_phrases_template_foreign' => ['abandoned_cart_email_phrases', 'template_id', 'abandoned_cart_email_templates', 'id', 'CASCADE'],
         'carts_product_id_foreign' => ['carts', 'product_id', 'products', 'id', 'CASCADE'],
         'carts_user_id_foreign' => ['carts', 'user_id', 'users', 'id', 'CASCADE'],
         'categories_parent_id_foreign' => ['categories', 'parent_id', 'categories', 'id', 'CASCADE'],
         'checkout_form_data_user_id_foreign' => ['checkout_form_data', 'user_id', 'users', 'id', 'SET NULL'],
         'coupon_usages_coupon_id_foreign' => ['coupon_usages', 'coupon_id', 'coupon_code', 'id', 'CASCADE'],
         'customer_addresses_customer_id_foreign' => ['customer_addresses', 'customer_id', 'customers', 'id', 'CASCADE'],
+        'customer_wishlist_items_wishlist_id_foreign' => ['customer_wishlist_items', 'wishlist_id', 'customer_wishlists', 'id', 'CASCADE'],
         'fedex_configurations_shipping_method_id_foreign' => ['fedex_configurations', 'shipping_method_id', 'shipping_methods', 'id', 'CASCADE'],
         'fedex_quote_logs_fedex_configuration_id_foreign' => ['fedex_quote_logs', 'fedex_configuration_id', 'fedex_configurations', 'id', 'CASCADE'],
         'order_timelines_order_id_foreign' => ['order_timelines', 'order_id', 'orders', 'id', 'CASCADE'],
+        'price_list_assignments_price_list_id_foreign' => ['price_list_assignments', 'price_list_id', 'price_lists', 'id', 'CASCADE'],
+        'price_list_records_price_list_id_foreign' => ['price_list_records', 'price_list_id', 'price_lists', 'id', 'CASCADE'],
+        'product_option_values_option_id_foreign' => ['product_option_values', 'option_id', 'product_options', 'id', 'CASCADE'],
         'product_extra_product_id_foreign' => ['product_extra', 'product_id', 'products', 'id', 'CASCADE'],
         'reviews_product_id_foreign' => ['reviews', 'product_id', 'products', 'id', 'CASCADE'],
         'reviews_user_id_foreign' => ['reviews', 'user_id', 'users', 'id', 'CASCADE'],

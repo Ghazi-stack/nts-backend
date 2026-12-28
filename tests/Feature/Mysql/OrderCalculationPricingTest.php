@@ -16,12 +16,14 @@ use Tests\Support\MysqlIntegrationTestCase;
 
 /**
  * Order calculation on MySQL 8.4 through the real order-calculate and
- * place-order code: products.price is the only selling price, currencies
+ * place-order code: the selling price is products.price, a real sale price
+ * and the bulk pricing tier of the quantity, currencies
  * and shipping come from the store's own settings, and monetary values in
  * the request never change the result.
  *
- * Every product carries deliberately different msrp / price / cost_price /
- * sale_price values, so a wrong column cannot go unnoticed.
+ * Every product carries deliberately different msrp / price / cost_price
+ * values, so a wrong column cannot go unnoticed. sale_price is 0.00 (blank,
+ * as imported) unless a test starts a sale.
  *
  * @group mysql
  */
@@ -31,7 +33,7 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
     private const OTHER_STORE_ID = 5;
     private const STORE_HASH = 'store-abcdefghijkl';
 
-    private const PRODUCT_ID = 94612;     // msrp 100, price 75.61, cost 40, sale 50
+    private const PRODUCT_ID = 94612;     // msrp 100, price 75.61, cost 40, no sale
     private const FLAT = 41;              // US: 12.50 per order
     private const FREE = 42;              // US: free from 80.00 (selling price)
     private const PER_ITEM = 43;          // US: 3.00 per item
@@ -46,7 +48,7 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
     private int $eur;
     private int $jpy;
     private int $gbp;
-    private int $mug;          // msrp 30, price 20, cost 5, sale 15
+    private int $mug;          // msrp 30, price 20, cost 5, no sale
     private int $otherProduct; // another store's product
     private User $shopper;
 
@@ -78,8 +80,8 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
         $this->currency('CHF', 0.95, 2, enabled: false);
         $this->currency('AUD', 1.5, 2, storeId: self::OTHER_STORE_ID);
 
-        DB::table('products')->insert($this->product(self::PRODUCT_ID, 'Imported lamp', 100, 75.61, 40, 50));
-        $this->mug = DB::table('products')->insertGetId($this->product(null, 'Mug', 30, 20, 5, 15));
+        DB::table('products')->insert($this->product(self::PRODUCT_ID, 'Imported lamp', 100, 75.61, 40, 0));
+        $this->mug = DB::table('products')->insertGetId($this->product(null, 'Mug', 30, 20, 5, 0));
         $this->otherProduct = DB::table('products')->insertGetId(
             ['store_id' => self::OTHER_STORE_ID] + $this->product(null, 'Other store lamp', 120, 99, 50, 60)
         );
@@ -111,7 +113,7 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
 
     // ------------------------------------------------------------ product pricing
 
-    public function test_the_selling_price_is_products_price_not_msrp_cost_or_sale_price(): void
+    public function test_the_selling_price_is_products_price_not_msrp_or_cost(): void
     {
         // The reported request: USD, no destination, no shipping method.
         $data = $this->calculate([[self::PRODUCT_ID, 1]]);
@@ -129,7 +131,7 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
         $this->assertEquals(75.61, $item['convertedPrice']);
         $this->assertSame(1, $item['quantity']);
         $this->assertEquals(75.61, $item['lineTotal']);
-        foreach ([100.0, 40.0, 50.0] as $wrong) {
+        foreach ([100.0, 40.0, 0.0] as $wrong) {
             $this->assertNotEquals($wrong, $item['convertedPrice']);
         }
     }
@@ -139,6 +141,67 @@ class OrderCalculationPricingTest extends MysqlIntegrationTestCase
         DB::table('products')->where('id', self::PRODUCT_ID)->update(['sale_price' => 0]);
 
         $this->assertEquals(75.61, $this->calculate([[self::PRODUCT_ID, 1]])['amountDecimal']);
+    }
+
+    public function test_a_sale_price_below_the_price_is_charged(): void
+    {
+        DB::table('products')->where('id', self::PRODUCT_ID)->update(['sale_price' => 50]);
+
+        $data = $this->calculate([[self::PRODUCT_ID, 2]]);
+        $this->assertEquals(50, $data['items'][0]['convertedPrice']);
+        $this->assertEquals(75.61, $data['items'][0]['basePrice'], 'The list price, for "Was".');
+        $this->assertEquals(100, $data['amountDecimal']);
+
+        // A "sale" above the price is not a sale.
+        DB::table('products')->where('id', self::PRODUCT_ID)->update(['sale_price' => 80]);
+        $this->assertEquals(75.61, $this->calculate([[self::PRODUCT_ID, 1]])['amountDecimal']);
+    }
+
+    public function test_bulk_pricing_tiers_follow_the_quantity_and_come_off_the_sale_price(): void
+    {
+        $tiers = fn (string $type, float $price, array $rows) => DB::table('products')->where('id', $this->mug)->update([
+            'discount_type' => $type, 'sale_price' => $price,
+            'bulk_pricing_tiers' => json_encode(array_map(fn ($row) => ['minQty' => (string) $row[0], 'price' => (string) $row[1], 'unitPrice' => '999'], $rows)),
+        ]);
+        $unit = fn (int $quantity) => (float) $this->calculate([[$this->mug, $quantity]])['items'][0]['convertedPrice'];
+
+        $tiers('fixed', 0, [[10, 4], [3, 5]]); // saved in any order
+        $this->assertSame([20.0, 5.0, 5.0, 4.0], [$unit(2), $unit(3), $unit(9), $unit(10)]);
+        $this->assertEquals(15, $this->calculate([[$this->mug, 3]])['amountDecimal']);
+
+        $tiers('percent', 16, [[3, 5]]);
+        $this->assertSame([16.0, 15.2], [$unit(1), $unit(3)]);
+
+        $tiers('off-unit', 0, [[3, 1.5]]);
+        $this->assertSame([20.0, 18.5], [$unit(1), $unit(3)]);
+
+        // Several addresses: the units of the whole cart decide the tier.
+        $tiers('fixed', 0, [[3, 5]]);
+        $response = app(OrderController::class)->calculate($this->request('/api/web/orders/order-calculate', [
+            'isMultiAddress' => true, 'selectedCurrency' => ['id' => $this->usd, 'exchangeRate' => 1],
+            'destinations' => array_map(fn ($quantity) => [
+                'methodId' => self::FLAT, 'destination' => self::US, 'shippingCost' => 0,
+                'products' => [['product_id' => $this->mug, 'quantity' => $quantity]],
+            ], [1, 2]),
+        ]));
+        $this->assertSame(200, $response->status(), $response->getContent());
+        $this->assertEquals([5.0, 5.0], array_column($response->getData(true)['data']['items'], 'convertedPrice'));
+    }
+
+    public function test_place_order_saves_the_sale_and_bulk_unit_price_it_charges(): void
+    {
+        $this->enableOfflinePayment();
+        DB::table('products')->where('id', self::PRODUCT_ID)->update(['sale_price' => 50]);
+        DB::table('products')->where('id', $this->mug)->update([
+            'discount_type' => 'fixed', 'bulk_pricing_tiers' => json_encode([['minQty' => 3, 'price' => 5, 'unitPrice' => 5]]),
+        ]);
+
+        $lines = [[self::PRODUCT_ID, 1], [$this->mug, 3]];
+        $amount = $this->calculate($lines)['amount'];
+        $this->assertSame(6500, $amount); // 50 + 3 x 5
+        $order = $this->ok($this->placeOrder($lines, $amount + 1250, 'sale-and-bulk')); // + flat shipping
+        $this->assertNotEmpty($order);
+        $this->assertEquals([50.0, 5.0], DB::table('order_items')->orderBy('id')->pluck('price')->map(fn ($price) => (float) $price)->all());
     }
 
     public function test_monetary_values_in_the_request_are_ignored(): void

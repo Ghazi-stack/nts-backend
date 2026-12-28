@@ -20,6 +20,7 @@ class InventorySetting extends Model
         'stock_level_display',
         'out_of_stock_message',
         'show_oos_on_listing',
+        'show_pre_order_inventory',
         'show_quantity_on_backorder',
         'show_backorder_message',
         'backorder_messages',
@@ -40,6 +41,7 @@ class InventorySetting extends Model
         'show_quantity_on_hand'                => 'boolean',
         'show_backorder_availability_prompt'   => 'boolean',
         'show_shipping_expectation'            => 'boolean',
+        'show_pre_order_inventory'             => 'boolean',
         'backorder_messages'                   => 'array',
     ];
 

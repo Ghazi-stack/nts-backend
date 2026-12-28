@@ -52,6 +52,8 @@ class OrderNotificationController extends Controller
                 'message'          => 'Order notification settings retrieved successfully',
                 'data'             => $setting ? new OrderNotificationSettingResource($setting) : null,
                 'allowedStatuses'  => $this->allowedStatuses,
+                // Prefill for a store that has not saved an address yet.
+                'defaultEmailAddress' => current_store_registry()?->email,
             ], 200);
         } catch (\Exception $e) {
             Log::error('Error fetching order notification settings: ' . $e->getMessage());

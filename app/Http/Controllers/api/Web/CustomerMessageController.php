@@ -61,6 +61,7 @@ class CustomerMessageController extends Controller
                 'subject'      => $validated['subject'],
                 'message'      => $validated['message'],
             ]);
+            $this->addTimeline($order, 'message_received', 'Message received from customer', $validated['subject']);
 
             try {
                 // The store's admin: Order Notifications email, else the
@@ -207,6 +208,7 @@ class CustomerMessageController extends Controller
                 'subject'      => $validated['subject'],
                 'message'      => $validated['message'],
             ]);
+            $this->addTimeline($order, 'message_sent', 'Message sent to customer', $validated['subject']);
 
             // Staff action log, with the message and the order for the
             // dashboard's links (CTA).
@@ -643,7 +645,11 @@ class CustomerMessageController extends Controller
                 $customerFull = trim($customerFirst . ' ' . ($billing['lastName'] ?? $billing['last_name'] ?? ''));
             }
 
-            $links = ['account' => $base['store']['url'], 'order_status' => $base['store']['url']];
+            // "Reply" opens the shopper's Messages page.
+            $links = [
+                'account'      => \App\Services\TransactionalEmailContext::messagesUrl($base['store']['url'], $order),
+                'order_status' => \App\Services\TransactionalEmailContext::orderUrl($base['store']['url'], $order),
+            ];
 
             if ($toAdmin) {
                 $dashboardUrl = rtrim(trim((string) config('app.dashboard_url', '')), '/');
@@ -750,6 +756,16 @@ class CustomerMessageController extends Controller
 
         return null;
     }
+    /** The message is already saved: a timeline failure must not report it as unsent. */
+    private function addTimeline(Order $order, string $type, string $title, string $subject): void
+    {
+        try {
+            \App\Models\OrderTimeline::addEvent($order->id, $order->store_id, $type, $title, ['subject' => $subject], 'message');
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning('Order message timeline entry failed.', ['order_id' => $order->id, 'error' => $e->getMessage()]);
+        }
+    }
+
     private function formatMessage($msg)
     {
         return [
@@ -776,12 +792,10 @@ class CustomerMessageController extends Controller
             : 'You said';
 
         $from = $isAdmin
-            ? ($msg->customer?->email ?? 'Admin')
+            ? $storeName
             : '[Customer]';
-
-        $subjectDisplay = $isAdmin
-            ? 'Re: ' . $msg->subject
-            : $msg->subject;
+        $customerEmail = $msg->customer?->email
+            ?? ($msg->order ? $this->orderCustomerEmail($msg->order) : null);
 
         return [
             'id'             => $msg->id,
@@ -790,7 +804,10 @@ class CustomerMessageController extends Controller
             'senderType'     => $msg->sender_type,
             'senderLabel'    => $senderLabel,
             'from'           => $from,
-            'subject'        => $subjectDisplay,
+            'to'             => $isAdmin ? $customerEmail : $storeName,
+            // The subject as typed.
+            'subject'        => $msg->subject,
+            'status'         => $isAdmin ? 'Sent' : ($msg->is_read ? 'Read' : 'Unread'),
             'message'        => $msg->message,
             'preview'        => $senderLabel . ': ' . $msg->message,
             'isRead'         => $msg->is_read,

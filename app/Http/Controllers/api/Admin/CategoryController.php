@@ -59,11 +59,10 @@ class CategoryController extends Controller
 
         $this->visited = [];
 
-        $categories = Category::with(['childrenRecursive'])
-            ->withCount('products')
-            ->where('store_id', $storeId)
+        $categories = Category::where('store_id', $storeId)
             ->whereNull('parent_id')
             ->get();
+        $this->loadCategoryTree($categories);
 
         $data = $categories->map(function ($category) {
             return $this->formatCategorySafe($category, false);
@@ -88,12 +87,11 @@ class CategoryController extends Controller
 
         $this->visited = [];
 
-        $categories = Category::with(['childrenRecursive'])
-            ->withCount('products')
-            ->where('store_id', $storeId)
+        $categories = Category::where('store_id', $storeId)
             ->whereNull('parent_id')
             ->where('is_visible', true)
             ->get();
+        $this->loadCategoryTree($categories);
 
         $data = $categories->map(function ($category) {
             return $this->formatCategorySafe($category, true); // true = only visible
@@ -104,6 +102,28 @@ class CategoryController extends Controller
             'message' => 'Categories retrieved successfully',
             'data' => $data
         ]);
+    }
+
+    /**
+     * Sets childrenRecursive and products_count on the whole tree with two
+     * queries (all subcategories, all product counts) instead of one query
+     * with a count per category for every level.
+     */
+    private function loadCategoryTree($roots): void
+    {
+        $children = Category::whereNotNull('parent_id')->orderBy('id')->get();
+        $counts = Product::query()
+            ->join('category_product', 'products.id', '=', 'category_product.product_id')
+            ->groupBy('category_product.category_id')
+            ->selectRaw('category_product.category_id AS category_id, COUNT(*) AS products_count')
+            ->toBase()
+            ->pluck('products_count', 'category_id');
+        $byParent = $children->groupBy('parent_id');
+
+        foreach ($roots->concat($children) as $category) {
+            $category->setAttribute('products_count', (int) ($counts[$category->id] ?? 0));
+            $category->setRelation('childrenRecursive', $byParent->get($category->id) ?? $children->take(0));
+        }
     }
 
     private function formatCategorySafe($category, $onlyVisible = false)
@@ -270,6 +290,33 @@ class CategoryController extends Controller
         ], 201);
     }
 
+    /** 422 when the parent is another store's category, the category itself or one below it. */
+    private function parentError(Category $category, mixed $parentId): ?\Illuminate\Http\JsonResponse
+    {
+        $parentId = (int) $parentId;
+        if ($parentId < 1 || $parentId === (int) $category->parent_id) {
+            return null;
+        }
+        $message = null;
+        $seen = [];
+        for ($current = $parentId; $current && !isset($seen[$current]); $current = (int) $parent->parent_id) {
+            $seen[$current] = true;
+            $parent = Category::where('store_id', $category->store_id)->find($current);
+            if (!$parent) {
+                $message = $current === $parentId ? 'The parent category was not found.' : null;
+                break;
+            }
+            if ($current === (int) $category->id) {
+                $message = 'A category cannot be placed under itself or one of its subcategories.';
+                break;
+            }
+        }
+
+        return $message === null ? null : response()->json([
+            'status' => false, 'message' => $message, 'errors' => ['parentId' => [$message]],
+        ], 422);
+    }
+
     public function updateSingleCategory(Request $request, $id)
     {
         $storeId = current_store_id();
@@ -307,14 +354,21 @@ class CategoryController extends Controller
             //     return response()->json(['status' => false, 'message' => 'Slug already exists.'], 422);
             // }
 
-            $category->update([
-                'name' => $request->name,
-                // 'slug' => $slug,
-                'description' => $request->description,
-                'parent_id' => $request->parentId,
-                'channel' => $request->channel,
-                'is_visible' => $request->boolean('isVisible', $category->is_visible),
-            ]);
+            // Only the sent fields change: the visibility switch sends the name
+            // and isVisible, and must not move the category to the top level.
+            $changes = ['is_visible' => $request->boolean('isVisible', (bool) $category->is_visible)];
+            if ($request->filled('name')) {
+                $changes['name'] = $request->name;
+            }
+            foreach (['description' => 'description', 'parentId' => 'parent_id', 'channel' => 'channel'] as $field => $column) {
+                if ($request->exists($field)) {
+                    $changes[$column] = $request->input($field);
+                }
+            }
+            if ($error = $this->parentError($category, $changes['parent_id'] ?? null)) {
+                return $error;
+            }
+            $category->update($changes);
 
             return response()->json([
                 'status' => true,
@@ -373,6 +427,9 @@ class CategoryController extends Controller
 
             if ($request->exists('description'))        $data['description'] = $request->description;
             if ($request->exists('parentId'))           $data['parent_id'] = $request->parentId;
+            if ($error = $this->parentError($category, $data['parent_id'] ?? null)) {
+                return $error;
+            }
             if ($request->filled('isVisible'))          $data['is_visible'] = $request->boolean('isVisible');
             if ($request->exists('channel'))            $data['channel'] = $request->channel;
 
@@ -441,6 +498,10 @@ class CategoryController extends Controller
         $updated = [];
 
         foreach ($request->categories as $data) {
+            // The dashboard list sends the row as it received it (parent_id).
+            if (!array_key_exists('parentId', $data) && array_key_exists('parent_id', $data)) {
+                $data['parentId'] = $data['parent_id'];
+            }
             try {
                 $category = Category::where('store_id', $storeId)->findOrFail($data['id']);
 
@@ -456,11 +517,16 @@ class CategoryController extends Controller
                 //     ], 422);
                 // }
 
+                // Only the sent fields change (see updateSingleCategory).
+                $parentId = array_key_exists('parentId', $data) ? ($data['parentId'] ?: null) : $category->parent_id;
+                if ($error = $this->parentError($category, $parentId)) {
+                    return $error;
+                }
                 $category->update([
                     'name' => $data['name'],
                     // 'slug' => $slug,
-                    'description' => $data['description'] ?? null,
-                    'parent_id' => $data['parentId'] ?? null,
+                    'description' => array_key_exists('description', $data) ? $data['description'] : $category->description,
+                    'parent_id' => $parentId,
                     'is_visible' => isset($data['isVisible']) ? (bool)$data['isVisible'] : $category->is_visible,
                     'channel' => $data['channel'] ?? $category->channel,
                 ]);

@@ -25,6 +25,9 @@ class BrandResource extends JsonResource
             'meta_description' => $this->meta_description,
             'search_keywords'  => $this->search_keywords,
             'brand_url'        => $this->brand_url,
+            // The name the update endpoint and the dashboard form use.
+            'brandURL'         => $this->brand_url,
+            'templateLayout'   => $this->template_layout,
             'template_layout'  => $this->template_layout,
             'logo'             => $this->logo 
                 ? url($this->logo) 

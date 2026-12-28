@@ -5,7 +5,9 @@ namespace Tests\Feature;
 use App\Exports\ProductExport;
 use App\Http\Controllers\api\Admin\ProductImportController;
 use App\Imports\ProductImport;
+use App\Models\Product;
 use App\Services\ProductImportLock;
+use App\Services\ProductLastImport;
 use App\Support\ProductImportFields;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Request;
@@ -200,6 +202,51 @@ class ProductImportWizardTest extends TestCase
         $this->assertSame(4, (int) $this->find($kept)->current_stock);
         $this->assertEquals(0, $this->find($cleared)->price);
         $this->assertSame(0, (int) $this->find($cleared)->current_stock);
+    }
+
+    /** The product list's "Last imported" view. */
+    public function test_last_imported_is_the_products_of_the_most_recent_import(): void
+    {
+        $lastImported = function (): array {
+            $query = Product::query()->where('store_id', self::STORE_ID);
+            ProductLastImport::filter($query, self::STORE_ID);
+
+            return $query->orderBy('sku')->pluck('sku')->all();
+        };
+        $header = ['Product Name', 'Product Code/SKU', 'Price'];
+
+        // Before the migration imports work and nothing is listed.
+        $this->import([$header, ['Zero', 'A-0', '1']]);
+        $this->assertSame([], $lastImported());
+
+        (require database_path('migrations/tenant/2026_12_24_000002_add_last_imported_at_to_products.php'))->up();
+        $this->assertSame([], $lastImported());
+        $this->existing('Never imported', 'OLD-1', 5);
+
+        $this->import([$header, ['One', 'A-1', '1'], ['Two', 'A-2', '2']]);
+        $this->assertSame(['A-1', 'A-2'], $lastImported());
+
+        // Created and updated (even without a change) products; not failed rows.
+        $this->import([$header, ['Two', 'A-2', '2'], ['Three', 'A-3', '3'], ['Bad', 'A-4', 'x']], ['overwriteExisting' => true]);
+        $this->assertSame(['A-2', 'A-3'], $lastImported());
+
+        // Every row skipped: the previous import stays the last one.
+        $this->import([$header, ['One', 'A-1', '9']]);
+        $this->assertSame(['A-2', 'A-3'], $lastImported());
+
+        // Another store's import does not change this store's view.
+        DB::connection('tenant')->table('products')->insert([
+            'store_id' => 99, 'name' => 'Other', 'sku' => 'B-1', 'price' => 1, 'last_imported_at' => '2099-01-01 00:00:00.000000',
+        ]);
+        $this->assertSame(['A-2', 'A-3'], $lastImported());
+
+        // The original header-based import (import-csv) counts too.
+        $path = $this->csv([['Product Name', 'SKU', 'Price'], ['Four', 'A-4', '4']]);
+        $key = 'import_progress_s' . self::STORE_ID . '_' . Str::uuid();
+        Excel::import(new ProductImport(self::STORE_ID, $key, $path, [], null, self::STORE_ID), $path, null, \Maatwebsite\Excel\Excel::CSV);
+        $this->assertSame(1, $this->progress($key)['imported'], json_encode($this->progress($key)));
+        $this->assertSame(['A-4'], $lastImported());
+        $this->assertArrayNotHasKey('last_imported_at', Product::query()->where('sku', 'A-4')->first()->toArray());
     }
 
     public function test_variant_rows_and_rows_without_name_or_sku_are_skipped(): void

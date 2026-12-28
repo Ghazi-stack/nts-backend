@@ -30,6 +30,7 @@ use App\Services\ProductImportLock;
 use Maatwebsite\Excel\Events\ImportFailed;
 use App\Jobs\Middleware\RunInTenant;
 use App\Services\ProductImportRowWriter;
+use App\Services\ProductLastImport;
 use App\Imports\Concerns\BuffersImportProgress;
 use Maatwebsite\Excel\Concerns\WithCustomCsvSettings;
 use Maatwebsite\Excel\Concerns\WithStartRow;
@@ -70,12 +71,16 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, With
      */
     protected array $options = [];
 
+    /** Set once per import and shared by its chunk jobs (ProductLastImport). */
+    protected ?string $importMark = null;
+
     /** Built in the worker for each chunk job; never serialized. */
     private ?ProductImportRowWriter $rowWriter = null;
 
     public function __construct($storeId, $progressKey, $filePath, $ignoredFields = [], ?string $storeHash = null, ?int $legacyStoreId = null, array $options = [])
     {
         $this->options       = $options;
+        $this->importMark    = ProductLastImport::newMark();
         $this->storeId       = $storeId;
         $this->progressKey   = $progressKey;
         $this->filePath      = $filePath;
@@ -188,7 +193,8 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, With
                 $this->legacyStoreId,
                 $this->storeHash,
                 $this->options,
-                fn (string $path) => $this->resolveCategory($path)
+                fn (string $path) => $this->resolveCategory($path),
+                $this->importMark
             );
 
             // A retried chunk: this import already wrote the row.
@@ -813,6 +819,9 @@ class ProductImport implements OnEachRow, WithChunkReading, WithHeadingRow, With
                 }    
                 }
             }
+
+            ProductLastImport::mark($product, $this->importMark);
+            $product->save();
 
             // --- Progress update for successful row ---------------------------
             $this->recordRow('imported', $rowIndex);

@@ -23,6 +23,16 @@ class StoreFormat
         return self::service()->formatDateTime($value, self::store($storeId));
     }
 
+    /** dateTime() followed by the store's time zone, e.g. "... 10:43 AM EST" (emails). */
+    public static function dateTimeWithZone(mixed $value, ?int $storeId = null): ?string
+    {
+        $formatted = self::dateTime($value, $storeId);
+        $zone = $formatted === null ? '' : (string) self::local($value, 'T', $storeId);
+
+        // Zones without an abbreviation give their offset ("+05").
+        return $zone === '' ? $formatted : $formatted . ' ' . (preg_match('/^[+-]/', $zone) ? 'UTC' . $zone : $zone);
+    }
+
     public static function date(mixed $value, ?int $storeId = null): ?string
     {
         return self::service()->formatDate($value, self::store($storeId));

@@ -60,4 +60,18 @@ class OrderMoney
     {
         return $value === null || !is_numeric($value) ? null : round((float) $value, $decimals);
     }
+
+    /**
+     * The total to show for an order. $calculated (the checkout calculation's
+     * amount) is used only while it equals the order's total.
+     */
+    public static function currentTotal(\App\Models\Order $order, mixed $calculated): float
+    {
+        $decimals = self::decimalsFor($order);
+        $total = round((float) $order->total_amount, $decimals);
+
+        return is_numeric($calculated) && abs((float) $calculated - $total) < 0.5 / (10 ** $decimals)
+            ? (float) $calculated
+            : $total;
+    }
 }

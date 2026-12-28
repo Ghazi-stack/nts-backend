@@ -114,25 +114,25 @@ class StoreShippingAddressController extends Controller
     }
 
     /**
-     * Map common country names to ISO codes
+     * ISO code of a country name. An unknown name is an error: guessing "US"
+     * quoted shipping from the wrong country.
      */
     private function mapCountryCode(string $country): string
     {
-        $map = [
-            'United States' => 'US',
-            'Canada'        => 'CA',
-            'Mexico'        => 'MX',
-            'United Kingdom' => 'GB',
-            'Australia'     => 'AU',
-            'Germany'       => 'DE',
-            'France'        => 'FR',
-            'India'         => 'IN',
-            'Pakistan'      => 'PK',
-            'China'         => 'CN',
-            'Japan'         => 'JP',
-        ];
+        $country = trim($country);
+        $aliases = ['usa' => 'US', 'united states of america' => 'US', 'uk' => 'GB', 'great britain' => 'GB'];
+        if (isset($aliases[mb_strtolower($country)])) {
+            return $aliases[mb_strtolower($country)];
+        }
+        foreach (app(\App\Services\Shipping\CountryStateProvider::class)->countries() as $option) {
+            if (in_array(mb_strtolower($country), [mb_strtolower($option['label']), mb_strtolower($option['value'])], true)) {
+                return $option['value'];
+            }
+        }
 
-        return $map[$country] ?? 'US';
+        throw \Illuminate\Validation\ValidationException::withMessages([
+            'country' => ['Select a valid country, or send its two-letter countryCode.'],
+        ]);
     }
 
     /**

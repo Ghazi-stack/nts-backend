@@ -1735,6 +1735,13 @@ class StripePaymentController extends Controller
                 return response()->json(['status' => false, 'message' => 'Express checkout does not support multi-destination orders.'], 422);
             }
 
+            // Settings > Checkout: wallets may be for signed-in customers only.
+            $walletProblem = app(\App\Services\Checkout\CheckoutPolicy::class)
+                ->walletProblem((int) $storeId, auth('sanctum')->user() === null);
+            if ($walletProblem !== null) {
+                return response()->json($walletProblem, 422);
+            }
+
             // Same currency and pricing as place-order (expressCheckoutQuote),
             // so place-order can verify and record this intent.
             $quote = $this->expressCheckoutQuote((int) $storeId, $validated);
@@ -1961,6 +1968,9 @@ class StripePaymentController extends Controller
 
         $pricing = app(\App\Services\CheckoutPricing::class);
         $productTotal = 0.0;
+        $promotionLines = [];
+        $pricingQuantities = \App\Services\ProductPricing::quantities($validated['products']);
+        \App\Services\Catalog\PriceContext::useCurrency($currencyCode);
         try {
             foreach ($validated['products'] as $item) {
                 $product = Product::where('store_id', $storeId)->find($item['product_id']);
@@ -1971,18 +1981,30 @@ class StripePaymentController extends Controller
                         'product_id' => $item['product_id'],
                     ], 404);
                 }
-                if ($product->current_stock < $item['quantity']) {
+                if (!app(\App\Services\StockPolicy::class)->canSell($product, (int) $item['quantity'])) {
                     return response()->json([
                         'status' => false,
                         'message' => "Insufficient stock for {$product->name}.",
                     ], 422);
                 }
                 // Same line rounding and accumulation as place-order.
-                $productTotal += $pricing->line($product, (int) $item['quantity'], $currency)['lineTotal'];
+                $line = $pricing->line($product, (int) $item['quantity'], $currency, $pricingQuantities[(int) $product->id] ?? null);
+                $productTotal += $line['lineTotal'];
+                $promotionLines[] = ['product_id' => (int) $product->id, 'quantity' => (int) $item['quantity'], 'price' => (float) $line['convertedPrice']];
             }
         } catch (\InvalidArgumentException $e) {
             return response()->json(['status' => false, 'message' => 'The selected currency has no valid exchange rate.'], 422);
         }
+
+        // Automatic promotions, as place-order applies them.
+        $converter = app(\App\Services\CurrencyConverter::class);
+        $exchangeRate = (float) $pricing->exchangeRate($currency) ?: 1.0;
+        $destination = \App\Support\CheckoutDestination::normalize($validated['destination']);
+        $promotions = fn (?float $cost, float $handlingFee) => app(\App\Services\Checkout\CheckoutAdjustments::class)->promotions(
+            $storeId, $currency, $exchangeRate, $converter->decimals($currency), $promotionLines,
+            [\App\Services\Checkout\CheckoutAdjustments::shipment($cost, $handlingFee, $destination, $validated['methodId'])],
+            ['userId' => auth('sanctum')->id(), 'email' => auth('sanctum')->user()?->email]
+        );
 
         try {
             $shippingRate = app(\App\Services\CheckoutShippingQuoteService::class)->quote(
@@ -1991,7 +2013,8 @@ class StripePaymentController extends Controller
                 $validated['products'],
                 $validated['destination'],
                 $validated['methodId'],
-                $validated['serviceType'] ?? null
+                $validated['serviceType'] ?? null,
+                round($promotions(null, 0.0)->itemDiscount / $exchangeRate, app(\App\Services\CurrencyPrecision::class)->defaultDecimals($storeId))
             );
         } catch (\RuntimeException $e) {
             return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
@@ -1999,8 +2022,8 @@ class StripePaymentController extends Controller
         $shippingCost = (float) $shippingRate['total_charge'];
 
         // Rounded as place-order rounds a card total (amount = charge).
-        $converter = app(\App\Services\CurrencyConverter::class);
-        $total = max($productTotal + $shippingCost, 0);
+        $handlingFee = !empty($shippingRate['show_handling_fee_separately']) ? (float) ($shippingRate['handling_fee'] ?? 0) : 0.0;
+        $total = max($productTotal + $shippingCost - $promotions($shippingCost, $handlingFee)->discount(), 0);
         $cardDecimals = $converter->cardDecimals($currency);
         $stripeAmount = $converter->toMinorUnits($converter->roundTo($total, $cardDecimals), $currency);
         if ($stripeAmount <= 0) {

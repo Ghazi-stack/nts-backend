@@ -111,6 +111,16 @@ class BrandController extends Controller
                 ], 400);
             }
 
+            // One brand per line, as in BigCommerce: blank lines are ignored and
+            // names that already exist are skipped, not refused.
+            $names = collect(preg_split('/\R/u', (string) $request->input('name', '')))
+                ->map(fn ($name) => trim($name))->filter(fn ($name) => $name !== '')
+                ->unique(fn ($name) => mb_strtolower($name))->values();
+            if ($names->count() > 1) {
+                return $this->storeSeveralBrands($request, (int) $storeId, $names);
+            }
+            $request->merge(['name' => $names->first()]);
+
             $request->validate([
                 'name' => [
                     'required',
@@ -120,12 +130,12 @@ class BrandController extends Controller
                         return $query->where('store_id', $storeId);
                     }),
                 ],
-                'logo' => 'nullable|image|mimes:jpg,jpeg,png,svg,webp|max:2048',
+                'logo' => 'nullable|image|mimes:jpg,jpeg,png,webp,gif|max:2048',
             ], [
                 'name.required' => 'Brand name is required.',
                 'name.unique' => 'Brand already exists.',
                 'logo.image' => 'The logo must be an image.',
-                'logo.mimes' => 'The logo must be a jpg, jpeg, png, svg, or webp file.',
+                'logo.mimes' => 'The logo must be a jpg, jpeg, png, webp or gif file.',
                 'logo.max' => 'The logo may not be greater than 2MB.',
             ]);
 
@@ -170,6 +180,61 @@ class BrandController extends Controller
         }
     }
 
+    /** @param \Illuminate\Support\Collection<int, string> $names */
+    private function storeSeveralBrands(Request $request, int $storeId, $names)
+    {
+        validator(['names' => $names->all()], ['names' => 'max:500', 'names.*' => 'max:255'], [
+            'names.max' => 'Add at most 500 brands at a time.',
+            'names.*.max' => 'A brand name may not be longer than 255 characters.',
+        ])->validate();
+
+        $existing = Brand::where('store_id', $storeId)->whereIn('name', $names->all())->pluck('name')
+            ->map(fn ($name) => mb_strtolower($name))->all();
+        [$skipped, $new] = $names->partition(fn ($name) => in_array(mb_strtolower($name), $existing, true));
+        $skipped = $skipped->values();
+        if ($new->isEmpty()) {
+            return response()->json([
+                'status' => false, 'message' => 'These brands already exist.', 'skippedBrands' => $skipped,
+            ], 422);
+        }
+
+        $brands = (new Brand)->getConnection()->transaction(
+            fn () => $new->values()->map(fn ($name) => Brand::create(['store_id' => $storeId, 'name' => $name]))
+        );
+
+        return response()->json([
+            'status'  => true,
+            'message' => $skipped->isEmpty()
+                ? $brands->count() . ' brands created successfully'
+                : "Some brands couldn't be created because they already exist.",
+            'brand'         => new BrandResource($brands->first()),
+            'brands'        => BrandResource::collection($brands),
+            'skippedBrands' => $skipped,
+        ], 201);
+    }
+
+    /**
+     * A brand's URL is a path of this store, as in BigCommerce ("/hp/"); its
+     * full storefront address is accepted and shortened. Null when it is not.
+     */
+    private function brandPath(string $url): ?string
+    {
+        $url = trim($url);
+        if (preg_match('#^https?://#i', $url)) {
+            $host = fn (?string $value) => preg_replace('/^www\./', '', strtolower((string) parse_url(
+                preg_match('#^https?://#i', (string) $value) ? (string) $value : 'https://' . $value,
+                PHP_URL_HOST
+            )));
+            $own = $host((string) optional(current_store_registry())->base_url);
+            if ($own === '' || $host($url) !== $own) {
+                return null;
+            }
+            $url = (string) (parse_url($url, PHP_URL_PATH) ?: '/');
+        }
+
+        return preg_match('#^/(?!/)[^\s\\\\?\#<>"]*$#u', $url) ? $url : null;
+    }
+
     public function updateBrands(Request $request, $id)
     {
         try {
@@ -196,23 +261,38 @@ class BrandController extends Controller
                 'metaKeywords'      => 'nullable|string|max:255',
                 'metaDescription'   => 'nullable|string|max:1000',
                 'searchKeywords'    => 'nullable|string|max:255',
-                'brandURL'          => 'nullable|url|max:255',
+                'brandURL'          => 'nullable|string|max:255',
                 'templateLayout'    => 'nullable|string|max:255',
-                'logo'              => 'nullable|image|mimes:jpg,jpeg,png,svg,webp|max:2048',
+                'logo'              => 'nullable|image|mimes:jpg,jpeg,png,webp,gif|max:2048',
             ], [
                 'name.unique' => 'Brand already exists.',
             ]);
 
             $brand = Brand::where('store_id', $storeId)->findOrFail($id);
 
+            // Sent empty: the URL is removed. Not sent: it is kept.
+            $brandUrl = $brand->brand_url;
+            $sent = trim((string) ($validated['brandURL'] ?? ''));
+            if ($request->exists('brandURL') && $sent !== (string) $brand->brand_url) {
+                $brandUrl = $sent === '' ? null : $this->brandPath($sent);
+                if ($sent !== '' && $brandUrl === null) {
+                    throw ValidationException::withMessages(['brandURL' => ['The brand URL must be a path of your store that starts with a forward slash (/), for example /brand-name/.']]);
+                }
+                if ($brandUrl !== null && Brand::where('store_id', $storeId)->where('id', '!=', $brand->id)->where('brand_url', $brandUrl)->exists()) {
+                    throw ValidationException::withMessages(['brandURL' => ['Another brand already uses this URL.']]);
+                }
+            }
+
             // ✅ Update fields using fillable mapping
+            // A field sent empty is cleared; one that is not sent is kept.
+            $value = fn (string $field, string $column) => $request->exists($field) ? ($validated[$field] ?? null) : $brand->{$column};
             $brand->fill([
                 'name'              => $validated['name'] ?? $brand->name,
-                'page_title'        => $validated['pageTitle'] ?? $brand->page_title,
-                'meta_keywords'     => $validated['metaKeywords'] ?? $brand->meta_keywords,
-                'meta_description'  => $validated['metaDescription'] ?? $brand->meta_description,
-                'search_keywords'   => $validated['searchKeywords'] ?? $brand->search_keywords,
-                'brand_url'         => $validated['brandURL'] ?? $brand->brand_url,
+                'page_title'        => $value('pageTitle', 'page_title'),
+                'meta_keywords'     => $value('metaKeywords', 'meta_keywords'),
+                'meta_description'  => $value('metaDescription', 'meta_description'),
+                'search_keywords'   => $value('searchKeywords', 'search_keywords'),
+                'brand_url'         => $brandUrl,
                 'template_layout'   => $validated['templateLayout'] ?? $brand->template_layout,
             ]);
 

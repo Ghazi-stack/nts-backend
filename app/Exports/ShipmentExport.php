@@ -69,6 +69,7 @@ class ShipmentExport
             ?: $this->attr($billing, 'shipping_method')
             ?: $this->str($order->shipping_method ?? '')
             ?: 'None';
+        $method = \App\Support\ShippingMethodLabel::for($method, $order) ?? 'None';
 
         return [
             $shipment->id,
@@ -102,11 +103,11 @@ class ShipmentExport
             $this->fromArr($shipArr, 'zip', 'postal_code') ?: $this->attr($billing, 'zip'),
             $this->fromArr($shipArr, 'country') ?: $this->attr($billing, 'country'),
             $this->fromArr($shipArr, 'phone') ?: $this->attr($billing, 'phone'),
-            $this->shipmentItems($order),
+            $this->shipmentItems($order, $shipment),
         ];
     }
 
-    private function shipmentItems($order): string
+    private function shipmentItems($order, $shipment): string
     {
         if (!$order || !$order->items || $order->items->isEmpty()) {
             return '';
@@ -119,7 +120,11 @@ class ShipmentExport
             $id      = optional($product)->id ?? $item->product_id ?? 0;
             $name    = $this->str(optional($product)->name ?? $item->name ?? '');
             $sku     = $this->str(optional($product)->sku ?? $item->sku ?? '');
-            $qty     = (int) ($item->quantity ?? 0);
+            // Units in this shipment, not in the order.
+            $qty     = \App\Services\OrderFulfillment::shippedQuantity($shipment, (int) $item->product_id, (int) ($item->quantity ?? 0));
+            if ($qty === 0) {
+                continue;
+            }
 
             $parts[] = $id . '|' . $name . '|' . $sku . '|' . $qty;
         }

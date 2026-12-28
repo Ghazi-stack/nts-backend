@@ -47,7 +47,7 @@ class CartCheckoutAuditFixesTest extends MysqlIntegrationTestCase
         $resolver->shouldReceive('disconnect')->zeroOrMoreTimes();
         $this->app->instance(TenantCredentialResolver::class, $resolver);
 
-        $this->productId = $this->product(['name' => 'Widget', 'sku' => 'W-1']);
+        $this->productId = $this->product(['name' => 'Widget', 'sku' => 'W-1', 'track_inventory' => 1]);
 
         $zoneId = DB::table('shipping_zones')->insertGetId([
             'store_id' => self::STORE_ID, 'name' => 'United States', 'zone_type' => 'country',

@@ -456,9 +456,13 @@
                                                                             <p>
                                                                                 <strong>{{ $shipment->tracking_number }}</strong>
                                                                             </p>
+                                                                            @if($trackingUrl = \App\Support\CarrierTracking::url($shipment->tracking_carrie, $shipment->shipping_method, $shipment->tracking_number))
+                                                                            <p><a href="{{ $trackingUrl }}" target="_blank">Track your package</a></p>
+                                                                            @endif
                                                                         </th>
                                                                     </tr>
 
+                                                                    @if($shipment->tracking_carrie)
                                                                     <tr>
                                                                         <th style="width:150px;padding-right:30px;">
                                                                             <p>Carrier:</p>
@@ -466,11 +470,13 @@
 
                                                                         <th>
                                                                             <p>
-                                                                                <strong>{{ $shipment->tracking_carrie ?? 'N/A' }}</strong>
+                                                                                <strong>{{ $shipment->tracking_carrie }}</strong>
                                                                             </p>
                                                                         </th>
                                                                     </tr>
+                                                                    @endif
 
+                                                                    @if($shipment->shipping_method)
                                                                     <tr>
                                                                         <th style="width:150px;padding-right:30px;">
                                                                             <p>Shipping Method:</p>
@@ -478,32 +484,37 @@
 
                                                                         <th>
                                                                             <p>
-                                                                                <strong>{{ $shipment->shipping_method ?? 'N/A' }}</strong>
+                                                                                <strong>{{ \App\Support\ShippingMethodLabel::for($shipment->shipping_method, $order) }}</strong>
                                                                             </p>
                                                                         </th>
                                                                     </tr>
+                                                                    @endif
 
+                                                                    @if($shipment->shipped_by)
                                                                     <tr>
                                                                         <th style="width:150px;padding-right:30px;">
                                                                             <p>Shipped By:</p>
                                                                         </th>
                                                                         <th>
                                                                             <p>
-                                                                                <strong>{{ $shipment->shipped_by ?? 'N/A' }}</strong>
+                                                                                <strong>{{ $shipment->shipped_by }}</strong>
                                                                             </p>
                                                                         </th>
                                                                     </tr>
+                                                                    @endif
 
+                                                                    @if($shipment->packing_slip_note)
                                                                     <tr>
                                                                         <th style="width:150px;padding-right:30px;">
                                                                             <p>Packing Slip Notes:</p>
                                                                         </th>
                                                                         <th>
                                                                             <p>
-                                                                                <strong>{{ $shipment->packing_slip_notes ?? 'N/A' }}</strong>
+                                                                                <strong>{{ $shipment->packing_slip_note }}</strong>
                                                                             </p>
                                                                         </th>
                                                                     </tr>
+                                                                    @endif
 
                                                                     <tr>
                                                                         <th style="width:150px;padding-right:30px;">
@@ -562,6 +573,10 @@
                                                     <p style="text-align:center;">
                                                         Your shipment is now on its way.
                                                         Please keep your tracking number safe so you can track your package whenever needed.
+
+                                                        <br /><br />
+
+                                                        <a href="{{ \App\Services\TransactionalEmailContext::orderUrl($storePath, $order) }}" target="_blank">View your order</a>
 
                                                         <br /><br />
 

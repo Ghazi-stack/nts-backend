@@ -26,6 +26,10 @@ use Illuminate\Validation\Rule;
 
 class UrlSettingController extends Controller
 {
+    /** Redirect exports are kept off the public bucket. */
+    private const EXPORT_DISK = 'local';
+    private const EXPORT_FOLDER = 'private-redirect-exports';
+
     private function getStoreId()
     {
         $storeId = current_store_id();
@@ -112,6 +116,61 @@ class UrlSettingController extends Controller
             'errors'  => $errors,
         ], 422);
     }
+
+    /** 422 for a redirect that points to itself or closes a loop, else null. */
+    private function redirectLoopResponse($storeId, string $oldUrl, ?string $newUrl, ?int $ignoreId = null): ?\Illuminate\Http\JsonResponse
+    {
+        $message = Redirect::loopError($storeId, $oldUrl, $newUrl, $ignoreId);
+
+        return $message === null ? null : response()->json([
+            'status'  => false,
+            'message' => $message,
+            'errors'  => ['newUrl' => [$message]],
+        ], 422);
+    }
+
+    /** Whether a Domain cell of an import file is this store's domain (scheme, "www." and case ignored). */
+    private function isStoreDomain(string $domain): bool
+    {
+        $host = fn (?string $value) => preg_replace('/^www\./', '', strtolower((string) parse_url(
+            preg_match('#^https?://#i', (string) $value) ? (string) $value : 'https://' . $value,
+            PHP_URL_HOST
+        )));
+
+        return $host($domain) !== '' && $host($domain) === $host($this->getDomain());
+    }
+
+    /** Export files are private: a link that works for 15 minutes, never a public file. */
+    private function exportDownloadUrl(?string $path): ?string
+    {
+        if (!$path) {
+            return null;
+        }
+
+        return \Illuminate\Support\Facades\URL::temporarySignedRoute(
+            'redirect-exports.download',
+            now()->addMinutes(15),
+            ['file' => \Illuminate\Support\Facades\Crypt::encryptString($path)]
+        );
+    }
+
+    /** GET /api/redirect-exports/download?file=...&expires=...&signature=... */
+    public function downloadRedirectExport(Request $request)
+    {
+        try {
+            $path = \Illuminate\Support\Facades\Crypt::decryptString((string) $request->query('file'));
+        } catch (\Throwable) {
+            abort(404);
+        }
+        // Exports made before they were private are still on S3.
+        $disk = str_starts_with($path, self::EXPORT_FOLDER . '/') ? self::EXPORT_DISK : 's3';
+        if (!str_contains($path, 'redirect') || str_contains($path, '..') || !Storage::disk($disk)->exists($path)) {
+            return response()->json(['status' => false, 'message' => 'Export file not found.'], 404);
+        }
+
+        return Storage::disk($disk)->download($path, basename($path), ['Content-Type' => 'text/csv', 'Cache-Control' => 'no-store']);
+    }
+
     /**
      * ===================== PRODUCT URL SETTINGS =====================
      */
@@ -580,6 +639,10 @@ class UrlSettingController extends Controller
                 }
             }
 
+            if ($loop = $this->redirectLoopResponse($storeId, $validated['oldUrl'], $newUrl)) {
+                return $loop;
+            }
+
             $redirect = Redirect::create([
                 'store_id'      => $storeId,
                 'product_id'    => ($validated['entityType'] ?? null) === 'product' ? ($validated['entityId'] ?? null) : null,
@@ -610,6 +673,8 @@ class UrlSettingController extends Controller
                     'updatedAt'    => $redirect->updated_at,
                 ],
             ], 201);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            throw $e; // 422 with the field errors
         } catch (\Exception $e) {
             Log::error('Create Redirect Error: ' . $e->getMessage());
             return response()->json([
@@ -762,6 +827,11 @@ class UrlSettingController extends Controller
                 }
             }
 
+            if (($validated['isActive'] ?? $redirect->is_active)
+                && ($loop = $this->redirectLoopResponse($storeId, $validated['oldUrl'] ?? $redirect->old_url, $newUrl, (int) $redirect->id))) {
+                return $loop;
+            }
+
             // Redirect jis connection (tenant DB) par hai, web_pages bhi wahi hai.
             $connection = DB::connection($redirect->getConnectionName());
             $webPageUpdated = false;
@@ -788,13 +858,13 @@ class UrlSettingController extends Controller
                     'is_active'     => $validated['isActive'] ?? $redirect->is_active,
                 ]);
 
-                // Page redirect ho to web_pages ki row ka slug_with_url bhi update karo.
+                // Page redirect ho to web_pages ki row ka slugWithUrl bhi update karo.
                 if (in_array($entityType, ['page', 'webpage'], true) && $entityId && $newUrl) {
                     $affected = $connection->table('web_pages')
                         ->where('id', $entityId)
                         ->where('store_id', $storeId)
                         ->update([
-                            'slug_with_url' => $newUrl,
+                            'slugWithUrl' => $newUrl,
                             'updated_at'    => now(),
                         ]);
 
@@ -1025,36 +1095,9 @@ class UrlSettingController extends Controller
 
     private function generateWebpageUrlFromSetting($page, $setting): string
     {
-        $format = $setting->format_type;
-        $custom = $setting->custom_format;
-        $pageName = Str::slug($page->page_name ?? '');
-
-        $parentName = '';
-        if ($page->parent_page) {
-            $parent = WebPage::find($page->parent_page);
-            if ($parent) {
-                $parentName = Str::slug($parent->page_name ?? '');
-            }
-        }
-
-        switch ($format) {
-            case 'seo_optimized_short':
-                return '/' . $pageName . '/';
-            case 'seo_optimized_long':
-                return '/pages/' . $pageName . '.html';
-            case 'custom':
-                if (empty($custom)) return '/' . $pageName . '/';
-                $url = str_replace(
-                    ['%pagename%', '%title%', '%parent%', '%id%'],
-                    [$pageName, $pageName, $parentName, $page->id],
-                    $custom
-                );
-                if (!str_starts_with($url, '/')) $url = '/' . $url;
-                if (!str_ends_with($url, '/') && !str_contains($url, '.')) $url .= '/';
-                return $url;
-            default:
-                return '/' . $pageName . '/';
-        }
+        return app(\App\Services\WebPageUrl::class)->fromFormat(
+            $setting->format_type, $setting->custom_format, $page->store_id, (string) $page->page_name, $page->parent_page, $page->id
+        );
     }
 
     public function importRedirects(Request $request)
@@ -1095,6 +1138,12 @@ class UrlSettingController extends Controller
                     $oldPath = '/' . $oldPath;
                 }
 
+                if ($domain !== '' && !$this->isStoreDomain($domain)) {
+                    $skipped++;
+                    $errors[] = ['row' => $rowNum, 'message' => "The domain does not belong to this store: {$domain}"];
+                    continue;
+                }
+
                 if (Redirect::where('store_id', $storeId)->where('old_url', $oldPath)->exists()) {
                     $skipped++;
                     $errors[] = ['row' => $rowNum, 'message' => "Already exists: {$oldPath}"];
@@ -1133,13 +1182,19 @@ class UrlSettingController extends Controller
                     }
                 }
 
+                if ($loopError = Redirect::loopError($storeId, $oldPath, $newUrl)) {
+                    $skipped++;
+                    $errors[] = ['row' => $rowNum, 'message' => "{$loopError} ({$oldPath})"];
+                    continue;
+                }
+
                 Redirect::create([
                     'store_id'      => $storeId,
                     'product_id'    => $productId,
                     'entity_id'     => $entityId,
                     'entity_type'   => $entityType,
                     'redirect_type' => $redirectType,
-                    'domain'        => $domain ?: $this->getDomain(),
+                    'domain'        => $this->getDomain(),
                     'old_url'       => $oldPath,
                     'new_url'       => $newUrl,
                     'is_active'     => true,
@@ -1170,6 +1225,8 @@ class UrlSettingController extends Controller
                 'errors'   => $errors,
                 'log_id'   => $log->id,
             ]);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            throw $e; // 422: no file, or not a CSV
         } catch (\Exception $e) {
             Log::error('Redirect Import Error: ' . $e->getMessage());
 
@@ -1211,17 +1268,18 @@ class UrlSettingController extends Controller
             $fileName = 'Redirect-Export-' . Str::random(10) . '-' . now()->format('YmdHis') . '.csv';
 
             try {
-                $s3Path = app(\App\Services\StoreScopedMedia::class)->put(
-                    $csv, 'redirect_exports', $legacyStoreId, null, $fileName, ['ContentType' => 'text/csv']
-                );
+                $s3Path = self::EXPORT_FOLDER . "/{$legacyStoreId}/{$fileName}";
+                if (!Storage::disk(self::EXPORT_DISK)->put($s3Path, $csv)) {
+                    throw new \RuntimeException('The export could not be saved.');
+                }
             } catch (\Throwable $uploadError) {
                 return response()->json([
                     'status'  => false,
-                    'message' => 'S3 upload failed.',
+                    'message' => 'The export could not be saved.',
                 ], 500);
             }
 
-            $downloadUrl = Storage::disk('s3')->url($s3Path);
+            $downloadUrl = $this->exportDownloadUrl($s3Path);
 
             $log = RedirectActivityLog::create([
                 'store_id'     => $storeId,
@@ -1231,7 +1289,6 @@ class UrlSettingController extends Controller
                 'errors'       => 0,
                 'status'       => 'complete',
                 'file_name'    => $fileName,
-                'download_url' => $downloadUrl,
                 's3_path'      => $s3Path,
             ]);
 
@@ -1300,7 +1357,7 @@ class UrlSettingController extends Controller
                 $row[] = $fullUrl;
             }
 
-            fputcsv($handle, $row);
+            fputcsv($handle, \App\Support\CsvSafe::row($row));
         }
 
         rewind($handle);
@@ -1329,7 +1386,7 @@ class UrlSettingController extends Controller
                 'errors'       => $log->errors,
                 'status'       => strtoupper($log->status),
                 'fileName'     => $log->file_name,
-                'downloadUrl'  => $log->download_url,
+                'downloadUrl'  => $this->exportDownloadUrl($log->s3_path),
             ];
         });
 
@@ -1373,7 +1430,7 @@ class UrlSettingController extends Controller
                 'errors'       => $log->errors,
                 'status'       => strtoupper($log->status),
                 'fileName'     => $log->file_name,
-                'downloadUrl'  => $log->download_url,
+                'downloadUrl'  => $this->exportDownloadUrl($log->s3_path),
                 'errorMessage' => $errorMessage,
             ]
         ]);
@@ -1453,17 +1510,18 @@ class UrlSettingController extends Controller
             $fileName = 'Redirect-Export-Selected-' . Str::random(8) . '-' . now()->format('YmdHis') . '.csv';
 
             try {
-                $s3Path = app(\App\Services\StoreScopedMedia::class)->put(
-                    $csv, 'redirect_exports', $legacyStoreId, null, $fileName, ['ContentType' => 'text/csv']
-                );
+                $s3Path = self::EXPORT_FOLDER . "/{$legacyStoreId}/{$fileName}";
+                if (!Storage::disk(self::EXPORT_DISK)->put($s3Path, $csv)) {
+                    throw new \RuntimeException('The export could not be saved.');
+                }
             } catch (\Throwable $uploadError) {
                 return response()->json([
                     'status'  => false,
-                    'message' => 'S3 upload failed.',
+                    'message' => 'The export could not be saved.',
                 ], 500);
             }
 
-            $downloadUrl = Storage::disk('s3')->url($s3Path);
+            $downloadUrl = $this->exportDownloadUrl($s3Path);
 
             // Activity Log
             $log = RedirectActivityLog::create([
@@ -1474,7 +1532,6 @@ class UrlSettingController extends Controller
                 'errors'       => 0,
                 'status'       => 'complete',
                 'file_name'    => $fileName,
-                'download_url' => $downloadUrl,
                 's3_path'      => $s3Path,
             ]);
 

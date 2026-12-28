@@ -21,6 +21,7 @@ class InventorySettingResource extends JsonResource
             'stockLevelDisplay'                 => $this->stock_level_display,
             'outOfStockMessage'                 => $this->out_of_stock_message,
             'showOosOnListing'                  => (bool) $this->show_oos_on_listing,
+            'showPreOrderInventory'             => (bool) $this->show_pre_order_inventory,
 
             'showQuantityOnBackorder'           => (bool) $this->show_quantity_on_backorder,
             'showBackorderMessage'              => (bool) $this->show_backorder_message,
@@ -28,9 +29,9 @@ class InventorySettingResource extends JsonResource
 
             'showQuantityOnHand'                => (bool) $this->show_quantity_on_hand,
             'showBackorderAvailabilityPrompt'   => (bool) $this->show_backorder_availability_prompt,
-            'moreAvailableForBackorder'         => $this->more_available_for_backorder,
+            'moreAvailableForBackorder'         => $this->more_available_for_backorder ?: \App\Services\StockPolicy::DEFAULT_AVAILABILITY_PROMPT,
             'showShippingExpectation'           => (bool) $this->show_shipping_expectation,
-            'shippingExpectationMessage'        => $this->shipping_expectation_message,
+            'shippingExpectationMessage'        => $this->shipping_expectation_message ?: \App\Services\StockPolicy::DEFAULT_SHIPPING_EXPECTATION,
 
             'lowStockEmail'                     => $this->low_stock_email,
             'outOfStockEmail'                   => $this->out_of_stock_email,

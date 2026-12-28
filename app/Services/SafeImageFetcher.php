@@ -25,7 +25,7 @@ class SafeImageFetcher
 
     public const MAX_REDIRECTS = 3;
 
-    public const ALLOWED_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'svg'];
+    public const ALLOWED_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif'];
 
     /**
      * Downloads an image. Returns ['body' => string, 'contentType' => string]
@@ -70,7 +70,8 @@ class SafeImageFetcher
             }
 
             $contentType = strtolower(trim(explode(';', (string) $response->header('Content-Type'))[0]));
-            if (!str_starts_with($contentType, 'image/')) {
+            // An SVG can carry scripts, so it is never stored, whatever it is named.
+            if (!str_starts_with($contentType, 'image/') || str_contains($contentType, 'svg')) {
                 return null;
             }
 
@@ -81,6 +82,10 @@ class SafeImageFetcher
 
             $body = $response->body();
             if ($body === '' || strlen($body) > self::MAX_BYTES) {
+                return null;
+            }
+
+            if (preg_match('/^\s*(?:<\?xml|<!DOCTYPE|<!--|<svg)/i', substr($body, 0, 1024))) {
                 return null;
             }
 

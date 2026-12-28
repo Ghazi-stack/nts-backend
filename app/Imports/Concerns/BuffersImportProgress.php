@@ -87,13 +87,18 @@ trait BuffersImportProgress
         return ($this->chunkOutcomes[$rowIndex]['o'] ?? null) === 'imported';
     }
 
-    protected function bufferRow(string $outcome, int $rowIndex, ?string $error = null, ?string $action = null, array $warnings = []): void
+    /**
+     * @param  array<string, string>  $details  extra keys of the row's error
+     *   entry (the tracking import's report: line, orderNumber ...); none by default
+     */
+    protected function bufferRow(string $outcome, int $rowIndex, ?string $error = null, ?string $action = null, array $warnings = [], array $details = []): void
     {
         $this->pendingRows[$rowIndex] = [
             'outcome'  => $outcome,
             'action'   => $action,
             'error'    => $error,
             'warnings' => $warnings,
+            'details'  => $details,
         ];
 
         if (count($this->pendingRows) >= 25 || microtime(true) - $this->lastFlushAt >= 1.0) {
@@ -161,7 +166,8 @@ trait BuffersImportProgress
                 ->reject(fn ($item) => isset($rows[(int) ($item['row'] ?? 0)]));
             foreach ($rows as $rowIndex => $row) {
                 if ($row['error'] !== null && $row['outcome'] !== 'imported' && $errors->count() < self::MAX_ERRORS) {
-                    $errors->push(['row' => $rowIndex, 'outcome' => $row['outcome'], 'error' => Str::limit($row['error'], 200)]);
+                    $errors->push(['row' => $rowIndex, 'outcome' => $row['outcome'], 'error' => Str::limit($row['error'], 200)]
+                        + array_map(fn ($value) => Str::limit((string) $value, 500), $row['details'] ?? []));
                 }
             }
             Cache::put($key . '_errors', $errors->sortBy('row')->values()->all(), 86400);

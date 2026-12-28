@@ -17,7 +17,8 @@ class WebPageResource extends JsonResource
         return [
             'id' => $this->id,
             'pageName' => $this->page_name,
-            'pageUrl' => $this->page_url,
+            // slugWithUrl is the page's URL; page_url is only set on old pages.
+            'pageUrl' => $this->slugWithUrl ?: $this->page_url,
             'pageTitle' => $this->page_title,
             'pageContent' => $this->page_content,
             'pageType' => $this->page_type,

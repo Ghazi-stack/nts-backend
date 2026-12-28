@@ -17,8 +17,41 @@ class OrderItem extends Model
         'product_id', 
         'quantity', 
         'price',
-        'store_id' // ✅ Added 'store_id' to fillable attributes
+        'store_id', // ✅ Added 'store_id' to fillable attributes
+        'quantity_backordered',
+        'backorder_message',
+        'options',
+        'is_pre_order',
+        'release_date',
+        'pre_order_message',
     ];
+
+    protected $casts = [
+        'options'      => 'array',
+        'is_pre_order' => 'boolean',
+        'release_date' => 'date:Y-m-d',
+    ];
+
+    protected static function booted(): void
+    {
+        // What was chosen and the release date, as they are now: the product
+        // can change later, the order must not.
+        static::creating(function (OrderItem $item): void {
+            if (!\App\Support\CatalogFeatures::ready()) {
+                return;
+            }
+            $product = Product::query()->find($item->product_id);
+            if (!$product) {
+                return;
+            }
+            $item->options ??= \App\Services\Catalog\SellableItems::choices($product) ?: null;
+            if ($item->is_pre_order === null && \App\Services\Catalog\PreOrders::isPreOrder($product)) {
+                $item->is_pre_order = true;
+                $item->release_date = $product->release_date;
+                $item->pre_order_message = \App\Services\Catalog\PreOrders::message($product);
+            }
+        });
+    }
 
     public function product()
     {

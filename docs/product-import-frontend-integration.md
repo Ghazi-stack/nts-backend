@@ -123,6 +123,20 @@ Field formats:
 - **Custom fields:** `Name=Value;Name2=Value2`.
 - **Images:** a URL (downloaded through the SSRF-safe fetcher) or a file in `public/product_images`. Re-importing the same image updates it; it is not added twice.
 
+## "Last imported" product view
+
+`GET /api/dashboard/products/products-list?lastImported=1`
+
+BigCommerce's **Last imported** preset view: only the products created or updated by the store's most recent product import. The response is the same as without the filter.
+
+- It has one value, on (`1` or `true`), like BigCommerce's "Last imported: Enabled". Leave the parameter out to turn it off; `0` and `false` are ignored.
+- It combines with search, sorting, paging and every other filter of the list.
+- Imports from the wizard and from `import-csv` both count. Skipped and failed rows are not listed. An import that writes no product leaves the previous list in place.
+- The list fills while an import is running, and a cancelled import lists what it wrote before it stopped.
+- It is empty until the store's first import after the migration `2026_12_24_000002_add_last_imported_at_to_products` (run it on every tenant). Earlier imports were not recorded.
+
+Frontend: add a "Last imported" tab after "Inventory low", with the filter chip "Last imported is enabled".
+
 ## Customer import
 
 `POST /api/admin/customers/import` (multipart, field `file`)
@@ -136,7 +150,9 @@ Default limits are 10 MB, 10,000 rows and 60 columns. The success response is un
 
 ## Tracking-number import
 
-`POST /api/admin/orders-tracking/tracking/import` (multipart, field `file`; optional `hasHeaders`, `separator`, `enclosure`)
+`POST /api/dashboard/orders-tracking/tracking/import` (multipart, field `file`; optional `hasHeaders`, `separator`, `enclosure`)
+
+The BigCommerce-style import wizard for tracking numbers (upload, link fields, start, results, report) is described in [tracking-import-frontend-integration.md](tracking-import-frontend-integration.md).
 
 Limit errors are validation errors on `file`, in the same shape as the endpoint's other validation errors: `{"message": "...", "errors": {"file": ["..."]}}`. Default limits are 10 MB, 10,000 rows and 30 columns. The maximum file size was previously 500 MB.
 
@@ -156,5 +172,6 @@ Limit errors are validation errors on `file`, in the same shape as the endpoint'
 | `TRACKING_IMPORT_MAX_FILE_SIZE_KB` | 10240 |
 | `TRACKING_IMPORT_MAX_ROWS` | 10000 |
 | `TRACKING_IMPORT_MAX_COLUMNS` | 30 |
+| `TRACKING_IMPORT_LOCK_SECONDS` | 7200 |
 
 The web server and PHP upload limits (`client_max_body_size`, `upload_max_filesize`, `post_max_size`) must be at least the largest file-size limit. Otherwise an oversized upload is refused there, without these messages. The product import lock needs a cache store shared by all web and queue servers (Redis or database).

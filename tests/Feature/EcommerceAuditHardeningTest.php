@@ -128,7 +128,7 @@ class EcommerceAuditHardeningTest extends TestCase
     {
         $this->assertSame('png', SafeImageFetcher::extensionFor('PNG'));
         $this->assertSame('webp', SafeImageFetcher::extensionFor('php', 'image/webp'));
-        $this->assertSame('svg', SafeImageFetcher::extensionFor(null, 'image/svg+xml'));
+        $this->assertSame('jpg', SafeImageFetcher::extensionFor(null, 'image/svg+xml'), 'SVG is never stored.');
         $this->assertSame('jpg', SafeImageFetcher::extensionFor('phtml', 'application/x-php'));
     }
 

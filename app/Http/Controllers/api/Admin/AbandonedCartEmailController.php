@@ -3,7 +3,6 @@
 namespace App\Http\Controllers\api\Admin;
 
 use App\Http\Controllers\Controller;
-use App\Mail\TransactionalTemplatedMail;
 use App\Models\AbandonedCartEmailPhrase;
 use App\Models\AbandonedCartEmailTemplate;
 use App\Models\CouponCode;
@@ -14,7 +13,6 @@ use App\Support\ApiCase;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
 
@@ -353,13 +351,7 @@ class AbandonedCartEmailController extends Controller
             return $error;
         }
 
-        Mail::to($validator->validated()['to'])->send(new TransactionalTemplatedMail(
-            $rendered['subject'],
-            $rendered['html'],
-            $rendered['text'],
-            [],
-            storeId: $this->storeId()
-        ));
+        app(\App\Services\StoreMailSender::class)->send($this->storeId(), $validator->validated()['to'], $rendered);
 
         return response()->json(['status' => true, 'message' => 'Test email sent.']);
     }

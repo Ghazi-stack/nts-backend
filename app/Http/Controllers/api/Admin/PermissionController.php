@@ -49,7 +49,7 @@ class PermissionController extends Controller
         if (!$storeId) {
             return response()->json([
                 'status'  => false,
-                'message' => 'A valid X-Store-Hash header is required.',
+                'message' => 'The store could not be identified.',
             ], 400);
         }
 
@@ -108,7 +108,7 @@ class PermissionController extends Controller
         if (!$storeId) {
             return response()->json([
                 'status'  => false,
-                'message' => 'A valid X-Store-Hash header is required.',
+                'message' => 'The store could not be identified.',
             ], 400);
         }
 
@@ -271,7 +271,7 @@ class PermissionController extends Controller
         if (!$storeId) {
             return response()->json([
                 'status'  => false,
-                'message' => 'A valid X-Store-Hash header is required.',
+                'message' => 'The store could not be identified.',
             ], 400);
         }
 

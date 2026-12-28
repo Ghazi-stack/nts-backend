@@ -414,7 +414,8 @@
     // the total): its own line only when the zone shows it separately.
     $shippingSplit = \App\Support\OrderShippingCharges::for($order);
     $showHandlingFee = !empty($shippingSplit['showHandlingFeeSeparately']);
-    $manualDiscount = $orderData->manual_discount ?? $orderData->manualDiscount ?? 0;
+    // Automatic promotions are part of the Discount line.
+    $manualDiscount = (float) ($orderData->manual_discount ?? $orderData->manualDiscount ?? 0) + (float) ($orderData->promotion_discount ?? 0);
     $orderStatus = $orderData->status ?? 'Pending';
     $orderComments = $orderData->comments ?? null;
     $items = $orderData->items ?? collect([]);
@@ -562,6 +563,15 @@
 
                                                             <th class="products__quantity">
                                                                 <p>Qty: {{ $item->quantity }}</p>
+                                                                @if((int) $item->quantity_backordered > 0)
+                                                                @if($item->quantity > $item->quantity_backordered)
+                                                                <p>{{ $item->quantity - $item->quantity_backordered }} ready to ship</p>
+                                                                @endif
+                                                                <p>{{ $item->quantity_backordered }} will be backordered</p>
+                                                                @if($item->backorder_message)
+                                                                <p>{{ $item->backorder_message }}</p>
+                                                                @endif
+                                                                @endif
                                                             </th>
 
                                                             <th class="products__total">
@@ -637,7 +647,7 @@
                                                                     @if($discountAmt > 0)
                                                                     <tr class="total__item">
                                                                         <th class="total__name">
-                                                                            <p>Discount:</p>
+                                                                            <p>Coupon{{ !empty($orderData->coupon_code) ? ' (' . $orderData->coupon_code . ')' : '' }}:</p>
                                                                         </th>
                                                                         <th class="total__value">
                                                                             <p><strong>-{{ \App\Services\TransactionalEmailContext::money($discountAmt, $moneyFmt) }}</strong></p>
@@ -648,10 +658,32 @@
                                                                     @if($manualDiscount > 0)
                                                                     <tr class="total__item">
                                                                         <th class="total__name">
-                                                                            <p>Manual Discount:</p>
+                                                                            <p>Discount:</p>
                                                                         </th>
                                                                         <th class="total__value">
                                                                             <p><strong>-{{ \App\Services\TransactionalEmailContext::money((float) $manualDiscount, $moneyFmt) }}</strong></p>
+                                                                        </th>
+                                                                    </tr>
+                                                                    @endif
+
+                                                                    @if((float) ($orderData->gift_certificate_purchases ?? 0) > 0)
+                                                                    <tr class="total__item">
+                                                                        <th class="total__name">
+                                                                            <p>Gift certificates bought:</p>
+                                                                        </th>
+                                                                        <th class="total__value">
+                                                                            <p><strong>{{ \App\Services\TransactionalEmailContext::money((float) $orderData->gift_certificate_purchases, $moneyFmt) }}</strong></p>
+                                                                        </th>
+                                                                    </tr>
+                                                                    @endif
+
+                                                                    @if((float) ($orderData->gift_certificate_amount ?? 0) > 0)
+                                                                    <tr class="total__item">
+                                                                        <th class="total__name">
+                                                                            <p>Paid with gift certificate:</p>
+                                                                        </th>
+                                                                        <th class="total__value">
+                                                                            <p><strong>-{{ \App\Services\TransactionalEmailContext::money((float) $orderData->gift_certificate_amount, $moneyFmt) }}</strong></p>
                                                                         </th>
                                                                     </tr>
                                                                     @endif
@@ -698,6 +730,13 @@
                                                                         </th>
                                                                     </tr>
                                                                     @endif
+
+                                                                    @php $paymentNotes = \App\Support\OrderPaymentEmailNotes::html($order); @endphp
+                                                                    @if($paymentNotes !== '')
+                                                                    <tr class="total__item">
+                                                                        <th colspan="2" style="text-align: left;">{!! $paymentNotes !!}</th>
+                                                                    </tr>
+                                                                    @endif
                                                                 </table>
                                                             </th>
                                                         </tr>
@@ -716,34 +755,27 @@
                                 </tr>
                             </table>
 
-                            <!-- Billing Address -->
-                            @if($billing)
+                            <!-- Shipping and Billing Address -->
+                            @php
+                            $shippingAddress = $billing ? \App\Services\TransactionalEmailContext::address($billing) : null;
+                            $billingAddress = \App\Services\TransactionalEmailContext::billingAddress($order) ?? $shippingAddress;
+                            @endphp
+                            @foreach(['Shipping Address' => $shippingAddress, 'Billing Address' => $billingAddress] as $addressTitle => $address)
+                            @if($address)
                             <table class="row">
                                 <tr>
                                     <th class="column">
                                         <table>
                                             <tr>
                                                 <th>
-                                                    <h2>Billing Address</h2>
+                                                    <h2>{{ $addressTitle }}</h2>
                                                     <div class="addresses__content">
-                                                        <strong class="addresses__name">{{ $billing->first_name }} {{ $billing->last_name }}</strong>
-
-                                                        @if($billing->company_name)
-                                                        <br>{{ $billing->company_name }}
+                                                        <strong class="addresses__name">{{ $address['full_name'] }}</strong>
+                                                        @foreach(['company', 'address_line_1', 'address_line_2', 'city_line', 'country', 'phone'] as $addressPart)
+                                                        @if($address[$addressPart] !== '')
+                                                        <br>{{ $address[$addressPart] }}
                                                         @endif
-
-                                                        <br>{{ $billing->address_line_1 }}
-
-                                                        @if($billing->address_line_2)
-                                                        <br>{{ $billing->address_line_2 }}
-                                                        @endif
-
-                                                        <br>{{ $billing->city }}, {{ $billing->state }} {{ $billing->zip }}
-                                                        <br>{{ $billing->country }}
-
-                                                        @if($billing->phone)
-                                                        <br>{{ $billing->phone }}
-                                                        @endif
+                                                        @endforeach
                                                     </div>
                                                 </th>
                                                 <th class="expander"></th>
@@ -753,6 +785,7 @@
                                 </tr>
                             </table>
                             @endif
+                            @endforeach
 
                             <!-- Order Comments -->
                             @if($orderComments)
@@ -792,7 +825,7 @@
                                         <table>
                                             <tr>
                                                 <th>
-                                                    <a href="{{ $storePath }}" class="check">Check order status</a>
+                                                    <a href="{{ \App\Services\TransactionalEmailContext::orderUrl($storePath, $order) }}" class="check">Check order status</a>
                                                 </th>
                                                 <th class="expander"></th>
                                             </tr>

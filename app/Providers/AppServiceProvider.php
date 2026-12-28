@@ -37,6 +37,8 @@ class AppServiceProvider extends ServiceProvider
         // Settings > Order notifications: email the customer when an order's
         // status changes to a checked status, whatever code path changed it.
         \App\Models\Order::observe(\App\Observers\OrderStatusNotificationObserver::class);
+        \App\Models\Order::observe(\App\Observers\GiftCertificateActivationObserver::class);
+        \App\Models\Payment::observe(\App\Observers\GiftCertificateActivationObserver::class);
 
         // Queued import chunk jobs read only their own rows of an .xlsx
         // instead of the whole sheet (IC-03). Other reads are unchanged.

@@ -67,8 +67,19 @@ class OrderController extends Controller
     public function index(Request $request)
     {
         try {
+            // A saved view (order-views): its filters, unless the request
+            // sends its own value for one.
+            if ($request->filled('viewId') && !$request->is('api/web/*')) {
+                $view = \App\Models\OrderView::query()->where('store_id', current_store_id())->find((int) $request->query('viewId'));
+                if (!$view) {
+                    return response()->json(['status' => false, 'message' => 'Order view not found.'], 404);
+                }
+                $saved = $view->filters + array_filter(['sortBy' => $view->sort_by, 'sortDirection' => $view->sort_direction]);
+                $request->query->add(array_filter($saved, fn ($value, $key) => !$request->filled($key), ARRAY_FILTER_USE_BOTH));
+            }
+
             // Up to 100 orders per page (default 20).
-            $perPage    = min((int) $request->query('perPage', 20), 100);
+            $perPage    = max(1, min((int) $request->query('perPage', 20), 100));
             $keyword    = trim((string) $request->query('keyword', ''));
             $status     = $request->query('status');
             $productId  = $request->query('productId');
@@ -85,7 +96,7 @@ class OrderController extends Controller
             $query = Order::query()
                 ->with([
                     'items' => function ($q) {
-                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price')
+                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price', ...\App\Services\StockPolicy::orderItemColumns(), ...\App\Support\OrderItemChoices::columns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([
@@ -110,6 +121,8 @@ class OrderController extends Controller
                     'payment',
                     'shipment:id,order_id,tracking_number,tracking_carrie,date_shipped,shipping_method,shipped_by,packing_slip_note',
                     'manualDiscounts:id,order_id,discount_amount',
+                    // Shipped / remaining quantities and availableActions.
+                    \App\Services\OrderFulfillment::itemsReady() ? 'shipments.items' : 'shipments',
                 ])
                 ->withCount([
                     'messages' => function ($query) {
@@ -134,6 +147,16 @@ class OrderController extends Controller
                         });
                     } elseif ($status === 'Incomplete') {
                         $q->where('status', 'Pending');
+                    } elseif ($status === 'Archived') {
+                        $q->onlyTrashed();
+                    } elseif ($status === 'Pre-orders') {
+                        $q->where('channel', 'preorder');
+                    } elseif ($status === 'On Backorder') {
+                        // Placed with units on backorder and not completed
+                        // since, as in BigCommerce (shipped orders included).
+                        \App\Services\StockPolicy::ready()
+                            ? $q->where('has_backorder', 1)
+                            : $q->whereRaw('1 = 0');
                     } else {
                         $q->where('status', $status);
                     }
@@ -147,6 +170,12 @@ class OrderController extends Controller
                     $q->where('customer_id', (int) $customerId);
                 })
                 ->when($keyword !== '', function ($q) use ($keyword) {
+                    // The number of an order finds that order only.
+                    if (ctype_digit($keyword) && (clone $q)->where('order_number', $keyword)->exists()) {
+                        $q->where('order_number', $keyword);
+
+                        return;
+                    }
                     $q->where(function ($query) use ($keyword) {
                         $query->where('order_number', 'like', "%{$keyword}%")
                             // ->orWhere('order_number', 'like', "%{$keyword}%")
@@ -202,6 +231,29 @@ class OrderController extends Controller
                 });
             }
 
+            if ($request->filled('channel') && $request->input('channel') !== 'any') {
+                // Website orders are saved without a channel.
+                $channel = (string) $request->input('channel');
+                $channel === 'storefront'
+                    ? $query->where(fn ($q) => $q->whereNull('channel')->orWhereIn('channel', ['', 'storefront']))
+                    : $query->where('channel', $channel);
+            }
+
+            if ($request->filled('guestsWhoMayBeCustomers') && $request->input('guestsWhoMayBeCustomers') === 'true') {
+                // Guest orders whose email also belongs to an account (two
+                // queries: the two email columns can have different collations).
+                $guestOrders = Order::query()->where('store_id', $storeId)->where('is_draft', 0)->where('user_type', 'guest');
+                $guestEmails = \App\Models\BillingInformation::query()
+                    ->whereIn('id', (clone $guestOrders)->select('billing_information_id'))
+                    ->whereNotNull('email')->distinct()->pluck('email');
+                $accountEmails = $guestEmails->chunk(1000)->flatMap(fn ($emails) => \App\Models\User::on('tenant')
+                    ->where('store_id', $storeId)->whereIn('email', $emails->values())
+                    ->whereNotIn('id', (clone $guestOrders)->whereNotNull('user_id')->select('user_id'))
+                    ->pluck('email'));
+                $query->where('user_type', 'guest')
+                    ->whereHas('billingInformation', fn ($b) => $b->whereIn('email', $accountEmails->values()));
+            }
+
             if ($request->filled('fulfillmentSource') && $request->input('fulfillmentSource') !== 'any') {
                 $query->where('fulfillment_source', $request->input('fulfillmentSource'));
             }
@@ -211,7 +263,8 @@ class OrderController extends Controller
             }
 
             if ($request->filled('guest') && $request->input('guest') === 'true') {
-                $query->whereNull('customer_id');
+                // Guest orders also get a customer record: user_type tells.
+                $query->where(fn ($q) => $q->whereNull('customer_id')->orWhere('user_type', 'guest'));
             }
 
             if (
@@ -360,13 +413,13 @@ class OrderController extends Controller
                 $query->orderByRaw("
                     LOWER(TRIM(COALESCE(
                         (
-                            SELECT TRIM(CONCAT(COALESCE(first_name, ''), ' ', COALESCE(last_name, '')))
+                            SELECT NULLIF(TRIM(CONCAT(COALESCE(first_name, ''), ' ', COALESCE(last_name, ''))), '')
                             FROM customers
                             WHERE customers.id = orders.customer_id
                             LIMIT 1
                         ),
                         (
-                            SELECT TRIM(CONCAT(COALESCE(first_name, ''), ' ', COALESCE(last_name, '')))
+                            SELECT NULLIF(TRIM(CONCAT(COALESCE(first_name, ''), ' ', COALESCE(last_name, ''))), '')
                             FROM billing_information
                             WHERE billing_information.id = orders.billing_information_id
                             LIMIT 1
@@ -382,7 +435,10 @@ class OrderController extends Controller
                     ->orderBy('orders.order_number', $sortDirection)
                     ->orderBy('orders.id', $sortDirection);
             } else {
-                $query->orderBy($sortColumn, $sortDirection);
+                // Equal values (orders of the same second, status or total)
+                // keep one order across pages.
+                $query->orderBy($sortColumn, $sortDirection)
+                    ->orderBy('orders.id', $sortDirection);
             }
 
             $orders = $query->paginate($perPage);
@@ -418,6 +474,13 @@ class OrderController extends Controller
 
             // Coupon types for shippingCostAfterDiscount, in one batch.
             \App\Support\OrderCouponShipping::preloadCouponTypes($orders->getCollection(), (int) $storeId);
+
+            // Dashboard: each order's refunds (refundedAmount, availableFunds,
+            // refunds), loaded for the page at once instead of one
+            // order-refunds call per order.
+            if (!$request->is('api/web/*') && \App\Services\Refunds\OrderRefundService::tablesReady()) {
+                $orders->getCollection()->load(['refunds.items.orderItem.product', 'refunds.payments']);
+            }
 
             return response()->json([
                 'status'     => true,
@@ -474,18 +537,22 @@ class OrderController extends Controller
             $orders = Order::query()
                 ->with([
                     'items' => function ($q) {
-                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price')
+                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price', ...\App\Services\StockPolicy::orderItemColumns(), ...\App\Support\OrderItemChoices::columns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([
                                         'images',
                                         'brand',
                                         'categories:id',
+                                        'content',
+                                        'seo',
+                                        'identifiers',
                                     ]);
                                 }
                             ]);
                     },
-                    'customer',
+                    // Order counts in the same query, as in the order list.
+                    'customer' => fn ($c) => $c->withCount(['orders as total_orders' => fn ($o) => $o->where('is_draft', 0)]),
                     'billingInformation',
                     'notes:id,order_id,note',
                     'payment',
@@ -837,14 +904,19 @@ class OrderController extends Controller
                     // shippingCost split into shipping and handling fee, as OrderResource returns it.
                     ...\App\Support\OrderShippingCharges::for($order),
                     'staffNotes' => null,
+                    // New: message shown when the order has units on backorder, else null.
+                    'backorderShippingExpectationMessage' => $order->backorder_shipping_expectation_message,
                     'trackingNumber' => $order->tracking_number,
+                    'shipments' => \App\Http\Resources\OrderResource::shipmentRows($order),
                     'shippedAt' => $order->shipped_at,
                     'discountAmount' => \App\Support\OrderMoney::like($order->discountAmount, $moneyDecimals),
                     'manualDiscount' => \App\Support\OrderMoney::like($order->manual_discount, $moneyDecimals),
                     'couponCode' => $order->coupon_code,
                     'totalAmount' => \App\Support\OrderMoney::like($order->total_amount, $moneyDecimals),
+                    // The current total once staff edited the order (the
+                    // checkout calculation no longer matches it).
                     'amountDecimal' => $calculation
-                        ? (float) $calculation->amount_decimal
+                        ? \App\Support\OrderMoney::currentTotal($order, $calculation->amount_decimal)
                         : null,
                     'currencyCode' => $order->currency_code,
                     'currencySymbol' => $order->currency_symbol,
@@ -874,7 +946,8 @@ class OrderController extends Controller
                         (int) $storeId,
                         $order->billingInformation?->payment_method,
                         $order->currency_code,
-                        $order->billingInformation?->country
+                        $order->billingInformation?->country,
+                        orderPlaced: true
                     ),
 
                     'customer' => $order->customer ? [
@@ -920,7 +993,8 @@ class OrderController extends Controller
                             $product['price'] = $price;
                             $product['displayPrice'] = $toDisplay($price);
 
-                            return $product;
+                            // New: as when the order was placed or last edited.
+                            return array_merge($product, \App\Support\OrderBackorder::line($item), \App\Support\OrderItemChoices::line($item));
                         })->values(),
 
                 ],
@@ -962,7 +1036,7 @@ class OrderController extends Controller
             $orderQuery = Order::query()
                 ->with([
                     'items' => function ($q) {
-                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price')
+                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price', ...\App\Services\StockPolicy::orderItemColumns(), ...\App\Support\OrderItemChoices::columns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([
@@ -979,6 +1053,7 @@ class OrderController extends Controller
                     'payment',
                     'shipment:id,order_id,tracking_number,tracking_carrie,date_shipped,shipping_method,shipped_by,packing_slip_note',
                     'manualDiscounts:id,order_id,discount_amount',
+                    \App\Services\OrderFulfillment::itemsReady() ? 'shipments.items' : 'shipments',
                 ])
                 ->withCount('messages')
                 ->where('store_id', $storeId);
@@ -991,6 +1066,10 @@ class OrderController extends Controller
             if ($isStorefront) {
                 $user = \App\Support\StorefrontOrderAccess::shopper($request, $storeId);
                 $orderQuery->where('user_id', (int) optional($user)->id);
+            }
+
+            if (!$isStorefront) {
+                $this->includeArchived($orderQuery);
             }
 
             // Shared by drafts (internal id) and placed orders (order number).
@@ -1128,11 +1207,16 @@ class OrderController extends Controller
                 // New: the applied coupon's discount type, null without a coupon.
                 "couponType" => $couponShipping['couponType'],
                 "comments" => $order->comments,
+                // New: message shown when the order has units on backorder, else null.
+                "backorderShippingExpectationMessage" => $order->backorder_shipping_expectation_message,
                 // Merchant-only: never sent to the storefront.
                 "staffNotes" => null,
                 "isDraft" => $order->is_draft,
                 "totalAmount" => \App\Support\OrderMoney::like($order->total_amount, $moneyDecimals),
-                "amountDecimal" => $calculation ? (float) $calculation->amount_decimal : null,  // ← yeh add kiya
+                // The order's current total: the checkout calculation is kept
+                // only while it still is that total (an order edited or
+                // created by staff no longer matches it).
+                "amountDecimal" => \App\Support\OrderMoney::currentTotal($order, $calculation?->amount_decimal),
                 'currencyCode' => $order->currency_code,
                 'currencySymbol' => $order->currency_symbol,
                 'exchangeRate' => $order->exchange_rate,
@@ -1154,6 +1238,9 @@ class OrderController extends Controller
                 "createdAtIso" => \App\Support\StorefrontOrderAccess::iso($order->created_at),
                 "updatedAtIso" => \App\Support\StorefrontOrderAccess::iso($order->updated_at),
                 "shippedAtIso" => \App\Support\StorefrontOrderAccess::iso($order->shipped_at),
+                // New: the billing address (Bill To). billingInformation is the
+                // shipping address and the order's payment/shipping methods.
+                "billingAddress" => \App\Http\Resources\OrderResource::billingAddressOf($order),
                 "billingInformation" => [
                     "firstName" => $order->billingInformation->first_name ?? null,
                     "lastName" => $order->billingInformation->last_name ?? null,
@@ -1184,8 +1271,13 @@ class OrderController extends Controller
                 // fail the whole response); merchant-only catalog fields removed.
                 "products" => $order->items
                     ->filter(fn ($item) => $item->product)
-                    ->map(fn ($item) => \App\Http\Resources\StorefrontOrderResource::sanitizeProduct(
-                        (new ProductListResource($item->product))->resolve($request)
+                    ->map(fn ($item) => array_merge(
+                        \App\Http\Resources\StorefrontOrderResource::sanitizeProduct(
+                            (new ProductListResource($item->product))->resolve($request)
+                        ),
+                        // New: as when the order was placed or last edited.
+                        \App\Support\OrderBackorder::line($item),
+                        \App\Support\OrderItemChoices::line($item)
                     ))
                     ->values(),
                 "shippingDestinations" => $shippingDestinations,
@@ -4253,6 +4345,15 @@ class OrderController extends Controller
             ], 422);
         }
 
+        // Who starts the checkout, as place-order records it (the order itself
+        // may be created later by Stripe's webhook).
+        $startedFrom = \App\Support\ClientIp::forOrder(
+            $request,
+            is_string($request->input('ipAddress')) ? $request->input('ipAddress') : null,
+            is_string($request->input('orderPlaceCountry')) ? $request->input('orderPlaceCountry') : null
+        );
+        $request->merge(['ipAddress' => $startedFrom['ip'], 'orderPlaceCountry' => $startedFrom['country']]);
+
         // Same validation, store, currency, account, shipping, coupon and
         // pricing checks as place-order; nothing is written.
         $this->checkoutSessionStage = 'quote';
@@ -4807,6 +4908,7 @@ class OrderController extends Controller
 
         $snapshot = [
             'name'         => $name !== '' ? $name : null,
+            'companyName'  => $billing->company_name,
             'email'        => $billing->email,
             'phone'        => $billing->phone,
             'addressLine1' => $billing->address_line_1,
@@ -4869,7 +4971,17 @@ class OrderController extends Controller
             // missing or any other code keeps the Stripe flow and its
             // required paymentMethodId.
             $offlineMethodCode = $this->offlineCheckoutMethodCode($request->input('paymentMethodCode'));
+            // "gift_certificate": gift certificates or promotions cover the
+            // whole order, so there is nothing to charge. Checked below: the
+            // total must be 0.
+            $isNothingToPay = is_string($request->input('paymentMethodCode'))
+                && strtolower(trim($request->input('paymentMethodCode'))) === self::NOTHING_TO_PAY_METHOD;
+            if ($isNothingToPay) {
+                $offlineMethodCode = self::NOTHING_TO_PAY_METHOD;
+            }
             $isOfflinePayment = $offlineMethodCode !== null;
+            $this->allowCertificateOnlyCart($request);
+            $isCertificateOnly = $this->isCertificateOnlyCart($request);
 
             $validated = $request->validate([
                 // Not used by the Checkout Session flow (Stripe collects it).
@@ -4911,6 +5023,20 @@ class OrderController extends Controller
                 'isSaveAddressForShipping' => 'nullable|boolean',
                 'isSaveAddressForBilling'  => 'nullable|boolean',
                 'billingSame'       => 'nullable|boolean',
+                // With billingSame false. Optional: without it the billing
+                // address saved by the checkout form is used.
+                'billingAddress'              => 'nullable|array',
+                'billingAddress.firstName'    => 'nullable|string|max:255',
+                'billingAddress.lastName'     => 'nullable|string|max:255',
+                'billingAddress.companyName'  => 'nullable|string|max:255',
+                'billingAddress.email'        => 'nullable|email|max:255',
+                'billingAddress.phone'        => 'nullable|string|max:20',
+                'billingAddress.addressLine1' => 'nullable|string|max:255',
+                'billingAddress.addressLine2' => 'nullable|string|max:255',
+                'billingAddress.city'         => 'nullable|string|max:100',
+                'billingAddress.state'        => 'nullable|string|max:100',
+                'billingAddress.zip'          => 'nullable|string|max:20',
+                'billingAddress.country'      => 'nullable|string|max:100',
                 'amount'            => 'required|integer',
                 'currency'          => 'nullable|string|size:3',
                 'selectedCurrency'  => 'required|array',
@@ -4959,7 +5085,7 @@ class OrderController extends Controller
                 'destinations.*.products'       => 'required|array|min:1',
                 'destinations.*.products.*.product_id' => 'required|integer|exists:products,id',
                 'destinations.*.products.*.quantity'   => 'required|integer|min:1',
-                'products'          => 'required_if:isMultiAddress,false|array|min:1',
+                'products'          => $isCertificateOnly ? 'present|array' : 'required_if:isMultiAddress,false|array|min:1',
                 'products.*.product_id' => 'required|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
             ]);
@@ -4981,6 +5107,20 @@ class OrderController extends Controller
             $storeId = current_store_id();
             if (!$storeId) {
                 return response()->json(['status' => false, 'message' => 'Store not selected'], 400);
+            }
+
+            // Settings > Checkout. Not repeated for a checkout that already
+            // passed it: a paid Checkout Session, or a PaymentIntent (3D
+            // Secure retry, wallet) that was created after this check.
+            $checkoutPolicy = app(\App\Services\Checkout\CheckoutPolicy::class);
+            if ($this->checkoutSessionStage !== 'complete' && ($isOfflinePayment || empty($validated['paymentIntentId']))) {
+                $policyProblem = $checkoutPolicy->orderProblem((int) $storeId, !$currentUser, $validated, $request->all());
+                if ($policyProblem !== null) {
+                    return response()->json($policyProblem, 422);
+                }
+            }
+            if (!empty($validated['comments']) && !$checkoutPolicy->keepsComments((int) $storeId)) {
+                $validated['comments'] = null;
             }
 
             // ===== CURRENCY FETCH =====
@@ -5031,7 +5171,7 @@ class OrderController extends Controller
             if ($isOfflinePayment) {
                 // The merchant must offer this method for the charge currency,
                 // under the same rules as the storefront payment list.
-                if (!$this->offlineMethodAvailable((int) $storeId, $offlineMethodCode, $currency)) {
+                if (!$isNothingToPay && !$this->offlineMethodAvailable((int) $storeId, $offlineMethodCode, $currency)) {
                     return response()->json([
                         'status' => false,
                         'message' => 'The selected payment method is not available for this store or currency.',
@@ -5041,8 +5181,8 @@ class OrderController extends Controller
                 // Order status rule: only manual_payment (dashboard) creates an
                 // order awaiting fulfillment; every other method, offline ones
                 // included (bank deposit, check, cash on delivery, ...), creates
-                // it awaiting payment.
-                $localOrderStatus = 'Awaiting Payment';
+                // it awaiting payment. An order with nothing to pay is paid.
+                $localOrderStatus = $isNothingToPay ? 'Awaiting Fulfillment' : 'Awaiting Payment';
             } else {
             $stripeSettings = app(\App\Services\StripePaymentSettingsResolver::class)
                 ->resolve((int) $storeId, $currencyCode);
@@ -5339,13 +5479,21 @@ class OrderController extends Controller
 
                 return $pricing->draftLine($draftPrices[(int) $product->id], $existingDraft, $quantity, $currency);
             };
+            $orderLines = $validated['isMultiAddress']
+                ? collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all()
+                : ($validated['products'] ?? []);
+            if ($problem = $this->optionsProblem((int) $storeId, $orderLines, array_keys($draftPrices))) {
+                return $problem;
+            }
+            // Units per product over all addresses: they decide the bulk pricing tier.
+            $pricingQuantities = \App\Services\ProductPricing::quantities($orderLines);
             // Order item unit price in the charge currency: the draft price, else the catalog price.
-            $resolvePrice = function (Product $product) use ($draftLine, $exchangeRate, $decimalPlaces): float {
+            $resolvePrice = function (Product $product) use ($draftLine, $exchangeRate, $decimalPlaces, $pricingQuantities): float {
                 $line = $draftLine($product, 1);
 
                 return $line !== null
                     ? (float) $line['convertedPrice']
-                    : round(\App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product) * $exchangeRate, $decimalPlaces);
+                    : round(\App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product, $pricingQuantities[(int) $product->id] ?? 1) * $exchangeRate, $decimalPlaces);
             };
 
             // ===== COUPON FETCH =====
@@ -5383,6 +5531,19 @@ class OrderController extends Controller
                 : null;
             $frontendAmount = (int) $request->input('amount', 0);
 
+            // Promotions and gift certificates, as order-calculate prices them.
+            $adjustments = app(\App\Services\Checkout\CheckoutAdjustments::class);
+            $adjustmentInput = $adjustments->input($request);
+            $giftPurchases = $adjustments->purchases($request, (int) $storeId, $currentUser?->id, $adjustmentInput['giftCertificateItemIds'], (string) $currencyCode);
+            if (is_string($giftPurchases)) {
+                return response()->json(['status' => false, 'message' => $giftPurchases], 422);
+            }
+            $draftPromotions = $existingDraft ? $adjustments->draftPromotions($existingDraft, $currency, $orderLines) : null;
+            $evaluatePromotions = fn (array $lines, array $shipments) => $draftPromotions ?? $adjustments->promotions(
+                (int) $storeId, $currency, (float) $exchangeRate, (int) $decimalPlaces, $lines, $shipments,
+                ['codes' => $adjustmentInput['promotionCodes'], 'hasCoupon' => !empty($coupon), 'userId' => auth('sanctum')->id(), 'email' => $validated['email']]
+            );
+
             $calculatedTotal = 0;
             $matchedRate = null;
             $shippingCost = $validated['shippingCost'] ?? 0;
@@ -5392,6 +5553,9 @@ class OrderController extends Controller
             $packageInfo = null;
 
             if ($isMulti) {
+                $multiPromotionBase = $evaluatePromotions(
+                    $this->couponLinesFor((int) $storeId, $orderLines, (float) $exchangeRate, (int) $decimalPlaces), []
+                )->itemDiscount / $exchangeRate;
                 try {
                     [$validated['destinations'], $multiRates] = $this->resolveMultiDestinationQuotes(
                         (int) $storeId,
@@ -5402,7 +5566,7 @@ class OrderController extends Controller
                             $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces),
                             ['exchangeRate' => $exchangeRate, 'currencyCode' => $currencyCode, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => auth('sanctum')->user()?->id, 'email' => $validated['email'] ?? null],
                             (float) $exchangeRate,
-                            (float) $manualDiscountBase
+                            (float) $manualDiscountBase + $multiPromotionBase
                         )
                     );
                     $shippingCost = array_sum(array_map(fn ($d) => (float) $d['shippingCost'], $validated['destinations']));
@@ -5410,7 +5574,7 @@ class OrderController extends Controller
                 } catch (\RuntimeException $e) {
                     return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
                 }
-            } elseif (!$draftShipping && (empty($validated['method_id']) || empty($validated['destination']))) {
+            } elseif (!$isCertificateOnly && !$draftShipping && (empty($validated['method_id']) || empty($validated['destination']))) {
                 return response()->json([
                     'status' => false,
                     'message' => 'A valid server-quoted shipping method and destination are required.',
@@ -5440,7 +5604,7 @@ class OrderController extends Controller
                     if (!$product) {
                         return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
                     }
-                    $line = $draftLine($product, (int) $item['quantity']) ?? $pricing->line($product, (int) $item['quantity'], $currency);
+                    $line = $draftLine($product, (int) $item['quantity']) ?? $pricing->line($product, (int) $item['quantity'], $currency, $pricingQuantities[(int) $product->id] ?? null);
                     $calculatedTotal += $line['lineTotal'];
                     $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $line['convertedPrice']];
                     $calculationItems[] = ['productId' => $product->id, 'name' => $product->name, 'sku' => $product->sku, 'basePrice' => $product->price, 'convertedPrice' => $line['convertedPrice'], 'quantity' => $item['quantity'], 'lineTotal' => $line['lineTotal']];
@@ -5458,7 +5622,7 @@ class OrderController extends Controller
                         $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
                             (int) $storeId,
                             $validated['products'],
-                            $this->shippingMerchandiseDiscount($coupon ?? null, $couponLines, $couponContext + ['countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase)
+                            $this->shippingMerchandiseDiscount($coupon ?? null, $couponLines, $couponContext + ['countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase + $evaluatePromotions($couponLines, [\App\Services\Checkout\CheckoutAdjustments::shipment(null, 0.0, $validated['destination'], $validated['method_id'])])->itemDiscount / $exchangeRate)
                         );
                     } catch (\RuntimeException $e) {
                         return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
@@ -5508,9 +5672,12 @@ class OrderController extends Controller
 
                 $calculatedTotal += $shippingCost;
 
+                $promotions = $evaluatePromotions($couponLines, $isCertificateOnly ? [] : $this->promotionShipments($validated, (float) $shippingCost, $draftShipping['snapshot'] ?? $matchedRate));
+
                 if (!empty($coupon)) {
-                    $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $couponLines, $couponContext + [
-                        'shippingCost'     => (float) $shippingCost,
+                    $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItemsAfterPromotions((int) $storeId, $couponLines, $promotions), ['manualDiscount' => (float) $manualDiscount + $promotions->discount()] + $couponContext + [
+                        'shippingCost'     => max(0.0, (float) $shippingCost - $promotions->shippingDiscount),
+                        'handlingFee'      => $this->separateHandlingFee($draftShipping['snapshot'] ?? $matchedRate),
                         'countryCode'      => $validated['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($validated['country'] ?? null),
                         'state'            => $validated['destination']['state'] ?? ($validated['state'] ?? null),
                         'postalCode'       => $validated['destination']['postal_code'] ?? ($validated['zip'] ?? null),
@@ -5522,6 +5689,7 @@ class OrderController extends Controller
                     $convertedDiscount = $couponResult['discount'];
                 }
 
+                $calculatedTotal -= $promotions->discount();
                 $calculatedTotal -= $convertedDiscount;
                 $calculatedTotal -= $manualDiscount;   // already in the charge currency
             } else {
@@ -5537,7 +5705,7 @@ class OrderController extends Controller
                         if (!$product) {
                             return response()->json(['status' => false, 'message' => 'Product not found.', 'productId' => (int) $item['product_id']], 422);
                         }
-                        $line = $draftLine($product, (int) $item['quantity']) ?? $pricing->line($product, (int) $item['quantity'], $currency);
+                        $line = $draftLine($product, (int) $item['quantity']) ?? $pricing->line($product, (int) $item['quantity'], $currency, $pricingQuantities[(int) $product->id] ?? null);
                         $calculatedTotal += $line['lineTotal'];
                         $destinationGross[$destIndexForGross] += (float) $line['lineTotal'];
                         $couponLines[] = ['product_id' => $product->id, 'quantity' => $item['quantity'], 'price' => $line['convertedPrice']];
@@ -5549,12 +5717,15 @@ class OrderController extends Controller
                     $destinationGross[$destIndexForGross] += (float) ($dest['shippingCost'] ?? 0);
                 }
 
+                $promotions = $evaluatePromotions($couponLines, $this->promotionShipments($validated, 0.0, null));
+
                 if (!empty($coupon)) {
                     // Location and shipping-method limits: every destination
                     // must be allowed (its server-resolved address and method).
                     foreach ($validated['destinations'] as $dest) {
-                        $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $couponLines, $couponContext + $this->couponDestinationContext($dest) + [
-                            'shippingCost' => $multiShipping,
+                        $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItemsAfterPromotions((int) $storeId, $couponLines, $promotions), ['manualDiscount' => (float) $manualDiscount + $promotions->discount()] + $couponContext + $this->couponDestinationContext($dest) + [
+                            'shippingCost' => max(0.0, $multiShipping - $promotions->shippingDiscount),
+                            'handlingFee'  => $this->destinationsHandlingFee($validated['destinations']),
                         ]);
                         if (!$couponResult['valid']) {
                             return response()->json(['status' => false, 'message' => $couponResult['message']], 422);
@@ -5563,11 +5734,26 @@ class OrderController extends Controller
                     $convertedDiscount = $couponResult['discount'];
                 }
 
+                $calculatedTotal -= $promotions->discount();
                 $calculatedTotal -= $convertedDiscount;
                 $calculatedTotal -= $manualDiscount;   // already in the charge currency
             }
 
             if ($calculatedTotal < 0) $calculatedTotal = 0;
+
+            // Bought gift certificates (first destination of a multi-address
+            // checkout), then the redeemed ones pay what is left.
+            $giftPurchaseTotal = round((float) $giftPurchases->sum('amount'), 6);
+            $calculatedTotal += $giftPurchaseTotal;
+            if ($isMulti && $giftPurchaseTotal > 0) {
+                $destinationGross[array_key_first($destinationGross)] += $giftPurchaseTotal;
+            }
+            $redeemableTotal = round((float) $calculatedTotal, $decimalPlaces);
+            $redemption = $adjustments->redemption((int) $storeId, $adjustmentInput['giftCertificateCodes'], (string) $currencyCode, $redeemableTotal, (int) $decimalPlaces);
+            if ($redemption['error'] !== null) {
+                return response()->json(['status' => false, 'message' => $redemption['error'], 'reason' => 'gift_certificate_invalid', 'giftCertificateCode' => $redemption['code']], 422);
+            }
+            $calculatedTotal -= $redemption['total'];
             // Calculation record: the total in the currency's own precision, as order-calculate saves it.
             $calculationAmountDecimal = round($calculatedTotal, $decimalPlaces);
 
@@ -5597,6 +5783,15 @@ class OrderController extends Controller
                 ], 422);
             }
 
+            if ($isNothingToPay && $calculatedCents !== 0) {
+                return response()->json([
+                    'status'     => false,
+                    'message'    => 'There is still an amount to pay. Choose a payment method for the rest.',
+                    'reason'     => 'payment_required',
+                    'calculated' => $calculatedCents,
+                ], 422);
+            }
+
             // Charge and record the server-calculated amount, never the
             // client's (ECOMAPI-05); the check above only rejects a client
             // that displayed a different total.
@@ -5610,18 +5805,29 @@ class OrderController extends Controller
                     $destinationGross ?? [],
                     (float) $calculatedTotal,
                     (float) $convertedDiscount,
-                    (float) $manualDiscount,
+                    (float) $manualDiscount + $promotions->discount() + $redemption['total'],
                     $isOfflinePayment ? $moneyConverter->decimals($currency) : $moneyConverter->cardDecimals($currency)
                 )
                 : [];
+            // The combined discount above, back into its parts.
+            $sharesLeft = ['manual' => (float) $manualDiscount, 'promotion' => $promotions->discount(), 'giftCertificate' => $redemption['total']];
+            if ($sharesLeft['promotion'] + $sharesLeft['giftCertificate'] > 0) {
+                $lastShare = array_key_last($destinationTotals);
+                foreach ($destinationTotals as $shareKey => $share) {
+                    $destinationTotals[$shareKey] = \App\Services\Checkout\CheckoutAdjustments::splitShare((float) $share['manual'], $sharesLeft, (int) $decimalPlaces, $shareKey === $lastShare) + $share;
+                }
+            }
 
             // What Stripe shows for this order: products, shipping and
             // discount from the calculation above, only when they add up
             // exactly to the amount charged (StripeOrderSummary).
             $stripeSummaryLines = $isOfflinePayment ? null : \App\Services\StripeOrderSummary::lines(
-                $calculationItems,
+                array_merge($calculationItems, $giftPurchases->map(fn ($item) => [
+                    'name' => 'Gift certificate for ' . $item->recipient_name, 'sku' => null, 'quantity' => 1,
+                    'convertedPrice' => (float) $item->amount, 'lineTotal' => (float) $item->amount,
+                ])->all()),
                 (float) (!empty($validated['isMultiAddress']) ? ($multiShipping ?? 0) : ($shippingCost ?? 0)),
-                (float) $convertedDiscount + (float) $manualDiscount,
+                (float) $convertedDiscount + (float) $manualDiscount + $promotions->discount() + $redemption['total'],
                 (int) $calculatedCents,
                 $currency
             );
@@ -5695,7 +5901,8 @@ class OrderController extends Controller
                     ])->all() : null,
                     'shipping' => $isMulti ? null : [$validated['method_id'] ?? null, $validated['service_type'] ?? null],
                     'address' => $isMulti ? null : [$validated['addressLine1'] ?? null, $validated['zip'] ?? null, $validated['country'] ?? null],
-                ]);
+                    // Only when sent, so other checkouts keep their hash.
+                ] + array_filter($adjustmentInput));
                 $offlineScope = $offlineIdempotency->scope(
                     $request,
                     $currentUser?->id ? (int) $currentUser->id : null,
@@ -5748,6 +5955,21 @@ class OrderController extends Controller
                     // The finally block rolls the transaction back.
                     return response()->json(['status' => false, 'message' => $lockedCouponError], 422);
                 }
+            }
+
+            // The certificates' balances again, now locked until the order is
+            // saved: two checkouts can never spend the same balance.
+            if ($redemption['rows'] !== []) {
+                $lockedRedemption = $adjustments->redemption((int) $storeId, $adjustmentInput['giftCertificateCodes'], (string) $currencyCode, $redeemableTotal, (int) $decimalPlaces, true);
+                if ($lockedRedemption['error'] !== null || abs($lockedRedemption['total'] - $redemption['total']) > 0.000001) {
+                    // The finally block rolls the transaction back.
+                    return response()->json([
+                        'status' => false,
+                        'message' => $lockedRedemption['error'] ?? 'The balance of a gift certificate has changed. Review your order total and try again.',
+                        'reason' => 'gift_certificate_changed',
+                    ], 422);
+                }
+                $redemption = $lockedRedemption;
             }
 
             // Only a signed-in shopper's order belongs to an account. A guest
@@ -5832,8 +6054,12 @@ class OrderController extends Controller
             }
 
             // Sent only after the payment is verified and committed.
+            // A store that creates accounts itself sends the set-password
+            // email instead.
+            $createAccountAfterOrder = $isGuest && !$guestEmailHasAccount && $checkoutPolicy->createsAccounts((int) $storeId);
             $sendGuestAccountEmail = $isGuest
                 && !$guestEmailHasAccount
+                && !$createAccountAfterOrder
                 && app(\App\Services\TransactionalEmailService::class)->isEnabled($storeId, 'guest_account_created');
 
             $orders = [];
@@ -5845,12 +6071,30 @@ class OrderController extends Controller
                 ? (app(\App\Services\PaymentMethodLabels::class)->offlineName((int) $storeId, $offlineMethodCode) ?? $validated['paymentMethod'])
                 : $validated['paymentMethod'];
 
+            // Recorded from the connection, not from the request body. A
+            // Stripe Checkout Session completes later (also by webhook): its
+            // payload holds what was recorded when the shopper started it.
+            $placedFrom = $this->checkoutSessionStage === 'complete'
+                ? ['ip' => $validated['ipAddress'] ?? $request->ip(), 'country' => $validated['orderPlaceCountry'] ?? null]
+                : \App\Support\ClientIp::forOrder($request, $validated['ipAddress'] ?? null, $validated['orderPlaceCountry'] ?? null);
+
+            $checkoutBilling = ($validated['billingSame'] ?? true) ? null : \App\Support\CheckoutBillingAddress::resolve(
+                $validated['billingAddress'] ?? null,
+                (int) $storeId,
+                $currentUser?->id,
+                $sessionId,
+                $existingDraft && str_contains((string) $existingDraft->isdrafturl, 'quoteToken=')
+                    ? \Illuminate\Support\Str::after((string) $existingDraft->isdrafturl, 'quoteToken=')
+                    : null,
+                $validated['email']
+            );
+
             $commonOrderFields = [
                 // Existing drafts keep their original context. New authenticated
                 // orders stay unassociated with a guest session.
                 'session_id'                    => $existingDraft?->session_id ?? ($currentUser ? null : $sessionId),
-                'ip_address'                    => $validated['ipAddress'] ?? $request->ip(),
-                'order_place_country'           => $validated['orderPlaceCountry'] ?? null,
+                'ip_address'                    => $placedFrom['ip'],
+                'order_place_country'           => $placedFrom['country'],
                 'is_save_address_for_shipping'  => $validated['isSaveAddressForShipping'] ?? false,
                 'is_save_address_for_billing'   => $validated['isSaveAddressForBilling'] ?? false,
                 'billing_same'                  => $validated['billingSame'] ?? true,
@@ -5888,7 +6132,7 @@ class OrderController extends Controller
                     'user_id'                => $user?->id ?? $existingDraft?->user_id,
                     'customer_id'            => $customer->id,
                     'billing_information_id' => $billing->id,
-                    'billing_address'        => $this->billingAddressSnapshot($billing),
+                    'billing_address'        => $checkoutBilling ?? $this->billingAddressSnapshot($billing),
                     'status'                 => $localOrderStatus,
                     'shipping_cost'          => $shippingCost,
                     'comments'               => $validated['comments'] ?? null,
@@ -5905,7 +6149,7 @@ class OrderController extends Controller
                     'coupon_code'            => $couponCode,
                     'is_multi_address'       => false,
                     'newsletter'             => $validated['newsletter'] ?? false,
-                ], $commonOrderFields, $displayCurrencyFields);
+                ], $commonOrderFields, $displayCurrencyFields, \App\Services\Checkout\CheckoutAdjustments::orderColumns($promotions->discount(), $redemption['total'], $giftPurchaseTotal, $existingDraft));
 
                 if ($existingDraft) {
                     $existingDraft->items()->delete();
@@ -5930,13 +6174,13 @@ class OrderController extends Controller
                 foreach ($validated['products'] as $item) {
                     $product = Product::where('store_id', $storeId)->find($item['product_id']);
                     if ($product) {
-                        $order->items()->create([
+                        $orderItem = $order->items()->create([
                             'store_id'   => $storeId,
                             'product_id' => $product->id,
                             'quantity'   => $item['quantity'],
                             'price'      => $resolvePrice($product),
                         ]);
-                        if (!$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
+                        if (!$this->reserveCheckoutStock($order, $orderItem, $product)) {
                             // The finally block rolls the checkout transaction back.
                             return response()->json([
                                 'status'    => false,
@@ -5980,7 +6224,7 @@ class OrderController extends Controller
                         'user_id'                => $user?->id ?? $existingDraft?->user_id,
                         'customer_id'            => $customer->id,
                         'billing_information_id' => $billing->id,
-                        'billing_address'        => $this->billingAddressSnapshot($billing),
+                        'billing_address'        => $checkoutBilling ?? $this->billingAddressSnapshot($billing),
                         'status'                 => $localOrderStatus,
                         'shipping_cost'          => $dest['shippingCost'],
                         'comments'               => $validated['comments'] ?? null,
@@ -5997,7 +6241,12 @@ class OrderController extends Controller
                         'coupon_code'            => $couponCode,
                         'is_multi_address'       => true,
                         'newsletter'             => $validated['newsletter'] ?? false,
-                    ], $commonOrderFields, $displayCurrencyFields);
+                    ], $commonOrderFields, $displayCurrencyFields, \App\Services\Checkout\CheckoutAdjustments::orderColumns(
+                        $destinationShare['promotion'] ?? 0.0,
+                        $destinationShare['giftCertificate'] ?? 0.0,
+                        $destIndex === 0 ? $giftPurchaseTotal : 0.0,
+                        $existingDraft
+                    ));
 
                     if ($existingDraft && $destIndex === 0) {
                         $existingDraft->items()->delete();
@@ -6020,13 +6269,13 @@ class OrderController extends Controller
                     foreach ($dest['products'] as $item) {
                         $product = Product::where('store_id', $storeId)->find($item['product_id']);
                         if ($product) {
-                            $order->items()->create([
+                            $orderItem = $order->items()->create([
                                 'store_id'   => $storeId,
                                 'product_id' => $product->id,
                                 'quantity'   => $item['quantity'],
                                 'price'      => $resolvePrice($product),
                             ]);
-                            if (!$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
+                            if (!$this->reserveCheckoutStock($order, $orderItem, $product)) {
                                 // The finally block rolls the checkout transaction back.
                                 return response()->json([
                                     'status'    => false,
@@ -6042,6 +6291,14 @@ class OrderController extends Controller
                     $destIndex++;
                 }
             }
+
+            // Gifts, promotion uses and certificate balances: all part of this
+            // transaction, so a failed payment takes nothing.
+            $adjustments->addFreeItems($orders[0], $promotions, fn ($giftOrder, $giftLine, $giftProduct) => $this->reserveCheckoutStock($giftOrder, $giftLine, $giftProduct));
+            if ($promotionProblem = $adjustments->recordPromotions($orders[0], $promotions, $userId, $orderEmail)) {
+                return response()->json(['status' => false, 'message' => $promotionProblem, 'reason' => 'promotion_unavailable'], 422);
+            }
+            $adjustments->giftCertificates()->redeem($redemption['rows'], $orders[0]);
 
             // Order number ab available hai
             $generatedOrderNumber = $orders[0]->order_number ?? null;
@@ -6305,6 +6562,10 @@ class OrderController extends Controller
                 $ord->refresh();
             }
             $generatedOrderNumber = $orders[0]->order_number ?? null;
+            // Bought certificates: pending until the order is paid.
+            if ($giftPurchases->isNotEmpty()) {
+                $adjustments->giftCertificates()->issue($orders[0], $giftPurchases);
+            }
 
             // Stripe risk data and billing details (none for offline orders).
             $stripeBillingDetails = null;
@@ -6358,10 +6619,11 @@ class OrderController extends Controller
                     // source when present. Keep the checkout snapshot for
                     // fields Stripe did not collect.
                     $ord->update([
-                        'billing_address' => array_replace(
-                            $ord->billing_address ?? [],
-                            $stripeBillingDetails
-                        ),
+                        // The address the shopper typed at checkout is never
+                        // replaced by the card form's partial one.
+                        'billing_address' => $checkoutBilling
+                            ? $checkoutBilling + $stripeBillingDetails
+                            : array_replace($ord->billing_address ?? [], $stripeBillingDetails),
                     ]);
                 }
             }
@@ -6385,7 +6647,7 @@ class OrderController extends Controller
 
             $billingData = null;
             if ($validated['isSaveAddressForBilling'] ?? false) {
-                $billingData = $stripeBillingDetails ?? [
+                $billingData = $checkoutBilling ?? ($stripeBillingDetails ?: null) ?? [
                     'name'         => ($validated['firstName'] ?? '') . ' ' . ($validated['lastName'] ?? ''),
                     'email'        => $validated['email'] ?? null,
                     'phone'        => $validated['phone'] ?? null,
@@ -6417,6 +6679,10 @@ class OrderController extends Controller
                 foreach ($addressBookEntries as $addressBookEntry) {
                     $this->addToCustomerAddressBook($storeId, (int) $customer->id, $addressBookEntry);
                 }
+            }
+            // The same for a different billing address.
+            if (($validated['isSaveAddressForBilling'] ?? false) && $checkoutBilling && $currentUser && $customer) {
+                $this->addToCustomerAddressBook($storeId, (int) $customer->id, $checkoutBilling);
             }
 
             $riskData = [
@@ -6464,6 +6730,13 @@ class OrderController extends Controller
                     'shipping_method' => $ord->billingInformation->shipping_method ?? null,
                 ], 'dot');
                 \App\Models\OrderTimeline::addEvent($ord->id, $storeId, 'order_confirmed', 'Order confirmed', [], 'dot');
+
+                if ((float) $ord->gift_certificate_amount > 0) {
+                    \App\Models\OrderTimeline::addEvent($ord->id, $storeId, 'gift_certificate_redeemed', 'Paid with gift certificate', [
+                        'amount' => $currencySymbol . app(\App\Services\CurrencyPrecision::class)->number($ord->gift_certificate_amount, $ord->store_id, $ord->currency_code),
+                        'codes'  => implode(', ', array_map(fn ($row) => $row['certificate']->code, $redemption['rows'])),
+                    ], 'payment');
+                }
 
                 if ($isOfflinePayment) {
                     continue; // No payment has been taken yet.
@@ -6563,6 +6836,10 @@ class OrderController extends Controller
                             : null,
                     ], fn ($value) => $value !== null && $value !== '')
                 );
+            }
+
+            if ($createAccountAfterOrder) {
+                $checkoutPolicy->createAccount((int) $storeId, $customer, $orderEmail);
             }
 
             if ($sendGuestAccountEmail) {
@@ -7262,6 +7539,16 @@ class OrderController extends Controller
     }
 
     /**
+     * Archived (soft deleted) placed orders can still be opened and printed
+     * on the dashboard; deleted drafts cannot.
+     */
+    private function includeArchived($query)
+    {
+        return $query->withTrashed()
+            ->where(fn ($q) => $q->whereNull('orders.deleted_at')->orWhere('orders.is_draft', 0));
+    }
+
+    /**
      * Order for an endpoint shared by drafts and placed orders. The optional
      * ?isDraft=1|0 query parameter selects the lookup (draft: internal id;
      * placed: order number). Without it the identifier is a placed order
@@ -7323,6 +7610,9 @@ class OrderController extends Controller
                 && ($chargeCurrency->is_default
                     || $paymentSettings->getEffectiveSettings($method, $currencyCode)['isCurrencySpecific']));
     }
+
+    /** paymentMethodCode of an order fully paid by gift certificates or promotions. */
+    public const NOTHING_TO_PAY_METHOD = 'gift_certificate';
 
     /** Dashboard shipping option "Custom": a staff-entered name and cost. */
     public const DASHBOARD_SHIPPING_CUSTOM = 'custom';
@@ -7596,7 +7886,10 @@ class OrderController extends Controller
      */
     private function resolveChargeCurrency($storeId, \App\Models\Currency $selected)
     {
+        // Price list prices in the charge currency are used without conversion.
         if ($selected->is_default || $selected->is_transactional) {
+            \App\Services\Catalog\PriceContext::useCurrency($selected->code);
+
             return $selected;
         }
 
@@ -7611,8 +7904,119 @@ class OrderController extends Controller
                 'message' => 'Store default currency is not configured.',
             ], 422);
         }
+        \App\Services\Catalog\PriceContext::useCurrency($default->code);
 
         return $default;
+    }
+
+    /** A product with options (or a required modifier) is ordered through the choices made on it. */
+    private function optionsProblem(int $storeId, array $lines, array $exceptIds = []): ?\Illuminate\Http\JsonResponse
+    {
+        $ids = array_diff(array_map(fn ($line) => (int) ($line['product_id'] ?? $line['productId'] ?? 0), $lines), $exceptIds);
+        $problem = \App\Services\Catalog\SellableItems::orderProblem($storeId, $ids);
+
+        return $problem ? response()->json(['status' => false] + $problem, 422) : null;
+    }
+
+    /** A cart with gift certificates only: no products and no shipping. */
+    private function isCertificateOnlyCart(Request $request): bool
+    {
+        return !$request->boolean('isMultiAddress') && empty($request->input('products'))
+            && !empty($request->input('giftCertificateItemIds') ?? $request->input('gift_certificate_item_ids'));
+    }
+
+    /** Lets a certificate-only checkout leave products and shipping out. */
+    private function allowCertificateOnlyCart(Request $request, bool $isDashboard = false): void
+    {
+        if (!$isDashboard && $this->isCertificateOnlyCart($request)) {
+            foreach (['method_id', 'methodId', 'service_type', 'serviceType', 'destination'] as $key) {
+                $request->request->remove($key);
+                $request->json()->remove($key);
+            }
+            $request->merge(['products' => [], 'shippingCost' => 0]);
+        }
+    }
+
+    /**
+     * The checkout's shipments for promotions: none before an address and a
+     * method are chosen; cost null for an address without a method.
+     */
+    private function promotionShipments(array $validated, float $shippingCost, mixed $rate): array
+    {
+        if (!empty($validated['isMultiAddress'])) {
+            return array_values(array_map(fn ($dest) => \App\Services\Checkout\CheckoutAdjustments::shipment(
+                (float) ($dest['shippingCost'] ?? 0),
+                $this->separateHandlingFee($dest['shippingData'] ?? null),
+                (is_array($dest['destination'] ?? null) ? $dest['destination'] : []) + ['country_code' => $dest['countryCode'] ?? $dest['country'] ?? null, 'state' => $dest['state'] ?? null, 'postal_code' => $dest['zip'] ?? null],
+                $dest['methodId'] ?? $dest['method_id'] ?? null
+            ), $validated['destinations'] ?? []));
+        }
+        $hasRate = is_array($rate) && $rate !== [];
+        if (empty($validated['destination']) && !$hasRate && $shippingCost <= 0) {
+            return [];
+        }
+
+        return [\App\Services\Checkout\CheckoutAdjustments::shipment(
+            $hasRate || $shippingCost > 0 ? $shippingCost : null,
+            $this->separateHandlingFee($hasRate ? $rate : null),
+            is_array($validated['destination'] ?? null) ? $validated['destination'] : [],
+            $validated['method_id'] ?? null
+        )];
+    }
+
+    /**
+     * Automatic promotions of a dashboard order (none for an order without a
+     * store currency). Manual discounts are additional, as in BigCommerce.
+     */
+    private function dashboardPromotions(int $storeId, ?\App\Models\Currency $currency, float $exchangeRate, array $products, array $shipments, array $options): \App\Services\Promotions\PromotionResult
+    {
+        if (!$currency) {
+            return new \App\Services\Promotions\PromotionResult();
+        }
+        $decimals = app(\App\Services\CurrencyConverter::class)->decimals($currency);
+
+        return app(\App\Services\Checkout\CheckoutAdjustments::class)->promotions(
+            $storeId, $currency, $exchangeRate, $decimals,
+            $this->markCustomPrices($storeId, $this->couponItems($products), $exchangeRate, $decimals),
+            $shipments, $options
+        );
+    }
+
+    /**
+     * Lines whose staff price differs from the catalog price: promotions skip
+     * them unless the store allows it (promotion settings).
+     */
+    private function markCustomPrices(int $storeId, array $lines, float $exchangeRate, int $decimals): array
+    {
+        $catalogPrices = collect($this->couponLinesFor($storeId, $lines, $exchangeRate, $decimals))->pluck('price', 'product_id');
+
+        return array_map(fn ($line) => $line + [
+            'custom' => abs((float) $line['price'] - (float) ($catalogPrices[$line['product_id']] ?? $line['price'])) > 0.004,
+        ], $lines);
+    }
+
+    /**
+     * Coupon lines once the promotions are applied. With "calculate
+     * cumulatively" (promotion settings) the coupon works on the discounted
+     * prices, otherwise on the original ones.
+     */
+    private function couponItemsAfterPromotions(int $storeId, array $lines, \App\Services\Promotions\PromotionResult $promotions): array
+    {
+        $items = $this->couponItems($lines);
+        if (array_sum($promotions->lineDiscounts) <= 0) {
+            return $items;
+        }
+        $settings = \App\Models\PromotionSetting::query()->where('store_id', $storeId)->first();
+        if (!$settings || !$settings->calculate_cumulatively || $settings->calculate_independently) {
+            return $items;
+        }
+        foreach ($items as $index => $item) {
+            if ($item['quantity'] > 0) {
+                $items[$index]['price'] = max(0.0, $item['price'] - ($promotions->lineDiscounts[$index] ?? 0) / $item['quantity']);
+            }
+        }
+
+        return $items;
     }
 
     private function couponItems(array $lines): array
@@ -7719,31 +8123,29 @@ class OrderController extends Controller
         }
     }
 
-    /**
-     * ECOMAPI-08: take stock for one checkout line. For a product that tracks
-     * inventory the decrement is a single conditional UPDATE, so two
-     * concurrent checkouts cannot both take the last unit. Untracked
-     * products keep the previous unconditional decrement.
-     */
-    private function reserveCheckoutStock(Product $product, int $quantity): bool
+    /** Messages for destinations whose ZIP code does not belong to their state. */
+    private function addressWarnings(array $validated): array
     {
-        if (!$product->track_inventory) {
-            $product->decrement('current_stock', $quantity);
-            return true;
-        }
+        $destinations = $validated['isMultiAddress']
+            ? array_map(fn ($entry) => $entry['destination'] ?? [], $validated['destinations'] ?? [])
+            : [$validated['destination'] ?? []];
 
-        $affected = Product::query()
-            ->whereKey($product->id)
-            ->where('store_id', $product->store_id)
-            ->where('current_stock', '>=', $quantity)
-            ->decrement('current_stock', $quantity);
+        return array_values(array_filter(array_map(fn ($address) => \App\Support\UsZipState::warning(
+            $address['country_code'] ?? null,
+            $address['state'] ?? null,
+            $address['postal_code'] ?? null
+        ), $destinations)));
+    }
 
-        if ($affected > 0) {
-            // Query-builder update: no model event, so retire cached stock.
-            \App\Services\ProductCache::bump($product->store_id);
-        }
-
-        return $affected > 0;
+    /**
+     * ECOMAPI-08: take stock for one order line, on hand first and then on
+     * backorder up to the product's backorder limit. The product row is
+     * locked, so two concurrent checkouts cannot both take the last unit.
+     * Untracked products keep the previous unconditional decrement.
+     */
+    private function reserveCheckoutStock(Order $order, OrderItem $item, Product $product): bool
+    {
+        return app(\App\Services\InventoryStock::class)->reserveLine($order, $item, $product);
     }
 
     /**
@@ -7767,6 +8169,26 @@ class OrderController extends Controller
             ])),
             ['quoted_at' => now()->toIso8601String()]
         );
+    }
+
+    /**
+     * The handling fee the shopper sees as its own line: kept by shipping
+     * coupons (BigCommerce: free shipping removes shipping, not handling).
+     * A fee included in the shipping price is part of that price.
+     */
+    private function separateHandlingFee(mixed $rate, ?Order $order = null): float
+    {
+        if (is_array($rate)) {
+            return !empty($rate['show_handling_fee_separately']) ? max(0.0, (float) ($rate['handling_fee'] ?? 0)) : 0.0;
+        }
+        $charges = $order ? \App\Support\OrderShippingCharges::for($order) : null;
+
+        return !empty($charges['showHandlingFeeSeparately']) ? (float) $charges['handlingFee'] : 0.0;
+    }
+
+    private function destinationsHandlingFee(array $destinations): float
+    {
+        return array_sum(array_map(fn ($dest) => $this->separateHandlingFee($dest['shippingData'] ?? null), $destinations));
     }
 
    /** Resolve every multi-destination quote from active server-side rates. */
@@ -7814,6 +8236,7 @@ class OrderController extends Controller
     /** Coupon lines (order-currency catalog unit prices) for this store's products. */
     private function couponLinesFor(int $storeId, array $products, float $exchangeRate, int $decimals, ?\Illuminate\Support\Collection $catalog = null): array
     {
+        $quantities = \App\Services\ProductPricing::quantities($products);
         $lines = [];
         foreach ($products as $item) {
             $productId = (int) ($item['product_id'] ?? $item['productId'] ?? 0);
@@ -7824,7 +8247,7 @@ class OrderController extends Controller
                 $lines[] = [
                     'product_id' => $product->id,
                     'quantity'   => (int) ($item['quantity'] ?? 0),
-                    'price'      => round(\App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product) * $exchangeRate, $decimals),
+                    'price'      => round(\App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product, $quantities[$productId] ?? 1) * $exchangeRate, $decimals),
                 ];
             }
         }
@@ -7965,6 +8388,7 @@ class OrderController extends Controller
     {
         $timer = new \App\Support\StageTimer();
         try {
+            $this->allowCertificateOnlyCart($request, $isDashboard);
             $validated = $request->validate([
                 'shippingCost'     => 'nullable|numeric',
                 'discountAmount'   => 'nullable|numeric',
@@ -8014,7 +8438,7 @@ class OrderController extends Controller
                 'destinations.*.products'       => 'required|array|min:1',
                 'destinations.*.products.*.product_id' => 'required|integer|exists:products,id',
                 'destinations.*.products.*.quantity'   => 'required|integer|min:1',
-                'products'         => 'required_if:isMultiAddress,false|array|min:1',
+                'products'         => $this->isCertificateOnlyCart($request) ? 'present|array' : 'required_if:isMultiAddress,false|array|min:1',
                 'products.*.product_id' => 'required|integer|exists:products,id',
                 'products.*.quantity'   => 'required|integer|min:1',
 
@@ -8139,6 +8563,17 @@ class OrderController extends Controller
                 ->whereIn('id', array_values(array_unique(array_map(fn ($line) => (int) $line['product_id'], $requestedLines))))
                 ->get()
                 ->keyBy('id');
+            // A quote's own lines are kept as the merchant made them.
+            $draftLineIds = $isDashboard ? [] : array_keys(app(\App\Services\CheckoutPricing::class)->draftItemPrices($this->trustedDraft((int) $storeId, auth('sanctum')->user())));
+            if ($problem = $this->optionsProblem((int) $storeId, $requestedLines, $draftLineIds)) {
+                return $problem;
+            }
+            if ($isDashboard) {
+                // Price lists follow the customer the order is for.
+                \App\Services\Catalog\PriceContext::forCustomer($request->filled('customerId')
+                    ? Customer::where('store_id', $storeId)->find((int) $request->input('customerId'))
+                    : new Customer(['customer_group' => is_string($request->input('customerGroup')) ? $request->input('customerGroup') : null]));
+            }
 
             // ===== CURRENCY FETCH =====
             $currencyId = $request->input('selectedCurrency.id');
@@ -8187,6 +8622,18 @@ class OrderController extends Controller
                 'exchangeRate' => number_format((float) $displayCurrency->exchange_rate, 6, '.', ''),
             ];
             $isDisplayOnlyCurrency = $displayCurrency->id !== $currency->id;
+
+            // Promotions and gift certificates (new optional keys promotionCodes,
+            // giftCertificateCodes, giftCertificateItemIds; see CheckoutAdjustments).
+            $adjustments = app(\App\Services\Checkout\CheckoutAdjustments::class);
+            $adjustmentInput = $adjustments->input($request);
+            $giftPurchases = collect();
+            if (!$isDashboard) {
+                $giftPurchases = $adjustments->purchases($request, (int) $storeId, auth('sanctum')->id(), $adjustmentInput['giftCertificateItemIds'], (string) $currency->code);
+                if (is_string($giftPurchases)) {
+                    return response()->json(['status' => false, 'message' => $giftPurchases], 422);
+                }
+            }
 
             // ===== COUPON FETCH =====
             $discount = 0;
@@ -8237,6 +8684,9 @@ class OrderController extends Controller
                     ->first();
                 if (!$staffDraft) {
                     return response()->json(['status' => false, 'message' => 'Draft order not found.'], 404);
+                }
+                if ($staffDraft->customer_id && !$request->filled('customerId')) {
+                    \App\Services\Catalog\PriceContext::forCustomer(Customer::where('store_id', $storeId)->find($staffDraft->customer_id));
                 }
                 // The draft's customer is the coupon user, as when that
                 // customer places the draft (never the staff account).
@@ -8292,7 +8742,9 @@ class OrderController extends Controller
             // shopper's own draft (server-side, as its manual discount);
             // otherwise the catalog price. A storefront request price is never read.
             $storefrontDraftPrices = $pricing->draftItemPrices($storefrontDraft);
-            $pricedLine = function (array $item, Product $product) use ($pricing, $currency, $storefrontDraft, $storefrontDraftPrices): array {
+            // Units per product over all addresses: they decide the bulk pricing tier.
+            $pricingQuantities = \App\Services\ProductPricing::quantities($requestedLines);
+            $pricedLine = function (array $item, Product $product) use ($pricing, $currency, $storefrontDraft, $storefrontDraftPrices, $pricingQuantities): array {
                 if (isset($item['price'])) {
                     return $pricing->customLine((float) $item['price'], (int) $item['quantity'], $currency);
                 }
@@ -8300,7 +8752,7 @@ class OrderController extends Controller
                     return $pricing->draftLine($storefrontDraftPrices[(int) $product->id], $storefrontDraft, (int) $item['quantity'], $currency);
                 }
 
-                return $pricing->line($product, (int) $item['quantity'], $currency);
+                return $pricing->line($product, (int) $item['quantity'], $currency, $pricingQuantities[(int) $product->id] ?? null);
             };
 
             // Saved in its own currency: converted to the charge currency (and
@@ -8315,12 +8767,29 @@ class OrderController extends Controller
                 : null;
             $timer->mark('currencyCouponDiscount');
 
+            // Automatic promotions come before the coupon and the manual
+            // discount. A draft keeps the promotions it was quoted with.
+            $promotionDraft = $staffDraft ?? $storefrontDraft;
+            $promotions = $promotionDraft ? $adjustments->draftPromotions($promotionDraft, $currency, $requestedLines) : null;
+            $evaluatePromotions = function (array $lines, array $shipments) use ($promotions, $adjustments, $storeId, $currency, $exchangeRate, $decimalPlaces, $adjustmentInput, $coupon, $couponUser, $isDashboard) {
+                return $promotions ?? $adjustments->promotions((int) $storeId, $currency, (float) $exchangeRate, (int) $decimalPlaces,
+                    $isDashboard ? $this->markCustomPrices((int) $storeId, $lines, (float) $exchangeRate, (int) $decimalPlaces) : $lines,
+                    $shipments,
+                    ['codes' => $adjustmentInput['promotionCodes'], 'hasCoupon' => (bool) $coupon, 'userId' => $couponUser?->id, 'email' => $couponUser?->email]
+                );
+            };
+
             $calculatedTotal = 0;
             $items = [];
             $matchedRate = null;
             $shippingCost = $validated['shippingCost'] ?? 0;
 
             if ($isMulti) {
+                // What the promotions take off the merchandise, for shipping
+                // methods priced on the discounted subtotal.
+                $multiPromotionBase = $evaluatePromotions(
+                    $this->couponLinesFor((int) $storeId, $requestedLines, (float) $exchangeRate, (int) $decimalPlaces, $catalog), []
+                )->itemDiscount / $exchangeRate;
                 try {
                     [$validated['destinations'], $multiRates] = $this->resolveMultiDestinationQuotes(
                         (int) $storeId,
@@ -8331,7 +8800,7 @@ class OrderController extends Controller
                             $this->couponLinesFor((int) $storeId, collect($validated['destinations'])->flatMap(fn ($d) => $d['products'] ?? [])->all(), (float) $exchangeRate, (int) $decimalPlaces, $catalog),
                             ['exchangeRate' => $exchangeRate, 'currencyCode' => $currency->code, 'decimals' => $decimalPlaces, 'manualDiscount' => (float) $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email],
                             (float) $exchangeRate,
-                            (float) $manualDiscountBase
+                            (float) $manualDiscountBase + $multiPromotionBase
                         ),
                         true
                     );
@@ -8408,7 +8877,7 @@ class OrderController extends Controller
                         $packageInfo = app(\App\Services\Shipping\ShippingPackageBuilder::class)->build(
                             (int) $storeId,
                             \App\Services\Shipping\ShippingPackageBuilder::dashboardLines($validated['products'], (float) $exchangeRate),
-                            $this->shippingMerchandiseDiscount($coupon ?? null, $this->couponItems($items), ['exchangeRate' => $exchangeRate, 'currencyCode' => $currency->code, 'decimals' => $decimalPlaces, 'manualDiscount' => $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase)
+                            $this->shippingMerchandiseDiscount($coupon ?? null, $this->couponItems($items), ['exchangeRate' => $exchangeRate, 'currencyCode' => $currency->code, 'decimals' => $decimalPlaces, 'manualDiscount' => $manualDiscount, 'userId' => $couponUser?->id, 'email' => $couponUser?->email, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null], (float) $exchangeRate, (float) $manualDiscountBase + $evaluatePromotions($this->couponItems($items), [\App\Services\Checkout\CheckoutAdjustments::shipment(null, 0.0, $validated['destination'], $validated['method_id'])])->itemDiscount / $exchangeRate)
                         );
                     } catch (\RuntimeException $e) {
                         return response()->json(['status' => false, 'message' => \App\Support\SafeErrorMessage::for($e)], 422);
@@ -8461,14 +8930,17 @@ class OrderController extends Controller
                 // ShippingCost already in selected currency → directly add
                 $calculatedTotal += $shippingCost;
 
+                $promotions = $evaluatePromotions($this->couponItems($items), $this->promotionShipments($validated, $shippingCost, $matchedRate));
+
                 $convertedCouponDiscount = 0;
                 if ($coupon) {
-                    $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($items), [
-                        'shippingCost'     => $shippingCost,
+                    $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItemsAfterPromotions((int) $storeId, $items, $promotions), [
+                        'shippingCost'     => max(0.0, $shippingCost - $promotions->shippingDiscount),
+                        'handlingFee'      => $this->separateHandlingFee($matchedRate ?? null),
                         'exchangeRate'     => $exchangeRate,
                         'currencyCode'     => $currency->code,
                         'decimals'         => $decimalPlaces,
-                        'manualDiscount'   => $manualDiscount,
+                        'manualDiscount'   => $manualDiscount + $promotions->discount(),
                         'userId'           => $couponUser?->id,
                         'email'            => $couponUser?->email,
                         'countryCode'      => $validated['destination']['country_code'] ?? null,
@@ -8482,8 +8954,9 @@ class OrderController extends Controller
                     $convertedCouponDiscount = $couponResult['discount'];
                 }
                 if ($capManualDiscount) {
-                    $manualDiscount = $this->capDashboardManualDiscount($manualDiscount, $items, $coupon ? $couponResult : null, (int) $decimalPlaces);
+                    $manualDiscount = $this->capDashboardManualDiscount($manualDiscount, $items, $coupon ? $couponResult : null, (int) $decimalPlaces, $promotions->itemDiscount);
                 }
+                $calculatedTotal -= $promotions->discount();
                 $calculatedTotal -= $convertedCouponDiscount;
                 $calculatedTotal -= $manualDiscount;   // already in the charge currency
 
@@ -8511,17 +8984,20 @@ class OrderController extends Controller
                     $calculatedTotal += ($dest['shippingCost'] ?? 0);
                 }
 
+                $promotions = $evaluatePromotions($this->couponItems($items), $this->promotionShipments($validated, 0.0, null));
+
                 $convertedCouponDiscount = 0;
                 if ($coupon) {
                     // Location and shipping-method limits: every destination
                     // must be allowed (its server-resolved address and method).
                     foreach ($validated['destinations'] as $dest) {
-                        $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($items), $this->couponDestinationContext($dest) + [
-                            'shippingCost'   => array_sum(array_map(fn($d) => (float) ($d['shippingCost'] ?? 0), $validated['destinations'])),
+                        $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItemsAfterPromotions((int) $storeId, $items, $promotions), $this->couponDestinationContext($dest) + [
+                            'shippingCost'   => max(0.0, array_sum(array_map(fn($d) => (float) ($d['shippingCost'] ?? 0), $validated['destinations'])) - $promotions->shippingDiscount),
+                            'handlingFee'    => $this->destinationsHandlingFee($validated['destinations']),
                             'exchangeRate'   => $exchangeRate,
                             'currencyCode'   => $currency->code,
                             'decimals'       => $decimalPlaces,
-                            'manualDiscount' => $manualDiscount,
+                            'manualDiscount' => $manualDiscount + $promotions->discount(),
                             'userId'         => $couponUser?->id,
                             'email'          => $couponUser?->email,
                         ]);
@@ -8532,8 +9008,9 @@ class OrderController extends Controller
                     $convertedCouponDiscount = $couponResult['discount'];
                 }
                 if ($capManualDiscount) {
-                    $manualDiscount = $this->capDashboardManualDiscount($manualDiscount, $items, $coupon ? $couponResult : null, (int) $decimalPlaces);
+                    $manualDiscount = $this->capDashboardManualDiscount($manualDiscount, $items, $coupon ? $couponResult : null, (int) $decimalPlaces, $promotions->itemDiscount);
                 }
+                $calculatedTotal -= $promotions->discount();
                 $calculatedTotal -= $convertedCouponDiscount;
                 $calculatedTotal -= $manualDiscount;   // already in the charge currency
             }
@@ -8542,6 +9019,15 @@ class OrderController extends Controller
             if ($calculatedTotal < 0) {
                 $calculatedTotal = 0;
             }
+
+            // Bought gift certificates are never discounted; redeemed ones pay
+            // what is left (their balance is only taken by place-order).
+            $calculatedTotal += (float) $giftPurchases->sum('amount');
+            $redemption = $adjustments->redemption((int) $storeId, $isDashboard ? [] : $adjustmentInput['giftCertificateCodes'], (string) $currency->code, round((float) $calculatedTotal, $decimalPlaces), (int) $decimalPlaces);
+            if ($redemption['error'] !== null) {
+                return response()->json(['status' => false, 'message' => $redemption['error'], 'reason' => 'gift_certificate_invalid', 'giftCertificateCode' => $redemption['code']], 422);
+            }
+            $calculatedTotal -= $redemption['total'];
 
             // Provider minor units (cents for USD, yen for JPY) of the total
             // in card precision: the `amount` place-order compares.
@@ -8618,7 +9104,7 @@ class OrderController extends Controller
             // shipping); shippingCost otherwise. Existing keys are unchanged.
             $couponApplied          = !empty($coupon) && isset($couponResult) && !empty($couponResult['valid']);
             $couponShippingDiscount = $couponApplied ? (float) ($couponResult['shippingDiscount'] ?? 0) : 0.0;
-            $shippingCostAfterDiscount = round(max(0.0, round($shippingCost, $decimalPlaces) - $couponShippingDiscount), $decimalPlaces);
+            $shippingCostAfterDiscount = round(max(0.0, round($shippingCost, $decimalPlaces) - $couponShippingDiscount - $promotions->shippingDiscount), $decimalPlaces);
 
             return response()->json([
                 'status' => true,
@@ -8642,7 +9128,22 @@ class OrderController extends Controller
                     'items'                   => $items,
                     // Whether orderId led to an order_calculations row.
                     'calculationRecorded'     => $calculationRecorded,
-                ] + $dashboardSession,
+                    // New: products asked for beyond their tracked stock
+                    // (isBlocking: the order would be refused), and addresses
+                    // whose ZIP code is in another state. Never an error here.
+                    'stockWarnings'           => app(\App\Services\StockPolicy::class)->warnings((int) $storeId, $items, $catalog),
+                    // New: each line's units ready to ship and on backorder
+                    // (the first address gets the units on hand), and the
+                    // message for orders with units on backorder.
+                    'stockPositions'          => $stockPositions = app(\App\Services\StockPolicy::class)->positions($items, $catalog),
+                    'shippingExpectationMessage' => collect($stockPositions)->sum('quantityBackordered') > 0
+                        ? app(\App\Services\StockPolicy::class)->shippingExpectation((int) $storeId)
+                        : null,
+                    'addressWarnings'         => $this->addressWarnings($validated),
+                    // New: automatic promotions and gift certificates included in amount.
+                ] + \App\Services\Checkout\CheckoutAdjustments::promotionPayload($promotions)
+                  + \App\Services\Checkout\CheckoutAdjustments::giftCertificatePayload($redemption, $giftPurchases)
+                  + $dashboardSession,
             ])->header('Server-Timing', $timer->header());
         } catch (\Illuminate\Validation\ValidationException $e) {
             // Invalid input (unknown product, bad quantity, missing currency)
@@ -8678,9 +9179,9 @@ class OrderController extends Controller
      * at most the merchandise left after the coupon's item discount, at the
      * order's line precision.
      */
-    private function capDashboardManualDiscount(float $manualDiscount, array $items, ?array $couponResult, int $decimals): float
+    private function capDashboardManualDiscount(float $manualDiscount, array $items, ?array $couponResult, int $decimals, float $promotionItemDiscount = 0.0): float
     {
-        $merchandise = array_sum(array_map(fn ($item) => (float) $item['lineTotal'], $items));
+        $merchandise = array_sum(array_map(fn ($item) => (float) $item['lineTotal'], $items)) - $promotionItemDiscount;
         $eligible = max(0.0, $merchandise - (float) ($couponResult['itemDiscount'] ?? 0));
 
         return round(min(max(0.0, $manualDiscount), $eligible), $decimals);
@@ -9283,10 +9784,15 @@ class OrderController extends Controller
             $storeId = current_store_id();
 
             // ===================== TIMELINE: STATUS CHANGED =====================
-            OrderTimeline::addEvent($order->id, $storeId, 'status_changed', 'Order status changed', [
-                'previous_status' => $previousStatus,
-                'new_status'      => $newStatus,
-            ], 'dot');
+            if ($previousStatus !== $newStatus) {
+                OrderTimeline::addEvent($order->id, $storeId, 'status_changed', 'Order status changed', [
+                    'previous_status' => $previousStatus,
+                    'new_status'      => $newStatus,
+                ], 'dot');
+                if ($newStatus === 'Cancelled') {
+                    app(\App\Services\OrderStockReturn::class)->onCancelled($order);
+                }
+            }
 
             // ===================== STAFF LOG: STATUS CHANGED =====================
             if ($previousStatus !== $newStatus) {
@@ -9371,7 +9877,8 @@ class OrderController extends Controller
             // every status-change path. A store that never saved them keeps
             // the earlier behaviour: emailed from here, for the legacy list.
             $statusNotifier = app(\App\Services\OrderStatusNotificationService::class);
-            if (!$statusNotifier->hasSettings($storeId)) {
+            // (An unchanged status, e.g. already set by the shipment, is not emailed again.)
+            if ($previousStatus !== $newStatus && !$statusNotifier->hasSettings($storeId)) {
                 $statusNotifier->sendCustomerStatusEmail($order, $previousStatus, (string) $newStatus, true);
             }
 
@@ -9487,6 +9994,12 @@ class OrderController extends Controller
 
     public function exportToExcel(Request $request)
     {
+        // XML, a custom template, chosen columns or an export kept on the
+        // server; the plain CSV download below is unchanged.
+        if ($request->filled('format') || $request->filled('templateId') || $request->filled('columns') || $request->boolean('saveToServer')) {
+            return app(\App\Http\Controllers\api\Admin\OrderExportController::class)->export($request, app(\App\Services\OrderExportWriter::class));
+        }
+
         $filePath = null;
         $handle = null;
 
@@ -9570,6 +10083,7 @@ class OrderController extends Controller
                     'payment',
                     'shipment:id,order_id,tracking_number,tracking_carrie,date_shipped,shipping_method,shipped_by,packing_slip_note',
                     'manualDiscounts:id,order_id,discount_amount',
+                    \App\Services\OrderFulfillment::itemsReady() ? 'shipments.items' : 'shipments',
                 ])
                 ->where('store_id', $storeId)
                 ->where('is_draft', 0)
@@ -9863,6 +10377,7 @@ class OrderController extends Controller
             'status'       => 'Pending',
             'is_submit'    => $request->isSubmit ?? false,
         ]);
+        \App\Services\Refunds\OrderReturnService::recordRequested($returnRequest);
 
         // "Return Requested" confirmation to the customer when the store's
         // template is enabled. Uses the store's template when it is live,
@@ -9991,6 +10506,7 @@ class OrderController extends Controller
 
             $order->status = 'Cancelled';
             $order->save();
+            app(\App\Services\OrderStockReturn::class)->onCancelled($order);
 
             return response()->json([
                 'status'  => true,
@@ -10538,7 +11054,170 @@ class OrderController extends Controller
 
     public function storeFromDashboard(Request $request)
     {
+        $destinations = $request->input('shippingDestinations');
+        if (is_array($destinations) && count($destinations) > 1) {
+            return $this->withManualDiscountSession($request, fn (?\App\Models\PendingManualDiscount $discountSession) => $this->storeDashboardDestinations($request, $discountSession));
+        }
+
         return $this->withManualDiscountSession($request, fn (?\App\Models\PendingManualDiscount $discountSession) => $this->storeFromDashboardOrder($request, $discountSession));
+    }
+
+    /**
+     * "New multiple address": one Add order request shipped to several
+     * addresses. As everywhere in this application, each address becomes its
+     * own order (own shipping, shipments and status); all are created or none.
+     * Each shippingDestinations entry: address, products and, optionally, its
+     * own shippingMethod, methodId, serviceType and destination.
+     */
+    private function storeDashboardDestinations(Request $request, ?\App\Models\PendingManualDiscount $discountSession)
+    {
+        $refuse = fn (string $field, string $message) => response()->json([
+            'status' => false, 'message' => $message, 'errors' => [$field => [$message]],
+        ], 422);
+
+        $check = validator($request->all(), [
+            'shippingDestinations'                         => 'required|array|max:50',
+            'shippingDestinations.*.address'               => 'required|array',
+            'shippingDestinations.*.address.addressLine1'  => 'required|string|max:255',
+            'shippingDestinations.*.address.city'          => 'required|string|max:255',
+            'shippingDestinations.*.address.country'       => 'required|string|max:255',
+            'shippingDestinations.*.products'              => 'required|array|min:1',
+            'shippingDestinations.*.products.*.productId'  => 'required|integer',
+            'shippingDestinations.*.products.*.quantity'   => 'required|integer|min:1',
+            'products'                                     => 'nullable|array',
+        ]);
+        if ($check->fails()) {
+            return response()->json(['status' => false, 'message' => $check->errors()->first(), 'errors' => $check->errors()], 422);
+        }
+        if ($request->boolean('isDraft')) {
+            return $refuse('shippingDestinations', 'A draft order can only ship to one address.');
+        }
+        $method = strtolower(trim((string) $request->input('paymentMethod.method')));
+        if (!self::isDashboardManualPayment($method) && $this->dashboardOfflineMethodCode((int) current_store_id(), $method) === null) {
+            return $refuse('paymentMethod.method', 'An order shipped to several addresses takes a manual or offline payment. Card payments need one order per address.');
+        }
+        if ($request->filled('coupon.id')) {
+            $type = CouponCode::query()->where('store_id', current_store_id())->whereKey($request->input('coupon.id'))->value('discountType');
+            if (in_array($type, ['per_total_discount', 'shipping_discount'], true)) {
+                return $refuse('coupon', 'A fixed amount coupon cannot be used on an order shipped to several addresses.');
+            }
+        }
+
+        // Every unit of the order goes to exactly one address.
+        $destinations = array_values($request->input('shippingDestinations'));
+        $lines = collect($request->input('products', []))->keyBy(fn ($line) => (int) ($line['productId'] ?? $line['product_id'] ?? 0));
+        if ($lines->isNotEmpty()) {
+            $assigned = collect($destinations)->flatMap(fn ($destination) => $destination['products'])
+                ->groupBy(fn ($line) => (int) $line['productId'])->map(fn ($group) => (int) $group->sum('quantity'));
+            $ordered = collect($request->input('products'))->groupBy(fn ($line) => (int) ($line['productId'] ?? $line['product_id'] ?? 0))->map(fn ($group) => (int) $group->sum('quantity'));
+            if ($assigned->sortKeys()->all() != $ordered->sortKeys()->all()) {
+                return $refuse('shippingDestinations', 'The quantities of the addresses do not add up to the ordered products.');
+            }
+        }
+
+        \App\Services\Catalog\PriceContext::forCustomer(Customer::where('store_id', current_store_id())->find((int) $request->input('customerId')));
+        // The manual discount is shared by merchandise value, so the order as
+        // a whole gets it once.
+        $pricingQuantities = \App\Services\ProductPricing::quantities(collect($destinations)->flatMap(fn ($d) => $d['products']));
+        $catalog = Product::where('store_id', current_store_id())->whereIn('id', collect($destinations)->flatMap(fn ($d) => array_column($d['products'], 'productId')))->get()
+            ->mapWithKeys(fn ($product) => [$product->id => \App\Services\ProductPricing::unitPrice($product, $pricingQuantities[(int) $product->id] ?? 1)]);
+        foreach ($destinations as $index => $destination) {
+            foreach ($destination['products'] as $lineIndex => $line) {
+                $price = $line['price'] ?? $lines->get((int) $line['productId'])['price'] ?? null;
+                if ($price !== null) {
+                    $destinations[$index]['products'][$lineIndex]['price'] = $price;
+                }
+                $destinations[$index]['value'] = ($destinations[$index]['value'] ?? 0)
+                    + (float) ($price ?? $catalog[$line['productId']] ?? 0) * (int) $line['quantity'];
+            }
+        }
+        $orderValue = array_sum(array_column($destinations, 'value'));
+        $discountLeft = $discountSession ? (float) $discountSession->discount_amount : 0.0;
+
+        $emailInvoice = (bool) ($request->input('paymentMethod.emailInvoice') ?? $request->input('emailInvoice') ?? true);
+        $requestKey = trim((string) $request->header('Idempotency-Key')) ?: \App\Services\OfflineCheckoutIdempotency::requestHash($request->except(['sessionToken']));
+        $lastOrderId = (int) Order::withTrashed()->max('id');
+        $orders = [];
+
+        DB::beginTransaction();
+        try {
+            foreach ($destinations as $index => $destination) {
+                $part = null;
+                if ($discountSession) {
+                    $share = $index === count($destinations) - 1 || $orderValue <= 0
+                        ? $discountLeft
+                        : round((float) $discountSession->discount_amount * $destination['value'] / $orderValue, 2);
+                    $share = min($share, $discountLeft);
+                    $discountLeft = round($discountLeft - $share, 6);
+                    $part = clone $discountSession; // never saved
+                    $part->discount_amount = $share;
+                }
+
+                $input = array_merge($request->except(['shippingDestinations', 'sessionToken', 'amount']), array_filter([
+                    'products'           => $destination['products'],
+                    'billingInformation' => $destination['address'],
+                    'shippingMethod'     => $destination['shippingMethod'] ?? null,
+                    'methodId'           => $destination['methodId'] ?? null,
+                    'serviceType'        => $destination['serviceType'] ?? null,
+                    'destination'        => $destination['destination'] ?? null,
+                ], fn ($value) => $value !== null));
+                // Confirmations are sent once every order is saved.
+                $input['paymentMethod']['emailInvoice'] = false;
+
+                $sub = $request->duplicate([], $input);
+                $sub->headers->replace($request->headers->all());
+                $sub->headers->set('Content-Type', 'application/json');
+                $sub->setJson(new \Symfony\Component\HttpFoundation\InputBag($input));
+                $sub->headers->set('Idempotency-Key', $requestKey . ':' . $index);
+
+                $response = $this->storeFromDashboardOrder($sub, $part);
+                $data = $response->getData(true);
+                if ($response->getStatusCode() >= 300 || ($data['status'] ?? false) !== true) {
+                    DB::rollBack();
+                    $data['message'] = 'Address ' . ($index + 1) . ': ' . ($data['message'] ?? 'The order could not be placed.');
+
+                    return response()->json($data, max(400, $response->getStatusCode()));
+                }
+                $orders[] = Order::where('store_id', current_store_id())->whereOrderNumber($data['data']['orderNumber'])->firstOrFail();
+            }
+
+            $numbers = array_map(fn ($order) => $order->order_number, $orders);
+            $new = array_filter($orders, fn ($order) => $order->id > $lastOrderId);
+            foreach ($new as $order) {
+                $order->update(['email_invoice' => $emailInvoice]);
+                OrderTimeline::addEvent($order->id, $order->store_id, 'multi_address', 'Part of an order shipped to several addresses', [
+                    'orders' => implode(', ', array_map(fn ($number) => '#' . $number, $numbers)),
+                ], 'dot');
+            }
+            DB::commit();
+        } catch (\Throwable $e) {
+            DB::rollBack();
+            Log::error('Multiple address order failed', ['store_id' => current_store_id(), 'error' => $e->getMessage()]);
+
+            return response()->json(['status' => false, 'message' => 'Order creation failed.'], 500);
+        }
+
+        foreach ($orders as $order) {
+            $order->load('items.product.images', 'items.product.brand', 'billingInformation', 'customer');
+        }
+        foreach ($emailInvoice ? $new : [] as $order) {
+            app(\App\Services\DashboardOrderEmail::class)->sendOrderPlaced(
+                $order,
+                $order->customer,
+                (int) $order->store_id,
+                $order->billing_address['email'] ?? $order->customer?->email,
+                ['user_id' => auth('sanctum')->id(), 'customer_type' => 'registered', 'email' => $order->customer?->email],
+                'DASHBOARD ORDER EMAIL FAILED'
+            );
+        }
+
+        return response()->json([
+            'status'  => true,
+            'message' => 'Order placed successfully.',
+            // The first order, as a single address answers, and all of them.
+            'data'    => new OrderResource($orders[0]),
+            'orders'  => OrderResource::collection(collect($orders)),
+        ]);
     }
 
     private function storeFromDashboardOrder(Request $request, ?\App\Models\PendingManualDiscount $discountSession)
@@ -10551,6 +11230,7 @@ class OrderController extends Controller
         try {
             $validated = $request->validate([
                 'customerId'   => 'required|exists:customers,id',
+                'customerGroup' => 'nullable|string|max:255',
                 // Resubmission after 3D Secure for a requires_action response.
                 'paymentIntentId' => 'nullable|string|starts_with:pi_|max:255',
                 'isDraft'      => 'nullable|boolean',
@@ -10811,11 +11491,20 @@ class OrderController extends Controller
             $convertedManualDiscount = $manualDiscount;
 
             $customer = Customer::where('store_id', $storeId)->findOrFail($validated['customerId']);
+            \App\Services\Catalog\PriceContext::forCustomer($customer);
+            if ($problem = $this->optionsProblem((int) $storeId, $validated['products'])) {
+                return $problem;
+            }
             $customerUser = $customer->user;
 
             if (!$customerUser) {
                 DB::rollBack();
                 return response()->json(['status' => false, 'message' => 'Selected customer is not associated with a user account.'], 422);
+            }
+
+            // The group chosen on Add order (saved with the order, or not at all).
+            if (!empty($validated['customerGroup']) && $validated['customerGroup'] !== $customer->customer_group) {
+                $customer->update(['customer_group' => $validated['customerGroup']]);
             }
 
             $formAddress  = $validated['billingAddress'] ?? [];
@@ -10857,14 +11546,15 @@ class OrderController extends Controller
 
             // Precision of the order currency (this store's setting for the code).
             $lineDecimals = app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $currencyCode);
-            $products = collect($validated['products'])->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals) {
+            $pricingQuantities = \App\Services\ProductPricing::quantities($validated['products']);
+            $products = collect($validated['products'])->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals, $pricingQuantities) {
                 $productId = $item['product_id'] ?? $item['productId'];
                 $hasPrice  = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '';
                 if ($hasPrice) {
                     // Staff-set price, at the order currency's precision (as order-calculate prices it).
                     $price = round((float) $item['price'], $lineDecimals);
                 } else {
-                    $basePrice = (float) Product::where('store_id', $storeId)->findOrFail($productId)->price;
+                    $basePrice = \App\Services\ProductPricing::unitPrice(Product::where('store_id', $storeId)->findOrFail($productId), $pricingQuantities[(int) $productId] ?? 1);
                     $price = round($basePrice * $exchangeRate, $lineDecimals);
                 }
                 return [
@@ -10879,6 +11569,10 @@ class OrderController extends Controller
                 Product::where('store_id', $storeId)->findOrFail($item['product_id']);
                 $cartTotal += $item['price'] * $item['quantity'];
             }
+
+            // Automatic promotions, as order-calculate applies them.
+            $promotionOptions = ['hasCoupon' => !empty($validated['coupon']) && !empty($coupon), 'userId' => $customerUser->id, 'email' => $customer->email];
+            $promotionBase = $this->dashboardPromotions((int) $storeId, $currency ?? null, (float) $exchangeRate, $products, [], $promotionOptions)->itemDiscount / ((float) $exchangeRate ?: 1.0);
 
             // Shipping match
             $shippingMethod = $validated['shippingMethod'] ?? $request->input('shippingMethod', []);
@@ -10900,7 +11594,7 @@ class OrderController extends Controller
                             $this->couponItems($products),
                             ['exchangeRate' => $exchangeRate, 'currencyCode' => $couponCurrencyCode, 'manualDiscount' => (float) $manualDiscount, 'userId' => $customerUser->id, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null],
                             (float) $exchangeRate,
-                            (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0)
+                            (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0) + $promotionBase
                         ),
                         true
                     );
@@ -10963,13 +11657,19 @@ class OrderController extends Controller
                 $shippingData = $shippingMethod['data'] ?? $shippingMethod['display_name'] ?? $shippingMethod['method'] ?? $shippingProvider;
             }
 
+            $promotions = $this->dashboardPromotions((int) $storeId, $currency ?? null, (float) $exchangeRate, $products, $this->promotionShipments(
+                ['method_id' => $validated['method_id'] ?? null, 'destination' => ($validated['destination'] ?? null) ?: array_filter(['country_code' => \App\Services\CouponDiscountCalculator::countryCode($shippingInfo['country'] ?? null), 'state' => $shippingInfo['state'] ?? null, 'postal_code' => $shippingInfo['zip'] ?? null])],
+                (float) $shippingCost, $shippingOption ? null : ($matchedRate ?? null)
+            ), $promotionOptions);
+
             // Coupon: discount only on the coupon's products/categories, by its type.
             if (!empty($validated['coupon']) && !empty($coupon)) {
-                $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($products), [
-                    'shippingCost'     => (float) $shippingCost,
+                $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItemsAfterPromotions((int) $storeId, $products, $promotions), [
+                    'shippingCost'     => max(0.0, (float) $shippingCost - $promotions->shippingDiscount),
+                    'handlingFee'      => $this->separateHandlingFee($shippingOption ? null : ($matchedRate ?? null)),
                     'exchangeRate'     => $exchangeRate,
                     'currencyCode'     => $couponCurrencyCode,
-                    'manualDiscount'   => $manualDiscount,
+                    'manualDiscount'   => $manualDiscount + $promotions->discount(),
                     'userId'           => $customerUser->id,
                     'email'            => $billingInfo['email'] ?? $customer->email,
                     'countryCode'      => $validated['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($shippingInfo['country'] ?? null),
@@ -10986,8 +11686,8 @@ class OrderController extends Controller
 
             // The manual discount never exceeds the merchandise left after the
             // coupon's item discount (as the order-calculate preview caps it).
-            $appliedManualDiscount = round(min(max(0.0, (float) $manualDiscount), max(0.0, $cartTotal - (float) (isset($couponResult) ? ($couponResult['itemDiscount'] ?? 0) : 0))), $lineDecimals);
-            $totalAmount = $cartTotal + $shippingCost - $convertedDiscount - $appliedManualDiscount;
+            $appliedManualDiscount = round(min(max(0.0, (float) $manualDiscount), max(0.0, $cartTotal - $promotions->itemDiscount - (float) (isset($couponResult) ? ($couponResult['itemDiscount'] ?? 0) : 0))), $lineDecimals);
+            $totalAmount = $cartTotal + $shippingCost - $promotions->discount() - $convertedDiscount - $appliedManualDiscount;
             if ($totalAmount < 0) $totalAmount = 0;
             // Order currency precision; a card charge is capped at the
             // provider's minor unit so the stored total equals the charge.
@@ -11248,7 +11948,7 @@ class OrderController extends Controller
                 'is_multi_address'             => false,
                 'user_type'                    => $validated['userType'] ?? null,
                 'billing_address'              => $billingAddressJson,
-            ]);
+            ] + \App\Services\Checkout\CheckoutAdjustments::orderColumns($promotions->discount()));
 
             // Draft orders must not consume the configured order-number sequence.
             if (!$isDraft) {
@@ -11294,13 +11994,13 @@ class OrderController extends Controller
 
             foreach ($products as $item) {
                 $product = Product::where('store_id', $storeId)->findOrFail($item['product_id']);
-                $order->items()->create([
+                $orderItem = $order->items()->create([
                     'store_id'   => $storeId,
                     'product_id' => $product->id,
                     'quantity'   => $item['quantity'],
                     'price'      => $item['price'],
                 ]);
-                if (!$isDraft && !$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
+                if (!$isDraft && !$this->reserveCheckoutStock($order, $orderItem, $product)) {
                     // ECOMAPI-08: tracked inventory cannot go negative.
                     DB::rollBack();
                     return response()->json([
@@ -11309,6 +12009,13 @@ class OrderController extends Controller
                         'productId' => (int) $product->id,
                     ], 422);
                 }
+            }
+
+            $adjustments = app(\App\Services\Checkout\CheckoutAdjustments::class);
+            $adjustments->addFreeItems($order, $promotions, fn ($giftOrder, $giftLine, $giftProduct) => $this->reserveCheckoutStock($giftOrder, $giftLine, $giftProduct));
+            if ($promotionProblem = $adjustments->recordPromotions($order, $promotions, $customerUser->id, $customer->email)) {
+                DB::rollBack();
+                return response()->json(['status' => false, 'message' => $promotionProblem, 'reason' => 'promotion_unavailable'], 422);
             }
 
             // Draft block (original same rakha hai)
@@ -12504,7 +13211,7 @@ class OrderController extends Controller
             $orders = Order::query()
                 ->with([
                     'items' => function ($q) {
-                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price')
+                        $q->select('id', 'order_id', 'product_id', 'quantity', 'price', ...\App\Services\StockPolicy::orderItemColumns(), ...\App\Support\OrderItemChoices::columns())
                             ->with([
                                 'product' => function ($p) {
                                     $p->with([
@@ -12675,6 +13382,11 @@ class OrderController extends Controller
             'destination.postalCode'   => 'nullable|string|max:50',
             'preview'           => 'nullable|boolean',
         ]);
+        // validated() keeps only the ruled keys (name, type); the method, its cost
+        // and its data are read below, as add order reads them.
+        if (isset($validated['shippingMethod'])) {
+            $validated['shippingMethod'] = $request->input('shippingMethod');
+        }
 
         // Shipping inputs as add order / order-calculate take them.
         $quoteMethodId    = $validated['methodId'] ?? $validated['method_id'] ?? null;
@@ -12718,6 +13430,12 @@ class OrderController extends Controller
 
             $customerId = $validated['customerId'] ?? $order->customer_id;
             $customer   = Customer::where('store_id', $storeId)->findOrFail($customerId);
+            \App\Services\Catalog\PriceContext::forCustomer($customer);
+            \App\Services\Catalog\PriceContext::useCurrency($orderCurrencyCode);
+            // Lines already on the order are kept as they are.
+            if ($problem = $this->optionsProblem((int) $storeId, $validated['products'] ?? [], $order->items()->pluck('product_id')->map(fn ($id) => (int) $id)->all())) {
+                return $problem;
+            }
 
             if ($request->exists('customerGroup') || $request->exists('receiveOffers')) {
                 $customer->update([
@@ -12796,9 +13514,16 @@ class OrderController extends Controller
             if (!empty($validated['products'])) {
                 // Quantities and unit prices before the edit: a line sent
                 // without a price keeps the price the order was placed with.
-                $oldItems    = $order->items()->get(['product_id', 'quantity', 'price']);
+                $backorders  = \App\Services\StockPolicy::ready();
+                $oldItems    = $order->items()->get(['product_id', 'quantity', 'price', ...($backorders ? ['quantity_backordered'] : [])]);
+                $oldBackordered = $oldItems->groupBy('product_id')->map(fn ($rows) => (int) $rows->sum('quantity_backordered'));
+                $newItems    = [];
                 $oldQuantity = $oldItems->groupBy('product_id')->map(fn ($rows) => (int) $rows->sum('quantity'));
                 $oldPrice    = $oldItems->keyBy('product_id')->map(fn ($row) => (float) $row->price);
+                // What was chosen and promised when it was ordered stays on the line.
+                $oldChoices  = \App\Support\CatalogFeatures::ready()
+                    ? $order->items()->get()->keyBy('product_id')->map(fn ($row) => $row->only(\App\Support\OrderItemChoices::columns()))
+                    : collect();
 
                 $order->items()->delete();
                 $itemsTotal = 0;
@@ -12807,6 +13532,7 @@ class OrderController extends Controller
                 // a draft holds none. Only the difference is applied.
                 $holdsStock  = !$wasDraft && !$isDraft;
                 $newQuantity = [];
+                $editedQuantities = \App\Services\ProductPricing::quantities($validated['products']);
 
                 foreach ($validated['products'] as $item) {
                     $productId = $item['productId'] ?? $item['product_id'];
@@ -12815,19 +13541,19 @@ class OrderController extends Controller
                     $price     = isset($item['price'])
                         ? round((float) $item['price'], $lineDecimals)
                         : ($oldPrice[$product->id] ?? round(
-                            \App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product) * $orderExchangeRate,
+                            \App\Services\Shipping\ShippingPackageBuilder::catalogPrice($product, $editedQuantities[(int) $product->id] ?? $qty) * $orderExchangeRate,
                             $lineDecimals
                         ));
                     $newQuantity[$product->id] = ($newQuantity[$product->id] ?? 0) + $qty;
 
-                    OrderItem::create([
+                    $newItems[$product->id][] = OrderItem::create([
                         'order_id'   => $order->id,
                         'product_id' => $product->id,
                         'quantity'   => $qty,
                         'price'      => $price,
                         'total'      => $price * $qty,
                         'store_id'   => $storeId,
-                    ]);
+                    ] + ($oldChoices[$product->id] ?? []));
 
                     $itemsTotal += $price * $qty;
                     $products[] = [
@@ -12838,36 +13564,36 @@ class OrderController extends Controller
                 }
 
                 if ($holdsStock) {
+                    $stock = app(\App\Services\InventoryStock::class);
                     $stockProductIds = array_unique(array_merge(
                         array_keys($newQuantity),
                         $oldQuantity->keys()->map(fn ($id) => (int) $id)->all()
                     ));
                     foreach ($stockProductIds as $stockProductId) {
-                        $delta = ($newQuantity[$stockProductId] ?? 0) - (int) ($oldQuantity[$stockProductId] ?? 0);
-                        if ($delta === 0) {
+                        $held = (int) ($oldQuantity[$stockProductId] ?? 0);
+                        $wanted = $newQuantity[$stockProductId] ?? 0;
+                        $heldBackordered = (int) ($oldBackordered[$stockProductId] ?? 0);
+                        if ($held === $wanted && $heldBackordered === 0) {
                             continue;
                         }
                         $stockProduct = Product::where('store_id', $storeId)->find($stockProductId);
                         if (!$stockProduct) {
                             continue;
                         }
-                        if ($delta > 0) {
-                            if (!$this->reserveCheckoutStock($stockProduct, $delta)) {
-                                DB::rollBack();
-                                return response()->json([
-                                    'status'    => false,
-                                    'message'   => "Insufficient stock for {$stockProduct->name}.",
-                                    'productId' => (int) $stockProduct->id,
-                                ], 422);
-                            }
-                        } else {
-                            // Removed or reduced lines return their stock.
-                            Product::query()->whereKey($stockProduct->id)
-                                ->where('store_id', $storeId)
-                                ->increment('current_stock', -$delta);
-                            \App\Services\ProductCache::bump($storeId);
+                        // Removed or reduced lines return their stock, units
+                        // on backorder first.
+                        $backordered = $stock->change($stockProduct, $held, $heldBackordered, $wanted);
+                        if ($backordered === null) {
+                            DB::rollBack();
+                            return response()->json([
+                                'status'    => false,
+                                'message'   => "Insufficient stock for {$stockProduct->name}.",
+                                'productId' => (int) $stockProduct->id,
+                            ], 422);
                         }
+                        $stock->recordLines(collect($newItems[$stockProductId] ?? []), $stockProduct, $backordered);
                     }
+                    $stock->refreshOrder($order);
                 }
             } else {
                 $products = $order->items->map(fn($i) => [
@@ -13022,6 +13748,9 @@ class OrderController extends Controller
                 $shippingTo = $orderBilling;
                 $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($couponModel, $this->couponItems($products), [
                     'shippingCost'     => (float) $shippingCost,
+                    'handlingFee'      => $shippingEdited
+                        ? $this->separateHandlingFee($matchedRate ?? null)
+                        : $this->separateHandlingFee(null, $order),
                     'exchangeRate'     => $orderExchangeRate,
                     'currencyCode'     => $orderCurrencyCode,
                     'manualDiscount'   => $manualDiscount,
@@ -13060,7 +13789,9 @@ class OrderController extends Controller
                 ? round(min(max(0.0, $manualDiscount), max(0.0, $itemsTotal - $couponItemDiscount)), $lineDecimals)
                 : (float) ($order->manual_discount ?? 0);
             $totalAmount = $amountsEdited
-                ? max(0, round($itemsTotal + $shippingCost - $discount - $appliedManualDiscount, $lineDecimals))
+                ? max(0, round($itemsTotal + $shippingCost - $discount - $appliedManualDiscount
+                    // Kept as placed: promotions, redeemed and bought gift certificates.
+                    - (float) $order->promotion_discount - (float) $order->gift_certificate_amount + (float) $order->gift_certificate_purchases, $lineDecimals))
                 : (float) $order->total_amount;
 
             if ($shippingSnapshot !== null && $orderBilling) {
@@ -13317,6 +14048,22 @@ class OrderController extends Controller
                         array_map(fn ($c) => $c['old'], $logChanges),
                         array_map(fn ($c) => $c['new'], $logChanges)
                     );
+                    if (!$order->is_draft && !$wasDraft) {
+                        $labels = [
+                            'comments' => 'Order comments', 'staff_notes' => 'Staff notes', 'coupon_code' => 'Coupon',
+                            'discountAmount' => 'Coupon discount', 'manual_discount' => 'Discount', 'shipping_cost' => 'Shipping cost',
+                            'shipping_method' => 'Shipping method', 'total_amount' => 'Total', 'billing_address' => 'Billing address',
+                            'shipping_address' => 'Shipping address', 'items' => 'Items', 'customer_id' => 'Customer',
+                        ];
+                        $changed = array_values(array_intersect_key($labels, $logChanges));
+                        $money = fn ($value) => ($order->currency_symbol ?: '') . app(\App\Services\CurrencyPrecision::class)
+                            ->number((string) $value, $order->store_id, $order->currency_code);
+                        OrderTimeline::addEvent($order->id, $order->store_id, 'order_updated', 'Order edited', array_filter([
+                            'changes'        => implode(', ', $changed),
+                            'previous_total' => isset($logChanges['total_amount']) ? $money($logChanges['total_amount']['old'] ?? 0) : null,
+                            'new_total'      => isset($logChanges['total_amount']) ? $money($order->total_amount) : null,
+                        ]) + self::timelineStaff(), 'dot');
+                    }
                 }
             } catch (\Throwable $logEx) {
                 Log::warning('Order edit staff log failed', ['error' => $logEx->getMessage()]);
@@ -13340,6 +14087,11 @@ class OrderController extends Controller
                     );
                 }
                 $this->sendHeldWelcomeEmail($order, $customer, (int) $storeId);
+            } elseif (!$isDraft && !$wasDraft && $request->boolean('emailInvoice')) {
+                // "Email invoice to customer" ticked on Edit order: the
+                // updated invoice. A mail failure never fails the edit
+                // (resendInvoice logs it).
+                $this->resendInvoice($order->order_number);
             }
 
             return response()->json([
@@ -14193,7 +14945,9 @@ class OrderController extends Controller
         try {
             $validated = $request->validate([
                 'email'          => ['required', 'email', Rule::unique(Customer::class, 'email')],
-                'password'       => 'required|string|min:6|confirmed',
+                // Optional, as in BigCommerce: without one the customer sets
+                // it from the welcome email or "Forgot password".
+                'password'       => 'nullable|string|min:6|confirmed',
                 // Resubmission after 3D Secure for a requires_action response.
                 'paymentIntentId' => 'nullable|string|starts_with:pi_|max:255',
                 'firstName'      => 'required|string|max:255',
@@ -14497,7 +15251,13 @@ class OrderController extends Controller
             // in the request is not used.
             $manualDiscount = $this->sessionManualDiscount($discountSession, (int) $storeId, $currency ?? null, (string) $currencyCode, (float) $exchangeRate);
 
+            if ($problem = $this->optionsProblem((int) $storeId, $validated['products'])) {
+                return $problem;
+            }
+            \App\Services\Catalog\PriceContext::forCustomer(new Customer(['customer_group' => $validated['customerGroup'] ?? null]));
+
             // ===== CREATE CUSTOMER =====
+            $passwordHash = bcrypt(($validated['password'] ?? null) ?: \Illuminate\Support\Str::random(40));
             $customer = Customer::create([
                 'store_id'              => $storeId,
                 'first_name'            => $validated['firstName'],
@@ -14505,7 +15265,7 @@ class OrderController extends Controller
                 'company_name'          => $validated['companyName'] ?? null,
                 'phone'                 => $validated['phone'] ?? null,
                 'email'                 => $validated['email'],
-                'password'              => bcrypt($validated['password']),
+                'password'              => $passwordHash,
                 'customer_group'        => $validated['customerGroup'] ?? null,
                 'receive_review_emails' => $validated['receiveOffers'] ?? true,
             ]);
@@ -14524,7 +15284,7 @@ class OrderController extends Controller
                     'store_id'    => $storeId,
                     'name'        => trim($validated['firstName'] . ' ' . $validated['lastName']),
                     'email'       => $validated['email'],
-                    'password'    => bcrypt($validated['password']),
+                    'password'    => $passwordHash,
                     'userRole'    => 2,
                     'customer_id' => $customer->id,
                 ]);
@@ -14548,6 +15308,15 @@ class OrderController extends Controller
 
             $formAddress  = $validated['billingAddress'] ?? [];
             $billingInput = $validated['billingInformation'] ?? [];
+            // Billing same as shipping: without a street of its own, the order's
+            // billing address is the entered address.
+            if (trim((string) ($formAddress['addressLine1'] ?? '')) === '') {
+                $formAddress = array_filter($formAddress, fn ($value) => $value !== null && $value !== '')
+                    + array_intersect_key($billingInput, array_flip([
+                        'firstName', 'lastName', 'companyName', 'email', 'phone',
+                        'addressLine1', 'addressLine2', 'city', 'state', 'zip', 'country',
+                    ]));
+            }
 
             // ===== SHIPPING RATE MATCH =====
             $shippingMethod = $request->input('shippingMethod', $validated['shippingMethod'] ?? []);
@@ -14569,7 +15338,7 @@ class OrderController extends Controller
                             $this->couponLinesFor((int) $storeId, $validated['products'], (float) $exchangeRate, 2),
                             ['exchangeRate' => $exchangeRate, 'currencyCode' => $couponCurrencyCode, 'manualDiscount' => (float) $manualDiscount, 'userId' => null, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null],
                             (float) $exchangeRate,
-                            (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0)
+                            (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0) + $this->dashboardPromotions((int) $storeId, $currency ?? null, (float) $exchangeRate, $this->couponLinesFor((int) $storeId, $validated['products'], (float) $exchangeRate, 2), [], ['hasCoupon' => !empty($coupon), 'email' => $validated['email']])->itemDiscount / ((float) $exchangeRate ?: 1.0)
                         ),
                         true
                     );
@@ -14652,7 +15421,8 @@ class OrderController extends Controller
 
             $lineDecimals = app(\App\Services\CurrencyPrecision::class)->decimals($storeId, $currencyCode);
             $mapProducts = function ($items) use ($storeId, $exchangeRate, $lineDecimals) {
-                return collect($items)->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals) {
+                $pricingQuantities = \App\Services\ProductPricing::quantities($items);
+                return collect($items)->map(function ($item) use ($storeId, $exchangeRate, $lineDecimals, $pricingQuantities) {
                     $productId = $item['product_id'] ?? $item['productId'];
                     $hasPrice = array_key_exists('price', $item) && $item['price'] !== null && $item['price'] !== '';
 
@@ -14660,7 +15430,7 @@ class OrderController extends Controller
                         // Staff-set price, at the order currency's precision (as order-calculate prices it).
                         $price = round((float) $item['price'], $lineDecimals);
                     } else {
-                        $basePrice = (float) Product::where('store_id', $storeId)->findOrFail($productId)->price;
+                        $basePrice = \App\Services\ProductPricing::unitPrice(Product::where('store_id', $storeId)->findOrFail($productId), $pricingQuantities[(int) $productId] ?? 1);
                         $price = round($basePrice * $exchangeRate, $lineDecimals);
                     }
 
@@ -14702,6 +15472,7 @@ class OrderController extends Controller
             // before any order or payment is created.
             $couponContext = fn($address) => [
                 'shippingCost'     => (float) $shippingCost,
+                'handlingFee'      => $this->separateHandlingFee($matchedRate ?? null),
                 'exchangeRate'     => $exchangeRate,
                 'currencyCode'     => $couponCurrencyCode,
                 'manualDiscount'   => $manualDiscount,
@@ -14737,17 +15508,22 @@ class OrderController extends Controller
                     $cartTotal += $item['price'] * $item['quantity'];
                 }
 
+                $promotions = $this->dashboardPromotions((int) $storeId, $currency ?? null, (float) $exchangeRate, $products, $this->promotionShipments(
+                    ['method_id' => $validated['method_id'] ?? $shippingMethodId, 'destination' => ($validated['destination'] ?? null) ?: array_filter(['country_code' => \App\Services\CouponDiscountCalculator::countryCode($shippingAddress['country'] ?? null), 'state' => $shippingAddress['state'] ?? null, 'postal_code' => $shippingAddress['zip'] ?? null])],
+                    (float) $shippingCost, $matchedRate ?? null
+                ), ['hasCoupon' => !empty($validated['coupon']) && !empty($coupon), 'userId' => $storeUser->id ?? null, 'email' => $validated['email']]);
+
                 // Coupon: discount only on the coupon's products/categories in this
                 // destination (validated for the whole order before this loop).
                 if (!empty($validated['coupon']) && !empty($coupon)) {
-                    $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItems($products), $couponContext($shippingAddress));
+                    $couponResult = app(\App\Services\CouponDiscountCalculator::class)->calculate($coupon, $this->couponItemsAfterPromotions((int) $storeId, $products, $promotions), ['manualDiscount' => $manualDiscount + $promotions->discount(), 'shippingCost' => max(0.0, (float) $shippingCost - $promotions->shippingDiscount)] + $couponContext($shippingAddress));
                     $convertedDiscount = $couponResult['valid'] ? $couponResult['discount'] : 0;
                 }
 
                 // The manual discount never exceeds this order's merchandise left
                 // after the coupon's item discount (as the order-calculate preview caps it).
-                $appliedManualDiscount = round(min(max(0.0, (float) $manualDiscount), max(0.0, $cartTotal - (float) (isset($couponResult) ? ($couponResult['itemDiscount'] ?? 0) : 0))), $lineDecimals);
-                $totalAmount = $cartTotal + $shippingCost - $convertedDiscount - $appliedManualDiscount;
+                $appliedManualDiscount = round(min(max(0.0, (float) $manualDiscount), max(0.0, $cartTotal - $promotions->itemDiscount - (float) (isset($couponResult) ? ($couponResult['itemDiscount'] ?? 0) : 0))), $lineDecimals);
+                $totalAmount = $cartTotal + $shippingCost - $promotions->discount() - $convertedDiscount - $appliedManualDiscount;
                 if ($totalAmount < 0) {
                     $totalAmount = 0;
                 }
@@ -14775,6 +15551,8 @@ class OrderController extends Controller
                     ? $shippingOption['name']
                     : ($shippingMethod['display_name']
                     ?? $shippingMethod['data']
+                    // shippingMethod.method may be only the rate's id.
+                    ?? $matchedRate['display_name']
                     ?? $shippingMethod['method']
                     ?? $shippingProvider);
 
@@ -14998,7 +15776,7 @@ class OrderController extends Controller
                 ];
 
                 // Draft orders must not consume the configured order-number sequence.
-                $order = Order::create(array_merge($orderPayload, ['order_number' => null]));
+                $order = Order::create(array_merge($orderPayload, ['order_number' => null], \App\Services\Checkout\CheckoutAdjustments::orderColumns($promotions->discount())));
                 if (!$isDraft) {
                     app(\App\Services\OrderNumberGenerator::class)
                         ->assign($order, (int) $storeId);
@@ -15073,11 +15851,18 @@ class OrderController extends Controller
                     ]);
                 }
 
+                $adjustments = app(\App\Services\Checkout\CheckoutAdjustments::class);
+                $adjustments->addFreeItems($order, $promotions, fn ($giftOrder, $giftLine, $giftProduct) => $this->reserveCheckoutStock($giftOrder, $giftLine, $giftProduct));
+                if ($promotionProblem = $adjustments->recordPromotions($order, $promotions, $storeUser->id ?? null, $validated['email'])) {
+                    DB::rollBack();
+                    return response()->json(['status' => false, 'message' => $promotionProblem, 'reason' => 'promotion_unavailable'], 422);
+                }
+
                 // ===== ORDER ITEMS =====
                 foreach ($products as $item) {
                     $product = Product::where('store_id', $storeId)->findOrFail($item['product_id']);
 
-                    OrderItem::create([
+                    $orderItem = OrderItem::create([
                         'order_id'   => $order->id,
                         'product_id' => $product->id,
                         'quantity'   => $item['quantity'],
@@ -15088,7 +15873,7 @@ class OrderController extends Controller
 
                     if (!$isDraft) {
                         // ECOMAPI-08: tracked inventory cannot go negative.
-                        if (!$this->reserveCheckoutStock($product, (int) $item['quantity'])) {
+                        if (!$this->reserveCheckoutStock($order, $orderItem, $product)) {
                             DB::rollBack();
                             return response()->json([
                                 'status'    => false,
@@ -15833,7 +16618,8 @@ class OrderController extends Controller
 
             // ✅ Guest orders
             if ($request->filled('guest') && $request->input('guest') === 'true') {
-                $query->whereNull('customer_id');
+                // Guest orders also get a customer record: user_type tells.
+                $query->where(fn ($q) => $q->whereNull('customer_id')->orWhere('user_type', 'guest'));
             }
 
             // ✅ Preorder filters
@@ -15854,11 +16640,11 @@ class OrderController extends Controller
 
             // ✅ Order ID Range
             if ($request->filled('orderIdFrom')) {
-                $query->where('id', '>=', (int) $request->input('orderIdFrom'));
+                $query->whereRaw('CAST(orders.order_number AS UNSIGNED) >= ?', [(int) $request->input('orderIdFrom')]);
             }
 
             if ($request->filled('orderIdTo')) {
-                $query->where('id', '<=', (int) $request->input('orderIdTo'));
+                $query->whereRaw('CAST(orders.order_number AS UNSIGNED) <= ?', [(int) $request->input('orderIdTo')]);
             }
 
             // ✅ Order Total Range
@@ -16011,11 +16797,14 @@ class OrderController extends Controller
             }
         }
 
-        $orders = Order::with(['items.product.images', 'billingInformation', 'customer', 'payment'])
+        $orders = $this->includeArchived(Order::with(['items.product.images', 'billingInformation', 'customer', 'payment']))
             ->where('store_id', $storeId)
             ->where('is_draft', false)
             ->whereIn('order_number', $idList)
-            ->get();
+            ->get()
+            // Pages in the order requested (the dashboard list's order).
+            ->sortBy(fn ($order) => array_search((string) $order->order_number, array_map('strval', $idList), true))
+            ->values();
 
         if ($orders->isEmpty()) {
             abort(404);
@@ -16167,6 +16956,7 @@ class OrderController extends Controller
             }
             \App\Services\StoreLogService::orderEmail($order, 'Payment invoice email', $email, null, ['user_id' => auth('sanctum')->id()]);
             \App\Services\StoreLogService::staffOrderAction($order, 'Payment invoice for order #' . \App\Services\StoreLogService::orderNumber($order) . ' emailed to ' . $email, 'order_invoice_email');
+            OrderTimeline::addEvent($order->id, $storeId, 'invoice_sent', 'Invoice sent to customer', ['email' => $email] + self::timelineStaff(), 'email');
         }
 
         return response()->json(['message' => 'Invoice email sent successfully']);
@@ -16209,6 +16999,7 @@ class OrderController extends Controller
             $pdf = Pdf::loadView('pdf.invoice', [
                 'order'      => $order,
                 'logoBase64' => $logoBase64,
+                'store'      => app(\App\Services\StoreIdentity::class)->storeModelForStoreId((int) $storeId),
             ]);
 
             $email = optional($order->billingInformation)->email;
@@ -16221,6 +17012,7 @@ class OrderController extends Controller
                 }
                 \App\Services\StoreLogService::orderEmail($order, 'Invoice email', $email, null, ['user_id' => auth('sanctum')->id()]);
                 \App\Services\StoreLogService::staffOrderAction($order, 'Invoice for order #' . \App\Services\StoreLogService::orderNumber($order) . ' resent to ' . $email, 'order_invoice_email');
+                OrderTimeline::addEvent($order->id, $storeId, 'invoice_sent', 'Invoice resent to customer', ['email' => $email] + self::timelineStaff(), 'email');
             }
 
             return response()->json([
@@ -16241,13 +17033,22 @@ class OrderController extends Controller
         }
     }
 
+    /** Who did it, for a timeline event of the signed-in staff user. */
+    private static function timelineStaff(): array
+    {
+        $staff = auth('sanctum')->user();
+        $name = $staff ? (trim((string) $staff->name) ?: $staff->email) : null;
+
+        return $name ? ['staff' => $name] : [];
+    }
+
     public function getOrderTimeline(Request $request, $id)
     {
         try {
             $storeId = current_store_id();
 
             // Order number, or a draft's internal id (?isDraft=1|0 selects).
-            $order = $this->findSharedOrder($request, Order::where('store_id', $storeId), $id);
+            $order = $this->findSharedOrder($request, $this->includeArchived(Order::where('store_id', $storeId)), $id);
             if ($order instanceof \Illuminate\Http\JsonResponse) {
                 return $order;
             }
@@ -16256,13 +17057,24 @@ class OrderController extends Controller
             $timelines = OrderTimeline::where('order_id', $order->id)
                 ->where('store_id', $storeId)
                 ->orderBy('created_at', 'asc')
+                ->orderBy('id', 'asc')
                 ->get()
-                ->map(function ($event) use ($storeId) {
+                ->map(function ($event) use ($storeId, $order) {
+                    // Empty values are not shown, shipping codes by their
+                    // name (events saved before also).
+                    $details = $event->details;
+                    if (is_array($details)) {
+                        $details = array_filter($details, fn ($value) => $value !== null && $value !== '');
+                        if (isset($details['shipping_method'])) {
+                            $details['shipping_method'] = \App\Support\ShippingMethodLabel::for($details['shipping_method'], $order);
+                        }
+                    }
+
                     return [
                         'id'         => $event->id,
                         'eventType'  => $event->event_type,
                         'title'      => $event->title,
-                        'details'    => $event->details,
+                        'details'    => $details,
                         'icon'       => $event->icon,
                         // Store timezone; date in the store's date format.
                         'date'       => \App\Support\StoreFormat::date($event->created_at, $storeId),

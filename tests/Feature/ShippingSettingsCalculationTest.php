@@ -642,12 +642,12 @@ class ShippingSettingsCalculationTest extends TestCase
         $builder = app(ShippingPackageBuilder::class);
 
         $package = $builder->build(self::STORE_ID, [['productId' => $sale, 'quantity' => 2]], 500);
-        // products.price is the selling price; sale_price is an internal field.
-        $this->assertSame(100.0, $package['order_total']);
+        // The sale price is what the shopper pays.
+        $this->assertSame(80.0, $package['order_total']);
         $this->assertSame(4.0, $package['total_weight']);
         $this->assertSame(0.0, $package['discounted_order_total']);
 
-        $this->assertSame(100.0, $builder->build(self::STORE_ID, [['product_id' => $sale, 'quantity' => 2]], 0, true)['order_total'], 'Dashboard list price.');
+        $this->assertSame(80.0, $builder->build(self::STORE_ID, [['product_id' => $sale, 'quantity' => 2]], 0, true)['order_total'], 'Dashboard orders use the same price.');
 
         $this->expectException(RuntimeException::class);
         $builder->build(self::STORE_ID, [['product_id' => $sale, 'quantity' => 0]]);

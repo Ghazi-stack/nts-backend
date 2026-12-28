@@ -60,7 +60,7 @@ class CouponDiscountCalculator
      * @param array<int, array{product_id: int, quantity: int, price?: float, category_ids?: int[]}> $items
      *        price = unit price in the order currency
      * @param array{
-     *   shippingCost?: float, exchangeRate?: float, decimals?: int, manualDiscount?: float,
+     *   shippingCost?: float, handlingFee?: float, exchangeRate?: float, decimals?: int, manualDiscount?: float,
      *   userId?: int|null, email?: string|null, currencyCode?: string|null,
      *   countryCode?: string|null, state?: string|null, postalCode?: string|null, shippingMethodId?: int|null,
      *   requireDestination?: bool, checkMinimum?: bool
@@ -77,7 +77,8 @@ class CouponDiscountCalculator
         // Charge-currency decimals from the caller; else the store default
         // currency's (the coupon amounts' currency, rate 1).
         $decimals  = (int) ($context['decimals'] ?? app(\App\Services\CurrencyPrecision::class)->defaultDecimals($coupon->store_id ?? current_store_id()));
-        $shipping  = max(0.0, (float) ($context['shippingCost'] ?? 0));
+        // A handling fee shown separately stays payable with a shipping coupon.
+        $shipping  = max(0.0, (float) ($context['shippingCost'] ?? 0) - max(0.0, (float) ($context['handlingFee'] ?? 0)));
         $items     = $this->normalizeItems($items);
 
         if (!$this->bool($coupon->enabled)) {
@@ -423,20 +424,20 @@ class CouponDiscountCalculator
         if ($this->bool($coupon->appliesToProducts)) {
             $allowed = array_map('intval', $this->jsonList($coupon->productIds));
 
-            return array_values(array_filter($items, fn($i) => in_array($i['product_id'], $allowed, true)));
+            return array_values(array_filter($items, fn($i) => in_array($i['catalog_id'], $allowed, true)));
         }
 
         if ($this->bool($coupon->appliesToCategories)) {
             $allowed = array_map('intval', $this->jsonList($coupon->categoryIds));
 
             $missing = array_values(array_unique(array_map(
-                fn($i) => $i['product_id'],
+                fn($i) => $i['catalog_id'],
                 array_filter($items, fn($i) => $i['category_ids'] === null)
             )));
             $loaded = $missing ? $this->productCategoryIds($missing) : [];
 
             return array_values(array_filter($items, function ($i) use ($allowed, $loaded) {
-                $categories = $i['category_ids'] ?? ($loaded[$i['product_id']] ?? []);
+                $categories = $i['category_ids'] ?? ($loaded[$i['catalog_id']] ?? []);
 
                 return !empty(array_intersect($categories, $allowed));
             }));
@@ -448,6 +449,8 @@ class CouponDiscountCalculator
     private function normalizeItems(array $items): array
     {
         $out = [];
+        // A coupon for a product or category also counts its variants.
+        $roots = $this->catalogProductIds(array_map(fn($item) => (int) (data_get($item, 'product_id') ?? data_get($item, 'productId') ?? 0), $items));
 
         foreach ($items as $item) {
             $productId = (int) (data_get($item, 'product_id') ?? data_get($item, 'productId') ?? 0);
@@ -461,6 +464,7 @@ class CouponDiscountCalculator
 
             $out[] = [
                 'product_id'   => $productId,
+                'catalog_id'   => $roots[$productId] ?? $productId,
                 'quantity'     => $quantity,
                 'price'        => max(0.0, (float) (data_get($item, 'price') ?? 0)),
                 'category_ids' => is_array($categories) ? array_map('intval', $categories) : null,
@@ -476,6 +480,12 @@ class CouponDiscountCalculator
     }
 
     // ------------------------------------------------------------ data (overridable in tests)
+
+    /** @return array<int, int> product id => the catalog product it is a variant of (itself otherwise) */
+    protected function catalogProductIds(array $productIds): array
+    {
+        return \App\Services\Catalog\SellableItems::roots($productIds);
+    }
 
     /**
      * Category ids per product: the category_product pivot plus the
@@ -541,7 +551,8 @@ class CouponDiscountCalculator
     /** Placed (non-draft) orders that used this coupon. */
     protected function countTotalUses(CouponCode $coupon): int
     {
-        return Order::query()
+        // Archived orders used the coupon too.
+        return Order::withTrashed()
             ->where('store_id', $coupon->store_id)
             ->where('coupon_code', $coupon->couponCode)
             ->where('is_draft', 0)
@@ -552,7 +563,8 @@ class CouponDiscountCalculator
     /** Placed (non-draft) orders by this customer (account or email) that used this coupon. */
     protected function countCustomerUses(CouponCode $coupon, ?int $userId, ?string $email): int
     {
-        return Order::query()
+        // Archived orders used the coupon too.
+        return Order::withTrashed()
             ->where('store_id', $coupon->store_id)
             ->where('coupon_code', $coupon->couponCode)
             ->where('is_draft', 0)

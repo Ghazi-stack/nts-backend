@@ -8,6 +8,8 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\WebPageResource;
+use App\Services\WebPageUrl;
+use Illuminate\Validation\ValidationException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Validation\Rule;
 
@@ -125,7 +127,10 @@ class WebPageController extends Controller
                 ], 400);
             }
 
-            $page = WebPage::where('store_id', $storeId)->findOrFail($id);
+            // Shoppers cannot open a hidden page; the dashboard can edit it.
+            $page = WebPage::where('store_id', $storeId)
+                ->when(request()->is('api/web/*'), fn ($query) => $query->where('is_page_visible', true))
+                ->findOrFail($id);
 
             return response()->json([
                 'status' => true,
@@ -141,6 +146,73 @@ class WebPageController extends Controller
                 'error' => $e->getMessage()
             ], 404);
         }
+    }
+
+    /** The URL a page name gets, for the form to fill in while the name is typed. */
+    public function generateUrl(Request $request)
+    {
+        $storeId = current_store_id();
+        if (!$storeId) {
+            return response()->json(['status' => false, 'message' => 'Store not selected or token invalid.'], 400);
+        }
+
+        try {
+            $validated = $request->validate([
+                'pageName' => 'required|string|max:255',
+                'parentPage' => 'nullable|integer',
+                'pageId' => 'nullable|integer',
+            ]);
+        } catch (ValidationException $e) {
+            return $this->validationError($e);
+        }
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Page URL generated successfully',
+            'data' => ['slugWithUrl' => app(WebPageUrl::class)->generate(
+                $storeId,
+                $validated['pageName'],
+                $validated['parentPage'] ?? null,
+                isset($validated['pageId']) ? (int) $validated['pageId'] : null
+            )],
+        ]);
+    }
+
+    /**
+     * Storefront: the visible page of a URL. A page restricted to customers
+     * asks a guest to sign in and does not return its content.
+     */
+    public function showByUrl(Request $request)
+    {
+        $storeId = current_store_id();
+        if (!$storeId) {
+            return response()->json(['status' => false, 'message' => 'Store not selected or token invalid.'], 400);
+        }
+
+        $page = app(WebPageUrl::class)->find($storeId, (string) $request->query('url', ''));
+        if (!$page) {
+            return response()->json(['status' => false, 'message' => 'Web page not found'], 404);
+        }
+        if ($page->restrict_to_customers_only && !$request->user('sanctum')) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Please sign in to view this page.',
+                'requiresLogin' => true,
+                'data' => ['pageName' => $page->page_name, 'pageUrl' => $page->slugWithUrl],
+            ], 403);
+        }
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Web page retrieved successfully',
+            'requiresLogin' => false,
+            'data' => new WebPageResource($page),
+        ]);
+    }
+
+    private function validationError(ValidationException $e)
+    {
+        return response()->json(['status' => false, 'message' => $e->getMessage(), 'errors' => $e->errors()], 422);
     }
 
     public function store(Request $request)
@@ -165,7 +237,8 @@ class WebPageController extends Controller
                     }),
                 ],
 
-                'slugWithUrl' => 'required|string|max:500',
+                // Left empty: made from the page name with the store's URL setting.
+                'slugWithUrl' => 'nullable|string|max:500',
 
                 'pageTitle' => 'nullable|string|max:255',
                 'pageContent' => 'nullable|string',
@@ -189,7 +262,7 @@ class WebPageController extends Controller
             $data = [
                 'store_id' => $storeId,
                 'page_name' => $validated['pageName'] ?? null,
-                'slugWithUrl' => $validated['slugWithUrl'] ?? null,
+                'slugWithUrl' => trim((string) ($validated['slugWithUrl'] ?? '')) ?: null,
                 'page_title' => $validated['pageTitle'] ?? null,
                 'page_content' => $validated['pageContent'] ?? null,
                 'page_type' => $validated['pageType'] ?? null,
@@ -200,7 +273,8 @@ class WebPageController extends Controller
                 'display_as_home_page' => $validated['displayAsHomePage'] ?? false,
                 'restrict_to_customers_only' => $validated['restrictToCustomersOnly'] ?? false,
                 'show_in_navigation' => $validated['showInNavigation'] ?? false,
-                'is_page_visible' => $validated['isPageVisible'] ?? false,
+                // A new page is visible unless it is sent as hidden (BigCommerce).
+                'is_page_visible' => $validated['isPageVisible'] ?? true,
                 'sort_order' => $validated['sortOrder'] ?? null,
                 'parent_page' => $validated['parentPage'] ?? null,
                 'link' => $validated['link'] ?? null,
@@ -210,6 +284,9 @@ class WebPageController extends Controller
             ];
 
             $page = WebPage::create($data);
+            if ($page->slugWithUrl === null) {
+                $page->update(['slugWithUrl' => app(WebPageUrl::class)->generate($storeId, $page->page_name, $page->parent_page, $page->id)]);
+            }
 
             \App\Services\StoreLogService::staffAction(
                 "Web page '" . $page->page_name . "' created",
@@ -229,6 +306,8 @@ class WebPageController extends Controller
                 'message' => 'Web page created successfully',
                 'data' => new WebPageResource($page)
             ], 201);
+        } catch (ValidationException $e) {
+            return $this->validationError($e);
         } catch (Exception $e) {
             Log::error('Error creating web page: ' . $e->getMessage());
 
@@ -335,6 +414,8 @@ class WebPageController extends Controller
                 'message' => 'Web page updated successfully',
                 'data' => new WebPageResource($page->fresh())
             ]);
+        } catch (ValidationException $e) {
+            return $this->validationError($e);
         } catch (Exception $e) {
             Log::error('Error updating web page: ' . $e->getMessage());
 

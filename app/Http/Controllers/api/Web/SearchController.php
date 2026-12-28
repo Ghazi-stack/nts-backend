@@ -28,7 +28,7 @@ class SearchController extends Controller
             ], 400);
         }
 
-        $keyword          = trim($request->get('q') ?? $request->get('search') ?? $request->get('keyword', ''));
+        $keyword          = trim($request->get('q') ?? $request->get('search') ?? $request->get('search_query') ?? $request->get('keyword', ''));
 
         $brandIds         = $request->get('brands') ? (array)$request->get('brands') : [];
 
@@ -73,7 +73,8 @@ class SearchController extends Controller
                 $q->where('name', 'LIKE', "%{$keyword}%")
                     ->orWhere('sku', 'LIKE', "%{$keyword}%")
                     ->orWhere('search_keywords', 'LIKE', "%{$keyword}%")
-                    ->orWhereHas('brand', fn($b) => $b->where('name', 'LIKE', "%{$keyword}%"));
+                    ->orWhereHas('brand', fn($b) => $b->where('name', 'LIKE', "%{$keyword}%"))
+                    ->orHasVariantSku($keyword);
             });
         }
 
@@ -94,6 +95,10 @@ class SearchController extends Controller
 
         if ($priceFrom) $baseQuery->where('price', '>=', (float)$priceFrom);
         if ($priceTo) $baseQuery->where('price', '<=', (float)$priceTo);
+
+        // Products > Filtering: the filters of this listing, narrowed by filters[key][].
+        $filtering = app(\App\Services\Catalog\StorefrontFilters::class)
+            ->run($baseQuery, (int) $storeId, count($categoryIds) === 1 ? (int) reset($categoryIds) : null, $request->input('filters'));
 
         // ====================== ALL MATCHING PRODUCT IDS (for categories & brands) ======================
         $allMatchingProductIds = (clone $baseQuery)->pluck('id');
@@ -222,7 +227,9 @@ class SearchController extends Controller
                 'brands' => [
                     'count' => $brands->count(),
                     'items' => BrandResource::collection($brands)
-                ]
+                ],
+                'filteringEnabled' => $filtering !== null,
+                'filters'          => $filtering ?? [],
             ]
         ]);
     }

@@ -54,6 +54,9 @@ class Order extends Model
         'display_exchange_rate',
         'discountAmount',
         'manual_discount',
+        'promotion_discount',
+        'gift_certificate_amount',
+        'gift_certificate_purchases',
         'coupon_code',
         'tracking_number',
         'tracking_carrier_code',
@@ -81,7 +84,20 @@ class Order extends Model
         'billing_address' => 'array',
         'exchange_rate' => 'decimal:6',
         'display_exchange_rate' => 'decimal:6',
+        'has_backorder' => 'boolean',
     ];
+
+    protected static function booted(): void
+    {
+        // BigCommerce: a completed order leaves "On Backorder" for good; the
+        // backordered quantities stay on its lines.
+        static::saving(function (Order $order): void {
+            if ($order->isDirty('status') && in_array($order->status, ['Completed', 'Cancelled'], true)
+                && !empty($order->getAttributes()['has_backorder'])) {
+                $order->has_backorder = false;
+            }
+        });
+    }
 
     /**
      * An unassigned order number must be stored as NULL. The tenant index
@@ -211,6 +227,23 @@ class Order extends Model
         return $this->hasMany(OrderItem::class)->with('product');
     }
 
+    /** Gift certificates bought with this order. */
+    public function purchasedGiftCertificates()
+    {
+        return $this->hasMany(GiftCertificate::class, 'purchase_order_id');
+    }
+
+    /** Gift certificates this order was paid with. */
+    public function giftCertificateRedemptions()
+    {
+        return $this->hasMany(GiftCertificateEntry::class, 'order_id')->where('event', 'redeemed')->with('certificate');
+    }
+
+    public function orderPromotions()
+    {
+        return $this->hasMany(OrderPromotion::class);
+    }
+
     public function timelines()
     {
         return $this->hasMany(OrderTimeline::class);
@@ -301,5 +334,17 @@ class Order extends Model
     public function returnRequest()
     {
         return $this->hasOne(ReturnRequest::class, 'order_id');
+    }
+
+    /** All return requests of the order (returnRequest() is the first one). */
+    public function returnRequests()
+    {
+        return $this->hasMany(ReturnRequest::class, 'order_id');
+    }
+
+    /** Refunds issued on the order (BigCommerce-style refund records). */
+    public function refunds()
+    {
+        return $this->hasMany(OrderRefund::class);
     }
 }

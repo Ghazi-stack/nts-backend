@@ -192,8 +192,8 @@ class TransactionalEmailTemplateSeeder extends Seeder
                 'phrases' => [
                     ['phrase_name' => 'subject', 'phrase_value' => 'Welcome to {{store}}', 'is_system' => true],
                     ['phrase_name' => 'hello', 'phrase_value' => 'Hello {{name}},', 'is_system' => true],
-                    ['phrase_name' => 'message', 'phrase_value' => "For your convenience, we've created you an account on {{store}} so you can check the status of your order and checkout quicker in the future.", 'is_system' => true],
-                    ['phrase_name' => 'instruction', 'phrase_value' => 'To login you will need to follow the link below to nominate your password:', 'is_system' => true],
+                    ['phrase_name' => 'message', 'phrase_value' => "Thank you for your order. Create an account on {{store}} with this email address so you can check the status of your order and checkout quicker in the future.", 'is_system' => true],
+                    ['phrase_name' => 'instruction', 'phrase_value' => 'Follow the link below to create your account and choose a password:', 'is_system' => true],
                     ['phrase_name' => 'help', 'phrase_value' => "If you have any questions regarding your account, click 'Reply' in your email client and we'll be only too happy to help.", 'is_system' => true],
                     ['phrase_name' => 'go_shopping', 'phrase_value' => 'Go shopping', 'is_system' => true],
                 ],

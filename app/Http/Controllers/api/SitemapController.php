@@ -143,16 +143,21 @@ class SitemapController extends Controller
 
                 // Dynamic pages from WebPage table
                 $pages = WebPage::where('store_id', $storeId)
-                    ->select('page_url', 'created_at', 'updated_at')
+                    ->where('is_page_visible', true)
+                    ->where('restrict_to_customers_only', false)
+                    // A Link page is another site's URL.
+                    ->where(fn ($query) => $query->whereNull('link')->orWhere('link', ''))
+                    ->select('slugWithUrl', 'page_url', 'created_at', 'updated_at')
                     ->orderBy('id')
                     ->get();
 
                 foreach ($pages as $page) {
-                    $pageUrl = trim($page->page_url, '/');
+                    $pageUrl = trim((string) ($page->slugWithUrl ?: $page->page_url), '/');
                     if ($pageUrl) {
+                        $pageLoc = htmlspecialchars($pageUrl, ENT_XML1) . (str_contains(basename($pageUrl), '.') ? '' : '/');
                         $lastmod = ($page->updated_at ?? $page->created_at)?->toW3cString();
                         $lastmodTag = $lastmod ? "\n    <lastmod>{$lastmod}</lastmod>" : '';
-                        $urls .= "  <url>\n    <loc>{$siteUrl}/{$pageUrl}/</loc>{$lastmodTag}\n  </url>\n";
+                        $urls .= "  <url>\n    <loc>{$siteUrl}/{$pageLoc}</loc>{$lastmodTag}\n  </url>\n";
                     }
                 }
 

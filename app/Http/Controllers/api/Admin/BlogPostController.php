@@ -77,7 +77,9 @@ class BlogPostController extends Controller
                 ], 400);
             }
 
+            // Shoppers cannot open a draft; the dashboard can edit it.
             $post = BlogPost::where('store_id', $storeId)
+                ->when(request()->is('api/web/*'), fn ($query) => $query->where('is_draft', false))
                 ->where(function ($q) use ($identifier) {
                     if (is_numeric($identifier)) {
                         $q->where('id', $identifier);
@@ -231,7 +233,10 @@ class BlogPostController extends Controller
 
             $post->update([
                 'title' => $validated['title'] ?? $post->title,
-                'slug' => Str::slug($validated['title'] ?? $post->title) . '-' . uniqid(),
+                // The post keeps its address until its title changes.
+                'slug' => $post->slug && ($validated['title'] ?? $post->title) === $post->title
+                    ? $post->slug
+                    : Str::slug($validated['title'] ?? $post->title) . '-' . uniqid(),
                 'body' => $validated['body'] ?? $post->body,
                 'author' => $validated['author'] ?? $post->author,
                 'tags' => $validated['tags'] ?? $post->tags,
@@ -259,7 +264,7 @@ class BlogPostController extends Controller
                 $logPostBefore,
                 $post->getAttributes(),
                 ['body'],
-                // The slug is regenerated on every save, so it is not a user change.
+                // The slug follows the title, so it is not a change of its own.
                 ['updated_at', 'created_at', 'slug']
             );
 

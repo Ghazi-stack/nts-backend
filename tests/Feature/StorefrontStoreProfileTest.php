@@ -279,10 +279,10 @@ class StorefrontStoreProfileTest extends TestCase
         $this->authenticateAs(1);
         $this->postJson('/api/dashboard/store/profile', ['name' => 'No Header'])
             ->assertStatus(400)
-            ->assertJsonPath('message', 'The store-hash header is required.');
+            ->assertJsonPath('message', 'The store could not be identified.');
         $this->postJson('/api/dashboard/store/profile', ['name' => 'Bad Header'], [
             'X-Store-Hash' => 'invalid',
-        ])->assertStatus(400)->assertJsonPath('message', 'The store-hash format is invalid.');
+        ])->assertStatus(400)->assertJsonPath('message', 'The store could not be identified.');
 
         $this->insertStore('store-aaaaaaaaaaaa', 81, 'Before', ['user_id' => 1]);
         $before = DB::connection('central')->table('stores')->where('store_hash', 'store-aaaaaaaaaaaa')->first();
@@ -312,11 +312,11 @@ class StorefrontStoreProfileTest extends TestCase
     {
         $this->getJson('/api/web/store/profile')
             ->assertStatus(400)
-            ->assertJsonPath('message', 'The store-hash header is required.');
+            ->assertJsonPath('message', 'The store could not be identified.');
 
         $this->getJson('/api/web/store/profile', ['X-Store-Hash' => 'not-a-store-hash'])
             ->assertStatus(400)
-            ->assertJsonPath('message', 'The store-hash format is invalid.');
+            ->assertJsonPath('message', 'The store could not be identified.');
 
         $this->getJson('/api/web/store/profile', ['X-Store-Hash' => 'store-cccccccccccc'])
             ->assertNotFound()

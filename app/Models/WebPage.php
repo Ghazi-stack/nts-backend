@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Models\Store;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 
 class WebPage extends Model
@@ -45,6 +46,17 @@ class WebPage extends Model
         'is_page_visible' => 'boolean',
         'showTheseFields' => 'array'
     ];
+
+    protected static function booted(): void
+    {
+        // The sitemap lists the visible pages.
+        $clearSitemap = function (self $page): void {
+            Cache::forget("xmlsitemap_pages_store_{$page->store_id}");
+            Cache::forget("xmlsitemap_index_store_{$page->store_id}");
+        };
+        static::saved($clearSitemap);
+        static::deleted($clearSitemap);
+    }
 
     // ✅ Example relationship (if your stores are in a stores table)
     public function store()

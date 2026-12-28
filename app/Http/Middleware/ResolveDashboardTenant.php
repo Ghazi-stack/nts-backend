@@ -42,7 +42,7 @@ class ResolveDashboardTenant
         if (!$store || empty($store->store_hash) || empty($store->id)) {
             return response()->json([
                 'success' => false,
-                'message' => 'A valid X-Store-Hash header is required.',
+                'message' => 'The store could not be identified.',
             ], 400);
         }
 
@@ -75,18 +75,6 @@ class ResolveDashboardTenant
                 'is_member' => $isMember,
             ]);
             // Verify ownership in the central registry.
-            $isOwner = DB::connection('central')
-                ->table('stores')
-                ->where('id', $store->id)
-                ->where('user_id', $user->id)
-                ->exists();
-
-            // Verify staff membership using the central store ID.
-            $isMember = DB::connection('central')
-                ->table('store_user')
-                ->where('store_id', $store->id)
-                ->where('user_id', $user->id)
-                ->exists();
 
             if (!$isOwner && !$isMember) {
                 return response()->json([

@@ -2,12 +2,12 @@
 
 namespace App\Jobs;
 
-use App\Mail\TransactionalTemplatedMail;
 use App\Models\AbandonedCartEmailLog;
 use App\Models\AbandonedCartEmailTemplate;
 use App\Services\AbandonedCart\AbandonedCartEmailContext;
 use App\Services\AbandonedCart\AbandonedCartEmailScheduler;
 use App\Services\AbandonedCart\AbandonedCartEmailService;
+use App\Services\StoreMailSender;
 use App\Services\TenantCredentialResolver;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -15,7 +15,6 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use Throwable;
 
@@ -118,13 +117,8 @@ class SendAbandonedCartSaverEmailJob implements ShouldQueue
                 'coupon_code' => $coupon?->couponCode,
             ]);
 
-            Mail::to($log->email)->send(new TransactionalTemplatedMail(
-                $rendered['subject'],
-                $rendered['html'],
-                $rendered['text'],
-                [],
-                storeId: $this->storeId
-            ));
+            // From = the store profile's email, as BigCommerce.
+            app(StoreMailSender::class)->send($this->storeId, $log->email, $rendered);
 
             $log->update([
                 'status'  => AbandonedCartEmailLog::STATUS_SENT,

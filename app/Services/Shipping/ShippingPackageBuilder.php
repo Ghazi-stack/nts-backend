@@ -50,6 +50,7 @@ class ShippingPackageBuilder
 
         // Base-currency amounts: the store default currency's precision.
         $moneyDecimals = app(\App\Services\CurrencyPrecision::class)->defaultDecimals($storeId);
+        $quantities = \App\Services\ProductPricing::quantities($items);
         $lines = [];
         $weight = 0.0;
         $subtotal = 0.0;
@@ -68,7 +69,7 @@ class ShippingPackageBuilder
 
             $unitPrice = isset($item['unit_price']) && is_numeric($item['unit_price'])
                 ? (float) $item['unit_price']
-                : ($listPrice ? (float) ($product->getAttribute('price') ?? 0) : self::catalogPrice($product));
+                : self::catalogPrice($product, $quantities[$productId] ?? $quantity);
             $unitWeight = self::unitWeight($product);
             $unitDimensions = self::unitDimensions($product);
             $fixed = (float) ($product->getAttribute('fixed_shipping_cost') ?? 0);
@@ -169,11 +170,12 @@ class ShippingPackageBuilder
             ->whereIn('id', array_map(fn ($item) => (int) ($item['product_id'] ?? $item['productId'] ?? 0), $items))
             ->get()
             ->keyBy('id');
+        $quantities = \App\Services\ProductPricing::quantities($items);
         $lines = [];
         foreach ($items as $item) {
             $product = $products->get((int) ($item['product_id'] ?? $item['productId'] ?? 0));
             if ($product && (int) ($item['quantity'] ?? 0) > 0) {
-                $lines[] = ['product_id' => $product->id, 'quantity' => (int) $item['quantity'], 'price' => self::catalogPrice($product)];
+                $lines[] = ['product_id' => $product->id, 'quantity' => (int) $item['quantity'], 'price' => self::catalogPrice($product, $quantities[(int) $product->id] ?? (int) $item['quantity'])];
             }
         }
 
@@ -246,16 +248,14 @@ class ShippingPackageBuilder
     }
 
     /**
-     * Selling unit price (base currency) used by every checkout path:
-     * products.price, the store's authoritative selling price. msrp (retail
-     * price, display only), cost_price (internal cost) and sale_price
-     * (internal field) are never the selling price. Checkout used to prefer
-     * sale_price whenever it was not null, which priced imported products
-     * (blank sale price stored as 0.00) at zero.
+     * Selling unit price (base currency) used by every checkout path: the
+     * price, a real sale price and the bulk pricing tier of $quantity
+     * (ProductPricing). msrp and cost_price are never the selling price, and
+     * a blank sale price stored as 0.00 is no sale.
      */
-    public static function catalogPrice(Product $product): float
+    public static function catalogPrice(Product $product, int $quantity = 1): float
     {
-        return (float) ($product->getAttribute('price') ?? 0);
+        return \App\Services\ProductPricing::unitPrice($product, $quantity);
     }
 
     /** products.weight, else dimensions.weight (existing checkout rule). */

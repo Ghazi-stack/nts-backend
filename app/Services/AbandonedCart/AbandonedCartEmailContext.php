@@ -94,7 +94,7 @@ final class AbandonedCartEmailContext
         foreach ($carts as $cart) {
             $product = $cart->product;
             $quantity = max(1, (int) $cart->quantity);
-            $unit = self::unitPrice($product);
+            $unit = self::unitPrice($product, $quantity);
             $line = $unit * $quantity;
             $subtotal += $line;
             $count += $quantity;
@@ -195,17 +195,19 @@ final class AbandonedCartEmailContext
     }
 
     /**
-     * The unit price the storefront cart and checkout charge: the product's
-     * price (they do not apply the sale price), so the email shows the same
-     * amounts the shopper sees when they return.
+     * The unit price the storefront cart and checkout charge (sale price and
+     * bulk pricing included), so the email shows the same amounts the shopper
+     * sees when they return.
      */
-    private static function unitPrice($product): float
+    private static function unitPrice($product, int $quantity = 1): float
     {
         if (!$product) {
             return 0.0;
         }
 
-        return (float) ($product->price ?? 0);
+        return $product instanceof \App\Models\Product
+            ? \App\Services\ProductPricing::unitPrice($product, $quantity)
+            : (float) ($product->price ?? 0);
     }
 
     /** The store's default currency format, or "$" with 2 decimals. */

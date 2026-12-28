@@ -48,6 +48,10 @@ return [
         'maxFileSizeKb' => (int) env('TRACKING_IMPORT_MAX_FILE_SIZE_KB', 10240),
         'maxRows' => (int) env('TRACKING_IMPORT_MAX_ROWS', 10000),
         'maxColumns' => (int) env('TRACKING_IMPORT_MAX_COLUMNS', 30),
+
+        // The import wizard (POST /orders-tracking/tracking/import/start) is
+        // queued: one per store at a time (StoreImportLock, kind "tracking").
+        'lockSeconds' => (int) env('TRACKING_IMPORT_LOCK_SECONDS', 7200),
     ],
 
 ];

@@ -127,8 +127,12 @@ abstract class MysqlIntegrationTestCase extends TestCase
         foreach (['tenant' => self::TENANT_DB, 'central' => self::CENTRAL_DB] as $name => $database) {
             $db = DB::connection($name);
             $db->statement('SET FOREIGN_KEY_CHECKS=0');
-            foreach ($db->select('SELECT table_name AS t FROM information_schema.tables WHERE table_schema = ? AND table_type = ?', [$database, 'BASE TABLE']) as $row) {
+            // A table without rows whose ids still start at 1 is already empty.
+            foreach ($db->select('SELECT table_name AS t, auto_increment AS next_id FROM information_schema.tables WHERE table_schema = ? AND table_type = ?', [$database, 'BASE TABLE']) as $row) {
                 if (in_array($row->t, ['migrations', \App\Services\TenantMigrationHistory::TABLE], true)) {
+                    continue;
+                }
+                if ((int) $row->next_id <= 1 && $db->select("SELECT 1 FROM `{$row->t}` LIMIT 1") === []) {
                     continue;
                 }
                 $db->statement("TRUNCATE TABLE `{$row->t}`");

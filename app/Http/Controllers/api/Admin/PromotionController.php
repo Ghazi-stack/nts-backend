@@ -189,6 +189,7 @@ class PromotionController extends Controller
                 'maxRedemptions'      => ['nullable', 'integer', 'min:0'],
                 'perCustomerLimit'    => ['nullable', 'integer', 'min:0'],
                 'canCombine'          => ['nullable', 'boolean'],
+                'stopProcessing'      => ['nullable', 'boolean'],
                 'startDate'            => ['nullable', 'date'],
                 'endDate'              => ['nullable', 'date', 'after_or_equal:startDate'],
                 'rules'               => ['required', 'array'],
@@ -242,7 +243,7 @@ class PromotionController extends Controller
                 'schedule'           => $request->input('schedule'),
                 'targeting'          => $request->input('targeting'),
                 'banners'            => $request->input('banners'),
-            ]);
+            ] + $this->stopProcessing($validated));
 
             $generated   = 0;
             $downloadUrl = null;
@@ -699,6 +700,7 @@ class PromotionController extends Controller
                 'maxRedemptions'      => ['nullable', 'integer', 'min:0'],
                 'perCustomerLimit'    => ['nullable', 'integer', 'min:0'],
                 'canCombine'          => ['nullable', 'boolean'],
+                'stopProcessing'      => ['nullable', 'boolean'],
                 'startDate'            => ['nullable', 'date'],
                 'endDate'              => ['nullable', 'date', 'after_or_equal:startDate'],
                 'rules'               => ['required', 'array'],
@@ -733,7 +735,8 @@ class PromotionController extends Controller
                 'name'               => $validated['name'],
                 'display_name'       => $validated['displayName'] ?? null,
                 'status'             => $validated['status'],
-                'priority'           => $validated['priority'] ?? 0,
+                // Not sent: the place set in "Manage priority" is kept.
+                'priority'           => $validated['priority'] ?? $promotion->priority,
                 'currency'           => $validated['currency'] ?? null,
                 'channel'            => $validated['channel'] ?? 'any',
                 'is_featured'        => $isFeatured,
@@ -749,7 +752,7 @@ class PromotionController extends Controller
                 'schedule'           => $request->input('schedule'),
                 'targeting'          => $request->input('targeting'),
                 'banners'            => $request->input('banners'),
-            ]);
+            ] + $this->stopProcessing($validated));
 
             if ($kind === 'coupon' && ($couponCfg['mode'] ?? 'single') === 'single' && !empty($validated['code'])) {
                 $single = strtoupper(trim($validated['code']));
@@ -895,6 +898,65 @@ class PromotionController extends Controller
      *
      * @param array<string, string> $map local key => original key (dot notation allowed)
      */
+    /**
+     * GET /api/dashboard/promotions/priorities: active and inactive automatic
+     * promotions in the order checkout applies them (cart, then shipping).
+     */
+    public function priorities()
+    {
+        $rows = $this->ranked((int) current_store_id());
+
+        return response()->json(['status' => true, 'message' => 'Promotion priorities fetched', 'data' => [
+            'cart'     => $rows->reject(fn ($row) => $row['isShipping'])->values(),
+            'shipping' => $rows->filter(fn ($row) => $row['isShipping'])->values(),
+        ]]);
+    }
+
+    /**
+     * PUT /api/dashboard/promotions/priorities {promotions: [{id, stopProcessing?}]}:
+     * the first one applies first. Promotions left out keep their order after these.
+     */
+    public function updatePriorities(Request $request)
+    {
+        $validated = $request->validate([
+            'promotions'                  => ['required', 'array', 'min:1', 'max:1000'],
+            'promotions.*.id'             => ['required', 'integer', 'distinct'],
+            'promotions.*.stopProcessing' => ['nullable', 'boolean'],
+        ]);
+        $storeId = (int) current_store_id();
+        $sent = collect($validated['promotions'])->keyBy('id');
+        $own = $this->ranked($storeId)->pluck('id');
+        if ($sent->keys()->diff($own)->isNotEmpty()) {
+            return response()->json(['status' => false, 'message' => 'Promotion not found.'], 404);
+        }
+
+        \Illuminate\Support\Facades\DB::connection('tenant')->transaction(function () use ($sent, $own, $storeId) {
+            foreach ($sent->keys()->concat($own->diff($sent->keys()))->values() as $index => $id) {
+                Promotion::where('store_id', $storeId)->whereKey($id)->update(['priority' => $index + 1]
+                    + (isset($sent[$id]['stopProcessing']) ? ['stop_processing' => (bool) $sent[$id]['stopProcessing']] : []));
+            }
+        });
+
+        return $this->priorities();
+    }
+
+    private function ranked(int $storeId)
+    {
+        return Promotion::where('store_id', $storeId)->where('kind', 'automatic')->whereIn('status', ['active', 'inactive'])->get()
+            ->sortBy(fn ($promotion) => [$promotion->priority > 0 ? 0 : 1, $promotion->priority, $promotion->id])
+            ->map(fn ($promotion) => [
+                'id' => $promotion->id, 'name' => $promotion->name, 'status' => $promotion->status, 'priority' => (int) $promotion->priority,
+                'isFeatured' => (bool) $promotion->is_featured, 'stopProcessing' => (bool) $promotion->stop_processing,
+                'isShipping' => \App\Services\Promotions\PromotionRules::isShipping(\App\Services\Promotions\PromotionRules::of($promotion)),
+            ])->values();
+    }
+
+    /** "Stop after this rule", only when it was sent. */
+    private function stopProcessing(array $validated): array
+    {
+        return isset($validated['stopProcessing']) ? ['stop_processing' => (bool) $validated['stopProcessing']] : [];
+    }
+
     private function applyLocalScheduleInputs(Request $request, array $map): void
     {
         $localization = app(\App\Services\StoreLocalization::class);

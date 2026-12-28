@@ -252,6 +252,10 @@ class StoreSettingController extends Controller
                 ->get()
                 ->map(function (StoreSetting $setting) {
                     $setting->miscellaneous = StoreMiscellaneousSettings::forStorefront($setting->miscellaneous);
+                    // This answer is public; the secret key is for the server only.
+                    if (is_array($setting->securityPrivacy)) {
+                        $setting->securityPrivacy = \Illuminate\Support\Arr::except($setting->securityPrivacy, ['recaptchaSecretKey']);
+                    }
 
                     return $setting;
                 });

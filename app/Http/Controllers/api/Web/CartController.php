@@ -76,11 +76,20 @@ class CartController extends Controller
      */
     private function purchasabilityError(Product $product): ?\Illuminate\Http\JsonResponse
     {
-        $status = strtolower((string) $product->purchasability_status);
-        $price  = (float) $product->price;
+        // A pre-order is bought like an available product.
+        $status = strtolower((string) \App\Services\Catalog\PreOrders::status($product));
+        $price  = max((float) $product->price, \App\Services\ProductPricing::basePrice($product));
         $allowPurchase = filter_var($product->allow_purchase, FILTER_VALIDATE_BOOLEAN);
 
-        if ($status !== 'available' || $price <= 0) {
+        // A switched-off variant is not "call for price".
+        if ($product->isSellableRow() && !$allowPurchase) {
+            return response()->json([
+                'status'  => false,
+                'message' => 'This product is not available for purchase.',
+            ], 422);
+        }
+
+        if (!in_array($status, ['available', 'preorder'], true) || $price <= 0) {
             return response()->json([
                 'status'  => false,
                 'message' => 'This product is call for price.',
@@ -98,21 +107,61 @@ class CartController extends Controller
     }
 
     /**
-     * Stock rule shared by add and update: only for products without a
-     * min/max purchase quantity, as the add endpoints have always applied it.
-     * $totalQuantity is the cart line's quantity after the change.
+     * Stock rule shared by add and update, as in BigCommerce: up to the units
+     * on hand plus those available for backorder. Products whose inventory is
+     * not tracked are never refused. $totalQuantity is the cart line's
+     * quantity after the change.
      */
-    private function stockError(Product $product, int $totalQuantity): ?\Illuminate\Http\JsonResponse
+    private function stockError(Product $product, int $totalQuantity, $cartQuery = null): ?\Illuminate\Http\JsonResponse
     {
-        $minQty = (int) $product->min_purchase_quantity;
-        $maxQty = (int) $product->max_purchase_quantity;
-        $currentStock = (int) $product->current_stock;
+        $policy = app(\App\Services\StockPolicy::class);
+        $totalQuantity += $cartQuery ? $this->unitsSharingStock($product, $cartQuery) : 0;
+        if ($policy->canSell($product, $totalQuantity)) {
+            return null;
+        }
+        $levels = $policy->levels($product);
 
-        if ($minQty == 0 && $maxQty == 0 && $totalQuantity > $currentStock) {
-            return response()->json([
-                'status'  => false,
-                'message' => "Only {$currentStock} item(s) available in stock.",
-            ], 422);
+        return response()->json([
+            'status'  => false,
+            'message' => "Only {$levels['availableToSell']} item(s) available in stock.",
+            // New: how the available units split.
+            'availableQuantity' => $levels['availableOnHand'],
+            'availableQuantityForBackorder' => $levels['availableForBackorder'],
+        ], 422);
+    }
+
+    /** Units in the cart's other lines that come from the same stock (another engraving, another variant of a product tracked as a whole). */
+    private function unitsSharingStock(Product $product, $cartQuery): int
+    {
+        $familyIds = array_diff(\App\Services\Catalog\SellableItems::family((int) $product->catalog_id), [(int) $product->id]);
+        if ($familyIds === []) {
+            return 0;
+        }
+        $stockId = (int) \App\Services\Catalog\SellableItems::stockSource($product)->id;
+
+        return (int) $cartQuery->with('product')->whereIn('product_id', $familyIds)->get()
+            ->filter(fn ($item) => $item->product && (int) \App\Services\Catalog\SellableItems::stockSource($item->product)->id === $stockId)
+            ->sum('quantity');
+    }
+
+    /**
+     * The row to put in the cart: the product, or the variant / configured item
+     * its choices give. Validation errors list what is still to be chosen.
+     */
+    private function chosenProduct(Product $product, array $input): Product
+    {
+        return \App\Support\CatalogFeatures::ready()
+            ? app(\App\Services\Catalog\ProductSelections::class)->resolve($product, $input['selections'] ?? null, isset($input['variantId']) ? (int) $input['variantId'] : null)['product']
+            : $product;
+    }
+
+    private function shippingExpectationMessage(iterable $cartItems, int $storeId): ?string
+    {
+        $policy = app(\App\Services\StockPolicy::class);
+        foreach ($cartItems as $item) {
+            if ($item->product && $policy->split($item->product, (int) $item->quantity)['quantityBackordered'] > 0) {
+                return $policy->shippingExpectation($storeId);
+            }
         }
 
         return null;
@@ -417,6 +466,7 @@ class CartController extends Controller
         */
         $cartSubtotal = 0;
         $couponItems = [];
+        $pricingQuantities = \App\Services\ProductPricing::quantities($cartItems);
 
         foreach ($cartItems as $cartItem) {
 
@@ -436,11 +486,11 @@ class CartController extends Controller
                 ->latest('id')
                 ->first();
 
+            $quantity = (int) $cartItem->quantity;
+
             $price = $override
                 ? (float) $override->price
-                : (float) $product->price;
-
-            $quantity = (int) $cartItem->quantity;
+                : \App\Services\ProductPricing::unitPrice($product, $pricingQuantities[(int) $cartItem->product_id] ?? $quantity);
 
             /*
             |--------------------------------------------------------------------------
@@ -527,7 +577,8 @@ class CartController extends Controller
             $cartSubtotal
             + $shippingCost
             - $discount
-            - $manualDiscount;
+            - $manualDiscount
+            - (float) ($order->promotion_discount ?? 0);
 
         if ($totalAmount < 0) {
             $totalAmount = 0;
@@ -613,6 +664,7 @@ class CartController extends Controller
         */
         $cartSubtotal = 0;
         $couponItems = [];
+        $pricingQuantities = \App\Services\ProductPricing::quantities($cartItems);
 
         foreach ($cartItems as $cartItem) {
 
@@ -632,11 +684,11 @@ class CartController extends Controller
                 ->latest('id')
                 ->first();
 
+            $quantity = (int) $cartItem->quantity;
+
             $price = $override
                 ? (float) $override->price
-                : (float) $product->price;
-
-            $quantity = (int) $cartItem->quantity;
+                : \App\Services\ProductPricing::unitPrice($product, $pricingQuantities[(int) $cartItem->product_id] ?? $quantity);
 
             $cartSubtotal += $price * $quantity;
 
@@ -681,7 +733,8 @@ class CartController extends Controller
             $cartSubtotal
             + $shippingCost
             - $discount
-            - $manualDiscount;
+            - $manualDiscount
+            - (float) ($order->promotion_discount ?? 0);
 
         if ($totalAmount < 0) {
             $totalAmount = 0;
@@ -894,6 +947,8 @@ class CartController extends Controller
                         'price',
                         $override->price
                     );
+                    // The quote's price is final: no sale, tier or price list.
+                    $cloned->setAttribute(\App\Services\ProductPricing::QUOTED, true);
 
                     $item->setRelation(
                         'product',
@@ -904,6 +959,12 @@ class CartController extends Controller
                 return $item;
             });
 
+            // Bulk pricing counts a product's variants together.
+            $pricingQuantities = \App\Services\ProductPricing::quantities($cartItems->getCollection());
+            foreach ($cartItems as $item) {
+                $item->setAttribute('pricing_quantity', $pricingQuantities[(int) $item->product_id] ?? (int) $item->quantity);
+            }
+
             /*
             * KEEP EXISTING RESPONSE STRUCTURE EXACTLY THE SAME.
             */
@@ -911,6 +972,9 @@ class CartController extends Controller
                 'status'     => true,
                 'message'    => 'Cart items retrieved successfully',
                 'data'       => CartResource::collection($cartItems),
+                // New: shown under Shipping when something in the cart is on
+                // backorder; null otherwise or while the setting is off.
+                'shippingExpectationMessage' => $this->shippingExpectationMessage($cartItems, $storeId),
                 'pagination' => [
                     'total'       => $cartItems->total(),
                     'count'       => $cartItems->count(),
@@ -1027,6 +1091,7 @@ class CartController extends Controller
             $validated = $request->validate([
                 'sku'      => 'required|string|max:255',
                 'quantity' => 'required|integer|min:1',
+                'selections' => 'nullable|array|max:70',
             ]);
 
             [$user, $sessionId] = $this->resolveIdentity($request);
@@ -1038,7 +1103,8 @@ class CartController extends Controller
                 ], 422);
             }
 
-            $product = Product::query()
+            // A variant is found by its own SKU.
+            $product = Product::withVariants()
                 ->where('store_id', $storeId)
                 ->where('visible_on_storefront', 1)
                 ->where('sku', $validated['sku'])
@@ -1050,6 +1116,7 @@ class CartController extends Controller
                     'message' => 'Product not found with this SKU.',
                 ], 404);
             }
+            $product = $this->chosenProduct($product, $validated);
 
             if ($error = $this->purchasabilityError($product)) {
                 return $error;
@@ -1091,7 +1158,7 @@ class CartController extends Controller
                 ? (int) $existingCartItem->quantity
                 : 0;
 
-            if ($error = $this->stockError($product, $currentQuantity + $quantity)) {
+            if ($error = $this->stockError($product, $currentQuantity + $quantity, $this->applyCurrentCartContext($this->cartQuery($user, $sessionId, $storeId), $quoteToken))) {
                 return $error;
             }
 
@@ -1572,6 +1639,9 @@ class CartController extends Controller
             $validated = $request->validate([
                 'productId' => 'required|exists:products,id',
                 'quantity'  => 'required|integer|min:1',
+                // What was chosen on a product with options (see the product options docs).
+                'selections' => 'nullable|array|max:70',
+                'variantId'  => 'nullable|integer',
             ]);
 
             [$user, $sessionId] = $this->resolveIdentity($request);
@@ -1602,6 +1672,7 @@ class CartController extends Controller
                     'message' => 'Product not found.',
                 ], 404);
             }
+            $product = $this->chosenProduct($product, $validated);
 
             if ($error = $this->purchasabilityError($product)) {
                 return $error;
@@ -1646,7 +1717,7 @@ class CartController extends Controller
             | Stock check
             |--------------------------------------------------------------------------
             */
-            if ($error = $this->stockError($product, $quantity + (int) ($existingCartItem?->quantity ?? 0))) {
+            if ($error = $this->stockError($product, $quantity + (int) ($existingCartItem?->quantity ?? 0), $this->applyCurrentCartContext($this->cartQuery($user, $sessionId, $storeId), $quoteToken))) {
                 return $error;
             }
 
@@ -1979,7 +2050,7 @@ class CartController extends Controller
 
             // Same stock rule as add-cart / add-by-sku. The quantity is set
             // (not added), so the new line quantity is checked.
-            if ($error = $this->stockError($product, $quantity)) {
+            if ($error = $this->stockError($product, $quantity, $this->applyCurrentCartContext($this->cartQuery($user, $sessionId, $storeId), $quoteToken))) {
                 return $error;
             }
 
@@ -3130,11 +3201,13 @@ class CartController extends Controller
                 ->latest('id')
                 ->first();
 
+            // No rate chosen yet: normal before checkout's shipping step.
             if (!$shippingRate) {
                 return response()->json([
-                    'status'  => false,
-                    'message' => 'Shipping rate not found.',
-                ], 404);
+                    'status'  => true,
+                    'message' => 'No shipping rate selected yet.',
+                    'data'    => null,
+                ], 200);
             }
 
             /*

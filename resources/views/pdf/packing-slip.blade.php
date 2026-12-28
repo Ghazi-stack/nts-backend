@@ -205,7 +205,7 @@
                     <div class="address-block">
                         @if(!empty($billing))
                         <strong>{{ $billing['name'] ?? '' }}</strong><br>
-                        @if(!empty($billing['company'])){{ $billing['company'] }}<br>@endif
+                        @if(!empty($billing['companyName'] ?? $billing['company'] ?? null)){{ $billing['companyName'] ?? $billing['company'] }}<br>@endif
                         {{ $billing['addressLine1'] ?? '' }}<br>
                         @if(!empty($billing['addressLine2'])){{ $billing['addressLine2'] }}<br>@endif
                         {{ $billing['city'] ?? '' }}{{ !empty($billing['state']) ? ', ' . $billing['state'] : '' }} {{ $billing['zip'] ?? '' }}<br>
@@ -251,7 +251,7 @@
                 }
 
                 $shippingMethodDisplay = $shippingData['display_name']
-                ?? $shipping->shipping_method
+                ?? \App\Support\ShippingMethodLabel::for($shipping->shipping_method ?? null, $order)
                 ?? 'N/A';
                 @endphp
 
@@ -279,8 +279,15 @@
             </thead>
             <tbody>
                 @foreach ($order->items as $item)
+                @php
+                // The slip of one shipment lists what that shipment holds.
+                $slipQuantity = !empty($onlyShipment)
+                    ? \App\Services\OrderFulfillment::shippedQuantity($shipment, (int) $item->product_id, (int) $item->quantity)
+                    : $item->quantity;
+                @endphp
+                @continue($slipQuantity < 1)
                 <tr>
-                    <td class="text-center">{{ $item->quantity }}</td>
+                    <td class="text-center">{{ $slipQuantity }}</td>
                     <td>{{ $item->product->sku ?? 'N/A' }}</td>
                     <td>{{ $item->product->name ?? 'N/A' }}</td>
                     <td class="text-right">{{ $item->product->identifiers->bpn ?? 'N/A' }}</td>
@@ -288,6 +295,15 @@
                 @endforeach
             </tbody>
         </table>
+
+        @if(trim((string) $shipment->packing_slip_note) !== '')
+        <div class="items-title">Notes</div>
+        <div style="white-space: pre-line;">{{ $shipment->packing_slip_note }}</div>
+        @endif
+        @if(trim((string) $order->comments) !== '')
+        <div class="items-title">Order Comments</div>
+        <div style="white-space: pre-line;">{{ $order->comments }}</div>
+        @endif
 
     </div>
 

@@ -28,7 +28,7 @@ class ResolveStoreByHash
         if (!is_string($storeHash) || $storeHash === '') {
             return response()->json([
                 'success' => false,
-                'message' => 'The store-hash header is required.',
+                'message' => 'The store could not be identified.',
             ], 400);
         }
 
@@ -36,7 +36,7 @@ class ResolveStoreByHash
         if (!preg_match('/^store-[a-z0-9]{12}$/', $storeHash)) {
             return response()->json([
                 'success' => false,
-                'message' => 'The store-hash format is invalid.',
+                'message' => 'The store could not be identified.',
             ], 400);
         }
 

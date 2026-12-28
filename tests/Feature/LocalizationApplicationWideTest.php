@@ -287,10 +287,10 @@ class LocalizationApplicationWideTest extends TestCase
     public function test_transactional_email_order_date_uses_the_orders_store(): void
     {
         $order = ['store_id' => self::KARACHI, 'created_at' => '2026-01-15 22:30:00', 'items' => []];
-        $this->assertSame('16/01/2026 03:30', TransactionalEmailContext::order($order)['date']);
+        $this->assertSame('16/01/2026 03:30 PKT', TransactionalEmailContext::order($order)['date']);
 
         $order['store_id'] = self::NEW_YORK;
-        $this->assertSame('Jan 15th 2026 @ 5:30 PM', TransactionalEmailContext::order($order)['date']);
+        $this->assertSame('Jan 15th 2026 @ 5:30 PM EST', TransactionalEmailContext::order($order)['date']);
     }
 
     public function test_pdf_and_email_templates_use_the_shared_store_formatter(): void
@@ -298,7 +298,7 @@ class LocalizationApplicationWideTest extends TestCase
         $expected = [
             'pdf/invoice.blade.php' => 'StoreFormat::date($order->created_at, $order->store_id)',
             'pdf/packing-slip.blade.php' => 'StoreFormat::date($order->created_at, $order->store_id)',
-            'emails/order-status-updated.blade.php' => 'StoreFormat::dateTime($order->created_at, $order->store_id)',
+            'emails/order-status-updated.blade.php' => 'StoreFormat::dateTimeWithZone($order->created_at, $order->store_id)',
             'emails/payment_invoice.blade.php' => 'StoreFormat::date($order->created_at, $order->store_id)',
             'emails/shipment-ready.blade.php' => 'StoreFormat::calendarDate($shipment->date_shipped, $shipment->store_id)',
             'emails/tracking-updated.blade.php' => 'StoreFormat::calendarDate($shipment->date_shipped, $shipment->store_id)',

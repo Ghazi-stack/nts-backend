@@ -98,6 +98,11 @@ class ReturnSettingController extends Controller
 
             // Sirf wohi fields save karo jo request mein aayi hain
             $data = array_filter($data, fn($value) => !is_null($value), ARRAY_FILTER_USE_BOTH);
+            // A cleared instructions box arrives as null (empty strings are
+            // converted), so a sent null means "no instructions".
+            if ($request->exists('returnInstructions')) {
+                $data['return_instructions'] = $request->returnInstructions;
+            }
 
             $setting = ReturnSetting::updateOrCreate(
                 ['store_id' => $storeId],

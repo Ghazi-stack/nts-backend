@@ -71,7 +71,7 @@ class OrderStatusUpdatedMail extends StoreMailable
                     $billing['email'] ?? data_get($this->order, 'email'),
                     $billing['full_name'] ?? null
                 ),
-                'links'    => ['order_status' => $this->storePath, 'account' => $this->storePath],
+                'links'    => ['order_status' => TransactionalEmailContext::orderUrl($this->storePath, $this->order), 'account' => $this->storePath],
             ];
         })) {
             return $this;

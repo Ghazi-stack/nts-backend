@@ -118,8 +118,15 @@ class ProductController extends Controller
                     'msrp',
                     'brand_id',
                     'current_stock',
+                    'product_type',
+                    ...\App\Services\StockPolicy::productColumns(),
+                    ...\App\Support\CatalogFeatures::productColumns(),
                     'is_featured',
                     'sale_price',
+                    'discount_type',
+                    'bulk_pricing_tiers',
+                    'call_Pricing_Label',
+                    'call_Pricing_Phone',
                     'cost_price',
                     'free_shipping',
                     'fixed_shipping_cost',
@@ -140,6 +147,7 @@ class ProductController extends Controller
                     'quantity',
                     'call_pricing',
                 ])
+                ->catalog()
                 ->where('store_id', $storeId);
 
             if ($request->has('isFeatured')) {
@@ -162,11 +170,17 @@ class ProductController extends Controller
                     ->where('current_stock', '>', 0);
             }
 
+            // BigCommerce's "Last imported" view.
+            if ($request->boolean('lastImported')) {
+                \App\Services\ProductLastImport::filter($query, (int) $storeId);
+            }
+
             if ($request->filled('search')) {
                 $q = $request->search;
                 $query->where(function ($sub) use ($q) {
                     $sub->where('name', 'like', "%{$q}%")
-                        ->orWhere('sku', 'like', "%{$q}%");
+                        ->orWhere('sku', 'like', "%{$q}%")
+                        ->orHasVariantSku((string) $q);
                 });
             }
 
@@ -224,6 +238,9 @@ class ProductController extends Controller
                 $query->where('visible_on_storefront', $request->boolean('isVisible'));
             }
 
+            // backorderLimitMin/Max, qtyBackorderedMin/Max, availableToSellMin/Max.
+            \App\Services\ProductInventoryFields::filter($query, $request);
+
             $sortMap = [
                 'id'            => 'id',
                 'name'          => 'name',
@@ -241,7 +258,9 @@ class ProductController extends Controller
             $sortOrder   = $sortOrder === 'asc' ? 'asc' : 'desc';
             $sortColumn  = $sortMap[$sortByInput] ?? 'id';
 
-            if ($sortColumn === 'name' || $sortColumn === 'sku') {
+            if (\App\Services\ProductInventoryFields::sort($query, $sortByInput, $sortOrder)) {
+                $query->orderBy('id', 'desc');
+            } elseif ($sortColumn === 'name' || $sortColumn === 'sku') {
                 $query->orderByRaw("LOWER({$sortColumn}) {$sortOrder}")
                     ->orderBy('id', 'desc');
             } else {
@@ -281,7 +300,7 @@ class ProductController extends Controller
                 ], 400);
             }
 
-            $query = Product::with([
+            $query = Product::catalog()->with([
                 'brand:id,name',
                 'categories:id,name',
                 'images:id,product_id,path,is_primary',
@@ -296,8 +315,15 @@ class ProductController extends Controller
                     'msrp',
                     'brand_id',
                     'current_stock',
+                    'product_type',
+                    ...\App\Services\StockPolicy::productColumns(),
+                    ...\App\Support\CatalogFeatures::productColumns(),
                     'is_featured',
                     'sale_price',
+                    'discount_type',
+                    'bulk_pricing_tiers',
+                    'call_Pricing_Label',
+                    'call_Pricing_Phone',
                     'cost_price',
                     'free_shipping',
                     'track_inventory',
@@ -374,7 +400,7 @@ class ProductController extends Controller
 
             $categoryIds = [];
 
-            $baseQuery = Product::with([
+            $baseQuery = Product::catalog()->with([
                 'brand:id,name',
                 'categories:id,name',
                 'images:id,product_id,path,is_primary',
@@ -394,9 +420,16 @@ class ProductController extends Controller
                     'brand_id',
                     'category_id',
                     'current_stock',
+                    'product_type',
+                    ...\App\Services\StockPolicy::productColumns(),
+                    ...\App\Support\CatalogFeatures::productColumns(),
                     'is_featured',
                     'dimensions',
                     'sale_price',
+                    'discount_type',
+                    'bulk_pricing_tiers',
+                    'call_Pricing_Label',
+                    'call_Pricing_Phone',
                     'cost_price',
                     'free_shipping',
                     'track_inventory',
@@ -507,14 +540,14 @@ class ProductController extends Controller
     public function show($id)
     {
         try {
-            $product = Product::with(['brand', 'categories', 'images', 'content', 'seo'])
+            $product = Product::with(['brand', 'categories', 'images', 'content', 'seo', 'identifiers'])
                 ->where('store_id', current_store_id())
                 ->findOrFail($id);
 
             return response()->json([
                 'status' => true,
                 'message' => 'Product fetched successfully.',
-                'data' => new ProductResource($product)
+                'data' => (new ProductResource($product))->withOptions()
             ]);
         } catch (ModelNotFoundException $e) {
             return response()->json([
@@ -602,7 +635,7 @@ class ProductController extends Controller
             return response()->json([
                 'status' => true,
                 'message' => 'Product Retrieved',
-                'data' => new ProductResource($product)
+                'data' => (new ProductResource($product))->withOptions()
             ]);
         } catch (\Exception $e) {
             return response()->json([
@@ -758,7 +791,7 @@ class ProductController extends Controller
             return response()->json([
                 'status'  => true,
                 'message' => 'Product Retrieved',
-                'data'    => new ProductResource($product)
+                'data'    => (new ProductResource($product))->withOptions()
             ]);
         } catch (\Exception $e) {
             Log::error('Product show by URL error: ' . $e->getMessage());
@@ -783,7 +816,7 @@ class ProductController extends Controller
 
             $validated = $request->validate([
                 'name' => 'required|string|max:255',
-                'sku' => 'required|string|unique:products,sku,NULL,id,store_id,' . $storeId,
+                'sku' => ['required', 'string', 'max:255', $this->uniqueSku((int) $storeId)],
                 'brandId' => 'nullable|string',
                 'categoryIds' => 'nullable|array',
                 'categoryIds.*' => 'nullable|integer',
@@ -831,7 +864,7 @@ class ProductController extends Controller
                 'bpn' => 'nullable|string',
 
                 'pageTitle' => 'nullable|string',
-                'productUrl' => 'required|string|unique:product_seo,product_url,NULL,id,store_id,' . $storeId,
+                'productUrl' => ['required', 'string', $this->uniqueProductUrl((int) $storeId)],
                 'metaDescription' => 'nullable|string',
 
                 'purchasabilityStatus' => 'nullable|string',
@@ -874,7 +907,7 @@ class ProductController extends Controller
                 'hsCodes.*.code' => 'nullable|string',
                 'isRedirect' => 'nullable|boolean',
                 'parentId' => 'nullable|integer',
-            ]);
+            ] + $this->catalogFeatureRules((int) $storeId, isset($product) ? $product : null));
 
             // ---------------- PRODUCT ----------------
             $product = Product::create([
@@ -909,7 +942,7 @@ class ProductController extends Controller
                 'product_type' => $validated['productType'] ?? null,
                 'option_set' => $validated['optionSet'] ?? null,
                 'option_set_align' => $validated['optionSetAlign'] ?? null,
-                'allow_purchase' => $validated['allowPurchase'] ?? true,
+                'allow_purchase' => $this->allowPurchase($validated, null),
                 'stop_processing_rules' => $validated['stopProcessingRules'] ?? false,
                 'tax_class' => $validated['taxClass'] ?? null,
                 'tax_provider_code' => $validated['taxProviderCode'] ?? null,
@@ -931,7 +964,7 @@ class ProductController extends Controller
                 'is_duplicate' => false,
                 'is_redirect' => $validated['isRedirect'] ?? false,
                 'parent_id' => $validated['parentId'] ?? null,
-            ]);
+            ] + $this->catalogFeatureColumns($validated));
             if (!empty($validated['parentId'])) {
                 Product::where('store_id', $storeId)
                     ->where('id', $validated['parentId'])
@@ -1028,6 +1061,16 @@ class ProductController extends Controller
                 }
             }
 
+            $this->ensureThumbnail($product);
+
+            // A duplicate starts with the options of the product it was made from.
+            if (!empty($validated['parentId']) && \App\Support\CatalogFeatures::ready()) {
+                $source = Product::catalogRows()->where('store_id', $storeId)->find($validated['parentId']);
+                if ($source) {
+                    app(\App\Services\Catalog\VariantCatalog::class)->copy($source, $product);
+                }
+            }
+
             // ---------------- CONTENT ----------------
             ProductContent::create([
                 'store_id' => $storeId,
@@ -1105,7 +1148,7 @@ class ProductController extends Controller
                 return response()->json(['error' => 'Store not selected or token invalid.'], 400);
             }
 
-            $product = Product::where('store_id', $storeId)->findOrFail($id);
+            $product = Product::catalogRows()->where('store_id', $storeId)->findOrFail($id);
 
             // ===================== ORIGINAL DATA (for Staff Log) =====================
             $original = $product->getAttributes();
@@ -1114,7 +1157,7 @@ class ProductController extends Controller
 
             $validated = $request->validate([
                 'name' => 'nullable|string|max:255',
-                'sku' => 'nullable|string|unique:products,sku,' . $product->id . ',id,store_id,' . $storeId,
+                'sku' => ['nullable', 'string', 'max:255', $this->uniqueSku((int) $storeId, $product)],
                 'brandId' => 'nullable|string',
                 // 'brandId' => 'nullable|exists:brands,id',
                 'categoryIds' => 'nullable|array',
@@ -1143,6 +1186,7 @@ class ProductController extends Controller
                 'customFields' => 'nullable|array',
                 'image' => 'nullable|array',
                 'image.*' => 'nullable',
+                'image.*.file' => ['nullable', $this->productImageFile()],
                 'description' => 'nullable|string',
                 'warranty' => 'nullable|string',
                 'availabilityText' => 'nullable|string',
@@ -1152,7 +1196,7 @@ class ProductController extends Controller
                 'gtin' => 'nullable|string',
                 'bpn' => 'nullable|string',
                 'pageTitle' => 'nullable|string',
-                'productUrl' => 'nullable|string',
+                'productUrl' => ['nullable', 'string', $this->uniqueProductUrl((int) $storeId, $product)],
                 'metaDescription' => 'nullable|string',
                 'purchasabilityStatus' => 'nullable|string',
                 'minPurchaseQuantity' => 'nullable|integer',
@@ -1189,7 +1233,7 @@ class ProductController extends Controller
                 'hsCodes.*.code' => 'nullable|string',
                 'isRedirect' => 'nullable|boolean',
                 'parentId' => 'nullable|integer',
-            ]);
+            ] + $this->catalogFeatureRules((int) $storeId, isset($product) ? $product : null));
 
             $product->update([
                 'name' => $validated['name'] ?? $product->name,
@@ -1200,7 +1244,8 @@ class ProductController extends Controller
                 'msrp' => $validated['msrp'] ?? null,
                 'cost_price' => $validated['costPrice'] ?? null,
                 'sale_price' => $validated['salePrice'] ?? null,
-                'brand_id' => $validated['brandId'],
+                // Not sent: the brand is kept. Sent empty: it is removed.
+                'brand_id' => array_key_exists('brandId', $validated) ? $validated['brandId'] : $product->brand_id,
                 'category_id' => $validated['categoryIds'][0] ?? null,
                 'condition' => $validated['condition'] ?? null,
                 'faq' => $validated['faq'] ?? null,
@@ -1223,7 +1268,7 @@ class ProductController extends Controller
                 'product_type' => $validated['productType'] ?? '',
                 'option_set' => $validated['optionSet'] ?? '',
                 'option_set_align' => $validated['optionSetAlign'] ?? '',
-                'allow_purchase' => $validated['allowPurchase'] ?? true,
+                'allow_purchase' => $this->allowPurchase($validated, $product),
                 'stop_processing_rules' => $validated['stopProcessingRules'] ?? false,
                 'tax_class' => $validated['taxClass'] ?? '',
                 'tax_provider_code' => $validated['taxProviderCode'] ?? '',
@@ -1250,7 +1295,7 @@ class ProductController extends Controller
                 'parent_id' => array_key_exists('parentId', $validated)
                     ? ($validated['parentId'] ? (int) $validated['parentId'] : null)
                     : $product->parent_id,
-            ]);
+            ] + $this->catalogFeatureColumns($validated));
 
             if (array_key_exists('parentId', $validated)) {
                 $oldParentId = $original['parent_id'] ?? null;
@@ -1414,6 +1459,7 @@ class ProductController extends Controller
                     $validated['name'] ?? $product->name
                 );
             }
+            $this->ensureThumbnail($product);
 
             // Update content
             $product->content()->updateOrCreate(
@@ -1426,18 +1472,14 @@ class ProductController extends Controller
                 ]
             );
 
-            // Update identifiers
+            // Update identifiers: one that is not sent keeps its value.
             $product->identifiers()->updateOrCreate(
                 ['store_id' => $storeId, 'product_id' => $product->id],
-                [
-                    'mpn' => $validated['mpn'] ?? null,
-                    'upc' => $validated['upc'] ?? null,
-                    'gtin' => $validated['gtin'] ?? null,
-                    'bpn' => $validated['bpn'] ?? null,
-                ]
+                \Illuminate\Support\Arr::only($validated, ['mpn', 'upc', 'gtin', 'bpn'])
             );
 
             // Update SEO
+            $oldProductUrl = $product->seo()->value('product_url');
             $product->seo()->updateOrCreate(
                 ['store_id' => $storeId, 'product_id' => $product->id],
                 [
@@ -1446,6 +1488,9 @@ class ProductController extends Controller
                     'meta_description' => $validated['metaDescription'] ?? null,
                 ]
             );
+            if (!empty($validated['isRedirect'])) {
+                \App\Models\Redirect::fromOldProductUrl($storeId, (int) $product->id, $oldProductUrl, $validated['productUrl'] ?? null, $this->storefrontUrl());
+            }
 
             // ===================== STAFF LOG: PRODUCT UPDATE =====================
             $product->refresh(); // latest data lo
@@ -1548,7 +1593,30 @@ class ProductController extends Controller
                 'products' => 'required|array|min:1',
                 'products.*.id' => 'required',
                 'products.*.fields' => 'required|array',
+                // Bulk edit saves the values it shows, so a name, SKU or price
+                // that was emptied is an error, not "keep the old value".
+                'products.*.fields.name' => 'sometimes|required|string|max:255',
+                'products.*.fields.sku' => 'sometimes|nullable|string|max:255',
+                'products.*.fields.price' => 'sometimes|required|numeric|min:0',
+                'products.*.fields.msrp' => 'sometimes|nullable|numeric|min:0',
+                'products.*.fields.costPrice' => 'sometimes|nullable|numeric|min:0',
+                'products.*.fields.salePrice' => 'sometimes|nullable|numeric|min:0',
+                'products.*.fields.fixedShippingCost' => 'sometimes|nullable|numeric|min:0',
+                'products.*.fields.currentStock' => 'sometimes|nullable|integer',
+                'products.*.fields.lowStock' => 'sometimes|nullable|integer|min:0',
+            ] + $this->catalogFeatureRules((int) $storeId, null, 'products.*.fields.'), [], [
+                'products.*.fields.name' => 'product name',
+                'products.*.fields.price' => 'price',
+                'products.*.fields.msrp' => 'MSRP',
+                'products.*.fields.costPrice' => 'cost price',
+                'products.*.fields.salePrice' => 'sale price',
+                'products.*.fields.currentStock' => 'stock',
+                'products.*.fields.lowStock' => 'low stock',
             ]);
+            // validate() returns only fields that have a rule: take all of them.
+            $data['products'] = $request->all()['products'];
+            // Everything is checked before the first product is saved.
+            $this->validateBulkUrls($data['products'], (int) $storeId);
 
             $updatedProducts = [];
 
@@ -1561,7 +1629,7 @@ class ProductController extends Controller
                         continue;
                     }
 
-                    $product = Product::where('store_id', $storeId)->findOrFail($productId);
+                    $product = Product::catalogRows()->where('store_id', $storeId)->findOrFail($productId);
 
                     // ===================== ORIGINAL DATA (for Staff Log) =====================
                     $original = $product->getAttributes();
@@ -1581,7 +1649,8 @@ class ProductController extends Controller
                         'quantity' => $fields['quantity'] ?? $product->quantity,
                         'msrp' => $fields['msrp'] ?? $product->msrp,
                         'cost_price' => $fields['costPrice'] ?? $product->cost_price,
-                        'sale_price' => $fields['salePrice'] ?? $product->sale_price,
+                        // Emptied in the sheet: the sale ends.
+                        'sale_price' => array_key_exists('salePrice', $fields) ? $fields['salePrice'] : $product->sale_price,
                         'dimensions' => $fields['dimensions'] ?? $product->dimensions,
                         'track_inventory' => $fields['trackInventory'] ?? $product->track_inventory,
                         'current_stock' => $fields['currentStock'] ?? $product->current_stock,
@@ -1601,7 +1670,8 @@ class ProductController extends Controller
                         'product_type' => $fields['productType'] ?? $product->product_type,
                         'option_set' => $fields['optionSet'] ?? $product->option_set,
                         'option_set_align' => $fields['optionSetAlign'] ?? $product->option_set_align,
-                        'allow_purchase' => $fields['allowPurchase'] ?? $product->allow_purchase,
+                        'allow_purchase' => array_key_exists('allowPurchase', $fields) || array_key_exists('purchasabilityStatus', $fields)
+                            ? $this->allowPurchase($fields, $product) : $product->allow_purchase,
                         'stop_processing_rules' => $fields['stopProcessingRules'] ?? $product->stop_processing_rules,
                         'tax_class' => $fields['taxClass'] ?? $product->tax_class,
                         'tax_provider_code' => $fields['taxProviderCode'] ?? $product->tax_provider_code,
@@ -1614,7 +1684,7 @@ class ProductController extends Controller
                         'parent_id' => array_key_exists('parentId', $fields)
                             ? ($fields['parentId'] ? (int) $fields['parentId'] : null)
                             : $product->parent_id,
-                    ])->save();
+                    ] + $this->catalogFeatureColumns($fields))->save();
 
                     if (array_key_exists('parentId', $fields)) {
                         $oldParentId = $original['parent_id'] ?? null;
@@ -1682,11 +1752,15 @@ class ProductController extends Controller
                             'product_id' => $product->id,
                         ]);
 
+                        $oldProductUrl = $seo->product_url;
                         $seo->fill([
                             'page_title' => $fields['pageTitle'] ?? $seo->page_title,
                             'product_url' => $fields['productUrl'] ?? $seo->product_url,
                             'meta_description' => $fields['metaDescription'] ?? $seo->meta_description,
                         ])->save();
+                        if (!empty($fields['isRedirect'])) {
+                            \App\Models\Redirect::fromOldProductUrl($storeId, (int) $product->id, $oldProductUrl, $seo->product_url, $this->storefrontUrl());
+                        }
                     }
 
                     // if (
@@ -1956,7 +2030,7 @@ class ProductController extends Controller
                             $q->orWhereHas('categories', fn($q2) => $q2->whereIn('categories.id', $matchingCategoryIds));
                         }
                     })
-                    ->select('id', 'name', 'sku', 'price', 'msrp', 'slug', 'brand_id', 'store_id', 'purchasability_status')
+                    ->select('id', 'name', 'sku', 'price', 'msrp', 'slug', 'brand_id', 'store_id', 'purchasability_status', 'item_type', 'parent_id', 'sale_price', 'discount_type', 'bulk_pricing_tiers', ...\App\Support\CatalogFeatures::productColumns())
                     ->with([
                         'categories:id,name',
                         'images:id,product_id,path,is_primary',
@@ -2090,12 +2164,20 @@ class ProductController extends Controller
             $validated = $request->validate([
                 'brandId'    => 'nullable|integer|exists:brands,id',
                 'categoryId' => 'nullable|integer|exists:categories,id',
+                // The product being viewed: its own list is shown when it has one.
+                'productId'  => 'nullable|integer',
             ]);
 
             $brandId    = $validated['brandId'] ?? null;
             $categoryId = $validated['categoryId'] ?? null;
+            $viewed = !empty($validated['productId']) ? Product::where('store_id', $storeId)->find($validated['productId']) : null;
+            $usesOwnList = $viewed && !$viewed->related_products_enabled && \App\Support\CatalogFeatures::ready();
+            if ($viewed && !$usesOwnList && !$brandId && !$categoryId) {
+                $brandId = $viewed->brand_id;
+                $categoryId = $viewed->categories()->value('categories.id');
+            }
 
-            if (!$brandId && !$categoryId) {
+            if (!$viewed && !$brandId && !$categoryId) {
                 return response()->json([
                     'status'  => false,
                     'message' => 'brandId or categoryId is required.',
@@ -2116,6 +2198,20 @@ class ProductController extends Controller
                 ->latest();
 
             $products = collect();
+            if ($viewed) {
+                $baseQuery->whereKeyNot($viewed->id);
+            }
+            if ($usesOwnList) {
+                // Chosen by the merchant, in that order; none chosen: none shown.
+                $ids = array_map('intval', $viewed->related_product_ids ?? []);
+                $chosen = $ids === [] ? collect() : (clone $baseQuery)->whereIn('id', $ids)->get()->sortBy(fn ($product) => array_search((int) $product->id, $ids, true))->values();
+
+                return response()->json([
+                    'status'  => true,
+                    'message' => 'Related products retrieved successfully.',
+                    'data'    => ProductResource::collection($chosen),
+                ]);
+            }
 
             if ($brandId) {
                 $products = (clone $baseQuery)
@@ -2485,13 +2581,18 @@ class ProductController extends Controller
                     'images' => function ($q) {
                         $q->select('id', 'product_id', 'path')
                             ->where('is_primary', 1);
-                    }
+                    },
+                    // Read by ProductResource: loaded together, not per product.
+                    // (Loading identifiers here would add fields to the response.)
+                    'content',
+                    'seo',
+                    'reviews.user',
                 ]);
 
             if ($orderIds->isNotEmpty()) {
-                $productIds = OrderItem::whereIn('order_id', $orderIds)
-                    ->pluck('product_id')
-                    ->unique();
+                $productIds = collect(\App\Services\Catalog\SellableItems::roots(OrderItem::whereIn('order_id', $orderIds)
+                    ->pluck('product_id')->all()))
+                    ->unique()->values();
 
                 if ($productIds->isNotEmpty()) {
                     $products = $productsQuery
@@ -2897,7 +2998,7 @@ class ProductController extends Controller
 
             // 🔹 SINGLE DELETE
             if ($id) {
-                $product = Product::where('store_id', $storeId)->find($id);
+                $product = Product::catalogRows()->where('store_id', $storeId)->find($id);
 
                 if (!$product) {
                     return response()->json([
@@ -2927,7 +3028,7 @@ class ProductController extends Controller
             $failed = [];
 
             foreach ($request->ids as $prodId) {
-                $product = Product::where('store_id', $storeId)->find($prodId);
+                $product = Product::catalogRows()->where('store_id', $storeId)->find($prodId);
 
                 if (!$product) {
                     $failed[] = [
@@ -3466,7 +3567,7 @@ class ProductController extends Controller
                 )
             ));
 
-            $query = Product::where('store_id', $storeId);
+            $query = Product::catalog()->where('store_id', $storeId);
 
             if (!empty($productIds)) {
                 $query->whereIn('id', $productIds);
@@ -3508,7 +3609,7 @@ class ProductController extends Controller
 
             fputcsv($handle, $exporter->headings());
 
-            $exportQuery = Product::query()
+            $exportQuery = Product::catalog()
                 ->select([
                     'id',
                     'store_id',
@@ -3524,6 +3625,8 @@ class ProductController extends Controller
                     'visible_on_storefront',
                     'track_inventory',
                     'current_stock',
+                    ...\App\Services\StockPolicy::productColumns(),
+                    ...\App\Support\CatalogFeatures::productColumns(),
                     'low_stock',
                     'product_type',
                     'item_type',
@@ -3555,7 +3658,7 @@ class ProductController extends Controller
                 $exporter
             ) {
                 foreach ($products as $product) {
-                    fputcsv($handle, $exporter->map($product));
+                    fputcsv($handle, \App\Support\CsvSafe::row($exporter->map($product)));
                 }
 
                 unset($products);
@@ -3693,6 +3796,169 @@ class ProductController extends Controller
                 'message' => $e->getMessage(),
             ], 500);
         }
+    }
+
+    /** The storefront address of the requesting store, saved on its redirects. */
+    private function storefrontUrl(): ?string
+    {
+        $url = rtrim(trim((string) optional(current_store_registry())->base_url), '/');
+
+        return $url === '' ? null : (preg_match('#^https?://#i', $url) ? $url : 'https://' . $url);
+    }
+
+    /**
+     * "This product cannot be purchased" always turns purchases off. Otherwise
+     * the sent value counts; without one, making the product available again
+     * turns purchases on and any other save keeps the current value.
+     */
+    private function allowPurchase(array $data, ?Product $product): bool
+    {
+        $status = strtolower((string) (array_key_exists('purchasabilityStatus', $data)
+            ? $data['purchasabilityStatus']
+            : $product?->purchasability_status));
+        if ($status === 'notavailable') {
+            return false;
+        }
+        if (isset($data['allowPurchase'])) {
+            return filter_var($data['allowPurchase'], FILTER_VALIDATE_BOOLEAN);
+        }
+        if (!$product || strtolower((string) $product->purchasability_status) === 'notavailable') {
+            return true;
+        }
+
+        return (bool) ($product->allow_purchase ?? true);
+    }
+
+    /** A SKU belongs to one product or variant of the store. */
+    private function uniqueSku(int $storeId, ?Product $product = null): \Closure
+    {
+        return function (string $attribute, mixed $value, \Closure $fail) use ($storeId, $product): void {
+            $isTaken = Product::withVariants()->where('store_id', $storeId)->where('sku', $value)
+                ->when($product, fn ($query) => $query->whereKeyNot($product->id))
+                ->where(fn ($match) => $match->whereNull('item_type')->orWhere('item_type', '!=', Product::ITEM_TYPE_CUSTOM)
+                )
+                ->get(['id', 'item_type', 'allow_purchase', 'visible_on_storefront'])
+                // A variant kept only for its old orders frees its SKU.
+                ->contains(fn ($row) => $row->item_type !== Product::ITEM_TYPE_VARIANT || $row->variant()->exists());
+            if ($isTaken) {
+                $fail('The sku has already been taken.');
+            }
+        };
+    }
+
+    /** Manual related products and pre-order fields. */
+    private function catalogFeatureRules(int $storeId, ?Product $product = null, string $prefix = ''): array
+    {
+        return [
+            // Shown when "relatedProducts" (find them automatically) is off, in this order.
+            $prefix . 'relatedProductIds'   => 'sometimes|nullable|array|max:100',
+            $prefix . 'relatedProductIds.*' => ['integer', function (string $attribute, mixed $value, \Closure $fail) use ($storeId, $product): void {
+                if (($product && (int) $value === (int) $product->id) || !Product::catalog()->catalogRows()->where('store_id', $storeId)->whereKey($value)->exists()) {
+                    $fail('A related product must be another product of this store.');
+                }
+            }],
+            $prefix . 'releaseDate'             => 'sometimes|nullable|date_format:Y-m-d',
+            $prefix . 'preOrderMessage'         => 'sometimes|nullable|string|max:255',
+            $prefix . 'removePreOrderOnRelease' => 'sometimes|nullable|boolean',
+        ];
+    }
+
+    /** Only the fields sent, and only once the tenant has their columns. */
+    private function catalogFeatureColumns(array $fields): array
+    {
+        if (!\App\Support\CatalogFeatures::ready()) {
+            return [];
+        }
+        $columns = \App\Support\ApiCase::toColumns($fields, [
+            'relatedProductIds' => 'related_product_ids', 'releaseDate' => 'release_date',
+            'preOrderMessage' => 'pre_order_message', 'removePreOrderOnRelease' => 'remove_pre_order_on_release',
+        ]);
+        if (isset($columns['related_product_ids'])) {
+            $columns['related_product_ids'] = array_values(array_unique(array_map('intval', $columns['related_product_ids'])));
+        }
+        if (array_key_exists('remove_pre_order_on_release', $columns)) {
+            $columns['remove_pre_order_on_release'] = (bool) $columns['remove_pre_order_on_release'];
+        }
+
+        return $columns;
+    }
+
+    /** "/a", "a" and "/a/" are the same product URL. */
+    private static function productUrlVariants(string $url): array
+    {
+        $path = trim($url, '/');
+
+        return ['/' . $path, '/' . $path . '/', $path, $path . '/'];
+    }
+
+    /** Another product of the store already uses the URL. The product's own, unchanged URL is never refused. */
+    private function uniqueProductUrl(int $storeId, ?Product $product = null): \Closure
+    {
+        return function (string $attribute, mixed $value, \Closure $fail) use ($storeId, $product) {
+            $variants = self::productUrlVariants((string) $value);
+            if (trim((string) $value, '/') === '' || ($product && in_array((string) $product->seo?->product_url, $variants, true))) {
+                return;
+            }
+            $used = ProductSeo::where('store_id', $storeId)->whereIn('product_url', $variants)
+                ->when($product, fn ($query) => $query->where('product_id', '!=', $product->id))->exists();
+            if ($used) {
+                $fail('Another product already uses this URL.');
+            }
+        };
+    }
+
+    /** Bulk edit: URLs already used by a product outside the request, or twice inside it. */
+    private function validateBulkUrls(array $products, int $storeId): void
+    {
+        $errors = [];
+        $seen = [];
+        foreach ($products as $index => $item) {
+            $url = $item['fields']['productUrl'] ?? null;
+            if (!is_string($url) || trim($url, '/') === '') {
+                continue;
+            }
+            $ids = array_map('intval', (array) $item['id']);
+            $key = mb_strtolower(trim($url, '/'));
+            $current = Product::with('seo')->where('store_id', $storeId)->find($ids[0] ?? 0);
+            $message = null;
+            $this->uniqueProductUrl($storeId, $current)('productUrl', $url, function (string $error) use (&$message) {
+                $message = $error;
+            });
+            if ($message === null && (isset($seen[$key]) || count($ids) > 1)) {
+                $message = 'Another product already uses this URL.';
+            }
+            $seen[$key] = true;
+            if ($message !== null) {
+                $errors["products.{$index}.fields.productUrl"] = [$message];
+            }
+        }
+        if ($errors !== []) {
+            throw ValidationException::withMessages($errors);
+        }
+    }
+
+    /** An uploaded product image, checked by its content: an SVG renamed to .png is refused. */
+    private function productImageFile(): \Closure
+    {
+        return function (string $attribute, mixed $value, \Closure $fail) {
+            if ($value instanceof \Illuminate\Http\UploadedFile
+                && validator(['file' => $value], ['file' => 'file|mimes:jpg,jpeg,png,webp,gif|max:5120'])->fails()) {
+                $fail('Product images must be JPG, PNG, WEBP or GIF files of at most 5 MB.');
+            }
+        };
+    }
+
+    /** A product with images always has exactly one thumbnail: the first image when none was chosen. */
+    private function ensureThumbnail(Product $product): void
+    {
+        $images = $product->images()->orderBy('id')->get(['id', 'is_primary']);
+        $primary = $images->where('is_primary', 1);
+        if ($images->isEmpty() || $primary->count() === 1) {
+            return;
+        }
+        $thumbnail = $primary->first() ?? $images->first();
+        ProductImage::where('product_id', $product->id)->update(['is_primary' => 0]);
+        ProductImage::where('id', $thumbnail->id)->update(['is_primary' => 1]);
     }
 
     private function processImagesFromAdd($product, $images, $storeId, $productName = null)

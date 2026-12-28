@@ -39,6 +39,7 @@ final class ProductImportFields
         'retailPrice'              => ['Retail Price', ['msrp'], [], true, 'pricing'],
         'salePrice'                => ['Sale Price', ['special price'], ['Sale Price'], true, 'pricing'],
         'costPrice'                => ['Cost Price', ['cost'], ['Cost Price'], true, 'pricing'],
+        'backorderMessageId'       => ['Backorder Message ID', [], [], true, 'inventory'],
         'currentStockLevel'        => ['Current Stock Level', ['stock', 'stock level', 'quantity'], ['Stock Level'], true, 'inventory'],
         'trackInventory'           => ['Track Inventory', ['product inventoried'], ['Product Inventoried'], true, 'inventory'],
         'lowStockLevel'            => ['Low Stock Level', ['low stock'], ['Low Stock Level'], true, 'inventory'],

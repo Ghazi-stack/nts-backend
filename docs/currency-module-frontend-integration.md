@@ -19,7 +19,7 @@ Status date: 2026-12-01. Everything below describes implemented and tested behav
 | **Static exchange rate** | Entered by the merchant (or filled once from "Get current rate"); never changes by itself. Used by every transactional currency. | `rateMode = "static"` |
 | **Dynamic exchange rate** | Refreshed automatically every 4 hours from the provider. Only for display-only currencies with `autoUpdate = true`. | `rateMode = "dynamic"` |
 | **Automatic price conversion** | `price in currency = round(default price × exchangeRate, decimalPlaces)` (half-up). Catalog prices are never changed. | `App\Services\CurrencyConverter` |
-| **Explicit per-currency pricing** (price lists) | **Not implemented.** There are no per-currency product prices; every non-default price is an automatic conversion. | — |
+| **Explicit per-currency pricing** (price lists) | A price list can hold a product's price in another currency; it is used as it is. Every other non-default price is an automatic conversion. See `docs/catalog-features-frontend-integration.md`. | — |
 | **Country default currency** | A merchant can map countries to a currency (`defaultForCountries`). A country can be mapped to only one currency per store. Unmapped countries fall back to the default currency. | `currencies.default_for_countries` |
 
 ### A.2 Exchange-rate direction (one convention everywhere)
@@ -485,7 +485,7 @@ The response includes:
 
 **Calculation rules** (order-calculate and place-order use the same rules):
 
-- **Selling price:** each line's selling price is the product's `price` column, converted with the charge currency's saved rate and rounded half-up to its `decimal_places`. `msrp` (retail price), `costPrice` and `salePrice` are never used as the selling price. `items[].basePrice` is that `price`.
+- **Selling price:** each line's selling price is the product's `price`, or its `salePrice` when that is above 0 and below `price`; the bulk pricing tier of the quantity then applies to it (`percent` and `off-unit` come off the sale price, `fixed` replaces it; with several addresses the units of the whole cart count). It is converted with the charge currency's saved rate and rounded half-up to its `decimal_places`. `msrp` (retail price) and `costPrice` are never the selling price. `items[].basePrice` is the list `price`, for a "Was" price; `items[].convertedPrice` is the price charged.
 - **Ignored request values:** monetary values in the request are ignored for the calculation: prices, line totals, `shippingCost`, `discountAmount`, `manualDiscount`, `selectedCurrency.exchangeRate` and `amount`.
 - **Shipping:** without `methodId` and `destination`, the order total is the product subtotal with zero shipping. A missing shipping match never changes product prices.
 - **Shipping conversion:** shipping amounts are set in the store default currency and converted with the store's saved rates, the same rates as products.
@@ -650,4 +650,4 @@ Sources read: the BigCommerce developer docs pages *Currencies overview*, *How c
 | Coupons | Coupons work in the default currency only | Coupon amounts are converted with the saved rate | Existing behaviour, not changed |
 | Gateways | Stripe supports multi-currency; default currency can use any gateway | Transactional currencies need an eligible payment method | Eligibility uses the existing payment-method currency filter |
 
-**Intentionally unsupported now:** price lists, channels, cart currency lock, tax currency handling (there is no tax engine), and rounding rules other than half-up to `decimalPlaces`.
+**Intentionally unsupported now:** channels, cart currency lock, tax currency handling (there is no tax engine), and rounding rules other than half-up to `decimalPlaces`.
