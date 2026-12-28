@@ -239,6 +239,48 @@ class StorefrontIssuesTest extends MysqlIntegrationTestCase
         $this->getJson("/api/web/products/compare?ids={$mug}")->assertJsonPath('data.products.0.averageRating', null);
     }
 
+    // ------------------------------------------------------ category listing
+
+    public function test_the_category_list_has_the_stock_fields_of_the_product_page(): void
+    {
+        DB::table('inventory_settings')->insert([
+            'store_id' => self::STORE_ID, 'created_at' => now(), 'updated_at' => now(),
+            'backorder_messages' => json_encode([['id' => 1, 'message' => 'Ships in 2 weeks', 'isDefault' => true]]),
+        ]);
+        $tracked = ['track_inventory' => 1, 'backorder_limit' => 0];
+        // sku => [product, availableToSell, canBackorder]
+        $cases = [
+            'IN-STOCK'  => [['current_stock' => 20] + $tracked, 20, false],
+            'SOLD-OUT'  => [['current_stock' => 0] + $tracked, 0, false],
+            'LIMITED'   => [['current_stock' => 8, 'safety_stock' => 2, 'backorder_limit' => 10] + $tracked, 16, true],
+            'UNLIMITED' => [['current_stock' => 0, 'backorder_limit' => null] + $tracked, null, true],
+            'OFF'       => [['current_stock' => 5, 'inventory_available' => 0] + $tracked, 0, false],
+            'UNTRACKED' => [['current_stock' => 0, 'track_inventory' => 0], null, false],
+        ];
+        foreach ($cases as $sku => [$columns]) {
+            $id = $this->product($sku, '/' . strtolower($sku), $columns);
+            if ($sku === 'IN-STOCK') {
+                DB::table('product_contents')->insert(['product_id' => $id, 'store_id' => self::STORE_ID, 'availability_text' => 'Ships in 24 hours', 'created_at' => now(), 'updated_at' => now()]);
+            }
+        }
+
+        $list = array_column($this->getJson('/api/web/categories/category-filter?page=1&pageSize=20')->assertOk()->json('data'), null, 'sku');
+        $this->assertCount(count($cases), $list);
+        $fields = array_flip(['trackInventory', 'currentStock', 'availableToSell', 'availableOnHand', 'availableForBackorder',
+            'unlimitedBackorder', 'canBackorder', 'backorderMessage', 'availabilityText']);
+        foreach ($cases as $sku => [, $availableToSell, $canBackorder]) {
+            $page = $this->getJson("/api/web/products/get-product-by-url/{$sku}")->assertOk()->json('data');
+            $stock = array_intersect_key($list[$sku], $fields);
+            $this->assertCount(count($fields), $stock, "{$sku}: every field is sent, null ones too.");
+            foreach ($stock as $field => $value) {
+                $this->assertSame($page[$field], $value, "{$sku} {$field}");
+            }
+            $this->assertSame([$availableToSell, $canBackorder], [$stock['availableToSell'], $stock['canBackorder']], $sku);
+        }
+        $this->assertSame('Ships in 24 hours', $list['IN-STOCK']['availabilityText']);
+        $this->assertSame('Ships in 2 weeks', $list['UNLIMITED']['backorderMessage']);
+    }
+
     // ------------------------------------------------------- search and blog
 
     public function test_search_accepts_the_bigcommerce_parameter(): void

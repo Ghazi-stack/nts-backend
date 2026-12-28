@@ -891,7 +891,8 @@ class CategoryController extends Controller
                     'brand:id,name',
                     'categories:id,name',
                     'images:id,product_id,path,is_primary',
-                    'seo:product_id,product_url,page_title,meta_description'
+                    'seo:product_id,product_url,page_title,meta_description',
+                    'content:id,product_id,availability_text'
                 ]);
 
             if ($request->filled('categoryIds')) {

@@ -820,6 +820,24 @@ Response:
 }
 ```
 
+Each product also has the stock fields of `get-product-by-url`, with the same values:
+
+```json
+{
+  "trackInventory": true,
+  "currentStock": 20,
+  "availableToSell": 20,
+  "availableOnHand": 20,
+  "availableForBackorder": 0,
+  "unlimitedBackorder": false,
+  "canBackorder": false,
+  "backorderMessage": null,
+  "availabilityText": null
+}
+```
+
+`availableToSell` is always sent: null means no limit, 0 means sold out, and a number is the most a shopper can buy.
+
 ## STF-032: Quantity limits
 
 BigCommerce doesn't limit the quantity field unless the product has a purchase limit. Our API returns the minimum and the maximum, and stock is checked when the customer clicks Add to Cart.

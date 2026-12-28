@@ -22,6 +22,11 @@ class PopularProductResource extends JsonResource
             'allowPurchase' => $this->allow_purchase,
             'minPurchaseQuantity' => $this->min_purchase_quantity,
             'maxPurchaseQuantity' => $this->max_purchase_quantity,
+            'trackInventory' => $this->track_inventory,
+            'currentStock' => $this->current_stock,
+            // What can be sold, as on the product page (ProductResource).
+            ...app(\App\Services\StockPolicy::class)->productFields($this->resource),
+            'availabilityText' => optional($this->content)->availability_text,
             'pageTitle' => $this->seo->page_title ?? null,
             'productUrl' => $this->seo->product_url ?? null,
             'metaDescription' => $this->seo->meta_description ?? null,
