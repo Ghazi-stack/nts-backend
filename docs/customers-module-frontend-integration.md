@@ -105,10 +105,36 @@ Every order response from `OrderResource` has two new keys:
 
 Like BigCommerce (checked live on order #235), cancelling an order does **not** give the store credit back. The order still shows "… / Store Credit ($20.00)" after it is cancelled. Only a refund returns store credit (section 3.5).
 
-## 4. Already supported by the backend (frontend only)
+## 4. Customer list filters (CUS-008, 28 December 2026)
+
+`GET /api/dashboard/customers/get-customers` now has the BigCommerce "Filters" panel fields. Everything already there works as before. That includes `ordersFrom` / `ordersTo`, which is an order-NUMBER range, not a count.
+
+**Date joined:** `dateJoined`
+
+| Value | Meaning |
+|---|---|
+| `last_24_hours`, `today`, `yesterday`, `last_7_days`, `last_30_days` | unchanged |
+| `this_month` (new) | from the 1st of this month until today |
+| `this_year` (new) | from 1 January until today |
+| `custom` (new) | send `dateJoinedFrom` and/or `dateJoinedTo` as `YYYY-MM-DD`; both days are included |
+
+Days follow the store's timezone.
+
+**Number of orders (new):** `orderCountFrom` and/or `orderCountTo`, whole numbers of 0 or more. Only placed orders count; drafts do not (this is the same number as the list's Orders column). `orderCountTo=0` returns customers with no orders.
+
+All filters can be combined, for example `?dateJoined=custom&dateJoinedFrom=2026-01-01&dateJoinedTo=2026-06-30&orderCountFrom=1&creditFrom=10`.
+
+**Errors (HTTP 422, `{ "status": false, "message": "..." }`):**
+- unknown `dateJoined`;
+- `custom` without a date;
+- a date that is not a real `YYYY-MM-DD`;
+- From after To (dates or counts);
+- a negative or non-whole order count.
+
+## 5. Already supported by the backend (frontend only)
 
 - **Store credit field (CUS-005/006):** `storeCredit` on add-customer, update-customer, get-customer and the customer list.
-- **Customer list filters (CUS-008):** `get-customers` accepts `creditFrom`, `creditTo`, `customerGroup`, the join-date range filters and `search`. Each row has `storeCredit` and the join date.
+- **Customer list filters (CUS-008):** `get-customers` accepts `creditFrom`, `creditTo`, `customerGroup`, the join-date filters, the order-count filters (section 4) and `search`. Each row has `storeCredit` and the join date.
 - **Several addresses on Add customer (CUS-009):** `addresses[]` with `addressLine1` (required), `addressLine2`, `city`, `state`, `zip`, `country`, `firstName`, `lastName`, `phone`, `companyName`, `type` and `isDefault`.
 - **Email/password pre-filled on Add customer (CUS-001):** the browser's autofill. Set `autocomplete="off"` on the email field and `autocomplete="new-password"` on both password fields.
 - **Order heading on a forbidden order page (CUS-011):** the API returns only `"Order not found or access denied"`. The order number shown comes from the page URL; show a generic message instead.

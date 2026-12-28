@@ -116,33 +116,10 @@ class CustomerController extends Controller
                 $query->where('customer_group', $request->input('customerGroup'));
             }
 
-            if ($request->filled('dateJoined')) {
-                // Days are the store's (localization timezone), queried as
-                // UTC boundaries.
-                $localization = app(\App\Services\StoreLocalization::class);
-                $localNow = $localization->now($localization->currentStoreId());
-                switch ($request->input('dateJoined')) {
-                    case 'last_24_hours':
-                        $query->where('created_at', '>=', now()->subHours(24));
-                        break;
-                    case 'last_7_days':
-                        $query->where('created_at', '>=', $localNow->copy()->subDays(7)->startOfDay()->utc());
-                        break;
-                    case 'last_30_days':
-                        $query->where('created_at', '>=', $localNow->copy()->subDays(30)->startOfDay()->utc());
-                        break;
-                    case 'today':
-                        $query->whereBetween('created_at', $localization->utcRange($localNow->copy()->startOfDay(), $localNow->copy()->endOfDay()));
-                        break;
-                    case 'yesterday':
-                        $query->whereBetween('created_at', $localization->utcRange($localNow->copy()->subDay()->startOfDay(), $localNow->copy()->subDay()->endOfDay()));
-                        break;
-                    default:
-                        return response()->json([
-                            'status'  => false,
-                            'message' => 'Invalid date filter.',
-                        ], 422);
-                }
+            // dateJoined (BigCommerce "Date joined") and orderCountFrom /
+            // orderCountTo (BigCommerce "Number of orders").
+            if ($problem = $this->applyJoinedAndOrderCountFilters($query, $request)) {
+                return $problem;
             }
 
             if ($request->filled('ordersFrom') || $request->filled('ordersTo')) {
@@ -1775,33 +1752,10 @@ class CustomerController extends Controller
                 $query->where('customer_group', $request->input('customerGroup'));
             }
 
-            if ($request->filled('dateJoined')) {
-                // Days are the store's (localization timezone), queried as
-                // UTC boundaries.
-                $localization = app(\App\Services\StoreLocalization::class);
-                $localNow = $localization->now($localization->currentStoreId());
-                switch ($request->input('dateJoined')) {
-                    case 'last_24_hours':
-                        $query->where('created_at', '>=', now()->subHours(24));
-                        break;
-                    case 'last_7_days':
-                        $query->where('created_at', '>=', $localNow->copy()->subDays(7)->startOfDay()->utc());
-                        break;
-                    case 'last_30_days':
-                        $query->where('created_at', '>=', $localNow->copy()->subDays(30)->startOfDay()->utc());
-                        break;
-                    case 'today':
-                        $query->whereBetween('created_at', $localization->utcRange($localNow->copy()->startOfDay(), $localNow->copy()->endOfDay()));
-                        break;
-                    case 'yesterday':
-                        $query->whereBetween('created_at', $localization->utcRange($localNow->copy()->subDay()->startOfDay(), $localNow->copy()->subDay()->endOfDay()));
-                        break;
-                    default:
-                        return response()->json([
-                            'status'  => false,
-                            'message' => 'Invalid date filter.'
-                        ], 422);
-                }
+            // dateJoined (BigCommerce "Date joined") and orderCountFrom /
+            // orderCountTo (BigCommerce "Number of orders").
+            if ($problem = $this->applyJoinedAndOrderCountFilters($query, $request)) {
+                return $problem;
             }
 
             $sortField = $request->input('sortBy', 'id');
@@ -1934,5 +1888,105 @@ class CustomerController extends Controller
         $user->tokens()
             ->when($currentTokenId, fn ($query) => $query->whereKeyNot($currentTokenId))
             ->delete();
+    }
+
+    /**
+     * Customer list filters as BigCommerce's "Filters" panel:
+     *  - dateJoined: last_24_hours, last_7_days, last_30_days, today,
+     *    yesterday, and (new) this_month, this_year, custom with
+     *    dateJoinedFrom / dateJoinedTo (Y-m-d, store days, both optional);
+     *  - (new) orderCountFrom / orderCountTo: the number of placed orders.
+     * Days are the store's (localization timezone), queried as UTC.
+     *
+     * @return \Illuminate\Http\JsonResponse|null a 422 for an invalid filter
+     */
+    private function applyJoinedAndOrderCountFilters($query, Request $request): ?\Illuminate\Http\JsonResponse
+    {
+        $invalid = fn (string $message) => response()->json(['status' => false, 'message' => $message], 422);
+
+        if ($request->filled('dateJoined')) {
+            $localization = app(\App\Services\StoreLocalization::class);
+            $localNow = $localization->now($localization->currentStoreId());
+            switch ($request->input('dateJoined')) {
+                case 'last_24_hours':
+                    $query->where('created_at', '>=', now()->subHours(24));
+                    break;
+                case 'last_7_days':
+                    $query->where('created_at', '>=', $localNow->copy()->subDays(7)->startOfDay()->utc());
+                    break;
+                case 'last_30_days':
+                    $query->where('created_at', '>=', $localNow->copy()->subDays(30)->startOfDay()->utc());
+                    break;
+                case 'today':
+                    $query->whereBetween('created_at', $localization->utcRange($localNow->copy()->startOfDay(), $localNow->copy()->endOfDay()));
+                    break;
+                case 'yesterday':
+                    $query->whereBetween('created_at', $localization->utcRange($localNow->copy()->subDay()->startOfDay(), $localNow->copy()->subDay()->endOfDay()));
+                    break;
+                case 'this_month':
+                    $query->whereBetween('created_at', $localization->utcRange($localNow->copy()->startOfMonth(), $localNow->copy()->endOfDay()));
+                    break;
+                case 'this_year':
+                    $query->whereBetween('created_at', $localization->utcRange($localNow->copy()->startOfYear(), $localNow->copy()->endOfDay()));
+                    break;
+                case 'custom':
+                    $days = [];
+                    foreach (['dateJoinedFrom', 'dateJoinedTo'] as $key) {
+                        $value = trim((string) $request->input($key));
+                        if ($value === '') {
+                            continue;
+                        }
+                        try {
+                            $days[$key] = \Illuminate\Support\Carbon::createFromFormat('!Y-m-d', $value, $localNow->getTimezone());
+                        } catch (\Throwable) {
+                            $days[$key] = false;
+                        }
+                        if (!$days[$key] || $days[$key]->format('Y-m-d') !== $value) {
+                            return $invalid("{$key} must be a date (YYYY-MM-DD).");
+                        }
+                    }
+                    if ($days === []) {
+                        return $invalid('Send dateJoinedFrom and/or dateJoinedTo with dateJoined=custom.');
+                    }
+                    if (isset($days['dateJoinedFrom'], $days['dateJoinedTo']) && $days['dateJoinedFrom']->gt($days['dateJoinedTo'])) {
+                        return $invalid('dateJoinedFrom must be on or before dateJoinedTo.');
+                    }
+                    if (isset($days['dateJoinedFrom'])) {
+                        $query->where('created_at', '>=', $days['dateJoinedFrom']->copy()->startOfDay()->utc());
+                    }
+                    if (isset($days['dateJoinedTo'])) {
+                        $query->where('created_at', '<=', $days['dateJoinedTo']->copy()->endOfDay()->utc());
+                    }
+                    break;
+                default:
+                    return $invalid('Invalid date filter.');
+            }
+        }
+
+        $counts = [];
+        foreach (['orderCountFrom' => '>=', 'orderCountTo' => '<='] as $key => $operator) {
+            if (!$request->filled($key)) {
+                continue;
+            }
+            $value = $request->input($key);
+            if (!is_numeric($value) || (int) $value != $value || (int) $value < 0) {
+                return $invalid("{$key} must be a whole number of 0 or more.");
+            }
+            $counts[$key] = (int) $value;
+        }
+        if (isset($counts['orderCountFrom'], $counts['orderCountTo']) && $counts['orderCountFrom'] > $counts['orderCountTo']) {
+            return $invalid('orderCountFrom must not be greater than orderCountTo.');
+        }
+        foreach (['orderCountFrom' => '>=', 'orderCountTo' => '<='] as $key => $operator) {
+            if (isset($counts[$key])) {
+                // Placed orders only (drafts are not counted), as the Orders column.
+                $query->whereRaw(
+                    "(select count(*) from orders where orders.customer_id = customers.id and orders.is_draft = 0) {$operator} ?",
+                    [$counts[$key]]
+                );
+            }
+        }
+
+        return null;
     }
 }
