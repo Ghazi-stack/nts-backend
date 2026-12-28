@@ -15544,6 +15544,11 @@ class OrderController extends Controller
                     // Products sent with a staff-set price ("Manually set the price").
                     $sentPrice = [];
                     foreach ($validated['products'] as $raw) {
+                        // A custom product has its own price and no product id:
+                        // it stays on the draft's order items (skipped below).
+                        if (self::isCustomProductLine($raw)) {
+                            continue;
+                        }
                         if (isset($raw['price'])) {
                             $sentPrice[(int) ($raw['productId'] ?? $raw['product_id'])] = true;
                         }
@@ -15761,6 +15766,12 @@ class OrderController extends Controller
             ] + ($couponWarning !== null ? ['couponWarning' => $couponWarning] : []));
         } catch (\Exception $e) {
             DB::rollBack();
+            // The response stays generic; the cause is logged for support.
+            \Illuminate\Support\Facades\Log::error('Dashboard order update failed', [
+                'orderId' => $orderId,
+                'error'   => $e->getMessage(),
+                'at'      => $e->getFile() . ':' . $e->getLine(),
+            ]);
             return response()->json([
                 'status'  => false,
                 'message' => 'Order update failed.',
