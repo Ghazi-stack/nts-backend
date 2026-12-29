@@ -5905,7 +5905,7 @@ class OrderController extends Controller
             $storeCreditService = app(\App\Services\Checkout\StoreCredit::class);
             $storeCreditCustomer = $storeCreditService->customerFor($currentUser, (int) $storeId);
             $storeCreditTotal = round((float) max(0, $calculatedTotal), $decimalPlaces);
-            $storeCreditQuote = $storeCreditService->quote($storeCreditCustomer, $adjustmentInput['useStoreCredit'], (float) $exchangeRate, $storeCreditTotal, (int) $decimalPlaces);
+            $storeCreditQuote = $storeCreditService->quote($storeCreditCustomer, $adjustmentInput['useStoreCredit'], (float) $exchangeRate, $storeCreditTotal, (int) $decimalPlaces, false, (string) $currencyCode);
             $calculatedTotal -= $storeCreditQuote['amount'];
             // Calculation record: the total in the currency's own precision, as order-calculate saves it.
             $calculationAmountDecimal = round($calculatedTotal, $decimalPlaces);
@@ -6128,7 +6128,7 @@ class OrderController extends Controller
 
             // The store credit balance again, locked until the order is saved.
             if ($storeCreditQuote['amount'] > 0) {
-                $lockedStoreCredit = $storeCreditService->quote($storeCreditCustomer, true, (float) $exchangeRate, $storeCreditTotal, (int) $decimalPlaces, true);
+                $lockedStoreCredit = $storeCreditService->quote($storeCreditCustomer, true, (float) $exchangeRate, $storeCreditTotal, (int) $decimalPlaces, true, (string) $currencyCode);
                 if (abs($lockedStoreCredit['amount'] - $storeCreditQuote['amount']) > 0.000001) {
                     // The finally block rolls the transaction back.
                     return response()->json([
@@ -10318,7 +10318,9 @@ class OrderController extends Controller
                 $adjustmentInput['useStoreCredit'],
                 (float) $exchangeRate,
                 round((float) max(0, $calculatedTotal), $decimalPlaces),
-                (int) $decimalPlaces
+                (int) $decimalPlaces,
+                false,
+                (string) $currency->code
             );
             $calculatedTotal -= $storeCreditQuote['amount'];
 
@@ -10409,6 +10411,8 @@ class OrderController extends Controller
                     'isDisplayOnlyCurrency'   => $isDisplayOnlyCurrency,
                     'displayAmountDecimal'    => round(round($calculatedTotal, $decimalPlaces) * $displayRatio, $displayDecimals),
                     'displayShippingCost'     => round(round($shippingCost, $decimalPlaces) * $displayRatio, $displayDecimals),
+                    // New: the applied store credit in the display currency (BigCommerce shows "Store credit -₹…" for display-only currencies).
+                    'displayStoreCreditAmount' => round((float) $storeCreditQuote['amount'] * $displayRatio, $displayDecimals),
                     'coupon'                  => $couponData,
                     'manualDiscount'          => $manualDiscount,
                     'convertedCouponDiscount' => $convertedCouponDiscount ?? 0,
