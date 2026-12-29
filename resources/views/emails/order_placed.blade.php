@@ -692,6 +692,17 @@
                                                                     </tr>
                                                                     @endif
 
+                                                                    @if((float) ($orderData->store_credit_amount ?? 0) > 0)
+                                                                    <tr class="total__item">
+                                                                        <th class="total__name">
+                                                                            <p>Store credit:</p>
+                                                                        </th>
+                                                                        <th class="total__value">
+                                                                            <p><strong>-{{ \App\Services\TransactionalEmailContext::money((float) $orderData->store_credit_amount, $moneyFmt) }}</strong></p>
+                                                                        </th>
+                                                                    </tr>
+                                                                    @endif
+
                                                                     <tr class="total__item">
                                                                         <th class="total__name">
                                                                             <p>Total:</p>

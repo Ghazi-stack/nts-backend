@@ -185,6 +185,45 @@ class DashboardCustomProductTest extends MysqlIntegrationTestCase
         $this->assertEquals(25.0, (float) DB::table('orders')->where('id', $orderId)->value('total_amount'));
     }
 
+    public function test_a_draft_with_a_custom_product_can_be_updated(): void
+    {
+        $this->actingAsAdmin();
+        $this->linkCustomerUser();
+        $created = app(OrderController::class)->storeFromDashboard($this->request('POST', '/api/dashboard/orders/existing-customer', [
+            'customerId' => $this->customerId,
+            'isDraft' => true,
+            'selectedCurrency' => ['id' => $this->currencyId, 'exchangeRate' => 1],
+            'products' => [
+                ['product_id' => $this->productId, 'quantity' => 3],
+                ['custom' => true, 'name' => 'Shehrose product 2', 'sku' => 'BXG696969', 'price' => 20, 'quantity' => 2],
+            ],
+            'billingInformation' => [
+                'firstName' => 'Ada', 'lastName' => 'Lovelace', 'email' => 'ada@example.test',
+                'addressLine1' => '1 Ada Street', 'city' => 'Los Angeles', 'state' => 'CA', 'zip' => '90001', 'country' => 'US',
+            ],
+            'shippingMethod' => ['method' => 'custom', 'name' => 'Courier', 'cost' => 5],
+        ]));
+        $this->assertSame(200, $created->status(), $created->getContent());
+        $order = Order::sole();
+
+        $request = $this->request('PUT', "/api/dashboard/orders/update-order/{$order->id}?isDraft=1", [
+            'products' => [
+                ['productId' => $this->productId, 'quantity' => 3],
+                ['custom' => true, 'name' => 'Shehrose product 2', 'sku' => 'BXG696969', 'price' => 20, 'quantity' => 4],
+            ],
+        ]);
+        $request->query->set('isDraft', '1');
+        $request->setUserResolver(fn () => auth('sanctum')->user());
+        $response = app(OrderController::class)->updateFromDashboard($request, (string) $order->id);
+        $this->assertSame(200, $response->status(), $response->getContent());
+
+        $custom = DB::table('order_items')->where('order_id', $order->id)->where('is_custom', 1)->sole();
+        $this->assertSame(4, (int) $custom->quantity);
+        // 3 x 25 + 4 x 20 + 5 shipping.
+        $this->assertEquals(160.0, (float) DB::table('orders')->where('id', $order->id)->value('total_amount'));
+        $this->assertSame(1, (int) DB::table('orders')->where('id', $order->id)->value('is_draft'));
+    }
+
     public function test_invoice_and_packing_slip_name_the_custom_product(): void
     {
         $orderId = $this->placedOrderWithCustomProduct();

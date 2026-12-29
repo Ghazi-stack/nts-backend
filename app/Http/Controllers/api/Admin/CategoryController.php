@@ -137,6 +137,11 @@ class CategoryController extends Controller
             return null;
         }
 
+        // Storefront: the shopper's customer group category access.
+        if ($onlyVisible && !\App\Services\Catalog\CategoryAccess::allowsCategory((int) $category->id)) {
+            return null;
+        }
+
         $subcategories = $category->childrenRecursive
             ->map(fn($child) => $this->formatCategorySafe($child, $onlyVisible))
             ->filter()
@@ -218,6 +223,10 @@ class CategoryController extends Controller
             $category = Category::with(['childrenRecursive', 'products'])
                 ->where('store_id', $storeId)
                 ->findOrFail($id);
+            if (!\App\Services\Catalog\CategoryAccess::allowsCategory((int) $category->id)) {
+                throw new ModelNotFoundException();
+            }
+            $this->withoutHiddenSubcategories($category);
 
             return response()->json([
                 'status' => true,
@@ -241,14 +250,31 @@ class CategoryController extends Controller
             ->with(['childrenRecursive', 'products'])
             ->first();
 
-        if (!$category) {
+        if (!$category || !\App\Services\Catalog\CategoryAccess::allowsCategory((int) $category->id)) {
             return response()->json(['status' => false, 'message' => 'Category not found'], 404);
         }
+        $this->withoutHiddenSubcategories($category);
 
         return response()->json([
             'status' => true,
             'category' => new CategoryResource($category),
         ]);
+    }
+
+    /**
+     * Storefront: subcategories outside the shopper's customer group
+     * category access are left out (BigCommerce). No change on the dashboard.
+     */
+    private function withoutHiddenSubcategories(Category $category): void
+    {
+        if (!\App\Services\Catalog\CategoryAccess::isRestricted() || !$category->relationLoaded('childrenRecursive')) {
+            return;
+        }
+        $children = $category->childrenRecursive->filter(fn ($child) => \App\Services\Catalog\CategoryAccess::allowsCategory((int) $child->id))->values();
+        foreach ($children as $child) {
+            $this->withoutHiddenSubcategories($child);
+        }
+        $category->setRelation('childrenRecursive', $children);
     }
 
     public function storeCategory(Request $request)
@@ -887,6 +913,7 @@ class CategoryController extends Controller
             $query = Product::query()
                 ->where('store_id', $storeId)
                 ->where('visible_on_storefront', 1)
+                ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))
                 ->with([
                     'brand:id,name',
                     'categories:id,name',
@@ -906,6 +933,12 @@ class CategoryController extends Controller
                     if ($category) {
                         $allCategoryIds = array_merge($allCategoryIds, $this->getAllChildCategoryIds($category));
                     }
+                }
+
+                // Only the categories of the shopper's customer group category access.
+                $allowedIds = \App\Services\Catalog\CategoryAccess::allowedCategoryIds();
+                if ($allowedIds !== null) {
+                    $allCategoryIds = array_values(array_intersect($allCategoryIds, $allowedIds));
                 }
 
                 $query->whereHas('categories', function ($q) use ($allCategoryIds) {

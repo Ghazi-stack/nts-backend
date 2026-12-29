@@ -47,9 +47,13 @@ class PriceContext
     private static function signedInGroup(): string
     {
         // A dashboard user is staff, not a customer.
-        $user = request()->is('api/dashboard/*') ? null : auth('sanctum')->user();
-        if (!$user) {
+        if (request()->is('api/dashboard/*')) {
             return '';
+        }
+        $user = auth('sanctum')->user();
+        if (!$user) {
+            // BigCommerce "Group for guests": shoppers who are not signed in.
+            return \App\Services\Customers\CustomerGroups::guestName((int) current_store_id());
         }
         $attributes = request()->attributes;
         $key = 'price_context_user_' . $user->getKey();

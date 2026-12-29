@@ -759,6 +759,21 @@ Route::prefix('dashboard')->middleware([
         Route::delete('/newsletters/{newsletter}', [NewsletterController::class, 'destroy'])->middleware('permission:email_marketing');
     });
 
+    // Customers — Customer Groups (BigCommerce). Viewing needs Manage
+    // customers; changes need Edit customers (the separate customer_groups
+    // permission is hidden since 2026-12-09).
+    Route::prefix('customer-groups')->middleware(['store.hash', 'tenant.dashboard', 'permission:all_customers'])
+        ->controller(\App\Http\Controllers\api\Admin\CustomerGroupController::class)->group(function () {
+            Route::get('/', 'index');
+            Route::get('/{id}', 'show')->whereNumber('id');
+            Route::middleware('permission:edit_customers')->group(function () {
+                Route::post('/', 'save');
+                Route::put('/{id}', 'save')->whereNumber('id');
+                Route::delete('/{id}', 'destroy')->whereNumber('id');
+                Route::delete('/', 'destroy');
+            });
+        });
+
     Route::prefix('customers')->middleware(['store.hash', 'tenant.dashboard'])->group(function () {
         Route::get('/get-customers', [CustomerController::class, 'index'])->middleware('permission:all_customers');
         Route::get('/get-customer/{id}', [CustomerController::class, 'show'])->middleware('permission:all_customers');

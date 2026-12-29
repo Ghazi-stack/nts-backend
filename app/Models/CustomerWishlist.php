@@ -29,6 +29,10 @@ class CustomerWishlist extends Model
     /** Items whose product a shopper can still open. */
     public function visibleItems()
     {
-        return $this->items()->whereHas('product', fn ($query) => $query->where('visible_on_storefront', 1));
+        return $this->items()->whereHas('product', function ($query) {
+            $query->where('visible_on_storefront', 1);
+            // And inside the shopper's customer group category access.
+            \App\Services\Catalog\CategoryAccess::applyToProducts($query);
+        });
     }
 }

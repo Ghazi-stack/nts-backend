@@ -36,6 +36,7 @@ class ProductCompareController extends Controller
         $ids = array_values(array_unique(array_map(fn ($id) => $roots[$id] ?? $id, $ids)));
         $showRating = StoreDisplay::enabled($storeId, 'showProductRating', true);
         $products = Product::where('store_id', $storeId)->where('visible_on_storefront', 1)->whereIn('id', $ids)
+            ->tap(fn ($products) => \App\Services\Catalog\CategoryAccess::applyToProducts($products))
             ->with(['brand', 'images', 'seo', 'content', 'categories'])
             ->withCount('reviews')->withAvg('reviews', 'rating')
             ->get()->sortBy(fn ($product) => array_search((int) $product->id, $ids, true))->values();

@@ -377,7 +377,9 @@ class OrderRefundService
     {
         $state = ['decimals' => $decimals];
         $refunds = $order->refunds->sortByDesc('id')->values();
-        $totalPaid = $this->dec($order->total_amount);
+        // What the customer's store credit paid is refundable too (BigCommerce
+        // splits a full refund into the payment and the store credit).
+        $totalPaid = $this->dec($order->total_amount)->plus($this->dec(\App\Services\Checkout\StoreCredit::usedBy($order)));
         $refunded = $refunds->reduce(
             fn (BigDecimal $sum, OrderRefund $refund) => $sum->plus($this->dec($refund->total_amount)),
             BigDecimal::zero()
@@ -507,7 +509,9 @@ class OrderRefundService
         $shippingTotal = $this->dec($charges['shippingCharge'] ?? $order->shipping_cost);
         $handlingTotal = $this->dec($charges['handlingFee'] ?? 0);
 
-        $totalPaid = $this->dec($order->total_amount);
+        // What the customer's store credit paid is refundable too (BigCommerce
+        // splits a full refund into the payment and the store credit).
+        $totalPaid = $this->dec($order->total_amount)->plus($this->dec(\App\Services\Checkout\StoreCredit::usedBy($order)));
         // An order refunded in full by the earlier whole-order refund has no
         // refund records: nothing is left to refund on it.
         $legacyRefunded = $refunds->isEmpty() && $order->status === self::STATUS_REFUNDED;
@@ -536,6 +540,7 @@ class OrderRefundService
                 'refundable' => $this->max0($handlingTotal->minus($refundedHandling)),
             ],
             'totalPaid'          => $totalPaid,
+            'storeCreditPaid'    => $this->dec(\App\Services\Checkout\StoreCredit::usedBy($order)),
             'refunded'           => $legacyRefunded ? $totalPaid : $refunded,
             'availableFunds'     => $available,
             'refundCount'        => $refunds->count(),
@@ -771,6 +776,12 @@ class OrderRefundService
                 );
                 $method['action'] = 'void';
                 $method['description'] = 'The payment was authorized but not captured: the authorization will be voided.';
+                // An order paid partly with store credit: the void covers the
+                // card part, the store credit part goes back as store credit.
+                if ($state['storeCreditPaid']->isPositive()) {
+                    $method['amount'] = $this->max0($total->minus(BigDecimal::min($total, $state['storeCreditPaid'])));
+                    $method['voidAmount'] = $method['amount'];
+                }
                 if (!$whole) {
                     $method['isAvailable'] = false;
                     $method['unavailableReason'] = 'The payment has not been captured. Capture it before a partial refund, or refund the whole order to void the authorization.';
@@ -808,17 +819,20 @@ class OrderRefundService
         // store credit for returned items.
         $creditsForReturnsOff = $forReturn
             && !app(OrderReturnService::class)->settings((int) $order->store_id)['allowStoreCredits'];
+        // Authorized card + store credit: the store credit part can go back
+        // while the card authorization is voided.
+        $creditBackWhileAuthorized = $state['authorized'] && $state['storeCreditPaid']->isPositive();
         $methods[] = [
             'providerId'                 => OrderRefundPayment::PROVIDER_STORE_CREDIT,
             'providerDescription'        => 'Store Credit',
-            'amount'                     => $total,
+            'amount'                     => $creditBackWhileAuthorized ? BigDecimal::min($total, $state['storeCreditPaid']) : $total,
             'offline'                    => false,
             'offlineProvider'            => false,
             'action'                     => 'refund',
-            'isAvailable'                => (bool) $customer && !$state['authorized'] && !$creditsForReturnsOff,
+            'isAvailable'                => (bool) $customer && (!$state['authorized'] || $creditBackWhileAuthorized) && !$creditsForReturnsOff,
             'unavailableReason'          => !$customer
                 ? 'Unable to provide store credit for a guest customer.'
-                : ($state['authorized'] ? 'Capture the payment before refunding it as store credit.'
+                : (($state['authorized'] && !$creditBackWhileAuthorized) ? 'Capture the payment before refunding it as store credit.'
                     : ($creditsForReturnsOff ? 'Store credits for returned items are turned off in Settings > Returns.' : null)),
             'canMarkProcessedExternally' => false,
             'description'                => "This amount will be credited to customer's account.",
@@ -892,7 +906,7 @@ class OrderRefundService
                     'At most ' . $this->label($limit, $state) . ' can be refunded with ' . $method['providerDescription'] . '.',
                 ]]);
             }
-            if ($method['action'] === 'void' && !$amount->isEqualTo($quote['total'])) {
+            if ($method['action'] === 'void' && !$amount->isEqualTo(($method['voidAmount'] ?? $quote['total'])->toScale($state['decimals'], RoundingMode::HALF_UP))) {
                 throw ValidationException::withMessages(["$key.amount" => ['A void releases the whole authorization: use the full refund total.']]);
             }
 
@@ -1020,6 +1034,9 @@ class OrderRefundService
             ->whereKey($order->customer_id)
             ->where('store_id', $order->store_id)
             ->update(['store_credit' => DB::raw('COALESCE(store_credit, 0) + ' . (string) $credit)]);
+
+        // Store credit history (after the checkout store credit migration).
+        app(\App\Services\Checkout\StoreCredit::class)->recordRefund($order, (float) (string) $credit, (float) (string) $amount);
     }
 
     /** Settings > Inventory "adjust stock on refund / cancel" (off without a saved setting). */

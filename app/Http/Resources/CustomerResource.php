@@ -24,7 +24,9 @@ class CustomerResource extends JsonResource
             'companyName'         => $this->company_name,
             'email'               => $this->email,
             'customerGroup'       => $this->customer_group,
-            'phone'               => $this->phone,
+            // The group's id in Customers > Customer Groups (null: none).
+            'customerGroupId'     => \App\Services\Customers\CustomerGroups::named((int) $this->store_id, $this->customer_group)?->id,
+            'phone'             => $this->phone,
             'storeCredit'         => $this->store_credit,
             'receiveReviewEmails' => (bool) $this->receive_review_emails,
             'forcePasswordReset'  => (bool) $this->force_password_reset,

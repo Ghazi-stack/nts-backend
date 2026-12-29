@@ -57,6 +57,7 @@ class Order extends Model
         'promotion_discount',
         'gift_certificate_amount',
         'gift_certificate_purchases',
+        'store_credit_amount',
         'coupon_code',
         'tracking_number',
         'tracking_carrier_code',
