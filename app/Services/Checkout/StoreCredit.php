@@ -159,6 +159,28 @@ class StoreCredit
         return round((float) ($order->getAttributes()['store_credit_amount'] ?? 0), 6);
     }
 
+    /**
+     * What the order's store credit took off the customer's balance, in the
+     * store's default currency (the balance currency), from the ledger. 0
+     * when none or before the migration ran.
+     */
+    public static function usedBaseBy(Order $order): float
+    {
+        if (!self::installed() || self::usedBy($order) <= 0) {
+            return 0.0;
+        }
+        try {
+            $sum = (float) DB::connection('tenant')->table(self::TABLE)
+                ->where('order_id', $order->id)
+                ->where('event', 'redeemed')
+                ->sum('amount');
+        } catch (\Throwable) {
+            return 0.0;
+        }
+
+        return round(abs($sum), 2);
+    }
+
     private function record(Order $order, int $customerId, string $event, float $amount, float $orderAmount, ?float $balanceAfter, string $currencyCode, ?string $note = null, ?int $userId = null): void
     {
         DB::connection('tenant')->table(self::TABLE)->insert([

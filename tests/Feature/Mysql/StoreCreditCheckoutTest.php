@@ -147,6 +147,35 @@ class StoreCreditCheckoutTest extends MysqlIntegrationTestCase
         $this->assertEquals(15, $this->balance());
     }
 
+    public function test_order_detail_shows_the_store_credit_used_and_the_balance_left(): void
+    {
+        DB::table('customers')->where('id', $this->customerId)->update(['store_credit' => 50]);
+        $this->place(0, ['useStoreCredit' => true, 'paymentMethod' => 'Store Credit', 'paymentMethodCode' => 'store_credit'])->assertOk();
+        $order = Order::query()->firstOrFail();
+
+        $response = $this->getJson('/api/web/orders/order-detail?orderId=' . $order->order_number, self::HEADERS);
+        $this->assertSame(200, $response->status(), $response->getContent());
+        $data = $response->json('data');
+        $this->assertEquals(35, $data['storeCreditAmount']);
+        $this->assertEquals(35, $data['displayStoreCreditAmount']);
+        $this->assertEquals(35, $data['storeCreditUsedDefaultCurrency']);
+        $this->assertEquals(15, $data['storeCreditBalance']);
+        $this->assertEquals(15, (float) $data['customer']['storeCredit']);
+        $this->assertSame('USD', $data['storeCreditCurrencyCode']);
+        $this->assertSame('$', $data['storeCreditCurrencySymbol']);
+    }
+
+    public function test_order_detail_of_an_order_without_store_credit_shows_zero(): void
+    {
+        $this->place(3500)->assertOk();
+        $order = Order::query()->firstOrFail();
+
+        $data = $this->getJson('/api/web/orders/order-detail?orderId=' . $order->order_number, self::HEADERS)->assertOk()->json('data');
+        $this->assertEquals(0, $data['storeCreditAmount']);
+        $this->assertEquals(0, $data['storeCreditUsedDefaultCurrency']);
+        $this->assertEquals(20, $data['storeCreditBalance']);
+    }
+
     public function test_the_store_credit_method_needs_a_total_of_zero(): void
     {
         $this->place(1500, ['useStoreCredit' => true, 'paymentMethod' => 'Store Credit', 'paymentMethodCode' => 'store_credit'])

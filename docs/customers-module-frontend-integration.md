@@ -88,6 +88,20 @@ Every order response from `OrderResource` has two new keys:
 | `paymentMethodDisplay` | The payment method as BigCommerce shows it, for example `"Cash on delivery / Store Credit ($20.00)"`. `null` when no store credit was used. Show it in place of the payment method when it is not null. |
 
 - `totalAmount` is what is left to pay with the payment method. BigCommerce's order list also shows this net total.
+
+**Storefront `GET /api/web/orders/order-detail?orderId=…` (added 29 December 2026).** This endpoint does not use `OrderResource`. It now returns these new keys in `data`. All existing keys are unchanged.
+
+| Key | Meaning |
+|---|---|
+| `storeCreditAmount` | What store credit paid of this order, in the order currency (`currencyCode`). 0 when none. |
+| `displayStoreCreditAmount` | The same amount in the display currency (`displayCurrencyCode`). |
+| `storeCreditUsedDefaultCurrency` | The same amount as it was taken off the customer's balance, in the store's default currency. |
+| `storeCreditBalance` | The customer's balance left now, in the store's default currency. Same value as `customer.storeCredit`. `null` for a guest order. |
+| `storeCreditCurrencyCode` / `storeCreditCurrencySymbol` | The currency of `storeCreditUsedDefaultCurrency` and `storeCreditBalance` (the store default, for example `EUR` / `€`). |
+
+Example: €200 credit, order in GBP fully paid by credit:
+`"totalAmount": "0.000000", "storeCreditAmount": 164.58, "storeCreditUsedDefaultCurrency": 197.58, "storeCreditBalance": 2.42, "storeCreditCurrencyCode": "EUR"`.
+Show "Store credit −£164.58" in the order summary and "Remaining store credit: €2.42".
 - The invoice PDF and the order-placed email show a "Store credit −$20.00" line.
 - The orders export column "Store Credit Redeemed" now holds the amount. It used to be always 0.
 - The order timeline has the event `store_credit_redeemed` ("Paid with store credit").

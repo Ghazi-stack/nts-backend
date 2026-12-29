@@ -768,6 +768,32 @@ class OrderController extends Controller
     // }
 
 
+    /**
+     * Store credit keys of order-detail:
+     *  - storeCreditAmount / displayStoreCreditAmount: what store credit paid
+     *    of this order (order / display currency; 0 when none);
+     *  - storeCreditUsedDefaultCurrency: the same, as taken off the balance
+     *    (store default currency);
+     *  - storeCreditBalance: the customer's balance left now (store default
+     *    currency, same value as customer.storeCredit; null for guests);
+     *  - storeCreditCurrencyCode / storeCreditCurrencySymbol: the default
+     *    currency of those two balance amounts.
+     */
+    private function orderDetailStoreCredit(Order $order, int $storeId, int $moneyDecimals, callable $toDisplay): array
+    {
+        $used = \App\Services\Checkout\StoreCredit::usedBy($order);
+        $default = app(\App\Services\CurrencyPrecision::class)->defaultCurrency($storeId);
+
+        return [
+            'storeCreditAmount'              => \App\Support\OrderMoney::number($used, $moneyDecimals),
+            'displayStoreCreditAmount'       => $toDisplay($used),
+            'storeCreditUsedDefaultCurrency' => \App\Services\Checkout\StoreCredit::usedBaseBy($order),
+            'storeCreditBalance'             => $order->customer ? round((float) $order->customer->store_credit, 2) : null,
+            'storeCreditCurrencyCode'        => $default?->code,
+            'storeCreditCurrencySymbol'      => $default?->symbol,
+        ];
+    }
+
     public function detail(Request $request)
     {
         try {
@@ -926,6 +952,8 @@ class OrderController extends Controller
                         ? \App\Support\OrderMoney::currentTotal($order, $calculation->amount_decimal)
                         // Without a checkout calculation (dashboard orders): the order total.
                         : \App\Support\OrderMoney::number($order->total_amount, $moneyDecimals),
+                    // New (additive): store credit of this order, as BigCommerce shows it.
+                    ...$this->orderDetailStoreCredit($order, (int) $storeId, $moneyDecimals, $toDisplay),
                     'currencyCode' => $order->currency_code,
                     'currencySymbol' => $order->currency_symbol,
                     'exchangeRate' => $order->exchange_rate,
