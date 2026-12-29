@@ -234,6 +234,30 @@ class OrderRefundAndReturnTest extends TestCase
         $this->assertSame('This was an order level refund', $timeline['refund_type'] ?? null);
     }
 
+    /** billing_information holds the shipping address; the refund page must show the billing one. */
+    public function test_refund_page_shows_billing_address_and_order_source(): void
+    {
+        $order = $this->order();
+        $db = DB::connection('tenant');
+        $db->table('billing_information')->update(['address_line_1' => '200 N Spring St', 'city' => 'Los Angeles']);
+        $db->table('orders')->update(['billing_address' => json_encode([
+            'first_name' => 'Billing', 'last_name' => 'Person', 'address_line_1' => '1 Market St', 'city' => 'San Francisco',
+        ])]);
+
+        $page = app(OrderRefundService::class)->refundable($order->fresh());
+        $this->assertSame('Billing Person', $page['customer']['name']);
+        $this->assertSame('1 Market St', $page['customer']['billingAddress']['addressLine1']);
+        $this->assertSame('San Francisco', $page['customer']['billingAddress']['city']);
+        $this->assertNull($page['summary']['channel']);
+        $this->assertSame('Storefront', $page['summary']['orderSource']);
+
+        // No separate billing address saved: billing is the same as shipping.
+        $db->table('orders')->update(['billing_address' => null, 'channel' => 'admin-panel']);
+        $page = app(OrderRefundService::class)->refundable($order->fresh());
+        $this->assertSame('200 N Spring St', $page['customer']['billingAddress']['addressLine1']);
+        $this->assertSame('Manual', $page['summary']['orderSource']);
+    }
+
     public function test_legacy_full_refund_leaves_nothing_to_refund(): void
     {
         $order = $this->order(status: 'Refunded');
@@ -605,6 +629,7 @@ class OrderRefundAndReturnTest extends TestCase
             $t->string('currency_symbol', 10)->nullable();
             $t->decimal('exchange_rate', 15, 6)->nullable();
             $t->string('channel')->nullable();
+            $t->text('billing_address')->nullable();
             $t->timestamps();
             $t->softDeletes();
         });

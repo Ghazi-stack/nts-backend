@@ -139,6 +139,57 @@ class OrderToolsTest extends TestCase
         $this->assertSame(404, $exports->export($this->request(['templateId' => 99]), app(OrderExportWriter::class))->status());
     }
 
+    /** Guest orders with one email share a customer record; the export shows the name on the order. */
+    public function test_export_shows_the_name_on_a_guest_order(): void
+    {
+        $order = new \App\Models\Order();
+        $order->forceFill([
+            'store_id' => 1, 'order_number' => '1001', 'user_type' => 'guest', 'created_at' => now(),
+            'billing_address' => ['firstName' => 'Zoe', 'lastName' => 'Billing', 'phone' => '555-0101'],
+        ]);
+        $order->setRelations([
+            'customer' => (new \App\Models\Customer())->forceFill(['first_name' => 'Ali', 'last_name' => 'Khan', 'phone' => '555-0199']),
+            'billingInformation' => (new \App\Models\BillingInformation())->forceFill(['first_name' => 'Zoe', 'last_name' => 'Shipping']),
+            'payment' => null, 'shipment' => null, 'shipments' => collect(), 'consignments' => collect(), 'refunds' => collect(), 'items' => collect(), 'manualDiscounts' => collect(), 'notes' => collect(),
+        ]);
+        $export = (new \ReflectionClass(\App\Exports\OrdersExport::class))->newInstanceWithoutConstructor();
+        (function () { $this->storeId = 1; $this->channelName = 'Test'; })->call($export);
+        $row = fn () => array_combine($export->headings(), $export->map($order));
+
+        $this->assertSame('Zoe Billing', $row()['Customer Name']);
+        $this->assertSame('555-0101', $row()['Customer Phone']);
+
+        // A registered customer's order keeps the customer's name.
+        $order->user_type = null;
+        $this->assertSame('Ali Khan', $row()['Customer Name']);
+    }
+
+    public function test_search_options_list_the_payment_methods_with_manual_payment(): void
+    {
+        $schema = Schema::connection('tenant');
+        $table = fn (array $columns) => function (Blueprint $table) use ($columns) {
+            $table->id();
+            foreach ($columns as $column) {
+                $table->string($column)->nullable();
+            }
+            $table->timestamps();
+            $table->softDeletes();
+        };
+        $schema->create('orders', $table(['store_id', 'is_draft', 'channel', 'tracking_carrier_name']));
+        $schema->create('billing_information', $table(['store_id', 'shipping_method', 'payment_method']));
+        $schema->create('coupon_code', $table(['store_id', 'couponCode']));
+        $rows = [[self::STORE, 'Bank deposit'], [self::STORE, 'bank_deposit'], [self::STORE, 'draft'], [self::STORE, null], [9, 'Other store method']];
+        foreach ($rows as [$storeId, $method]) {
+            DB::connection('tenant')->table('billing_information')->insert(['store_id' => $storeId, 'payment_method' => $method]);
+        }
+
+        $options = app(OrderToolController::class)->searchOptions()->getData(true)['data']['paymentMethods'];
+
+        // Its code and its name are one entry; drafts and other stores are left out.
+        $this->assertSame(['bank deposit', 'manual payment'], array_map('strtolower', array_column($options, 'value')));
+        $this->assertSame(array_column($options, 'value'), array_column($options, 'label'));
+    }
+
     public function test_saved_export_is_only_served_to_its_store(): void
     {
         Storage::fake('local');

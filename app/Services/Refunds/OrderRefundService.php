@@ -97,6 +97,7 @@ class OrderRefundService
                 'paymentMethod'   => $state['paymentDescription'],
                 'orderDate'       => $order->created_at?->toDateTimeString(),
                 'channel'         => $order->channel,
+                'orderSource'     => $this->orderSourceLabel($order),
             ],
             'items' => array_map(fn ($line) => [
                 'itemType'           => OrderRefundItem::TYPE_PRODUCT,
@@ -1108,8 +1109,10 @@ class OrderRefundService
     /** Customer details and refund rate (last 365 days), as on BigCommerce's refund page. */
     private function customerDetails(Order $order): array
     {
-        $billing = $order->billingInformation;
-        $email = $billing?->email;
+        // orders.billing_address is the billing address; billing_information
+        // holds the shipping one.
+        $billing = \App\Http\Resources\OrderResource::billingAddressOf($order);
+        $email = $order->billingInformation?->email ?: ($billing['email'] ?? null);
         $since = now()->subDays(365);
 
         $orders = Order::query()
@@ -1129,18 +1132,18 @@ class OrderRefundService
         return [
             'customerId'     => $order->customer_id,
             'isGuest'        => !$order->customer_id,
-            'name'           => trim(($billing?->first_name ?? '') . ' ' . ($billing?->last_name ?? '')) ?: $order->name,
+            'name'           => ($billing['name'] ?? null) ?: $order->name,
             'email'          => $email,
             'billingAddress' => $billing ? [
-                'firstName'    => $billing->first_name,
-                'lastName'     => $billing->last_name,
-                'companyName'  => $billing->company_name,
-                'addressLine1' => $billing->address_line_1,
-                'addressLine2' => $billing->address_line_2,
-                'city'         => $billing->city,
-                'state'        => $billing->state,
-                'zip'          => $billing->zip,
-                'country'      => $billing->country,
+                'firstName'    => $billing['firstName'],
+                'lastName'     => $billing['lastName'],
+                'companyName'  => $billing['companyName'],
+                'addressLine1' => $billing['addressLine1'],
+                'addressLine2' => $billing['addressLine2'],
+                'city'         => $billing['city'],
+                'state'        => $billing['state'],
+                'zip'          => $billing['zip'],
+                'country'      => $billing['country'],
             ] : null,
             'refundRate'     => [
                 'orders'   => $total,
@@ -1148,6 +1151,18 @@ class OrderRefundService
                 'percent'  => $total > 0 ? round($refunded * 100 / $total, 2) : 0.0,
             ],
         ];
+    }
+
+    /** "Order source" as BigCommerce prints it: "Manual" for dashboard orders, "Storefront" for the shop's. */
+    private function orderSourceLabel(Order $order): string
+    {
+        $channel = trim((string) $order->channel);
+
+        return match ($channel) {
+            'admin-panel' => 'Manual',
+            '', 'storefront', 'preorder' => 'Storefront',
+            default => $channel,
+        };
     }
 
     /** Name of a non-gateway payment ("Bank deposit", "Cash on delivery", "Manual payment"), or null. */

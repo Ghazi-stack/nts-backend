@@ -127,7 +127,8 @@ refund.
     "shippingCost": 30.7, "handlingFee": 0, "tax": 0,
     "paymentProvider": "Credit Card (via Stripe)",   // or "Bank deposit", "Cash on delivery", "Manual payment"
     "paymentStatus": "completed", "paymentMethod": null,
-    "orderDate": "2026-12-08 01:00:46", "channel": null
+    "orderDate": "2026-12-08 01:00:46", "channel": null,
+    "orderSource": "Storefront"                      // "Order source": "Storefront" or "Manual". Use this, not channel.
   },
   "items": [ { "itemType": "PRODUCT", "itemId": 420, "orderItemId": 420, "productId": 94429, "name": "…", "sku": "BXG10",
                "quantityOrdered": 1, "quantityRefunded": 0, "quantityRefundable": 1, "unitPrice": 98.49 } ],
@@ -146,6 +147,7 @@ How to render it:
 
 - **Quantity to refund:** a drop-down from 0 to `quantityRefundable`. Show
   `quantityOrdered (quantityRefunded refunded)` as BigCommerce does.
+- **Paid by:** leave the row out when `paymentMethod` is null, as BigCommerce does.
 - **Shipping and handling:** amount inputs, each capped at its `refundable`
   value.
 - **Order-level amount:** capped at `summary.availableFunds`.
@@ -598,7 +600,8 @@ Response `200`:
       "paymentStatus": "partially_refunded",
       "paymentMethod": null,
       "orderDate": "2026-12-08 01:00:46",
-      "channel": null
+      "channel": null,
+      "orderSource": "Storefront"
     },
     "items": [
       {

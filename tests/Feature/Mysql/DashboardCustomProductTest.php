@@ -241,6 +241,41 @@ class DashboardCustomProductTest extends MysqlIntegrationTestCase
     }
 
     /** The customer's storefront user, for the draft's cart rows. */
+    public function test_a_guest_customer_can_be_given_an_order_but_not_a_draft(): void
+    {
+        // As when a storefront guest's order is cloned: the customer has no account.
+        DB::table('store_settings')->insert([
+            'store_id' => self::STORE_ID, 'miscellaneous' => json_encode(['startingOrderNumber' => '1001']),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $this->actingAsAdmin();
+        $payload = fn (array $extra) => $this->request('POST', '/api/dashboard/orders/existing-customer', $extra + [
+            'customerId' => $this->customerId,
+            'selectedCurrency' => ['id' => $this->currencyId, 'exchangeRate' => 1],
+            'products' => [['product_id' => $this->productId, 'quantity' => 1]],
+            'billingInformation' => [
+                'firstName' => 'Ada', 'lastName' => 'Lovelace', 'email' => 'ada@example.test',
+                'addressLine1' => '1 Ada Street', 'city' => 'Los Angeles', 'state' => 'CA', 'zip' => '90001', 'country' => 'US',
+            ],
+            'saveAddressForShipping' => true,
+            'shippingMethod' => ['method' => 'custom', 'name' => 'Courier', 'cost' => 5],
+        ]);
+
+        $draft = app(OrderController::class)->storeFromDashboard($payload(['isDraft' => true]));
+        $this->assertSame(422, $draft->status(), $draft->getContent());
+        $this->assertStringContainsString('guest', $draft->getData(true)['message']);
+        $this->assertSame(0, Order::count());
+
+        $placed = app(OrderController::class)->storeFromDashboard($payload(['isDraft' => false, 'paymentMethod' => ['method' => 'manual_payment']]));
+        $this->assertSame(200, $placed->status(), $placed->getContent());
+        $order = Order::sole();
+        $this->assertSame('guest', $order->user_type);
+        $this->assertNull($order->user_id);
+        $this->assertSame($this->customerId, (int) $order->customer_id);
+        $this->assertSame('Awaiting Fulfillment', $order->status);
+        $this->assertEquals(30.0, (float) $order->total_amount);
+    }
+
     private function linkCustomerUser(): void
     {
         // Customer::user(): the tenant user whose customer_id is the customer.

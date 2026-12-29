@@ -417,8 +417,25 @@ class OrderController extends Controller
             $sortColumn    = $sortMap[$sortByInput] ?? 'order_number';
 
             if ($sortColumn === 'customer') {
+                // Guest orders with one email share a customer record, but the
+                // list shows the billing name typed on the order: sort by that
+                // name (orders.billing_address, else billing_information).
+                $billingName = fn (string $path) => "NULLIF(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(orders.billing_address, '$.{$path}')), 'null'), '')";
                 $query->orderByRaw("
                     LOWER(TRIM(COALESCE(
+                        CASE WHEN orders.user_type = 'guest' THEN COALESCE(
+                            {$billingName('name')},
+                            NULLIF(TRIM(CONCAT(
+                                COALESCE({$billingName('first_name')}, {$billingName('firstName')}, ''), ' ',
+                                COALESCE({$billingName('last_name')}, {$billingName('lastName')}, '')
+                            )), ''),
+                            (
+                                SELECT NULLIF(TRIM(CONCAT(COALESCE(first_name, ''), ' ', COALESCE(last_name, ''))), '')
+                                FROM billing_information
+                                WHERE billing_information.id = orders.billing_information_id
+                                LIMIT 1
+                            )
+                        ) END,
                         (
                             SELECT NULLIF(TRIM(CONCAT(COALESCE(first_name, ''), ' ', COALESCE(last_name, ''))), '')
                             FROM customers
@@ -12743,9 +12760,12 @@ class OrderController extends Controller
             }
             $customerUser = $customer->user;
 
-            if (!$customerUser) {
+            // A guest's customer record has no account. Their order is placed as a
+            // guest order, as the storefront checkout does; only a draft needs an
+            // account (its cart link belongs to one).
+            if (!$customerUser && $isDraft) {
                 DB::rollBack();
-                return response()->json(['status' => false, 'message' => 'Selected customer is not associated with a user account.'], 422);
+                return response()->json(['status' => false, 'message' => 'This customer checked out as a guest and has no account, so a draft order cannot be created for them. Choose another payment method.'], 422);
             }
 
             // The group chosen on Add order (saved with the order, or not at all).
@@ -12823,7 +12843,7 @@ class OrderController extends Controller
             }
 
             // Automatic promotions, as order-calculate applies them.
-            $promotionOptions = ['hasCoupon' => !empty($validated['coupon']) && !empty($coupon), 'userId' => $customerUser->id, 'email' => $customer->email];
+            $promotionOptions = ['hasCoupon' => !empty($validated['coupon']) && !empty($coupon), 'userId' => $customerUser?->id, 'email' => $customer->email];
             $promotionBase = $this->dashboardPromotions((int) $storeId, $currency ?? null, (float) $exchangeRate, $products, [], $promotionOptions)->itemDiscount / ((float) $exchangeRate ?: 1.0);
 
             // Shipping match
@@ -12844,7 +12864,7 @@ class OrderController extends Controller
                         $this->shippingMerchandiseDiscount(
                             $coupon ?? null,
                             $this->couponItems($products),
-                            ['exchangeRate' => $exchangeRate, 'currencyCode' => $couponCurrencyCode, 'manualDiscount' => (float) $manualDiscount, 'userId' => $customerUser->id, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null],
+                            ['exchangeRate' => $exchangeRate, 'currencyCode' => $couponCurrencyCode, 'manualDiscount' => (float) $manualDiscount, 'userId' => $customerUser?->id, 'countryCode' => $validated['destination']['country_code'] ?? null, 'state' => $validated['destination']['state'] ?? null, 'postalCode' => $validated['destination']['postal_code'] ?? null, 'shippingMethodId' => $validated['method_id'] ?? null],
                             (float) $exchangeRate,
                             (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0) + $promotionBase
                         ),
@@ -12946,7 +12966,7 @@ class OrderController extends Controller
                     $this->shippingMerchandiseDiscount(
                         $coupon ?? null,
                         $this->couponItems($allPlanLines),
-                        ['exchangeRate' => $exchangeRate, 'currencyCode' => $couponCurrencyCode, 'manualDiscount' => (float) $manualDiscount, 'userId' => $customerUser->id],
+                        ['exchangeRate' => $exchangeRate, 'currencyCode' => $couponCurrencyCode, 'manualDiscount' => (float) $manualDiscount, 'userId' => $customerUser?->id],
                         (float) $exchangeRate,
                         (float) $manualDiscount / ((float) $exchangeRate > 0 ? (float) $exchangeRate : 1.0) + $planPromotionBase
                     ),
@@ -13006,7 +13026,7 @@ class OrderController extends Controller
                         'exchangeRate'     => $exchangeRate,
                         'currencyCode'     => $couponCurrencyCode,
                         'manualDiscount'   => $manualDiscount + $promotions->discount(),
-                        'userId'           => $customerUser->id,
+                        'userId'           => $customerUser?->id,
                         'email'            => $billingInfo['email'] ?? $customer->email,
                         'countryCode'      => $planDestination['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($planDestination['country'] ?? null),
                         'state'            => $planDestination['destination']['state'] ?? ($planDestination['state'] ?? null),
@@ -13028,7 +13048,7 @@ class OrderController extends Controller
                     'exchangeRate'     => $exchangeRate,
                     'currencyCode'     => $couponCurrencyCode,
                     'manualDiscount'   => $manualDiscount + $promotions->discount(),
-                    'userId'           => $customerUser->id,
+                    'userId'           => $customerUser?->id,
                     'email'            => $billingInfo['email'] ?? $customer->email,
                     'countryCode'      => $validated['destination']['country_code'] ?? \App\Services\CouponDiscountCalculator::countryCode($shippingInfo['country'] ?? null),
                     'state'            => $validated['destination']['state'] ?? ($shippingInfo['state'] ?? null),
@@ -13312,7 +13332,7 @@ class OrderController extends Controller
                 'manual_discount'              => $appliedManualDiscount,
                 'coupon_code'                  => $couponCode,
                 'is_multi_address'             => false,
-                'user_type'                    => $validated['userType'] ?? null,
+                'user_type'                    => $validated['userType'] ?? ($customerUser ? null : 'guest'),
                 'billing_address'              => $billingAddressJson,
             ] + \App\Services\Checkout\CheckoutAdjustments::orderColumns($promotions->discount()));
 
@@ -13328,7 +13348,7 @@ class OrderController extends Controller
                 ? app(\App\Services\OrderConsignmentWriter::class)->create($order, (int) $storeId, $multiAddressPlan['destinations'])
                 : [];
 
-            if ($saveBilling || $saveShipping) {
+            if ($customerUser && ($saveBilling || $saveShipping)) {
                 $shippingAddressJson = [
                     'name'         => trim(($shippingInfo['firstName'] ?? '') . ' ' . ($shippingInfo['lastName'] ?? '')) ?: null,
                     'firstName'    => $shippingInfo['firstName'] ?? null,
@@ -13345,7 +13365,7 @@ class OrderController extends Controller
                 ];
                 SavedAddress::create([
                     'store_id'          => $storeId,
-                    'user_id'           => $customerUser->id,
+                    'user_id'           => $customerUser?->id,
                     'order_id'          => $order->id,
                     'billing_address'   => $saveBilling ? $billingAddressJson : null,
                     'shipping_address'  => $saveShipping ? $shippingAddressJson : null,
@@ -13396,7 +13416,7 @@ class OrderController extends Controller
 
             $adjustments = app(\App\Services\Checkout\CheckoutAdjustments::class);
             $adjustments->addFreeItems($order, $promotions, fn ($giftOrder, $giftLine, $giftProduct) => $this->reserveCheckoutStock($giftOrder, $giftLine, $giftProduct));
-            if ($promotionProblem = $adjustments->recordPromotions($order, $promotions, $customerUser->id, $customer->email)) {
+            if ($promotionProblem = $adjustments->recordPromotions($order, $promotions, $customerUser?->id, $customer->email)) {
                 DB::rollBack();
                 return response()->json(['status' => false, 'message' => $promotionProblem, 'reason' => 'promotion_unavailable'], 422);
             }
@@ -13522,7 +13542,7 @@ class OrderController extends Controller
             foreach ($products as $item) {
                 ManualDiscount::create([
                     'store_id'        => $storeId ?: null,
-                    'user_id'         => $customerUser->id,
+                    'user_id'         => $customerUser?->id,
                     'customer_id'     => $customer->id,
                     'order_id'        => $order->id,
                     'product_id'      => ($item['product_id'] ?? null) ?: null,
@@ -13554,13 +13574,13 @@ class OrderController extends Controller
                     $convertedDiscount,
                     $validated['paymentMethod']['description'] ?? null,
                     (string) $currencySymbol,
-                    ['user_id' => $user?->id, 'customer_type' => 'registered', 'email' => $billingAddressJson['email'] ?? $customer->email]
+                    ['user_id' => $user?->id, 'customer_type' => $customerUser ? 'registered' : 'guest', 'email' => $billingAddressJson['email'] ?? $customer->email]
                 );
             }
 
             // ===================== STORE LOGS (manual order from dashboard) =====================
             $logEmail   = $billingAddressJson['email'] ?? $customer->email;
-            $logContext = ['user_id' => $user?->id, 'customer_type' => 'registered', 'email' => $logEmail];
+            $logContext = ['user_id' => $user?->id, 'customer_type' => $customerUser ? 'registered' : 'guest', 'email' => $logEmail];
             if ($intent) {
                 \App\Services\StoreLogService::payment(
                     $order,
@@ -14631,11 +14651,17 @@ class OrderController extends Controller
                                         'images',
                                         'brand',
                                         'categories:id',
+                                        // Read by OrderResource for every product:
+                                        // loaded once, not per product.
+                                        'content',
+                                        'seo',
+                                        'identifiers',
                                     ]);
                                 },
                             ]);
                     },
-                    'customer',
+                    // totalOrders: counted in this query, not once per draft.
+                    'customer' => fn ($c) => $c->withCount(['orders as total_orders' => fn ($o) => $o->where('is_draft', 0)]),
                     'billingInformation',
                     'notes:id,order_id,note',
                     'payment',

@@ -158,6 +158,18 @@ class OrderShipmentVoidArchiveTest extends TestCase
         $this->assertSame('https://www.fedex.com/fedextrack/?trknbr=7712', $rows[0]['trackingUrl']);
     }
 
+    /** The dashboard's "View 50" sends perPage; pageSize keeps working. */
+    public function test_shipment_list_accepts_per_page(): void
+    {
+        $size = fn (array $query) => app(ShipmentController::class)
+            ->index($this->request('GET', $query))->getData(true)['pagination']['pageSize'];
+
+        $this->assertSame(20, $size([]));
+        $this->assertSame(50, $size(['perPage' => 50]));
+        $this->assertSame(100, $size(['perPage' => 5000]));
+        $this->assertSame(5, $size(['pageSize' => 5, 'perPage' => 50]));
+    }
+
     public function test_deleting_a_shipment_frees_its_units(): void
     {
         $this->order();

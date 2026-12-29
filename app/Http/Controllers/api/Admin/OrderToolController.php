@@ -11,6 +11,7 @@ use App\Models\Customer;
 use App\Models\Order;
 use App\Models\Product;
 use App\Models\Shipment;
+use App\Services\PaymentMethodLabels;
 use App\Services\PaymentSettingsService;
 use App\Services\StockPolicy;
 use App\Services\StripePaymentSettingsResolver;
@@ -137,6 +138,16 @@ class OrderToolController extends Controller
         $methods = BillingInformation::query()->where('store_id', $storeId)
             ->whereNotNull('shipping_method')->where('shipping_method', '!=', '')
             ->distinct()->orderBy('shipping_method')->pluck('shipping_method');
+        // Payment methods the store's orders have, by name (list-orders
+        // matches a name and its code). Manual payment is always offered:
+        // it is not in the payment settings.
+        $labels = app(PaymentMethodLabels::class);
+        $paymentMethods = BillingInformation::query()->where('store_id', $storeId)
+            ->whereNotNull('payment_method')->whereNotIn('payment_method', ['', 'N/A', 'draft', 'manual_payment'])
+            ->distinct()->pluck('payment_method')
+            ->map(fn ($method) => trim((string) $labels->forDisplay($storeId, $method)))
+            ->filter()->push('Manual payment')
+            ->unique(fn ($method) => strtolower($method))->sort(SORT_NATURAL | SORT_FLAG_CASE)->values();
 
         return response()->json(['status' => true, 'data' => [
             'statuses'          => array_merge(OrderTrackingImportController::VALID_STATUSES, ['Incomplete', 'High Risk', 'Pre-orders', 'On Backorder', 'Archived']),
@@ -145,6 +156,7 @@ class OrderToolController extends Controller
                 ->prepend(['value' => 'storefront', 'label' => 'Storefront'])->values(),
             'shippingProviders' => $used('tracking_carrier_name'),
             'shippingMethods'   => $methods->map(fn ($method) => ['value' => $method, 'label' => ShippingMethodLabel::for($method)])->values(),
+            'paymentMethods'    => $paymentMethods->map(fn ($method) => ['value' => $method, 'label' => $method]),
             'coupons'           => CouponCode::query()->where('store_id', $storeId)->orderBy('couponCode')->pluck('couponCode'),
             'dateTypes'         => [['value' => 'order-date', 'label' => 'Order date'], ['value' => 'shipped-date', 'label' => 'Ship date'], ['value' => 'both', 'label' => 'Order or ship date']],
             'deletedOrders'     => [['value' => 'ignore', 'label' => 'Do not show'], ['value' => 'only', 'label' => 'Show only deleted'], ['value' => 'with', 'label' => 'Show all']],

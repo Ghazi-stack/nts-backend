@@ -7,8 +7,9 @@ renamed or removed. Run the tenant migration `2026_12_20_000001_create_order_too
 ## 1. Search and lists
 
 `GET orders/search-options` fills the Search page selects: `statuses`, `channels`, `shippingProviders`,
-`shippingMethods`, `coupons`, `dateTypes` and `deletedOrders`. Items are `{value, label}`, except `statuses`,
-`shippingProviders` and `coupons`, which are plain strings.
+`shippingMethods`, `paymentMethods`, `coupons`, `dateTypes` and `deletedOrders`. Items are `{value, label}`, except `statuses`,
+`shippingProviders` and `coupons`, which are plain strings. Fill the Payment method select from `paymentMethods`, not from the payment settings: it
+includes "Manual payment". Send the chosen `value` as `paymentMethod` to `list-orders`.
 
 `GET orders/list-orders` accepts these new parameters besides the existing ones:
 
@@ -46,6 +47,10 @@ Each order returns `fraudStatus`, `fraudStatusLabel` and `isHighRisk` (also insi
 - **Clone.** `GET orders/{orderNumber}/clone` returns the data to prefill Add order: customer, currency, addresses,
   shipping, notes and products. Prices are today's catalog prices; `originalPrice` is what the old order charged.
   `unavailableProducts` counts items whose product no longer exists. Nothing is created until the form is submitted.
+  `originalPrice` is already in the order's currency (`selectedCurrency`): do not multiply it by the exchange rate.
+  `catalogPrice` is in the store's default currency and does need converting.
+  A guest's order can be cloned and placed with `existing-customer`; it is saved as a guest order. A draft for a guest
+  returns `422`, because a draft's cart link needs a customer account.
 - **Custom product.** `POST orders/custom-products` with `name`, `price`, optional `sku`, `weight`. Use the returned
   `productId` as a normal order line. Custom products never appear in the catalog, product pickers or storefront.
 - **Customer group.** `GET orders/customer-groups` returns the groups in use. Send `customerGroup` with

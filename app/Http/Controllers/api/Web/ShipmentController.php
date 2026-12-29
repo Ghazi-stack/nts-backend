@@ -220,7 +220,7 @@ class ShipmentController extends Controller
             $query->orderBy('shipments.' . $sortColumn, $sortDirection);
         }
 
-        $shipments = $query->paginate($request->get('pageSize', 20));
+        $shipments = $query->paginate($this->pageSize($request));
 
         return response()->json([
             'status'  => true,
@@ -1071,7 +1071,7 @@ class ShipmentController extends Controller
         $sortDirection = $request->get('sortDirection', $request->get('sortOrder', 'asc'));
         $query->orderBy($sortField, $sortDirection);
 
-        $shipments = $query->paginate($request->get('pageSize', 20));
+        $shipments = $query->paginate($this->pageSize($request));
 
         return response()->json([
             'status' => true,
@@ -1084,6 +1084,16 @@ class ShipmentController extends Controller
                 'lastPage' => $shipments->lastPage()
             ]
         ]);
+    }
+
+    /** Rows per page: pageSize, or perPage (up to 100) as the other order lists use. */
+    private function pageSize(Request $request): int
+    {
+        if ($request->filled('pageSize')) {
+            return max(1, (int) $request->input('pageSize'));
+        }
+
+        return max(1, min((int) $request->input('perPage', 20), 100));
     }
 
     /**

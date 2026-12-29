@@ -129,6 +129,42 @@ class StoreLookupByLegacyIdTest extends MysqlIntegrationTestCase
         $this->assertSame('Alpha Store said', $messages[0]['senderLabel']);
     }
 
+    /** The draft list loads product details and customer order counts once, not once per draft. */
+    public function test_draft_list_query_count_does_not_grow_with_the_drafts(): void
+    {
+        $addDraft = function (int $id) {
+            DB::table('orders')->insert([
+                'id' => $id, 'store_id' => self::STORE_ID, 'order_number' => null, 'is_draft' => true, 'status' => 'Draft',
+                'customer_id' => $this->customerId, 'total_amount' => 10, 'created_at' => now(), 'updated_at' => now(),
+            ]);
+            DB::table('order_items')->insert([
+                'store_id' => self::STORE_ID, 'order_id' => $id, 'product_id' => $this->productId, 'quantity' => 1, 'price' => 10,
+                'created_at' => now(), 'updated_at' => now(),
+            ]);
+        };
+        $request = $this->request('GET', '/x?isDraft=1');
+        $count = function () use ($request) {
+            DB::connection('tenant')->flushQueryLog();
+            DB::connection('tenant')->enableQueryLog();
+            $drafts = app(OrderController::class)->getDraftOrders($request)->getData(true)['data'];
+
+            return [count(DB::connection('tenant')->getQueryLog()), $drafts];
+        };
+
+        $addDraft(500);
+        $count(); // warms the per-request caches
+        [$one] = $count();
+        foreach (range(501, 505) as $id) {
+            $addDraft($id);
+        }
+        [$six, $drafts] = $count();
+
+        $this->assertCount(6, $drafts);
+        $this->assertSame($one, $six);
+        // One placed order in the fixture; drafts are not counted.
+        $this->assertSame(1, $drafts[0]['customer']['totalOrders']);
+    }
+
     public function test_sitemap_abandoned_cart_and_bulk_inquiry_links_use_the_owning_storefront(): void
     {
         $this->request('GET', '/sitemap.xml');

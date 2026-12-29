@@ -117,6 +117,15 @@ class OrdersExport
         $firstName = $this->attr($customer, 'first_name') ?: $this->attr($billing, 'first_name');
         $lastName  = $this->attr($customer, 'last_name') ?: $this->attr($billing, 'last_name');
         $fullName  = trim($firstName . ' ' . $lastName) ?: $this->str($order->name ?? '');
+        $phone     = $this->attr($customer, 'phone') ?: $this->str($order->phone ?? '') ?: $this->attr($billing, 'phone');
+        // Guest orders with one email share a customer record: use the name and
+        // phone typed on the order, as the order list does.
+        if (($order->getAttributes()['user_type'] ?? null) === 'guest') {
+            $guestName = trim($this->billingName($billingAddr, 'first') . ' ' . $this->billingName($billingAddr, 'last'))
+                ?: trim($this->attr($billing, 'first_name') . ' ' . $this->attr($billing, 'last_name'));
+            $fullName = $guestName ?: $fullName;
+            $phone = $this->fromArr($billingAddr, 'phone') ?: $this->attr($billing, 'phone') ?: $phone;
+        }
 
         $shippingCost = $this->num($order->shipping_cost ?? 0);
         $orderTotal   = $this->num($order->total_amount ?? 0);
@@ -185,7 +194,7 @@ class OrdersExport
             $order->customer_id ?? 0,
             $fullName,
             $this->attr($customer, 'email') ?: $this->str($order->email ?? '') ?: $this->attr($billing, 'email'),
-            $this->attr($customer, 'phone') ?: $this->str($order->phone ?? '') ?: $this->attr($billing, 'phone'),
+            $phone,
             \App\Support\StoreFormat::local($order->created_at, 'd/m/Y', $this->storeId) ?: '0',
             $this->str($order->status ?? '') ?: '0',
             $subtotalInc,

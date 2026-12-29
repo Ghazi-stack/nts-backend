@@ -39,6 +39,7 @@ class OrderListSearchTest extends TestCase
         DB::purge('tenant');
 
         DB::connection('tenant')->getPdo()->sqliteCreateFunction('CONCAT', fn (...$parts) => implode('', $parts));
+        DB::connection('tenant')->getPdo()->sqliteCreateFunction('JSON_UNQUOTE', fn ($value) => $value);
 
         $s = Schema::connection('tenant');
         $s->create('orders', function (Blueprint $t) {
@@ -55,6 +56,8 @@ class OrderListSearchTest extends TestCase
             $t->string('fulfillment_source')->nullable();
             $t->string('coupon_code')->nullable();
             $t->string('channel')->nullable();
+            $t->string('user_type')->nullable();
+            $t->text('billing_address')->nullable();
             $t->timestamp('shipped_at')->nullable();
             $t->timestamps();
             $t->softDeletes();
@@ -366,6 +369,20 @@ class OrderListSearchTest extends TestCase
     public function test_sort_by_customer_uses_the_billing_name_for_guests(): void
     {
         // Ali Khan (1003, 1001), Bilal Zafar (999), guest Sara Ahmed (1002).
+        $this->assertSame([1003, 1001, 999, 1002], $this->numbers(['sortBy' => 'customer', 'sortDirection' => 'asc']));
+    }
+
+    public function test_sort_by_customer_uses_the_name_on_a_guest_order_that_shares_a_customer_record(): void
+    {
+        // 1003 is a guest order linked to Ali Khan's record, placed as Zoe Khan.
+        $db = DB::connection('tenant');
+        $db->table('orders')->where('id', 4)->update(['user_type' => 'guest']);
+        $db->table('billing_information')->where('id', 4)->update(['first_name' => 'Zoe']);
+
+        $this->assertSame([1001, 999, 1002, 1003], $this->numbers(['sortBy' => 'customer', 'sortDirection' => 'asc']));
+
+        // Billing name (shown in the list) wins over the shipping name.
+        $db->table('orders')->where('id', 4)->update(['billing_address' => json_encode(['firstName' => 'Aaron', 'lastName' => 'Khan'])]);
         $this->assertSame([1003, 1001, 999, 1002], $this->numbers(['sortBy' => 'customer', 'sortDirection' => 'asc']));
     }
 
