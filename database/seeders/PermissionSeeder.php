@@ -105,7 +105,7 @@ class PermissionSeeder extends Seeder
             ['group' => 'sales_manager', 'name' => 'delete_customers', 'label' => 'Delete Customers', 'slug' => '/manage/customers/delete', 'sort_order' => 18],
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'manage_customer_store_credit', 'label' => 'Manage Customer Store Credit', 'slug' => '/manage/customers/store-credit', 'sort_order' => 19],
             ['group' => 'sales_manager', 'name' => 'export_customers', 'label' => 'Export Customers', 'slug' => '/manage/customers/export', 'sort_order' => 20],
-            // [Removed 2026-12-11] ['group' => 'sales_manager', 'name' => 'blog', 'label' => 'Manage News', 'slug' => '/manage/storefront/blog', 'sort_order' => 21],
+            ['group' => 'sales_manager', 'name' => 'blog', 'label' => 'Manage News', 'slug' => '/manage/storefront/blog', 'sort_order' => 21], // Restored 2026-12-29
             // [Removed 2026-12-09] ['group' => 'sales_manager', 'name' => 'google_shopping_feed', 'label' => 'Google Shopping Feed', 'slug' => '/manage/marketing/google-shopping', 'sort_order' => 22], // Legacy / no effect
             // [Removed 2026-12-11] ['group' => 'sales_manager', 'name' => 'google_xml_sitemap', 'label' => 'Google XML Sitemap', 'slug' => '/manage/storefront/google-xml-sitemap', 'sort_order' => 23],
             ['group' => 'sales_manager', 'name' => 'brands', 'label' => 'Manage Brands', 'slug' => '/manage/products/brands', 'sort_order' => 24],
