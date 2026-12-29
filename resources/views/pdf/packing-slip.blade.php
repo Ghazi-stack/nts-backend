@@ -184,18 +184,7 @@
         </div>
 
         {{-- Store Address --}}
-        @php
-        $storeAddress = $store->store_address ?? [];
-        @endphp
-
-        @if(!empty($storeAddress))
-        <div class="store-address">
-            <strong>Address:</strong><br>
-            @if(!empty($storeAddress['line1'])){{ $storeAddress['line1'] }}<br>@endif
-            @if(!empty($storeAddress['line2'])){{ $storeAddress['line2'] }}<br>@endif
-            {{ $storeAddress['city'] ?? '' }}{{ !empty($storeAddress['state']) ? ', ' . $storeAddress['state'] : '' }} {{ $storeAddress['zip'] ?? '' }}
-        </div>
-        @endif
+        @include('pdf.partials.store-address')
 
         {{-- Billing & Shipping Side by Side --}}
         @php

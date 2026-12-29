@@ -107,6 +107,56 @@ class ShipmentExport
         ];
     }
 
+    /** @return array{0: callable, 1: callable} write a row, finish the file */
+    public function csvWriter(string $path = 'php://output'): array
+    {
+        $handle = fopen($path, 'w');
+        fputcsv($handle, $this->headings());
+
+        return [
+            fn (array $row) => fputcsv($handle, $row),
+            fn () => fclose($handle),
+        ];
+    }
+
+    /**
+     * Element names are the CSV headings in camelCase ("TRACKING NO" is
+     * <trackingNo>).
+     *
+     * @return array{0: callable, 1: callable} write a row, finish the file
+     */
+    public function xmlWriter(string $path = 'php://output'): array
+    {
+        $keys = array_map(
+            fn (string $heading) => Str::camel(strtolower(str_replace('/', ' ', $heading))),
+            $this->headings()
+        );
+
+        $xml = new \XMLWriter();
+        $xml->openUri($path);
+        $xml->setIndent(true);
+        $xml->startDocument('1.0', 'UTF-8');
+        $xml->startElement('shipments');
+
+        return [
+            function (array $row) use ($xml, $keys) {
+                $xml->startElement('shipment');
+                foreach (array_combine($keys, $row) as $key => $value) {
+                    // Control characters and invalid UTF-8 are not allowed in XML.
+                    $text = mb_scrub((string) $value, 'UTF-8');
+                    $xml->writeElement($key, preg_replace('/[^\x{9}\x{A}\x{D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]/u', '', $text) ?? '');
+                }
+                $xml->endElement();
+                $xml->flush();
+            },
+            function () use ($xml) {
+                $xml->endElement();
+                $xml->endDocument();
+                $xml->flush();
+            },
+        ];
+    }
+
     private function shipmentItems($order, $shipment): string
     {
         if (!$order || !$order->items || $order->items->isEmpty()) {

@@ -162,6 +162,45 @@ class OrderToolsTest extends TestCase
         // A registered customer's order keeps the customer's name.
         $order->user_type = null;
         $this->assertSame('Ali Khan', $row()['Customer Name']);
+
+        // Refund Amount: the order's refund records added up.
+        $this->assertSame('0', $row()['Refund Amount']);
+        $refund = fn (string $amount) => (new \App\Models\OrderRefund())->forceFill(['total_amount' => $amount]);
+        $order->forceFill(['total_amount' => 50.5, 'status' => 'Refunded']);
+        $order->setRelation('refunds', collect([$refund('20.000000'), $refund('30.500000')]));
+        $this->assertSame('50.5', $row()['Refund Amount']);
+        // Refunded in full before refund records existed: the whole total.
+        $order->setRelation('refunds', collect());
+        $this->assertSame('50.5', $row()['Refund Amount']);
+    }
+
+    public function test_printed_store_address_is_the_one_typed_in_store_profile(): void
+    {
+        $html = fn (mixed $address, ?string $full = null) => view('pdf.partials.store-address', [
+            'store' => (object) ['store_address' => $address, 'store_address_full' => $full],
+        ])->render();
+
+        // Store profile saves plain text.
+        $this->assertStringContainsString('Lytchett House<br>Poole &amp; Dorset<br>', $html("Lytchett House\n\nPoole & Dorset"));
+        $this->assertStringContainsString('1 Main St<br>Austin, TX 78701<br>', $html(['line1' => '1 Main St', 'city' => 'Austin', 'state' => 'TX', 'zip' => '78701']));
+        $this->assertStringContainsString('Full address<br>', $html(null, 'Full address'));
+        $this->assertStringNotContainsString('Address:', $html(null));
+    }
+
+    public function test_a_method_saved_with_its_code_as_name_is_labelled(): void
+    {
+        $label = function (string $method, string $displayName) {
+            $order = new \App\Models\Order();
+            $order->setRelation('billingInformation', (new \App\Models\BillingInformation())->forceFill([
+                'shipping_method' => $method, 'shipping_data' => ['display_name' => $displayName],
+            ]));
+
+            return \App\Support\ShippingMethodLabel::for($method, $order);
+        };
+
+        $this->assertSame('Flat Rate', $label('flat_rate', 'flat_rate'));
+        $this->assertSame('FedEx Ground', $label('FEDEX_GROUND', 'FEDEX_GROUND'));
+        $this->assertSame('QA pickup', $label('flat_rate', 'QA pickup'));
     }
 
     public function test_search_options_list_the_payment_methods_with_manual_payment(): void

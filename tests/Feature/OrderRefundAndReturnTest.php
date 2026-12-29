@@ -542,6 +542,46 @@ class OrderRefundAndReturnTest extends TestCase
         $this->assertNull($save(['returnsEnabled' => true, 'returnInstructions' => null])['data']['returnInstructions']);
     }
 
+    /** Archiving an order soft deletes it; its return keeps the order number and customer. */
+    public function test_return_of_an_archived_order_still_shows_the_order(): void
+    {
+        $order = $this->order(customerId: 5);
+        $return = app(OrderReturnService::class)->createForShopper($order, 11, [
+            'items' => [['orderItemId' => 1, 'quantity' => 1]], 'reason' => 'Received wrong product',
+        ]);
+        $controller = app(\App\Http\Controllers\api\Admin\OrderReturnController::class);
+        $request = function (string $method, array $data = []) {
+            $request = \Illuminate\Http\Request::create('/', $method, $data);
+            $request->headers->set('storeId', (string) self::STORE);
+            $this->app->instance('request', $request);
+
+            return $request;
+        };
+
+        $before = $controller->index($request('GET'))->getData(true)['data'][0];
+        $this->assertFalse($before['orderArchived']);
+        $this->assertCount(1, $before['suggestedRefundItems']);
+
+        $order->delete();
+
+        foreach ([[], ['keyword' => $order->order_number], ['keyword' => 'Buyer']] as $query) {
+            $rows = $controller->index($request('GET', $query))->getData(true)['data'];
+            $this->assertCount(1, $rows);
+            $this->assertSame($order->order_number, $rows[0]['orderNumber']);
+            $this->assertSame($before['customer'], $rows[0]['customer']);
+            $this->assertTrue($rows[0]['orderArchived']);
+            // Restore the order before refunding it.
+            $this->assertSame([], $rows[0]['suggestedRefundItems']);
+        }
+        $this->assertCount(0, $controller->index($request('GET', ['keyword' => 'nobody']))->getData(true)['data']);
+
+        $request('GET');
+        $this->assertSame($order->order_number, $controller->show($return->id)->getData(true)['data']['orderNumber']);
+        $updated = $controller->update($request('PATCH', ['status' => 'Received', 'notifyCustomer' => false]), $return->id)->getData(true)['data'];
+        $this->assertSame('Received', $updated['status']);
+        $this->assertSame($order->order_number, $updated['orderNumber']);
+    }
+
     /** Deleting a return removes it and its items, keeps its refund, and never touches another store's return. */
     public function test_deleting_returns_keeps_refunds_and_other_stores(): void
     {

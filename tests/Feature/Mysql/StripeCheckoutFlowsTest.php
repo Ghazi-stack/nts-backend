@@ -242,6 +242,53 @@ class StripeCheckoutFlowsTest extends MysqlIntegrationTestCase
         $this->assertSame('acct_gb', $this->stripeApi->stripeAccountHeaderFor(0));
     }
 
+    public static function captureStatusEmailSettings(): array
+    {
+        return [
+            'settings never saved' => [null, 1],
+            'Awaiting Fulfillment on' => [['Awaiting Fulfillment'], 1],
+            'Awaiting Fulfillment off' => [['Shipped'], 0],
+        ];
+    }
+
+    /**
+     * A capture emails the customer once, and only when the store's Order
+     * notifications settings allow it.
+     *
+     * @dataProvider captureStatusEmailSettings
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('captureStatusEmailSettings')]
+    public function test_capture_sends_the_status_email_at_most_once(?array $statuses, int $expectedEmails): void
+    {
+        \Illuminate\Support\Facades\Event::fake([\App\Events\RealtimeStatsUpdated::class]);
+        // The email links to the store.
+        DB::connection('central')->table('stores')->where('id', 1)->update(['base_url' => 'shop.example.test']);
+        if ($statuses !== null) {
+            DB::table('order_notification_settings')->insert([
+                'store_id' => self::STORE_ID, 'email_enabled' => false,
+                'notify_on_statuses' => json_encode($statuses),
+                'created_at' => now(), 'updated_at' => now(),
+            ]);
+        }
+        $this->stripeApi
+            ->on('GET', '/v1/payment_methods/pm_card', $this->paymentMethod('pm_card'))
+            ->on('POST', '/v1/payment_intents', $this->intent('pi_cap', 'requires_capture'));
+        $this->placeOrder()->assertOk();
+
+        $this->stripeApi
+            ->on('GET', '/v1/payment_intents/pi_cap', $this->intent('pi_cap', 'requires_capture'))
+            ->on('POST', '/v1/payment_intents/pi_cap/capture', array_merge($this->intent('pi_cap', 'succeeded'), ['amount_received' => 2500]));
+        $captureRequest = Request::create('/api/dashboard/stripe/capture', 'POST', ['payment_intent_id' => 'pi_cap']);
+        $captureRequest->attributes->set('resolved_store', DB::connection('central')->table('stores')->where('id', 1)->first());
+        $this->app->instance('request', $captureRequest);
+        $capture = app(\App\Http\Controllers\api\Web\StripePaymentController::class)->capturePayment($captureRequest);
+
+        $this->assertSame(200, $capture->status(), $capture->getContent());
+        $this->assertSame('Awaiting Fulfillment', DB::table('orders')->value('status'));
+        Mail::assertSent(\App\Mail\OrderStatusUpdatedMail::class, $expectedEmails);
+        $this->assertSame($expectedEmails, DB::table('order_timelines')->where('title', 'Status update email sent')->count());
+    }
+
     // ------------------------------------------- ECOMAPI-05/08/19/20 regressions
 
     private function idempotencyKeyOf(string $method, string $path): ?string

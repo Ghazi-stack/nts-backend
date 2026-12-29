@@ -916,8 +916,26 @@ class ShipmentController extends Controller
     }
 
 
-    public function exportCSV()
+    /**
+     * GET /dashboard/shipments/export-csv?format=csv|xml — all shipments
+     * of the store, as CSV (default) or XML like BigCommerce.
+     */
+    public function exportCSV(?Request $request = null)
     {
+        $request ??= request();
+        $validator = validator(
+            \App\Support\ApiCase::camelInput($request->query()),
+            ['format' => 'nullable|string|in:csv,xml']
+        );
+        if ($validator->fails()) {
+            return response()->json([
+                'status'  => false,
+                'message' => $validator->errors()->first(),
+                'errors'  => $validator->errors(),
+            ], 422);
+        }
+        $isXml = ($validator->validated()['format'] ?? 'csv') === 'xml';
+
         try {
             $storeId = current_store_id();
 
@@ -937,15 +955,13 @@ class ShipmentController extends Controller
                 ], 404);
             }
 
-            return response()->streamDownload(function () use ($storeId) {
+            return response()->streamDownload(function () use ($storeId, $isXml) {
                 set_time_limit(0);
                 ini_set('memory_limit', '512M');
                 \DB::disableQueryLog();
 
                 $exporter = new ShipmentExport();
-                $handle   = fopen('php://output', 'w');
-
-                fputcsv($handle, $exporter->headings());
+                [$writeRow, $finish] = $isXml ? $exporter->xmlWriter() : $exporter->csvWriter();
 
                 Shipment::query()
                     ->with([
@@ -955,9 +971,9 @@ class ShipmentController extends Controller
                     ])
                     ->where('store_id', $storeId)
                     ->orderBy('id')
-                    ->chunkById(200, function ($shipments) use ($handle, $exporter) {
+                    ->chunkById(200, function ($shipments) use ($writeRow, $exporter) {
                         foreach ($shipments as $shipment) {
-                            fputcsv($handle, $exporter->map($shipment));
+                            $writeRow($exporter->map($shipment));
                         }
 
                         unset($shipments);
@@ -968,9 +984,9 @@ class ShipmentController extends Controller
                         flush();
                     });
 
-                fclose($handle);
-            }, 'shipments.csv', [
-                'Content-Type'        => 'text/csv',
+                $finish();
+            }, $isXml ? 'shipments.xml' : 'shipments.csv', [
+                'Content-Type'        => $isXml ? 'application/xml' : 'text/csv',
                 'total-rows'               => $total,
                 'Access-Control-Expose-Headers' => 'total-rows',
             ]);

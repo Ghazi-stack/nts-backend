@@ -348,6 +348,46 @@ class OrderIdentifierTest extends MysqlIntegrationTestCase
     // Shipping and tracking
     // ---------------------------------------------------------------
 
+    public function test_shipments_export_as_csv_or_xml(): void
+    {
+        $this->actingAs($this->admin, 'sanctum');
+        $shipments = app(ShipmentController::class);
+        $created = $shipments->store($this->request('POST', '/x', ['orderId' => '1001', 'trackingId' => 'TRK<1> & "2"', 'dateShipped' => '2026-12-01']));
+        $this->assertSame(201, $created->status(), $created->getContent());
+
+        $download = function (string $uri) use ($shipments) {
+            $response = $shipments->exportCSV($this->request('GET', $uri));
+            // The export flushes while it streams: catch every chunk.
+            $body = '';
+            ob_start(function (string $chunk) use (&$body) {
+                $body .= $chunk;
+
+                return '';
+            });
+            $response->sendContent();
+            ob_end_clean();
+
+            return [$response, $body];
+        };
+
+        // CSV stays the default.
+        [$response, $csv] = $download('/x');
+        $this->assertStringContainsString('shipments.csv', $response->headers->get('Content-Disposition'));
+        $this->assertStringStartsWith('"SHIPMENT ID","DATE SHIPPED"', $csv);
+
+        [$response, $body] = $download('/x?format=xml');
+        $this->assertStringContainsString('shipments.xml', $response->headers->get('Content-Disposition'));
+        $this->assertStringStartsWith('application/xml', $response->headers->get('Content-Type'));
+        $xml = simplexml_load_string($body);
+        $this->assertNotFalse($xml, $body);
+        $this->assertCount(1, $xml->shipment);
+        $this->assertSame('1001', (string) $xml->shipment->orderId);
+        $this->assertSame('TRK<1> & "2"', (string) $xml->shipment->trackingNo);
+        $this->assertTrue(isset($xml->shipment->billingZipPostcode));
+
+        $this->assertSame(422, $shipments->exportCSV($this->request('GET', '/x?format=pdf'))->getStatusCode());
+    }
+
     public function test_shipments_and_tracking_resolve_by_order_number(): void
     {
         $this->actingAs($this->admin, 'sanctum');

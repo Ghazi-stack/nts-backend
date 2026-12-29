@@ -11394,6 +11394,7 @@ class OrderController extends Controller
                     'payment',
                     'shipment:id,order_id,tracking_number,tracking_carrie,date_shipped,shipping_method,shipped_by,packing_slip_note',
                     'manualDiscounts:id,order_id,discount_amount',
+                    ...(\App\Services\Refunds\OrderRefundService::tablesReady() ? ['refunds:id,order_id,total_amount'] : []),
                     \App\Services\OrderFulfillment::itemsReady() ? 'shipments.items' : 'shipments',
                 ])
                 ->where('store_id', $storeId)

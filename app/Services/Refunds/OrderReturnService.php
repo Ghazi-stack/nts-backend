@@ -352,7 +352,8 @@ class OrderReturnService
     {
         $returnRequest->loadMissing('items', 'order.items');
         $order = $returnRequest->order;
-        if (!$order) {
+        // An archived order must be restored before it can be refunded.
+        if (!$order || $order->trashed()) {
             return [];
         }
         $state = app(OrderRefundService::class)->state($order);
@@ -426,6 +427,7 @@ class OrderReturnService
         if (!$forStorefront) {
             $billing = $order?->billingInformation;
             $data['staffNotes'] = $returnRequest->staff_notes;
+            $data['orderArchived'] = (bool) $order?->trashed();
             $data['customer'] = [
                 'customerId' => $order?->customer_id,
                 'name'       => $order?->customer?->name

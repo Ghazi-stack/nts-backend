@@ -79,6 +79,8 @@ The `allowBackorders` setting has been replaced by a backorder limit per product
 - `GET orders-tracking/tracking/export`: the same list as CSV. This route returned `500` before.
 - `PUT shipments/update-shipment/{id}` accepts `notifyCustomer`. Send `false` to save a new tracking number without
   emailing the customer. The default is `true`.
+- `GET shipments/export-csv?format=xml` downloads the shipments as `shipments.xml`. Without `format`, or with
+  `format=csv`, it is the same CSV as before. The export dialog needs a CSV / XML choice, as in BigCommerce.
 
 ## 7. Gift certificates
 

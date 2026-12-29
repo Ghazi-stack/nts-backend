@@ -56,7 +56,7 @@ class OrderReturnController extends Controller
         $keyword = trim((string) ($input['keyword'] ?? ''));
 
         $page = ReturnRequest::query()
-            ->with('items.orderItem.product.images', 'refunds', 'order.customer', 'order.billingInformation')
+            ->with($this->relations())
             ->where('store_id', $storeId)
             ->when($input['status'] ?? null, fn ($q, $status) => $q->where('status', $status))
             ->when($keyword !== '', function ($q) use ($keyword) {
@@ -66,12 +66,13 @@ class OrderReturnController extends Controller
                     if (preg_match('/^(?:RET-?)?(\d+)$/i', $keyword, $returnId)) {
                         $w->orWhere('id', (int) $returnId[1]);
                     }
-                    $w->orWhereHas('order', fn ($o) => $o->where('order_number', 'like', $like))
-                        ->orWhereHas('order.billingInformation', fn ($b) => $b
+                    $w->orWhereHas('order', fn ($o) => $o->withTrashed()->where(fn ($match) => $match
+                        ->where('order_number', 'like', $like)
+                        ->orWhereHas('billingInformation', fn ($b) => $b->where(fn ($n) => $n
                             ->where('email', 'like', $like)
                             ->orWhere('first_name', 'like', $like)
-                            ->orWhere('last_name', 'like', $like))
-                        ->orWhereHas('order.customer', fn ($c) => $c->where('name', 'like', $like));
+                            ->orWhere('last_name', 'like', $like)))
+                        ->orWhereHas('customer', fn ($c) => $c->where('name', 'like', $like))));
                 });
             })
             ->when($input['returnIdFrom'] ?? null, fn ($q, $from) => $q->where('id', '>=', (int) $from))
@@ -149,7 +150,7 @@ class OrderReturnController extends Controller
         return response()->json([
             'status'  => true,
             'message' => 'Return request updated.',
-            'data'    => $this->returns->present($updated),
+            'data'    => $this->returns->present($this->find($id) ?? $updated),
         ]);
     }
 
@@ -222,7 +223,26 @@ class OrderReturnController extends Controller
 
     private function find(int $id): ?ReturnRequest
     {
-        return ReturnRequest::query()->where('store_id', current_store_id())->whereKey($id)->first();
+        return ReturnRequest::query()
+            ->with($this->relations())
+            ->where('store_id', current_store_id())
+            ->whereKey($id)
+            ->first();
+    }
+
+    /**
+     * An archived order is soft deleted. Its return request stays in the list,
+     * so it must still show the order number and the customer.
+     */
+    private function relations(): array
+    {
+        return [
+            'items.orderItem.product.images',
+            'refunds',
+            'order' => fn ($order) => $order->withTrashed(),
+            'order.customer',
+            'order.billingInformation',
+        ];
     }
 
     private function notFound(): JsonResponse

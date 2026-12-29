@@ -39,7 +39,8 @@ final class ShippingMethodLabel
         }
         if (is_array($data) && !empty($data['display_name'])
             && in_array($value, [$billing->shipping_method, $data['service_type'] ?? null, $data['method_type'] ?? null], true)) {
-            return (string) $data['display_name'];
+            // Some orders saved the code itself as the name (flat_rate): label it below.
+            $value = (string) $data['display_name'];
         }
 
         if (isset(self::NAMES[$value])) {

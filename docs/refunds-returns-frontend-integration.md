@@ -332,6 +332,7 @@ than one item.
                "quantity": 3, "refundedQuantity": 2 } ],
   "refunds": [ /* refund objects issued with this returnRequestId */ ],
   "staffNotes": "…",
+  "orderArchived": false,     // true = the order was archived: restore it before refunding (suggestedRefundItems is empty)
   "customer": { "customerId": 5, "name": "…", "email": "…" },
   "suggestedRefundItems": [ { "itemType": "PRODUCT", "itemId": 1, "quantity": 1 } ],   // pre-fill for "Issue Refund"
   "availableStatuses": [ "Pending", "Received", "…" ],

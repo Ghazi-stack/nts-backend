@@ -243,12 +243,34 @@ class OrdersExport
             $this->attr($billing, 'phone'),
             $this->attr($billing, 'email'),
             $productDetails,
-            '0',
+            $this->refundAmount($order),
             $channelId,
             $channelName,
             $this->str($order->fee_details ?? ''),
             $this->shippingAddresses($order, $consignments),
         ];
+    }
+
+    /**
+     * What was refunded, in the order's currency ('0' when nothing was).
+     * Orders refunded in full before refund records existed have none: their
+     * whole total counts, as on the refund page (OrderRefundService).
+     */
+    private function refundAmount($order): string
+    {
+        $refunds = $order->relationLoaded('refunds') ? $order->refunds : collect();
+        if ($refunds->isEmpty()) {
+            return $order->status === \App\Services\Refunds\OrderRefundService::STATUS_REFUNDED
+                ? (string) $this->num($order->total_amount ?? 0)
+                : '0';
+        }
+
+        $total = $refunds->reduce(
+            fn ($sum, $refund) => $sum->plus(\Brick\Math\BigDecimal::of((string) $refund->total_amount)),
+            \Brick\Math\BigDecimal::zero()
+        );
+
+        return (string) $this->num((string) $total);
     }
 
     /** A multi-address order's consignments (eager-loaded by the export), else none. */

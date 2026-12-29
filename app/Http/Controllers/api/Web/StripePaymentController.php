@@ -799,7 +799,11 @@ class StripePaymentController extends Controller
                         );
 
                         // Same customer email as a manual change to Awaiting Fulfillment.
-                        $this->sendCaptureStatusEmail($order, (int) $storeId);
+                        // A store with saved Order notifications settings already got it
+                        // from OrderStatusNotificationObserver (if that status is on).
+                        if (!app(\App\Services\OrderStatusNotificationService::class)->hasSettings($storeId)) {
+                            $this->sendCaptureStatusEmail($order, (int) $storeId);
+                        }
                     }
 
                     // ===================== STORE LOGS (payment captured from dashboard) =====================
