@@ -12,8 +12,9 @@ use Illuminate\Support\Facades\DB;
  * at most what is left to pay.
  *
  * The balance (customers.store_credit) is kept in the store's default
- * currency; an order in another currency uses it at the order's exchange
- * rate. Orders keep what it paid in store_credit_amount (order currency).
+ * currency. As BigCommerce ("Store credit in default currency"), only a
+ * checkout in the default currency can use it. Orders keep what it paid
+ * in store_credit_amount (order currency).
  *
  * Nothing changes until the tenant migration
  * 2026_12_28_000001_add_store_credit_to_checkout has run: before that the
@@ -62,18 +63,27 @@ class StoreCredit
      *   applied (0 unless $use); base: the same amount in the default
      *   currency (taken off the balance); balance: the balance itself.
      */
-    public function quote(?Customer $customer, bool $use, float $exchangeRate, float $total, int $decimals, bool $lock = false): array
+    public function quote(?Customer $customer, bool $use, float $exchangeRate, float $total, int $decimals, bool $lock = false, ?string $currencyCode = null): array
     {
-        $none = ['available' => 0.0, 'amount' => 0.0, 'base' => 0.0, 'balance' => 0.0, 'customerId' => $customer?->id];
+        $defaultCode = $customer ? app(\App\Services\CurrencyPrecision::class)->defaultCurrency($customer->store_id)?->code : null;
+        $none = ['available' => 0.0, 'amount' => 0.0, 'base' => 0.0, 'balance' => 0.0, 'customerId' => $customer?->id, 'currencyCode' => $defaultCode];
         if (!$customer || !self::installed()) {
             return $none;
+        }
+        // As BigCommerce ("Store credit in default currency"): the balance is
+        // in the store's default currency and is used only by a checkout in
+        // that currency. Another checkout currency shows 0 available.
+        if ($currencyCode !== null && $defaultCode !== null && strcasecmp($currencyCode, (string) $defaultCode) !== 0) {
+            return ['balance' => round(max(0.0, (float) $customer->store_credit), 2)] + $none;
         }
         if ($lock) {
             $customer = Customer::query()->whereKey($customer->id)->lockForUpdate()->first() ?? $customer;
         }
 
         $balance = round(max(0.0, (float) $customer->store_credit), 2);
-        $rate = $exchangeRate > 0 ? $exchangeRate : 1.0;
+        // Default-currency checkout: no conversion. A caller that sends no
+        // currency code keeps the earlier conversion at its exchange rate.
+        $rate = $currencyCode !== null ? 1.0 : ($exchangeRate > 0 ? $exchangeRate : 1.0);
         // Never more than the balance is worth in the order currency.
         $factor = 10 ** max(0, $decimals);
         $available = floor(round($balance * $rate * $factor, 6)) / $factor;
@@ -98,6 +108,11 @@ class StoreCredit
             'useStoreCredit'       => $use && $quote['amount'] > 0,
             'storeCreditAvailable' => $quote['available'],
             'storeCreditAmount'    => $quote['amount'],
+            // New: the balance and its currency (the store default). With
+            // storeCreditAvailable 0 and a balance above 0, the checkout
+            // currency is not the default one: credit works only in that.
+            'storeCreditBalance'      => $quote['balance'] ?? 0.0,
+            'storeCreditCurrencyCode' => $quote['currencyCode'] ?? null,
         ];
     }
 

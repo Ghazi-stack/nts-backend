@@ -147,6 +147,56 @@ class StoreCreditCheckoutTest extends MysqlIntegrationTestCase
         $this->assertEquals(15, $this->balance());
     }
 
+    /** As BigCommerce ("Store credit in default currency"): a GBP checkout cannot use the USD credit. */
+    public function test_store_credit_works_only_in_the_default_currency(): void
+    {
+        $gbpId = DB::table('currencies')->insertGetId([
+            'store_id' => self::STORE_ID, 'code' => 'GBP', 'name' => 'GBP', 'symbol' => '£', 'exchange_rate' => 0.8,
+            'decimal_places' => 2, 'enabled' => true, 'is_default' => false, 'is_transactional' => true,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('customers')->where('id', $this->customerId)->update(['store_credit' => 50]);
+        $currency = ['selectedCurrency' => ['id' => $gbpId, 'exchangeRate' => 0.8]];
+
+        // 25 + 10 shipping = 35 USD = 28 GBP, all of it still to pay.
+        $data = $this->calculate($currency + ['useStoreCredit' => true]);
+        $this->assertEquals(0, $data['storeCreditAvailable']);
+        $this->assertEquals(0, $data['storeCreditAmount']);
+        $this->assertFalse($data['useStoreCredit']);
+        $this->assertEquals(28, $data['amount']);
+        $this->assertEquals(50, $data['storeCreditBalance']);
+        $this->assertSame('USD', $data['storeCreditCurrencyCode']);
+
+        // The store credit method cannot pay a GBP order either.
+        $this->place(0, $currency + [
+            'useStoreCredit' => true, 'shippingCost' => 8, 'paymentMethod' => 'Store Credit', 'paymentMethodCode' => 'store_credit',
+        ])->assertStatus(422);
+        $this->assertSame(0, DB::table('orders')->count());
+        $this->assertEquals(50, $this->balance());
+
+        // In USD (the default) the same customer uses it.
+        $usd = $this->calculate(['useStoreCredit' => true]);
+        $this->assertEquals(35, $usd['storeCreditAmount']);
+        $this->assertEquals(0, $usd['amount']);
+    }
+
+    /** As live BigCommerce (INR display-only): charged in the default currency, so the credit applies, shown converted. */
+    public function test_a_display_only_currency_uses_the_store_credit(): void
+    {
+        $inrId = DB::table('currencies')->insertGetId([
+            'store_id' => self::STORE_ID, 'code' => 'INR', 'name' => 'INR', 'symbol' => '₹', 'exchange_rate' => 100,
+            'decimal_places' => 2, 'enabled' => true, 'is_default' => false, 'is_transactional' => false,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        $data = $this->calculate(['selectedCurrency' => ['id' => $inrId, 'exchangeRate' => 100], 'useStoreCredit' => true]);
+        $this->assertTrue($data['isDisplayOnlyCurrency']);
+        $this->assertEquals(20, $data['storeCreditAmount']);
+        $this->assertEquals(2000, $data['displayStoreCreditAmount']);
+        $this->assertEquals(15, $data['amount']);
+        $this->assertEquals(1500, $data['displayAmountDecimal']);
+    }
+
     public function test_order_detail_shows_the_store_credit_used_and_the_balance_left(): void
     {
         DB::table('customers')->where('id', $this->customerId)->update(['store_credit' => 50]);

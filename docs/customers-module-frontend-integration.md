@@ -48,7 +48,9 @@ New response keys (always present):
 
 | Key | Meaning |
 |---|---|
-| `storeCreditAvailable` | The customer's balance in the checkout currency. 0 for guests. |
+| `storeCreditAvailable` | The customer's balance usable on this checkout. 0 for guests, and 0 when the checkout currency is not the store default currency. |
+| `storeCreditBalance` | New: the customer's balance, in the store default currency (also when it cannot be used). |
+| `storeCreditCurrencyCode` | New: the store default currency code, the only currency store credit works in. |
 | `storeCreditAmount` | What store credit pays of this order. 0 unless `useStoreCredit` is true. |
 | `useStoreCredit` | True when store credit was applied. |
 
@@ -67,6 +69,17 @@ Example:
 // response data (new keys)
 { "amount": 1500, "amountDecimal": 15, "storeCreditAvailable": 20, "storeCreditAmount": 20, "useStoreCredit": true }
 ```
+
+### 3.2.1 Only in the default currency (29 December 2026)
+
+As BigCommerce ("Store credit in default currency"), store credit is kept in the store default currency and works only when the checkout is charged in that currency. Credit given while the default was USD is used only by a USD checkout.
+
+- Checkout in another transactional currency (GBP, EUR): `storeCreditAvailable` is 0 and `useStoreCredit: true` does nothing. Hide the checkbox and, when `storeCreditBalance > 0`, show for example "Store credit can be used only in USD" (`storeCreditCurrencyCode`).
+- Display-only currency: the order is charged in the default currency, so store credit works. Show the credit line with the new `displayStoreCreditAmount` (credit in the display currency), as BigCommerce shows "Store credit -₹2,437.80" with "You will be charged … (GBP)".
+- Header / account banner "X STORE CREDIT": as BigCommerce, show it only when the shopper's currency is the default one or display-only. Hide it for another transactional currency.
+- Checked on live BigCommerce, 29 December 2026: GBP default applies credit; INR display-only applies it, converted for display; USD and EUR (their own transacting currency) show no checkbox and no credit line. The admin shows the same number with the new default symbol after a default-currency change, with no conversion.
+- A refund paid as store credit is converted to the default currency at the order's exchange rate (unchanged).
+- Do not change the store's default currency: the balance is a plain number and would then read in the new currency.
 
 ### 3.3 Place order: `POST /api/web/orders/place-order`
 
@@ -95,13 +108,13 @@ Every order response from `OrderResource` has two new keys:
 |---|---|
 | `storeCreditAmount` | What store credit paid of this order, in the order currency (`currencyCode`). 0 when none. |
 | `displayStoreCreditAmount` | The same amount in the display currency (`displayCurrencyCode`). |
-| `storeCreditUsedDefaultCurrency` | The same amount as it was taken off the customer's balance, in the store's default currency. |
+| `storeCreditUsedDefaultCurrency` | What was taken off the customer's balance, in the store default currency. |
 | `storeCreditBalance` | The customer's balance left now, in the store's default currency. Same value as `customer.storeCredit`. `null` for a guest order. |
 | `storeCreditCurrencyCode` / `storeCreditCurrencySymbol` | The currency of `storeCreditUsedDefaultCurrency` and `storeCreditBalance` (the store default, for example `EUR` / `€`). |
 
 Example: €200 credit, order in GBP fully paid by credit:
-`"totalAmount": "0.000000", "storeCreditAmount": 164.58, "storeCreditUsedDefaultCurrency": 197.58, "storeCreditBalance": 2.42, "storeCreditCurrencyCode": "EUR"`.
-Show "Store credit −£164.58" in the order summary and "Remaining store credit: €2.42".
+`"totalAmount": "0.000000", "storeCreditAmount": 164.58, "storeCreditUsedDefaultCurrency": 164.58, "storeCreditBalance": 35.42, "storeCreditCurrencyCode": "EUR"`.
+Show "Store credit −£164.58" in the order summary and "Remaining store credit: €35.42".
 - The invoice PDF and the order-placed email show a "Store credit −$20.00" line.
 - The orders export column "Store Credit Redeemed" now holds the amount. It used to be always 0.
 - The order timeline has the event `store_credit_redeemed` ("Paid with store credit").
