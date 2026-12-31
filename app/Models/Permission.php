@@ -130,7 +130,7 @@ class Permission extends Model
         'view_locations',                     // 130
         'create_locations',                   // 131
         'edit_locations',                     // 132
-        'blog',                               // 25  "Manage News" (hidden again 2026-12-11)
+        // 'blog' ("Manage News") shown again 2026-12-29 at the user's request (sales_manager)
         'real_time',                          // 31
         'merchandising',                      // 32
         'orders',                             // 33  Orders Report
@@ -148,7 +148,7 @@ class Permission extends Model
      */
     public const NOT_FOR_OWNER = [
         'google_xml_sitemap',       // Google XML Sitemap
-        'blog',                     // Manage News
+        // 'blog' (Manage News) given to owners again 2026-12-29
         'analytics_store_overview', // Analytics Store Overview
         'customers',                // Customers Report
     ];
