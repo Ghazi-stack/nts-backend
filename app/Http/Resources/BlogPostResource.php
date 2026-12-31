@@ -29,6 +29,15 @@ class BlogPostResource extends JsonResource
             'createdAt' => $this->created_at,
             'updatedAt' => $this->updated_at,
             'isDraft' => $this->is_draft,
+            // BigCommerce-like keys (2026-12-31), additive.
+            'url' => $this->publicUrl(),
+            'tagList' => $this->tagList(),
+            'summary' => $this->summary(),
+            'isPublished' => !$this->is_draft,
+            // "Published on" (Published tab) and "Publication Date" (edit page).
+            'publishedAt' => $this->published_at ?? (!$this->is_draft && !\App\Models\BlogPost::hasPublishedAt() ? $this->created_at : null),
+            // "Last saved" (Draft tab).
+            'lastSavedAt' => $this->updated_at,
         ];
     }
 }

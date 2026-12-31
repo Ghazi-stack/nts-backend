@@ -906,6 +906,9 @@ Route::prefix('dashboard')->middleware([
         Route::get('/get-blog', 'index');
         Route::get('/get-blogSingle/{id}', 'show');
         Route::get('/draft-blogs', 'drafts');
+        // Blog Settings and "Blog visibility", like BigCommerce (2026-12-31).
+        Route::get('/settings', 'settings');
+        Route::post('/settings', 'saveSettings');
     });
 
 
@@ -1368,6 +1371,9 @@ Route::prefix('web')->middleware([\App\Http\Middleware\ResolveStoreByHash::class
     Route::prefix('blogs')->controller(BlogPostController::class)->group(function () {
         Route::get('/blog-posts', [BlogPostController::class, 'index']);
         Route::get('/blog-posts/{id}', [BlogPostController::class, 'show']);
+        // Blog title/URL/visibility for the storefront, and a post by its Post URL (2026-12-31).
+        Route::get('/settings', [BlogPostController::class, 'settings']);
+        Route::get('/post-by-url', [BlogPostController::class, 'showByUrl']);
     });
 
     Route::prefix('categories')->controller(CategoryController::class)->group(function () {

@@ -302,11 +302,150 @@ class StorefrontIssuesTest extends MysqlIntegrationTestCase
         $this->assertSame('winter-sale-1', $post->fresh()->slug);
         $this->getJson('/api/web/blogs/blog-posts/winter-sale-1')->assertOk();
 
+        // Like BigCommerce, the address changes only with the Post URL, never with the title.
         app(BlogPostController::class)->update($this->request(data: ['title' => 'Spring sale']), $post->id);
-        $this->assertStringStartsWith('spring-sale-', $post->fresh()->slug);
+        $this->assertSame('winter-sale-1', $post->fresh()->slug);
+        $this->assertSame('Spring sale', $post->fresh()->title);
+    }
+
+    // ------------------------------------------------- blog like BigCommerce
+
+    public function test_title_and_body_are_required_and_the_url_comes_from_the_title(): void
+    {
+        $missing = app(BlogPostController::class)->store($this->request('/api/dashboard/blogs/add-blog', ['author' => 'Ann']));
+        $this->assertSame(422, $missing->status());
+        $this->assertArrayHasKey('title', $missing->getData(true)['errors']);
+        $this->assertArrayHasKey('body', $missing->getData(true)['errors']);
+
+        $first = $this->blogStore(['title' => 'Hello my first blog', 'body' => '<p>Hi <b>there</b></p>', 'isDraft' => 'false']);
+        $this->assertSame(201, $first->status(), $first->getContent());
+        $data = $first->getData(true)['data'];
+        $this->assertSame('/blog/hello-my-first-blog/', $data['url']);
+        $this->assertSame('/blog/hello-my-first-blog/', $data['postUrl']);
+        $this->assertSame('hello-my-first-blog', $data['slug']);
+        $this->assertTrue($data['isPublished']);
+        $this->assertNotNull($data['publishedAt'], 'Publishing dates the post today.');
+        $this->assertSame('Hi there', $data['summary']);
+
+        $second = $this->blogStore(['title' => 'Hello my first blog', 'body' => 'x', 'isDraft' => 'true'])->getData(true)['data'];
+        $this->assertSame('/blog/hello-my-first-blog-2/', $second['url']);
+        $this->assertNull($second['publishedAt'], 'A draft has no publication date.');
+
+        $taken = $this->blogStore(['title' => 'Other', 'body' => 'x', 'postUrl' => 'blog/hello-my-first-blog']);
+        $this->assertSame(422, $taken->status());
+        $this->assertArrayHasKey('postUrl', $taken->getData(true)['errors']);
+
+        // The older snake_case keys still work.
+        $legacy = $this->blogStore(['title' => 'Legacy', 'body' => 'x', 'post_url' => '/news/legacy', 'meta_description' => 'm', 'is_draft' => '0'])->getData(true)['data'];
+        $this->assertSame('/news/legacy/', $legacy['postUrl']);
+        $this->assertSame('m', $legacy['metaDescription']);
+        $this->assertFalse($legacy['isDraft']);
+    }
+
+    public function test_publish_unpublish_and_the_publication_date(): void
+    {
+        $id = $this->blogStore(['title' => 'Draft one', 'body' => 'x', 'isDraft' => 'true'])->getData(true)['data']['id'];
+        $this->getJson('/api/web/blogs/blog-posts')->assertJsonPath('pagination.total', 0);
+
+        $published = $this->blogUpdate($id, ['isDraft' => 'false'])->getData(true)['data'];
+        $this->assertTrue($published['isPublished']);
+        $this->assertNotNull($published['publishedAt']);
+        $this->getJson('/api/web/blogs/blog-posts')->assertJsonPath('pagination.total', 1);
+
+        $dated = $this->blogUpdate($id, ['publishedAt' => '2026-12-01'])->getData(true)['data'];
+        $this->assertStringStartsWith('2026-12-01', (string) $dated['publishedAt']);
+
+        $this->blogUpdate($id, ['isDraft' => 'true']);
+        $this->getJson('/api/web/blogs/blog-posts')->assertJsonPath('pagination.total', 0);
+        $this->assertSame(422, $this->blogUpdate($id, ['title' => ''])->status(), 'The title cannot be emptied.');
+    }
+
+    public function test_the_newest_publication_comes_first(): void
+    {
+        $old = $this->blogStore(['title' => 'Old', 'body' => 'x', 'isDraft' => 'false', 'publishedAt' => '2026-01-01'])->getData(true)['data']['id'];
+        $new = $this->blogStore(['title' => 'New', 'body' => 'x', 'isDraft' => 'false', 'publishedAt' => '2026-06-01'])->getData(true)['data']['id'];
+        $older = $this->blogStore(['title' => 'Older', 'body' => 'x', 'isDraft' => 'false', 'publishedAt' => '2025-01-01'])->getData(true)['data']['id'];
+        $ids = array_column($this->getJson('/api/web/blogs/blog-posts')->json('data'), 'id');
+        $this->assertSame([$new, $old, $older], $ids);
+    }
+
+    public function test_a_post_url_change_redirects_the_old_url(): void
+    {
+        $id = $this->blogStore(['title' => 'Winter', 'body' => 'x', 'isDraft' => 'false'])->getData(true)['data']['id'];
+
+        $moved = $this->blogUpdate($id, ['postUrl' => '/blog/winter-sale/'])->getData(true)['data'];
+        $this->assertSame('/blog/winter-sale/', $moved['url']);
+        $this->assertSame('winter-sale', $moved['slug']);
+        $redirect = Redirect::where('store_id', self::STORE_ID)->where('old_url', '/blog/winter/')->first();
+        $this->assertNotNull($redirect);
+        $this->assertSame('/blog/winter-sale/', $redirect->new_url);
+        $this->assertSame('blog_post', $redirect->entity_type);
+
+        // "Do not create a redirect this time".
+        $this->blogUpdate($id, ['postUrl' => '/blog/winter-2/', 'createRedirect' => 'false']);
+        $this->assertFalse(Redirect::where('store_id', self::STORE_ID)->where('old_url', '/blog/winter-sale/')->exists());
+
+        // Back to the first URL: its redirect would loop, so it is removed.
+        $this->blogUpdate($id, ['postUrl' => '/blog/winter/']);
+        $this->assertFalse(Redirect::where('store_id', self::STORE_ID)->where('old_url', '/blog/winter/')->exists());
+
+        $this->getJson('/api/web/blogs/post-by-url?url=' . urlencode('/blog/winter'))->assertOk()->assertJsonPath('data.id', $id);
+        $this->getJson('/api/web/blogs/blog-posts/winter')->assertOk()->assertJsonPath('data.id', $id);
+        $this->getJson('/api/web/blogs/post-by-url?url=/blog/nothing/')->assertNotFound();
+    }
+
+    public function test_tags_and_tag_pages(): void
+    {
+        $listed = $this->blogStore(['title' => 'A', 'body' => 'x', 'isDraft' => 'false', 'tags' => ['News', ' Sale ', 'News']])->getData(true)['data'];
+        $this->assertSame(['News', 'Sale'], $listed['tagList']);
+        $text = $this->blogStore(['title' => 'B', 'body' => 'x', 'isDraft' => 'false', 'tags' => 'sale, tips'])->getData(true)['data'];
+        $this->assertSame('sale, tips', $text['tags'], 'Tags sent as text are kept as text.');
+        $this->assertSame(['sale', 'tips'], $text['tagList']);
+        $this->blogStore(['title' => 'C', 'body' => 'x', 'isDraft' => 'false', 'tags' => 'wholesale']);
+
+        $this->assertEqualsCanonicalizing(['A', 'B'], array_column($this->getJson('/api/web/blogs/blog-posts?tag=sale')->json('data'), 'title'));
+        $this->assertSame(['B'], array_column($this->getJson('/api/web/blogs/blog-posts?tag=Tips')->json('data'), 'title'));
+    }
+
+    public function test_blog_settings_and_visibility(): void
+    {
+        $this->getJson('/api/web/blogs/settings')->assertOk()
+            ->assertJsonPath('data.blogTitle', 'Blog')->assertJsonPath('data.blogUrl', '/blog/')->assertJsonPath('data.isVisible', true);
+
+        $this->request('/api/dashboard/blogs/settings');
+        $saved = app(BlogPostController::class)->saveSettings($this->request('/api/dashboard/blogs/settings', [
+            'blogTitle' => 'News', 'blogDescription' => 'Our news', 'blogUrl' => 'hello/blog', 'excludeStoreName' => true,
+            'disqusEnabled' => true, 'disqusShortname' => 'alpha',
+        ]));
+        $this->assertSame(200, $saved->status(), $saved->getContent());
+        $this->assertSame('/hello/blog/', $saved->getData(true)['data']['blogUrl']);
+
+        $noName = app(BlogPostController::class)->saveSettings($this->request('/api/dashboard/blogs/settings', ['disqusEnabled' => true, 'disqusShortname' => '']));
+        $this->assertSame(422, $noName->status());
+
+        $this->blogStore(['title' => 'Hidden soon', 'body' => 'x', 'isDraft' => 'false']);
+        // The list page's "Blog visibility" toggle sends only isVisible.
+        app(BlogPostController::class)->saveSettings($this->request('/api/dashboard/blogs/settings', ['isVisible' => false]));
+        $this->getJson('/api/web/blogs/settings')->assertOk()->assertJsonPath('data.isVisible', false)->assertJsonPath('data.blogTitle', 'News');
+        $this->getJson('/api/web/blogs/blog-posts')->assertNotFound();
+        $this->getJson('/api/web/blogs/blog-posts/hidden-soon')->assertNotFound();
+        $this->getJson('/api/web/blogs/post-by-url?url=/blog/hidden-soon/')->assertNotFound();
+
+        $this->request('/api/dashboard/blogs/get-blog');
+        $this->assertSame(1, app(BlogPostController::class)->index(request())->getData(true)['pagination']['total'], 'The dashboard still lists the posts.');
     }
 
     // -------------------------------------------------------------- helpers
+
+    private function blogStore(array $data)
+    {
+        return app(BlogPostController::class)->store($this->request('/api/dashboard/blogs/add-blog', $data));
+    }
+
+    private function blogUpdate(int $id, array $data)
+    {
+        return app(BlogPostController::class)->update($this->request("/api/dashboard/blogs/update-blog/{$id}", $data), $id);
+    }
 
     private function createPage(array $data)
     {

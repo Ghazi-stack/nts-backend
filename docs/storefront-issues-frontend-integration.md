@@ -1018,6 +1018,44 @@ Response:
 
 The posts still have to be written and published from the dashboard. The noindex tag and the page title are set in the storefront code.
 
+### Blog like BigCommerce (31 December 2026)
+
+The blog now works the way it does on BigCommerce (Storefront > Blog), as checked on the live BigCommerce store. Everything is additive: the old endpoints and keys still work. One change in behaviour: **a post's URL no longer changes when its title changes.** It changes only when the Post URL is edited, as on BigCommerce. The section above is out of date on this point.
+
+The store needs tenant migration `2026_12_31_000001_add_blog_publishing_and_settings`. Until it has run, `publishedAt` falls back to `createdAt` and Blog Settings can be read (defaults) but not saved (409).
+
+**Dashboard (`/api/dashboard/blogs/...`, permission `blog`)**
+
+| BigCommerce | Endpoint and keys |
+|---|---|
+| Published tab: Title, Author, Published on, Options | `GET get-blog`, show `title`, `author`, `publishedAt`. Newest publication first |
+| Draft tab: Title, Author, Last saved | `GET draft-blogs`, show `lastSavedAt`. Last saved first |
+| New post: Save Draft / Publish | `POST add-blog` with `isDraft: true` or `false` |
+| Edit: Update / Unpublish | `POST update-blog/{id}`. Unpublish is `isDraft: true`, Publish is `isDraft: false` |
+| Options > Delete | `DELETE delete-blog/{id}` |
+| Options > View | Open `url` on the storefront |
+| Title (required), Body (required) | `title`, `body`. Missing returns 422 with `errors.title` / `errors.body` |
+| Author, Tags, Summary thumbnail image | `author`, `tags` (send a list `["News","Sale"]`; "a, b" text still works), `thumbnail` (file) |
+| SEO: Post URL, Meta description | `postUrl` (optional: empty makes `/blog/{title}/`, a repeat gets `-2`), `metaDescription`. A URL in use returns 422 `errors.postUrl` |
+| Edit page: Publication Date | `publishedAt` (`YYYY-MM-DD`). Publishing without one dates the post today |
+| "If the Post URL changes: Create a redirect / Do not create a redirect this time" | `createRedirect: true` (default) or `false` with the new `postUrl` |
+| Blog visibility toggle (list page) | `POST settings` with only `{ "isVisible": false }` |
+| Blog Settings page | `GET settings`, `POST settings`: `blogTitle` (required), `blogDescription`, `blogUrl`, `excludeStoreName`, `disqusEnabled`, `disqusShortname` (required when Disqus is on) |
+
+New keys on every post: `url` (storefront address), `tagList` (tags as a list), `summary` (body as plain text, up to 250 characters), `isPublished`, `publishedAt`, `lastSavedAt`.
+
+**Storefront (`/api/web/blogs/...`)**
+
+| Page | Endpoint |
+|---|---|
+| Blog title, description, list URL, Disqus | `GET settings`. Put the list page at `blogUrl` (BigCommerce: "Blog URL"; posts stay at `/blog/{post}/`) and show `blogTitle` as its heading. Show "Blog" in the menu and footer only while `isVisible` is true |
+| Blog list | `GET blog-posts?page=1&perPage=10`. Each item: `thumbnail`, `title` (link to `url`), "Posted by `author` on `publishedAt`", `summary` |
+| Tag page (`/blog/tag/{tag}/`) | `GET blog-posts?tag=News` (case-insensitive). Make each of `tagList` a link to it |
+| Single post | `GET post-by-url?url=/blog/hello-my-first-blog/` (or `blog-posts/{slug}`). Show breadcrumb Home > Blog > title, title, "Posted by … on …", image, `body`, share icons (Facebook, Email, Print, X, Pinterest), and Disqus when `disqusEnabled` |
+| Page title | Post title + store name, or only the post title when `excludeStoreName` is true |
+| Blog hidden | Every storefront blog endpoint returns 404 `"The blog is not available."` |
+| Old Post URL | The redirect resolver already sends visitors to the new URL |
+
 ## Points that need no API
 
 | Point | What to do |
