@@ -53,16 +53,16 @@ class SearchController extends Controller
         $perPage = (int)$request->get('perPage', 20);
         $page    = (int)$request->get('page', 1);
 
-        if (empty($keyword) && empty($brandIds) && empty($categoryIds)) {
-            return response()->json([
-                'status' => true,
-                'data' => [
-                    'products'   => ['count' => 0, 'items' => [], 'pagination' => null],
-                    'categories' => ['count' => 0, 'items' => []],
-                    'brands'     => ['count' => 0, 'items' => []],
-                ]
-            ]);
-        }
+        // if (empty($keyword) && empty($brandIds) && empty($categoryIds)) {
+        //     return response()->json([
+        //         'status' => true,
+        //         'data' => [
+        //             'products'   => ['count' => 0, 'items' => [], 'pagination' => null],
+        //             'categories' => ['count' => 0, 'items' => []],
+        //             'brands'     => ['count' => 0, 'items' => []],
+        //         ]
+        //     ]);
+        // }
 
         // ====================== BASE QUERY (reusable for products, categories, brands) ======================
         $baseQuery = Product::where('store_id', $storeId)

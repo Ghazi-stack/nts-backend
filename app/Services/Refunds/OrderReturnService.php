@@ -377,12 +377,17 @@ class OrderReturnService
     public function present(ReturnRequest $returnRequest, bool $forStorefront = false): array
     {
         $returnRequest->loadMissing('items.orderItem.product.images', 'refunds', 'order.customer', 'order.billingInformation');
+        if (!$forStorefront) {
+            $returnRequest->loadMissing('items.orderItem.product.seo');
+        }
         $order = $returnRequest->order;
+        // The product's storefront page, for the dashboard's product link.
+        $link = fn (?OrderItem $item) => $forStorefront ? [] : ['productUrl' => $this->productUrlOf($item, (int) $returnRequest->store_id)];
         $refundService = app(OrderRefundService::class);
 
         $lines = $returnRequest->items->isEmpty() && $order
             // Older request: the whole order.
-            ? $order->loadMissing('items.product.images')->items->map(fn (OrderItem $item) => [
+            ? $order->loadMissing($forStorefront ? ['items.product.images'] : ['items.product.images', 'items.product.seo'])->items->map(fn (OrderItem $item) => [
                 'orderItemId'      => (int) $item->id,
                 'productId'        => $item->product_id ? (int) $item->product_id : null,
                 'name'             => $item->displayName() ?: null,
@@ -392,7 +397,7 @@ class OrderReturnService
                 'unitPrice'        => $item->price !== null ? round((float) $item->price, 6) : null,
                 'quantity'         => (int) $item->quantity,
                 'refundedQuantity' => null,
-            ])
+            ] + $link($item))
             : $returnRequest->items->map(fn (ReturnRequestItem $item) => [
                 'orderItemId'      => (int) $item->order_item_id,
                 'productId'        => $item->product_id,
@@ -403,7 +408,7 @@ class OrderReturnService
                 'unitPrice'        => $item->orderItem?->price !== null ? round((float) $item->orderItem->price, 6) : null,
                 'quantity'         => (int) $item->quantity,
                 'refundedQuantity' => (int) $item->refunded_quantity,
-            ]);
+            ] + $link($item->orderItem));
 
         $data = [
             'id'             => $returnRequest->id,
@@ -617,5 +622,17 @@ class OrderReturnService
     private function imageUrlOf(OrderItem $item): ?string
     {
         return TransactionalEmailContext::productImage($item->product) ?: null;
+    }
+
+    /** Full URL of the product's storefront page, or null when it has none. */
+    private function productUrlOf(?OrderItem $item, int $storeId): ?string
+    {
+        $path = trim((string) $item?->product?->seo?->product_url);
+        if ($path === '' || preg_match('#^https?://#i', $path)) {
+            return $path ?: null;
+        }
+        $storefront = store_frontend_url($storeId);
+
+        return $storefront === '#' ? null : $storefront . '/' . ltrim($path, '/');
     }
 }

@@ -238,6 +238,7 @@ class OrderReturnController extends Controller
     {
         return [
             'items.orderItem.product.images',
+            'items.orderItem.product.seo',
             'refunds',
             'order' => fn ($order) => $order->withTrashed(),
             'order.customer',

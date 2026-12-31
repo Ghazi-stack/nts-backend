@@ -369,6 +369,43 @@ class OrderRefundAndReturnTest extends TestCase
         $this->assertSame('https://img.example.test/a.jpg', $returns->present($request->fresh())['items'][0]['imageUrl']);
     }
 
+    public function test_dashboard_return_items_link_to_the_product_page(): void
+    {
+        config(['database.connections.central' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '']]);
+        DB::purge('central');
+        Schema::connection('central')->create('stores', function (Blueprint $t) {
+            $t->id();
+            $t->unsignedBigInteger('legacy_store_id')->nullable();
+            $t->string('base_url')->nullable();
+            $t->timestamps();
+        });
+        DB::connection('central')->table('stores')->insert(['id' => 2, 'legacy_store_id' => self::STORE, 'base_url' => 'shop.example.test/']);
+
+        $order = $this->order(customerId: 5);
+        $returns = app(OrderReturnService::class);
+        $legacy = ReturnRequest::create(['store_id' => self::STORE, 'order_id' => $order->id, 'user_id' => 11, 'status' => 'Request Rejected']);
+        $request = $returns->createForShopper($order->fresh(), 11, [
+            'items' => [['orderItemId' => 1, 'quantity' => 1]], 'reason' => 'Received wrong product',
+        ]);
+        $urlOf = fn (ReturnRequest $return) => $returns->present($return->fresh())['items'][0]['productUrl'];
+
+        // No page: null, not a link to the home page.
+        $this->assertNull($urlOf($request));
+
+        DB::connection('tenant')->table('product_seo')->insert(['product_id' => 1, 'store_id' => self::STORE, 'product_url' => '/blue-shirt/']);
+        $this->assertSame('https://shop.example.test/blue-shirt/', $urlOf($request));
+        $this->assertSame('https://shop.example.test/blue-shirt/', $urlOf($legacy));
+
+        $http = \Illuminate\Http\Request::create('/', 'GET');
+        $http->headers->set('storeId', (string) self::STORE);
+        $this->app->instance('request', $http);
+        $rows = app(\App\Http\Controllers\api\Admin\OrderReturnController::class)->index($http)->getData(true)['data'];
+        $this->assertSame('https://shop.example.test/blue-shirt/', $rows[0]['items'][0]['productUrl']);
+
+        // The storefront response is unchanged.
+        $this->assertArrayNotHasKey('productUrl', $returns->present($request->fresh(), true)['items'][0]);
+    }
+
     public function test_item_level_return_then_issue_refund(): void
     {
         $order = $this->order(customerId: 5);
@@ -691,6 +728,13 @@ class OrderRefundAndReturnTest extends TestCase
             $t->boolean('track_inventory')->default(false);
             $t->timestamps();
             $t->softDeletes();
+        });
+        $schema->create('product_seo', function (Blueprint $t) {
+            $t->id();
+            $t->unsignedBigInteger('product_id');
+            $t->unsignedBigInteger('store_id')->nullable();
+            $t->string('product_url')->nullable();
+            $t->timestamps();
         });
         $schema->create('product_images', function (Blueprint $t) {
             $t->id();
